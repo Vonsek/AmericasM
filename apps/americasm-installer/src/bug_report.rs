@@ -73,6 +73,9 @@ pub struct BugReportSettings {
     pub last_log_ts: String,
     /// Modified time (unix seconds) of the newest crash log already looked at.
     pub last_crash_mtime: u64,
+    /// Short hash of the newest crash report line already sent. A crash log gets newer when a
+    /// later session appends stall lines to it; the same old crash must not go out again.
+    pub last_crash_key: String,
 }
 
 impl Default for BugReportSettings {
@@ -81,6 +84,7 @@ impl Default for BugReportSettings {
             consent: Consent::Ask,
             last_log_ts: String::new(),
             last_crash_mtime: 0,
+            last_crash_key: String::new(),
         }
     }
 }
@@ -103,6 +107,9 @@ impl BugReportSettings {
                 }
                 "last_log_ts" if is_log_ts(v) => s.last_log_ts = v.to_owned(),
                 "last_crash_mtime" => s.last_crash_mtime = v.parse().unwrap_or(0),
+                "last_crash_key" if v.len() <= 32 && v.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    s.last_crash_key = v.to_owned()
+                }
                 _ => {}
             }
         }
@@ -116,8 +123,8 @@ impl BugReportSettings {
             Consent::No => "no",
         };
         format!(
-            "# AmericasM anonymous bug reports (change it in the launcher: Settings > Help)\nconsent={consent}\nlast_log_ts={}\nlast_crash_mtime={}\n",
-            self.last_log_ts, self.last_crash_mtime
+            "# AmericasM anonymous bug reports (change it in the launcher: Settings > Help)\nconsent={consent}\nlast_log_ts={}\nlast_crash_mtime={}\nlast_crash_key={}\n",
+            self.last_log_ts, self.last_crash_mtime, self.last_crash_key
         )
     }
 
@@ -202,6 +209,8 @@ pub struct Scan {
     /// Resources loaded on the last server (`name@version`).
     pub resources: Vec<String>,
     pub newest_crash_mtime: u64,
+    /// Key of the newest crash report line seen (see `BugReportSettings::last_crash_key`).
+    pub newest_crash_key: String,
     /// Signature and crash ID of the new crash log's deciding report.
     pub crash: Option<crate::crash_id::CrashInfo>,
     /// How the last game session ended, when the launcher settled one with a problem.
@@ -578,6 +587,7 @@ pub fn scan(
     let mut out = Scan {
         newest_ts: settings.last_log_ts.clone(),
         newest_crash_mtime: settings.last_crash_mtime,
+        newest_crash_key: settings.last_crash_key.clone(),
         ..Scan::default()
     };
     // Read the one log with the newest line (the AppData copy and the install copy are the same
@@ -694,6 +704,12 @@ pub fn scan(
             continue;
         }
         if let Some(text) = read_tail(p, 256 * 1024) {
+            // Only stall lines appended since the last report: the crash in it was sent already.
+            let key = crash_key(&text);
+            if key.is_empty() || key == settings.last_crash_key {
+                continue;
+            }
+            out.newest_crash_key = key;
             // Signature first, from the raw report: anonymising could touch its hex offsets.
             out.crash = crate::crash_id::parse_crash_log(
                 &text,
@@ -723,6 +739,16 @@ pub fn scan(
         }
     }
     out
+}
+
+/// Short hash of the newest crash report line (`[americasm-veh]` / `[americasm-panic]`, which
+/// carry rip and rsp), or empty when the log holds no crash report.
+fn crash_key(text: &str) -> String {
+    text.lines()
+        .rev()
+        .find(|l| l.starts_with("[americasm-panic]") || l.starts_with("[americasm-veh]"))
+        .map(|l| blake3::hash(l.trim_end().as_bytes()).to_hex()[..16].to_owned())
+        .unwrap_or_default()
 }
 
 /// PC facts that help reproduce a bug and identify no one: Windows build, memory, CPU threads,
@@ -1142,6 +1168,7 @@ pub fn run_once(
     }
     settings.last_log_ts = s.newest_ts;
     settings.last_crash_mtime = s.newest_crash_mtime;
+    settings.last_crash_key = s.newest_crash_key;
     // Another window may have changed the answer meanwhile: keep that answer.
     settings.consent = BugReportSettings::load(app_dir).consent;
     let _ = settings.save(app_dir);
@@ -1396,6 +1423,7 @@ mod tests {
             consent: Consent::Yes,
             last_log_ts: "2026-12-17T11:00:00.000Z".to_owned(),
             last_crash_mtime: 0,
+            last_crash_key: String::new(),
         };
         let s = scan(&st, std::slice::from_ref(&log), &[], &[]);
         assert_eq!(s.problems.len(), 3, "{:?}", s.problems);
@@ -1438,6 +1466,41 @@ mod tests {
             ..st
         };
         assert!(scan(&st2, &[], &[c], &[]).problems.is_empty());
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn stall_lines_appended_later_dont_resend_the_old_crash() {
+        let d = tmp("crash-stall");
+        let c = d.join("asi-crash.log");
+        let old = "[americasm-veh] first-chance exception=0xc0000005 (ACCESS_VIOLATION) sha=9c614e34 rip=0x1 (title+0x02215c35) rsp=0xfe3c1ff840\n";
+        fs::write(&c, old).unwrap();
+        let st = BugReportSettings {
+            consent: Consent::Yes,
+            ..BugReportSettings::default()
+        };
+        let s = scan(&st, &[], std::slice::from_ref(&c), &[]);
+        assert_eq!(s.problems[0].kind, ProblemKind::Crash);
+        // A later session only appends stall snapshots; mtime is newer but the crash is the same.
+        let st2 = BugReportSettings {
+            last_crash_mtime: 0,
+            last_crash_key: s.newest_crash_key.clone(),
+            ..st.clone()
+        };
+        fs::write(
+            &c,
+            format!("{old}[americasm-stall] sha=62ff589b threads=9\n"),
+        )
+        .unwrap();
+        assert!(
+            scan(&st2, &[], std::slice::from_ref(&c), &[])
+                .problems
+                .is_empty()
+        );
+        // A real new crash still goes out.
+        fs::write(&c, format!("{old}[americasm-veh] first-chance exception=0xc0000005 rip=0x2 (title+0x04e98e1a) rsp=0x5daa3fecc0\n")).unwrap();
+        let s3 = scan(&st2, &[], &[c], &[]);
+        assert_eq!(s3.problems[0].kind, ProblemKind::Crash);
         let _ = fs::remove_dir_all(d);
     }
 
@@ -1492,7 +1555,12 @@ mod tests {
             ..notice.clone()
         };
         send_crash_now(&with_dump, &[], &|j| {
-            assert!(j.ends_with(",\"dump\":{\"format\":\"minidump\",\"bytes\":8,\"base64\":\"TURNUDEyMzQ=\"}}"), "{j}");
+            assert!(
+                j.ends_with(
+                    ",\"dump\":{\"format\":\"minidump\",\"bytes\":8,\"base64\":\"TURNUDEyMzQ=\"}}"
+                ),
+                "{j}"
+            );
             Ok(())
         })
         .unwrap();
@@ -1531,7 +1599,9 @@ mod tests {
         s.set_consent(true, "2026-12-17T11:00:00.000Z", 0);
         s.save(&app).unwrap();
         // Send fails: report stays queued.
-        let r = run_once(&app, std::slice::from_ref(&log), &[], &|_| Err("offline".into()));
+        let r = run_once(&app, std::slice::from_ref(&log), &[], &|_| {
+            Err("offline".into())
+        });
         assert_eq!((r.found, r.sent, r.still_queued), (1, 0, 1));
         // Next start sends it; the line isn't reported twice.
         let sent = std::cell::RefCell::new(Vec::new());
@@ -1559,6 +1629,7 @@ mod tests {
             consent: Consent::Yes,
             last_log_ts: "2026-12-17T11:00:00.000Z".to_owned(),
             last_crash_mtime: 0,
+            last_crash_key: String::new(),
         };
         let s = scan(&st, &[log], &[], &[]);
         assert_eq!(s.problems.len(), 1);
