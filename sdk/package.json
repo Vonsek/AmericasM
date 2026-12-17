@@ -8,6 +8,7 @@
     "americasm.d.ts",
     "americasm_natives.lua",
     "americasm_named_natives.lua",
+    "AGENTS.md",
     "README.md",
     "LICENSE"
   ],
