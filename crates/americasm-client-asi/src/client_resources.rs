@@ -57,6 +57,8 @@ pub const MAX_TOAST_TITLE_CHARS: usize = 48;
 
 /// Rounds of local events raised by local event handlers delivered in one flush.
 const MAX_LOCAL_EVENT_ROUNDS: usize = 8;
+/// The resource whose `ui/theme.js` and fonts the built-in pages load from its own origin.
+const SHARED_UI_RESOURCE: &str = "americasm-lib";
 
 #[derive(Clone, Debug)]
 pub struct LocalPlayerNativeState {
@@ -178,10 +180,11 @@ fn resource_cache_budget(profile: ServerProfile) -> u64 {
 const CLIENT_LUA_TICK_INTERVAL: Duration = Duration::from_millis(50);
 /// Wall-clock budget per Lua tick. 480 us stopped ordinary resources for good the first time
 /// the OS preempted the game thread (3.4 ms for a few GetEntityCoords calls on a loaded PC).
-/// 4 ms still stops a runaway loop within a quarter frame, and repeated overruns below it
-/// are caught by the strike score in americasm-script-lua.
+/// 4 ms still stopped a busy HUD for good on a fast PC (6.8 ms in one tick at 55 fps while
+/// the game was paging in the world). 12 ms stops a runaway loop within one frame, and
+/// repeated overruns below it are caught by the strike score in americasm-script-lua.
 #[cfg(not(debug_assertions))]
-const CLIENT_LUA_HARD_BUDGET_US: u64 = 4_000;
+const CLIENT_LUA_HARD_BUDGET_US: u64 = 12_000;
 /// Debug builds (and shared 2-vCPU CI runners) run unoptimized Rust and can face
 /// 15-25 ms OS scheduling quanta, so they get a wider budget to avoid false quarantines.
 #[cfg(debug_assertions)]
@@ -1464,8 +1467,30 @@ impl ClientResourceManager {
             return;
         };
         let manual = bundle.manifest.nui.loadscreen_manual_shutdown;
+        // Shared page files the loading page pulls in (theme.js and the fonts of
+        // americasm-lib, plus its declared dependencies) come from other resources of the
+        // batch that have not started yet: serve their verified files now too, or the
+        // early page loads without them.
+        let wanted: Vec<String> = std::iter::once(SHARED_UI_RESOURCE.to_owned())
+            .chain(bundle.manifest.resource.dependencies.iter().map(|d| d.name.clone()))
+            .collect();
+        let extra: Vec<ResourceBundle> = self
+            .ready_batch
+            .iter()
+            .flat_map(|batch| batch.bundles.iter())
+            .filter(|b| {
+                b.name() != name
+                    && wanted.iter().any(|w| w == b.name())
+                    && (b.manifest.resource.api_version < 2 || b.manifest.capabilities.nui)
+                    && self.bundle_matches_manifest(b)
+            })
+            .cloned()
+            .collect();
         // The page's files are served from the bundle map.
         if let Ok(mut guard) = self.shared_bundles.write() {
+            for b in extra {
+                guard.entry(b.name().to_owned()).or_insert(b);
+            }
             guard.insert(name.clone(), bundle);
         }
         let url = format!("{VIRTUAL_HOST_PREFIX}{name}/{ls}");
