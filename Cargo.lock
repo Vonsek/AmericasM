@@ -47,6 +47,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
+name = "am-diag"
+version = "3.3.0"
+dependencies = [
+ "americasm-proto",
+ "anyhow",
+ "clap",
+ "flate2",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "americasm-aob"
 version = "3.3.0"
 dependencies = [
