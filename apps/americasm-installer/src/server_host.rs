@@ -496,16 +496,29 @@ pub fn started_pid(folder: &Path) -> Option<u32> {
         .ok()
 }
 
-/// Stops the server the launcher started. Ending its supervisor closes the server's console
-/// input, which makes the server save and shut down by itself.
+/// Stops the server the launcher started. It gets Ctrl+C in its own console, the same as
+/// pressing Ctrl+C in its window, so the server saves and shuts down by itself. A plain
+/// `taskkill` can't do that: Windows only ends a console program by force. Force is the
+/// fallback when the console can't be reached.
 pub fn stop_server(folder: &Path) -> Result<(), String> {
     let pid = started_pid(folder).ok_or_else(|| {
         "This server wasn't started from the launcher. Type quit in its window.".to_owned()
     })?;
+    if !pid_is_server(pid) {
+        // Already gone (closed by hand, or the PC restarted): nothing to stop.
+        let _ = fs::remove_file(folder.join(PID_FILE));
+        return Ok(());
+    }
+    if send_ctrl_c(pid) {
+        let _ = fs::remove_file(folder.join(PID_FILE));
+        return Ok(());
+    }
     let mut cmd = Command::new("taskkill");
     cmd.args([
         "/PID",
         &pid.to_string(),
+        "/T",
+        "/F",
         "/FI",
         &format!("IMAGENAME eq {SERVER_EXE}"),
     ]);
@@ -513,12 +526,58 @@ pub fn stop_server(folder: &Path) -> Result<(), String> {
     let out = cmd
         .output()
         .map_err(|e| format!("Couldn't stop the server: {e}"))?;
-    let _ = fs::remove_file(folder.join(PID_FILE));
     if out.status.success() {
+        let _ = fs::remove_file(folder.join(PID_FILE));
         Ok(())
     } else {
         Err("Couldn't stop the server. Type quit in its window.".to_owned())
     }
+}
+
+/// Whether `pid` is still an `americasm-server.exe` (a process id can be reused).
+fn pid_is_server(pid: u32) -> bool {
+    let mut cmd = Command::new("tasklist");
+    cmd.args([
+        "/NH",
+        "/FO",
+        "CSV",
+        "/FI",
+        &format!("PID eq {pid}"),
+        "/FI",
+        &format!("IMAGENAME eq {SERVER_EXE}"),
+    ]);
+    hide_window(&mut cmd);
+    cmd.output().is_ok_and(|out| {
+        String::from_utf8_lossy(&out.stdout)
+            .to_ascii_lowercase()
+            .contains(&SERVER_EXE.to_ascii_lowercase())
+    })
+}
+
+/// Sends Ctrl+C to the console of `pid` (the launcher has no console of its own).
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn send_ctrl_c(pid: u32) -> bool {
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, CTRL_C_EVENT, FreeConsole, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler,
+    };
+    // SAFETY: plain Win32 calls with no pointers. The launcher ignores Ctrl+C itself for the
+    // rest of its life, so the event it sends can't close it.
+    unsafe {
+        FreeConsole();
+        if AttachConsole(pid) == 0 {
+            return false;
+        }
+        SetConsoleCtrlHandler(None, 1);
+        let sent = GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) != 0;
+        FreeConsole();
+        sent
+    }
+}
+
+#[cfg(not(windows))]
+fn send_ctrl_c(_pid: u32) -> bool {
+    false
 }
 
 /// This PC's address on the home network, for friends on the same Wi-Fi. No packet is sent.
