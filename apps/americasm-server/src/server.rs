@@ -162,6 +162,10 @@ const PENDING_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum concurrent unjoined pending LMP2 sessions to bound memory under floods (scales to 512p).
 const MAX_PENDING_SESSIONS: usize = 512;
 
+/// How often a join parked in a `playerConnecting` deferral is told the server is still there.
+/// The client counts its connect timeout from the last packet the server authenticated.
+const CONNECTING_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Dedicated per-client outbound voice token-bucket rate (bytes/sec), isolated from sync
 /// `egress_budget_bytes` so 5+ simultaneous speakers can never starve movement snapshots.
 const DEFAULT_VOICE_EGRESS_BYTES_PER_SEC: f64 = 48_000.0;
@@ -1044,6 +1048,8 @@ struct ConnectingEntry {
     nickname: String,
     ped_model: u64,
     started_at: Instant,
+    /// When the last keepalive went out (see [`CONNECTING_KEEPALIVE_INTERVAL`]).
+    last_keepalive: Instant,
     last_update_msg: Option<String>,
 }
 
@@ -11653,6 +11659,7 @@ impl Server {
                         nickname,
                         ped_model,
                         started_at: now,
+                        last_keepalive: now,
                         last_update_msg: last_update,
                     },
                 );
@@ -11737,6 +11744,33 @@ impl Server {
                 );
                 self.send_encrypted_raw(entry.src, &mut entry.pending.cipher, &disc);
             }
+        }
+        // A parked join can outlast the client's connect timeout (a queue, a slow check in a
+        // script).
+        // An empty authenticated packet every second tells the client it is still being handled.
+        let keepalive = PacketHeader {
+            version: PROTOCOL_VERSION,
+            flags: header_flags::ACK_ONLY,
+            seq: 0,
+            ack: 0,
+            ack_bits: 0,
+        };
+        if encode_ack_only_into(keepalive, &mut self.tx_buf).is_err() {
+            return;
+        }
+        for entry in self.connecting_queue.values_mut() {
+            if now.saturating_duration_since(entry.last_keepalive) < CONNECTING_KEEPALIVE_INTERVAL {
+                continue;
+            }
+            entry.last_keepalive = now;
+            send_tx_buf_encrypted(
+                &self.socket,
+                &self.tx_buf,
+                &mut self.wire_tx_buf,
+                &mut self.tx_packets,
+                entry.src,
+                &mut entry.pending.cipher,
+            );
         }
     }
 

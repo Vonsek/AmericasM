@@ -4652,6 +4652,91 @@ end)
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+/// A `playerConnecting` deferral longer than the client's connect timeout (a queue, a slow check
+/// in a script) must not make the client give up: the server keeps the parked session alive.
+#[test]
+fn player_connecting_deferral_longer_than_the_connect_timeout_still_joins() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("larp_long_deferral_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let res_dir = tmp_dir.join("resources");
+    let q_dir = res_dir.join("slow_queue");
+    std::fs::create_dir_all(&q_dir).unwrap();
+    std::fs::write(
+        q_dir.join("resource.toml"),
+        "[resource]\nname = \"slow_queue\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server.lua\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        q_dir.join("server.lua"),
+        r#"
+local pending = nil
+local waited_ms = 0
+
+AddEventHandler("playerConnecting", function(playerName, setKickReason, deferrals, ctaId)
+    deferrals.defer()
+    deferrals.update("Queued: position 1 of 1")
+    pending = deferrals
+    waited_ms = 0
+end)
+
+OnTick(function(dt_ms)
+    if pending ~= nil then
+        waited_ms = waited_ms + dt_ms
+        if waited_ms >= 3000 then
+            local d = pending
+            pending = nil
+            d.done()
+        end
+    end
+end)
+"#,
+    )
+    .unwrap();
+
+    let mut cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        connecting_timeout_ms: 20_000,
+        resources_dir: res_dir,
+        ensured_resources: vec!["slow_queue".to_owned()],
+        ..ServerConfig::default()
+    };
+    cfg.sanitize();
+    let mut server = Server::bind(cfg).unwrap();
+    let addr = server.local_addr().to_string();
+
+    // The 3 s the script holds the join is twice the client's connect timeout.
+    let mut queued = ClientTransport::new();
+    queued.set_timeouts(Duration::from_millis(1_500), Duration::from_secs(15));
+    queued.connect(&addr, "QueuedPlayer", 0x4).unwrap();
+    let mut logs = vec![Vec::new()];
+    assert!(
+        pump_until(
+            &mut server,
+            &mut [&mut queued],
+            &mut logs,
+            Duration::from_secs(8),
+            |_, cls, lg| cls[0].status() == ConnectionStatus::Connected
+                || lg[0]
+                    .iter()
+                    .any(|e| matches!(e, ClientEvent::Disconnected { .. })),
+        ),
+        "the join neither completed nor failed"
+    );
+    assert_eq!(
+        queued.status(),
+        ConnectionStatus::Connected,
+        "the client gave up while the server still held the join: {:?}",
+        logs[0]
+    );
+    assert_eq!(server.connecting_queue_len(), 0);
+
+    queued.disconnect("done");
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
 #[test]
 fn ssrf_safe_webhook_api_blocks_private_ips_and_enforces_allowlist_and_rate_limit() {
     use americasm_server::{

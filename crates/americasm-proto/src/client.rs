@@ -111,6 +111,11 @@ fn strip_scheme_ascii_ci<'a>(s: &'a str, scheme: &str) -> Option<&'a str> {
 /// Default handshake timeout before giving up on `Connecting`.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Longest total wait for `Welcome` while the server holds the join in a `playerConnecting`
+/// deferral (a queue, a slow check in a script) and keeps the encrypted session alive. Just
+/// above the largest `connecting_timeout_ms` a server can set (300 s).
+const MAX_DEFERRED_CONNECT_WAIT: Duration = Duration::from_secs(330);
+
 /// Default server inactivity timeout before declaring connection lost.
 /// Generous 15 s window prevents false disconnects during game pauses, loading
 /// screens, or 100+ bot spawn bursts.
@@ -2317,7 +2322,18 @@ impl ClientTransport {
         // 3. Enforce handshake / idle timeouts.
         match self.status {
             ConnectionStatus::Connecting => {
-                if now.saturating_duration_since(self.connect_started) >= self.connect_timeout {
+                // Once the encrypted session exists the server may hold the join for a while
+                // (a `playerConnecting` deferral) and sends a packet every second meanwhile:
+                // the timeout then counts from the last packet it authenticated.
+                let waited = now.saturating_duration_since(self.connect_started);
+                let quiet = if matches!(self.handshake, HandshakeState::Established(_)) {
+                    now.saturating_duration_since(self.last_heard.max(self.connect_started))
+                } else {
+                    waited
+                };
+                if quiet >= self.connect_timeout
+                    || waited >= self.connect_timeout.max(MAX_DEFERRED_CONNECT_WAIT)
+                {
                     let reason =
                         "No answer from the server. It may be offline or unreachable, or your AmericasM may be out of date: start AmericasM from its shortcut, which updates it."
                             .to_owned();
