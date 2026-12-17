@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod pe_version;
 pub mod title_builds;
 
 pub use title_builds::{TitleBuild, TitleBuildTable, TitleStatus};

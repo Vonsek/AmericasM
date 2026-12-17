@@ -222,6 +222,13 @@ pub fn host_family(host: &str, args: &[String]) -> &'static str {
 /// Version text of a host program: its `ProductVersion`/`FileVersion` resource string, else a
 /// `VERSION`/`version.txt` file beside it. Never runs the program.
 pub fn host_version(host_exe: &Path) -> String {
+    // The launcher reads it once (PE resource, else `<host> --version`) and passes it on.
+    if let Ok(v) = std::env::var(HOST_VERSION_ENV) {
+        let v = v.trim();
+        if !v.is_empty() && v.len() <= 32 {
+            return v.to_owned();
+        }
+    }
     if let Ok(bytes) = std::fs::read(host_exe)
         && let Some(v) = version_from_pe_bytes(&bytes)
     {
@@ -241,43 +248,10 @@ pub fn host_version(host_exe: &Path) -> String {
     String::new()
 }
 
-/// Finds the `ProductVersion` (else `FileVersion`) string in a PE's version resource by its
-/// UTF-16 key, without parsing the resource tree.
-pub fn version_from_pe_bytes(bytes: &[u8]) -> Option<String> {
-    for key in ["ProductVersion", "FileVersion"] {
-        let mut needle: Vec<u8> = key.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        needle.extend_from_slice(&[0, 0]);
-        let Some(pos) = bytes
-            .windows(needle.len())
-            .position(|w| w == needle.as_slice())
-        else {
-            continue;
-        };
-        // Value follows after padding to a 4-byte boundary (relative to the struct, which is
-        // itself 4-aligned in the file).
-        let mut at = pos + needle.len();
-        while !at.is_multiple_of(4) {
-            at += 1;
-        }
-        let mut out = String::new();
-        while at + 1 < bytes.len() && out.len() < 32 {
-            let ch = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
-            if ch == 0 {
-                break;
-            }
-            match char::from_u32(u32::from(ch)) {
-                Some(c) if !c.is_control() => out.push(c),
-                _ => break,
-            }
-            at += 2;
-        }
-        let out = out.trim().to_owned();
-        if !out.is_empty() && out.chars().any(|c| c.is_ascii_digit()) {
-            return Some(out);
-        }
-    }
-    None
-}
+pub use americasm_aob::pe_version::version_from_pe_bytes;
+
+/// Host version set by the launcher, for hosts whose exe carries no version resource.
+pub const HOST_VERSION_ENV: &str = "AMERICASM_HOST_VERSION";
 
 /// Operating system label: `windows <major>.<minor>.<build>`, `wine <version>` or
 /// `proton (wine <version>)`.

@@ -17,6 +17,7 @@ pub mod game_dir;
 pub mod host;
 pub mod catalog_update;
 pub mod host_profiles;
+pub mod host_version;
 pub mod title_build;
 pub mod host_settings;
 pub mod hub;

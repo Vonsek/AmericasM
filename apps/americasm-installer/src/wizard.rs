@@ -1244,6 +1244,11 @@ pub fn build_game_launch_spec_with_appdata(
     ) {
         crate::title_build::apply_env(&fp, &mut spec.env);
     }
+    crate::host_version::apply_env(
+        &spec.larp_exe,
+        cache_dir.as_deref().filter(|d| d.is_dir()),
+        &mut spec.env,
+    );
     // The mode the launcher asked for, so the mod can report it even on hosts whose command
     // line doesn't carry `--console` (the title's own flag still wins in the mod).
     spec.env.insert(
