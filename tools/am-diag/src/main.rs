@@ -235,8 +235,9 @@ fn run() -> Result<ExitCode> {
         } => {
             let t = |s: Option<String>| -> Result<Option<i64>> {
                 s.map(|s| {
-                    import_qa::parse_iso_us(&s)
-                        .ok_or_else(|| anyhow::anyhow!("not a UTC time like 2026-12-17T13:15:20Z: {s}"))
+                    import_qa::parse_iso_us(&s).ok_or_else(|| {
+                        anyhow::anyhow!("not a UTC time like 2026-12-17T13:15:20Z: {s}")
+                    })
                 })
                 .transpose()
             };

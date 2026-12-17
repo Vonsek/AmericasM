@@ -324,3 +324,41 @@ fn detector_coverage_reports_inputs() {
         );
     }
 }
+
+#[test]
+fn jump_without_leg_animation_is_caught_and_animated_jump_is_clean() {
+    let run = |fault: &str| {
+        let d = tmp(&format!("jump-{fault}"));
+        let ok = bin()
+            .arg("synth")
+            .arg(&d)
+            .args(["--quality", "good", "--fault", fault])
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        json(&["summary", "--json"], &d)
+    };
+
+    let (s, code) = run("jump");
+    assert_eq!(s["result"], "FAIL", "{:#}", s["incident_counts"]);
+    assert_eq!(code, 4);
+    assert_eq!(
+        s["incident_counts"],
+        serde_json::json!({"leg_pose_mismatch": 1}),
+        "only the legs should fire"
+    );
+    let inc = &s["incidents"][0];
+    assert_eq!(inc["entity"], "player:2");
+    assert!(
+        (1.0..1.6).contains(&inc["start_s"].as_f64().unwrap()),
+        "{inc:#}"
+    );
+    let r = &s["incident_records"][0];
+    assert_eq!(r["category"], "ANIMATION");
+    assert_eq!(r["attribution"], "INCONCLUSIVE");
+    assert_eq!(r["suspected_root_cause"]["hypotheses"][0]["stage"], 23);
+
+    let (s, code) = run("jump-ok");
+    assert_eq!(s["result"], "PASS", "{:#}", s["incident_counts"]);
+    assert_eq!(code, 0);
+}

@@ -71,6 +71,9 @@ found nothing because it could not look, not because the run was fine.
 
 To test the walk without the game: `am-diag synth <dir> --quality bad --fault server|decode|interp`
 injects a 0.8 m error at stage 9, 12 or 15; `ped_frozen` must point at that stage.
+`--fault jump` makes player 2 jump at 1.0 s with the legs tucked on the actor but level on the
+observer (`leg_pose_mismatch` must fire); `--fault jump-ok` is the same jump animated (must stay
+clean with `--quality good`).
 
 * Correct network target but large position error → the engine body did not follow
   (look at `command`, `native_executing`, `correction_reasons`).

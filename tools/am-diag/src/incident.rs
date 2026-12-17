@@ -135,7 +135,7 @@ fn fallback_category(det: &str) -> &'static str {
         "stale_state" | "scope_leak" => "SERVER_AUTHORITY",
         "seat_mismatch" => "REMOTE_APPLICATION",
         "vault_failed" | "animation_missing" => "NATIVE_TASK",
-        "foot_sliding" => "ANIMATION",
+        "foot_sliding" | "leg_pose_mismatch" => "ANIMATION",
         "recovery_mismatch" => "REMOTE_APPLICATION",
         "correction_storm" => "RECONCILIATION",
         d if d.starts_with("script") => "RESOURCE_SCRIPT",
@@ -650,6 +650,10 @@ pub fn build_record(b: &Bundle, i: &Incident) -> IncidentRecord {
                 "feet move while planted: animation and transform disagree",
             )),
             "recovery_mismatch" => Some((18, "the downed state was not cleared on the copy")),
+            "leg_pose_mismatch" => Some((
+                23,
+                "the copy moves but its legs do not animate (pose of the actor not reproduced)",
+            )),
             _ => None,
         };
         if let Some((n, claim)) = hint {

@@ -139,6 +139,25 @@ pub enum Fault {
     Decode,
     /// Stage 15: the rendered target is off from the network truth.
     Interp,
+    /// A 0.6 s jump at 1.0 s: the actor tucks its legs but the observer's copy keeps both feet
+    /// level (legs not animated), which `leg_pose_mismatch` must catch.
+    Jump,
+    /// Control case for `jump`: the same jump with the legs animated on the observer too.
+    JumpOk,
+}
+
+/// Jump window used by `Fault::Jump` / `Fault::JumpOk`, seconds.
+const JUMP: (f64, f64) = (1.0, 1.6);
+
+/// Ankle positions during the jump: (left, right). `tuck` scales how far the legs fold.
+fn jump_feet(pos: [f64; 3], t: f64, tuck: f64) -> ([f64; 3], [f64; 3]) {
+    let a = ((t - JUMP.0) / (JUMP.1 - JUMP.0)).clamp(0.0, 1.0);
+    let arc = (std::f64::consts::PI * a).sin();
+    let z = pos[2] - 0.95 + 0.45 * arc;
+    (
+        [pos[0] + 0.1, pos[1] + 0.1, z + tuck * 0.25 * arc],
+        [pos[0] - 0.1, pos[1] - 0.1, z + tuck * 0.03 * arc],
+    )
 }
 
 pub fn write_with(root: &Path, q: Quality, seconds: f64, seed: u64, fault: Fault) -> Result<()> {
@@ -294,6 +313,21 @@ pub fn write_with(root: &Path, q: Quality, seconds: f64, seed: u64, fault: Fault
             merge(e2.clone(), json!({"server_tick": tick, "observer": 3, "server_time_ms": (rs + 400) as f64 / 1000.0})),
         );
         let rr = rs + 400 + lat_b + rng.noise(3000.0) as i64;
+        if matches!(fault, Fault::Jump | Fault::JumpOk) && (JUMP.0..=JUMP.1).contains(&t) {
+            // Feet rows carry contact (airborne) so the position-only foot screen stays out.
+            let feet = |l: [f64; 3], r: [f64; 3]| {
+                merge(
+                    ent(2),
+                    json!({"left_foot_pos": l, "right_foot_pos": r,
+                           "left_contact": false, "right_contact": false, "action": "jump"}),
+                )
+            };
+            let (l, r) = jump_feet(pos, t, 1.0);
+            a.emit("locomotion", "sync.local.feet", tu + 100, f, feet(l, r));
+            let tuck = if fault == Fault::JumpOk { 1.0 } else { 0.0 };
+            let (l, r) = jump_feet(pos, t, tuck);
+            b.emit("locomotion", "sync.remote.feet", rr + 1300, f, feet(l, r));
+        }
         let e2 = if in_fault && fault == Fault::Decode {
             shifted(&e2rx)
         } else {

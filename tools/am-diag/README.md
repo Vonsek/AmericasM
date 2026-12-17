@@ -9,7 +9,7 @@ am-diag report  <run> [-o report.html] [--embed-mb 40]
 am-diag diff    <reference-run> <candidate-run> [--entity player:2] [--json] [--force]
 am-diag replay  <run> [--entity player:2] [--out decisions.jsonl] [--compare decisions.jsonl] [--json]
 am-diag detectors [--json]
-am-diag synth   <out-dir> [--quality good|bad] [--seconds 12] [--seed 1] [--fault none|server|decode|interp]
+am-diag synth   <out-dir> [--quality good|bad] [--seconds 12] [--seed 1] [--fault none|server|decode|interp|jump|jump-ok]
 ```
 
 Exit codes: `0` ok, `1` bad input, `3` warnings (incidents or script errors, nothing serious),
