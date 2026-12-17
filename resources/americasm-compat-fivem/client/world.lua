@@ -364,6 +364,12 @@ Compat._registerSideInstaller(function(installIfMissing)
         { "SetStateOfClosestDoorOfType", Compat.SetStateOfClosestDoorOfType },
         { "GetStateOfClosestDoorOfType", Compat.GetStateOfClosestDoorOfType },
         { "CreateRuntimeTextureFromImage", Compat.CreateRuntimeTextureFromImage },
+        -- FiveM custom fonts are Scaleform .gfx files the overlay cannot read: the text still
+        -- shows, in the overlay's own sans font (SetTextFont 4).
+        { "RegisterFontFile", function(name)
+            Compat.Unsupported("RegisterFontFile", "custom .gfx fonts are not supported; text uses the default font")
+        end },
+        { "RegisterFontId", function() return 4 end },
         { "AddReplaceTexture", Compat.UnsupportedStub("AddReplaceTexture", nil, "replacing the game's own textures is not possible yet; draw your image with CreateRuntimeTextureFromImage and DrawSprite") },
         { "RemoveReplaceTexture", function() end },
     }
