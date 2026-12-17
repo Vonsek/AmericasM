@@ -304,6 +304,44 @@ pub fn evaluate_preflight(
         },
     };
 
+    // 2b. Which game build the dump is (title-builds table). Unknown or untested builds get a
+    // warning; supported ones name the build in the detail line.
+    let mut files_check = files_check;
+    if let GameDirFile::Valid(gd) = &game_dir_state {
+        let exe = gd.join("game_scarlett_master.exe");
+        let cache_dir = appdata
+            .map(|l| l.data_mp_dir.clone())
+            .unwrap_or_else(|| dir.join(DATA_MP_SUBDIR));
+        let table = crate::title_build::table_for_install(dir);
+        if let Ok(fp) = crate::title_build::fingerprint(
+            &exe,
+            cache_dir.is_dir().then_some(cache_dir.as_path()),
+            &table,
+        ) {
+            let unsupported = fp
+                .build
+                .as_ref()
+                .is_some_and(|b| b.status == americasm_aob::TitleStatus::Unsupported);
+            if unsupported {
+                files_check.value = "Game build not supported".to_owned();
+                files_check.detail = format!(
+                    "Game files: {}. AmericasM doesn't work with this build yet.",
+                    fp.summary()
+                );
+                files_check.tone = PreflightTone::Warn;
+            } else if fp.needs_warning() {
+                // Unknown or untested: it may still work (the mod checks every signature at
+                // start and switches off only what doesn't match), so inform, don't warn.
+                files_check.detail = format!(
+                    "Game files: {}. Features that don't match it switch off on their own.",
+                    fp.summary()
+                );
+            } else {
+                files_check.detail = format!("Game files: {}.", fp.summary());
+            }
+        }
+    }
+
     // 3. Pipeline & Streaming Cache Readiness
     let cache_entries = count_warmed_cache_entries(dir, appdata);
     let cache_check = if cache_entries > 0 {

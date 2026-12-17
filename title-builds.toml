@@ -1,0 +1,23 @@
+# Known game builds (`game_scarlett_master.exe` dumps) and how well AmericasM works on them.
+#
+# Read by the launcher (Settings: "Game files"), the mod (environment report to the server)
+# and `americasm-cli title`. A copy is compiled into every build; a signed copy beside the mod
+# (title-builds.toml + .sig.json) replaces it, so a Rockstar title update only needs a new
+# entry here and a signature file for it (docs/TITLE_UPDATE_RUNBOOK.md), not a new client.
+#
+# Fields per [[build]]:
+#   name                human name shown to players
+#   sha256              SHA-256 of game_scarlett_master.exe, full or the first 16+ hex digits
+#   size                file size in bytes (checked together with sha256)
+#   pe_time_date_stamp  PE header TimeDateStamp (lets the mod name the build without hashing)
+#   pe_size_of_image    PE header SizeOfImage
+#   status              supported | untested | unsupported
+#   signatures          signature file for this build (default americasm-signatures.toml)
+#   note                short text shown to players
+
+[[build]]
+name = "1.0.2.1"
+sha256 = "b99f876b74d4a77f"
+size = 120181760
+status = "supported"
+note = "Series X|S title 1.0.2.1 (dumps from 23 Nov 2026)"

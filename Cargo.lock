@@ -91,6 +91,7 @@ dependencies = [
  "clap",
  "mlua",
  "rusqlite",
+ "sha2",
 ]
 
 [[package]]
@@ -137,11 +138,13 @@ dependencies = [
 name = "americasm-installer"
 version = "3.5.0"
 dependencies = [
+ "americasm-aob",
  "americasm-browser",
  "americasm-proto",
  "anyhow",
  "blake3",
  "clap",
+ "sha2",
  "thiserror",
  "windows",
  "windows-numerics",

@@ -25,4 +25,5 @@ americasm-vfs.workspace = true
 blake3.workspace = true
 clap.workspace = true
 mlua.workspace = true
+sha2 = "0.11"
 rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }

@@ -1234,6 +1234,16 @@ pub fn build_game_launch_spec_with_appdata(
         spec.env
             .insert(crate::AMERICASM_SERIES_S_ENV.to_owned(), "1".to_owned());
     }
+    // Which game build the dump is, for the mod's environment report (best effort: a launch
+    // never fails because the hash couldn't be read).
+    let cache_dir = spec.env.get("AMERICASM_DATA_DIR").map(PathBuf::from);
+    if let Ok(fp) = crate::title_build::fingerprint(
+        &spec.game_exe,
+        cache_dir.as_deref().filter(|d| d.is_dir()),
+        &crate::title_build::table_for_install(target_dir),
+    ) {
+        crate::title_build::apply_env(&fp, &mut spec.env);
+    }
     // The mode the launcher asked for, so the mod can report it even on hosts whose command
     // line doesn't carry `--console` (the title's own flag still wins in the mod).
     spec.env.insert(

@@ -90,6 +90,25 @@ pub fn record_title(name: &str, sha_prefix: &str) {
     }
 }
 
+/// Build name and `sha256:<16 hex>` from the launcher's `AMERICASM_TITLE_BUILD` /
+/// `AMERICASM_TITLE_SHA256` variables.
+pub fn title_from_launcher(vars: &[(String, String)]) -> (String, String) {
+    let get = |k: &str| {
+        vars.iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(k))
+            .map(|(_, v)| v.trim().to_owned())
+            .unwrap_or_default()
+    };
+    let name: String = get("AMERICASM_TITLE_BUILD").chars().take(32).collect();
+    let sha = get("AMERICASM_TITLE_SHA256");
+    let sha = if sha.len() >= 16 && sha.bytes().all(|c| c.is_ascii_hexdigit()) {
+        format!("sha256:{}", sha[..16].to_ascii_lowercase())
+    } else {
+        String::new()
+    };
+    (name, sha)
+}
+
 /// Counts resolved versus listed signatures per tier.
 pub fn sig_coverage(resolved: &HashMap<String, usize>, toml_text: &str) -> SigCoverage {
     let mut cov = SigCoverage::default();
@@ -393,10 +412,16 @@ pub fn current() -> ClientEnv {
     let (console, console_source) =
         detect_console(title_flag_mode(&facts), &args, host_exe.as_deref(), &vars);
     let host = americasm_proto::local_host_runtime();
-    let (title_name, title_sha) = TITLE
+    let (mut title_name, title_sha) = TITLE
         .get()
         .and_then(|m| m.lock().ok().and_then(|s| s.clone()))
-        .unwrap_or_default();
+        .unwrap_or_else(|| title_from_launcher(&vars));
+    if title_name.is_empty()
+        && let Some(b) = americasm_aob::TitleBuildTable::builtin()
+            .find_by_pe(facts.time_date_stamp, facts.size_of_image)
+    {
+        title_name = b.name.clone();
+    }
     let mut title_id = pe_title_id(facts.time_date_stamp, facts.size_of_image);
     if !title_sha.is_empty() {
         if !title_id.is_empty() {
@@ -481,6 +506,22 @@ mod tests {
             (ConsoleMode::SeriesS, ConsoleSource::HostConfig)
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn title_from_launcher_variables() {
+        let vars = vec![
+            ("AMERICASM_TITLE_BUILD".to_owned(), "1.0.2.1".to_owned()),
+            (
+                "AMERICASM_TITLE_SHA256".to_owned(),
+                "B99F876B74D4A77F0011".to_owned(),
+            ),
+        ];
+        assert_eq!(
+            title_from_launcher(&vars),
+            ("1.0.2.1".to_owned(), "sha256:b99f876b74d4a77f".to_owned())
+        );
+        assert_eq!(title_from_launcher(&[]), (String::new(), String::new()));
     }
 
     #[test]
