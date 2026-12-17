@@ -47,11 +47,16 @@ example "This server needs AmericasM 4.0.0 or newer".
 | larp, vodka | Supported | Tested in game |
 | Kelvaroq 0.3.1, Yotikz 2.13 | Launcher profiles | Need an in-game check before "supported" |
 | Other PortWatch hosts | Launcher fixtures | See [PORTWATCH_HOSTS.md](PORTWATCH_HOSTS.md) |
+| A host release with catalog advice | Warned before Play | The launcher shows the reason (e.g. a broken mod loader) |
 | Game build 1.0.2.1 | Supported | The only build known today |
 | Unknown game builds | Warned | Launcher names the build; nothing is blocked |
 | Series X mode | Supported | Default |
 | Series S mode | Detected | Reported to the server; S dumps not verified |
-| Linux (Wine/Proton) | Should work, unverified | No tester. Report through the launcher bug button |
+| Linux (Wine/Proton) | Should work, unverified | See [LINUX.md](LINUX.md) |
+| Steam Deck | Should work, unverified | Proton + Series S mode |
+| macOS | No client | No host runs the game on macOS. Server and tools work |
+| Windows on ARM | Not supported | Hosts are x64 only |
+| Windows LTSC / N without WebView2 | Launcher needs WebView2 | Install the WebView2 runtime from Microsoft |
 | Server on Linux x64 and arm64 | Built in CI | Smoke-tested on every push to dev |
 
 ## Updating compatibility data without a release
@@ -60,3 +65,15 @@ The launcher fetches two signed files on each update check from the `catalog`
 release: `host-profiles.toml` and `title-builds.toml`, each with a `.sig` file.
 A file whose signature does not verify against the release key is never written.
 See [TITLE_UPDATE_RUNBOOK.md](TITLE_UPDATE_RUNBOOK.md).
+
+## Host clashes
+
+Some host programs patch the same game functions AmericasM hooks. AmericasM never
+overwrites another program's patch: that one feature stays off and the diag log
+gets a `host_conflict feature=<name> host=<host>` line. Send that line with your
+bug report.
+
+## Before a release
+
+See [RELEASE_GATE.md](RELEASE_GATE.md).
+
