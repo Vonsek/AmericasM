@@ -134,7 +134,10 @@ handlers["vehicles.spawn"] = function(src, args)
         local ok, list = pcall(function()
             return exports["americasm-vehicles"]:listModels()
         end)
-        return ok, ok and nil or "The vehicle list is not available.", ok and list or nil
+        if not ok then
+            return false, "The vehicle list is not available."
+        end
+        return true, nil, list
     end
     if type(args[1]) ~= "string" or #args[1] > 48 then
         return false, "Unknown vehicle."

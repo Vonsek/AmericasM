@@ -6,6 +6,9 @@ author = "AmericasM Core"
 description = "vMenu-style player menu (M key or /menu): online players (go to, bring, message, kick), vehicle spawner, time and weather, heal and teleport. Every action is an ACE permission (menu.<section>.<action>); see shared/config.lua."
 dependencies = ["americasm-lib", "americasm-vehicles"]
 
+[capabilities]
+ped_damage = true
+
 [imports]
 shared = ["@americasm-lib/init.lua"]
 
