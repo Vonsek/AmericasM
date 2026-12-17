@@ -135,7 +135,7 @@ fn fallback_category(det: &str) -> &'static str {
         "stale_state" | "scope_leak" => "SERVER_AUTHORITY",
         "seat_mismatch" => "REMOTE_APPLICATION",
         "vault_failed" | "animation_missing" => "NATIVE_TASK",
-        "foot_sliding" | "leg_pose_mismatch" => "ANIMATION",
+        "foot_sliding" | "leg_pose_mismatch" | "action_follow_error" => "ANIMATION",
         "recovery_mismatch" => "REMOTE_APPLICATION",
         "correction_storm" => "RECONCILIATION",
         d if d.starts_with("script") => "RESOURCE_SCRIPT",
@@ -650,12 +650,25 @@ pub fn build_record(b: &Bundle, i: &Incident) -> IncidentRecord {
                 "feet move while planted: animation and transform disagree",
             )),
             "recovery_mismatch" => Some((18, "the downed state was not cleared on the copy")),
+            "action_follow_error" => Some((
+                23,
+                "during the action the copy's animation (root motion) pulled it away from the network target",
+            )),
             "leg_pose_mismatch" => Some((
                 23,
                 "the copy moves but its legs do not animate (pose of the actor not reproduced)",
             )),
             _ => None,
         };
+        if i.detector == "action_follow_error" {
+            rc.hypotheses.push(Finding {
+                stage: Some(15),
+                category: stage_by_n(15).category,
+                claim: "the interpolated target lagged or jumped during the action, so the copy chased a stale target".into(),
+                rule: "detector_default_stage",
+                confidence: 0.3,
+            });
+        }
         if let Some((n, claim)) = hint {
             rc.hypotheses.push(Finding {
                 stage: Some(n),
