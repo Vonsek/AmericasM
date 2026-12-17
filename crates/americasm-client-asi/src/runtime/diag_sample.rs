@@ -235,6 +235,8 @@ pub(super) fn tick(rt: &mut AsiRuntime, local: Option<&PlayerState>, now: Instan
 static BODY_PREV: Mutex<Option<std::collections::HashMap<usize, ([f32; 3], Instant)>>> =
     Mutex::new(None);
 /// Newest received sequence per remote player, for `sync.remote.receive`.
+static REPLAY_CFG: Mutex<Option<u64>> = Mutex::new(None);
+
 static SEEN_SEQ: Mutex<Option<std::collections::HashMap<u16, u32>>> = Mutex::new(None);
 
 fn body_vel(ptr: usize, pos: [f32; 3], now: Instant) -> Option<[f32; 3]> {
@@ -291,6 +293,23 @@ pub(super) fn body_tick(rt: &AsiRuntime, local: Option<&PlayerState>, now: Insta
         );
     }
 
+    // Replay config, recorded again whenever the snapshot interval changes (full level only).
+    if dr::full() {
+        let interval = t.snapshot_interval_ms();
+        let mut g = REPLAY_CFG.lock().unwrap_or_else(|p| p.into_inner());
+        if *g != Some(interval) {
+            *g = Some(interval);
+            sync::replay_input("cfg", None, |r| {
+                r.uint(
+                    "interp_delay_ms",
+                    americasm_proto::interp::DEFAULT_INTERP_DELAY_MS,
+                )
+                .uint("snapshot_interval_ms", interval)
+                .bool("interp_delay_is_default", true);
+            });
+        }
+    }
+
     // New states from the server, per peer (all buffered ones newer than the last seen).
     if let Ok(mut g) = SEEN_SEQ.lock() {
         let seen = g.get_or_insert_with(Default::default);
@@ -298,7 +317,7 @@ pub(super) fn body_tick(rt: &AsiRuntime, local: Option<&PlayerState>, now: Insta
             let key = pid.raw();
             let last = seen.get(&key).copied();
             let mut newest = last;
-            for (server_ms, recv_ms, s) in p.snapshots_iter() {
+            for (recv_ms, server_ms, s) in p.snapshots_iter() {
                 if last.is_some_and(|l| s.seq <= l) {
                     continue;
                 }
@@ -327,6 +346,32 @@ pub(super) fn body_tick(rt: &AsiRuntime, local: Option<&PlayerState>, now: Insta
                             .int("seat", i64::from(s.seat_idx));
                     },
                 );
+                // Replay inputs: observed after the fact (once per game tick), so the arrival's
+                // clock delay is the current one and poll_gap_ms is not available from here.
+                sync::replay_input("arrival", Some(&ent), |r| {
+                    r.uint("recv_ms", recv_ms)
+                        .uint("server_time_ms", server_ms)
+                        .num("clock_delay_ms", f64::from(t.render_clock().delay_ms()))
+                        .num("peer_delay_ms", f64::from(p.peer_delay_ms()))
+                        .bool("approx", true);
+                });
+                sync::replay_input("snap", Some(&ent), |r| {
+                    r.uint("recv_ms", recv_ms)
+                        .uint("server_time_ms", server_ms)
+                        .uint("sequence", u64::from(s.seq))
+                        .uint("source_tick", u64::from(s.tick_ms))
+                        .v3("pos", s.pos)
+                        .v3("vel", s.vel)
+                        .num("yaw_rad", f64::from(s.heading))
+                        .uint("flags", u64::from(s.flags))
+                        .str("model_hash", &format!("{:#x}", s.ped_model))
+                        .uint("weapon_hash", u64::from(s.weapon_hash))
+                        .uint("veh_net_id", u64::from(s.veh_net_id.0))
+                        .str("veh_model", &format!("{:#x}", s.veh_model))
+                        .v3("veh_pos", s.veh_pos)
+                        .num("veh_yaw_rad", f64::from(s.veh_heading))
+                        .int("seat_idx", i64::from(s.seat_idx));
+                });
             }
             if let Some(n) = newest {
                 seen.insert(key, n);
@@ -335,6 +380,7 @@ pub(super) fn body_tick(rt: &AsiRuntime, local: Option<&PlayerState>, now: Insta
         seen.retain(|k, _| t.remote_players().keys().any(|p| p.raw() == *k));
     }
 
+    let render_ms = t.peek_render_server_time_ms();
     for a in rt.world_sync.diag_avatars() {
         let id = u32::from(a.player.raw());
         let latest = t.remote_player(a.player).and_then(|p| p.latest_state());
@@ -368,7 +414,16 @@ pub(super) fn body_tick(rt: &AsiRuntime, local: Option<&PlayerState>, now: Insta
             seq: latest.map(|s| s.seq),
             ..Src::default()
         };
+        // The rendered target at the current render time (same sampling the live code uses).
+        let rendered = render_ms.and_then(|ms| {
+            t.remote_player(a.player)
+                .and_then(|p| p.sample_rendered(ms))
+                .map(|st| (ms, st.pos))
+        });
         sync::stage(Stage::RemoteInterpolate, &ent, &src, &target, |r| {
+            if let Some((ms, pos)) = rendered {
+                r.uint("render_ms", ms).v3("target_pos", pos);
+            }
             r.v3("written_pos", a.written_pos)
                 .num("written_yaw_rad", f64::from(a.written_heading))
                 .num("smoothed_yaw_rad", f64::from(loco.smoothed_heading))

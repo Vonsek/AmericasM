@@ -3988,6 +3988,13 @@ impl ClientTransport {
         self.render_clock.render_ms(local_ms)
     }
 
+    /// What [`Self::render_server_time_ms`] would return now, without advancing the clock
+    /// (diagnostics: runs the step on a copy).
+    pub fn peek_render_server_time_ms(&self) -> Option<u64> {
+        let local_ms = self.elapsed_ms_u64(Instant::now());
+        self.render_clock.clone().render_ms(local_ms)
+    }
+
     /// The render clock (delay, jitter and snap counters).
     pub fn render_clock(&self) -> &RenderClock {
         &self.render_clock
