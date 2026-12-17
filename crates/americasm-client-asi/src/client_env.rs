@@ -426,6 +426,13 @@ pub fn for_connect() -> ClientEnv {
     let env = current();
     if SENT_LOG.set(()).is_ok() {
         crate::diag_log::log("client_env", &env.to_string());
+        for c in americasm_hook::foreign_patches() {
+            crate::diag_log::log("host_conflict", &format!("{c} host={}", env.host));
+        }
+    }
+    // Hooks that another program overwrote after we installed them (plan H6).
+    for c in americasm_hook::verify_patches() {
+        crate::diag_log::log("host_conflict", &format!("{c} host={}", env.host));
     }
     env
 }
