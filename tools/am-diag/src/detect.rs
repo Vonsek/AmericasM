@@ -30,6 +30,28 @@ pub struct Thresholds {
     pub recovery_mismatch_ms: i64,
     /// Samples further apart than this break a sustained condition (ms).
     pub max_gap_ms: i64,
+    /// Smallest target heading change that counts as a turn (deg).
+    pub turn_min_deg: f64,
+    /// Body crosses the half-turn heading this much later than the target (ms).
+    pub turn_delay_ms: i64,
+    /// Body crosses the half-turn heading this much earlier than the target (ms).
+    pub turn_early_ms: i64,
+    /// How long to wait for the body to turn at all (ms).
+    pub turn_window_ms: i64,
+    /// Target counts as still while it stays within this distance (m).
+    pub still_target_m: f64,
+    /// Body path while the target is still that counts as a runaway copy (m).
+    pub still_target_body_path_m: f64,
+    /// Low ankle horizontal travel without height change (m), contact unknown.
+    pub low_ankle_slide_m: f64,
+    /// Height change of the low ankle that still counts as "kept its height" (m).
+    pub low_ankle_height_m: f64,
+    /// Actor ankle height separation that means the legs are posed (m).
+    pub leg_sep_actor_m: f64,
+    /// Observer separation at or below which the copy's legs count as level (m).
+    pub leg_sep_observer_m: f64,
+    /// Largest time difference between an actor and observer feet sample to compare (ms).
+    pub leg_pair_ms: i64,
 }
 
 impl Default for Thresholds {
@@ -49,6 +71,17 @@ impl Default for Thresholds {
             storm_window_ms: 2000,
             recovery_mismatch_ms: 500,
             max_gap_ms: 250,
+            turn_min_deg: 60.0,
+            turn_delay_ms: 500,
+            turn_early_ms: 300,
+            turn_window_ms: 5000,
+            still_target_m: 0.05,
+            still_target_body_path_m: 1.0,
+            low_ankle_slide_m: 0.25,
+            low_ankle_height_m: 0.01,
+            leg_sep_actor_m: 0.15,
+            leg_sep_observer_m: 0.05,
+            leg_pair_ms: 120,
         }
     }
 }
@@ -624,7 +657,10 @@ pub fn detect(b: &Bundle, th: &Thresholds) -> Vec<Incident> {
 /// Recorder incidents plus offline ones, without obvious duplicates (same detector+entity+overlap).
 pub fn merged_incidents(b: &Bundle, th: &Thresholds) -> Vec<Incident> {
     let mut all = b.incidents.clone();
-    for i in detect(b, th) {
+    for i in detect(b, th)
+        .into_iter()
+        .chain(crate::motion::detect(b, th))
+    {
         let dup = all.iter().any(|j| {
             j.detector == i.detector
                 && j.entity == i.entity
@@ -669,7 +705,35 @@ pub fn describe(th: &Thresholds) -> String {
         ),
         (
             "foot_sliding",
-            format!("planted foot drifts > {} cm", th.foot_slide_m * 100.0),
+            format!(
+                "planted foot drifts > {} cm (native contact: measured; estimate: unconfirmed); without contact data, a low ankle moving > {} cm within {} mm of its height is reported as estimated",
+                th.foot_slide_m * 100.0,
+                th.low_ankle_slide_m * 100.0,
+                th.low_ankle_height_m * 1000.0
+            ),
+        ),
+        (
+            "turn_delay / turn_early",
+            format!(
+                "target turns >= {}°: body crosses the half-turn heading > {} ms after (or > {} ms before) the target",
+                th.turn_min_deg, th.turn_delay_ms, th.turn_early_ms
+            ),
+        ),
+        (
+            "moving_while_target_still",
+            format!(
+                "body travels >= {} m while the target stays within {} m",
+                th.still_target_body_path_m, th.still_target_m
+            ),
+        ),
+        (
+            "leg_pose_mismatch",
+            format!(
+                "actor ankles >= {} cm apart in height while the observer copy's are <= {} cm (paired within {} ms)",
+                th.leg_sep_actor_m * 100.0,
+                th.leg_sep_observer_m * 100.0,
+                th.leg_pair_ms
+            ),
         ),
         (
             "vault_failed",

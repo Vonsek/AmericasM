@@ -9,6 +9,7 @@ mod diff;
 mod import_qa;
 mod incident;
 mod metrics;
+mod motion;
 mod replay;
 mod report;
 mod schema;
