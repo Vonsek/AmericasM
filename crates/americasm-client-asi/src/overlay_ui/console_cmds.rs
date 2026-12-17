@@ -137,7 +137,8 @@ impl StandaloneOverlayUi {
     /// Makes the overlays follow their variables and publishes the runtime flags.
     pub(super) fn apply_console_var_effects(&mut self) {
         let dev = self.dev.dev_mode();
-        self.netgraph_open = self.dev.vars.get_bool(vars::VAR_NETGRAPH);
+        self.netgraph_open =
+            self.dev.vars.get_bool(vars::VAR_NETGRAPH) || crate::diag_probes::hud_all();
         let resmon = dev && self.dev.vars.get_bool(vars::VAR_RESMON);
         if resmon != self.resmon_hud_open {
             self.resmon_hud_open = resmon;

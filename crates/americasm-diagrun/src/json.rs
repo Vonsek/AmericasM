@@ -170,7 +170,12 @@ impl Rec {
     }
 
     /// An array of nested objects, one per item.
-    pub fn objs<T>(&mut self, k: &str, items: impl IntoIterator<Item = T>, mut f: impl FnMut(&mut Rec, T)) -> &mut Self {
+    pub fn objs<T>(
+        &mut self,
+        k: &str,
+        items: impl IntoIterator<Item = T>,
+        mut f: impl FnMut(&mut Rec, T),
+    ) -> &mut Self {
         let mut arr = String::from("[");
         for (i, item) in items.into_iter().enumerate() {
             if i > 0 {
@@ -220,7 +225,11 @@ pub fn variant_name(v: &dyn Debug) -> String {
 ///
 /// Never fails: on a parse error the whole input is returned as one JSON string.
 pub fn debug_to_json(src: &str) -> String {
-    let mut p = Parser { s: src.as_bytes(), i: 0, src };
+    let mut p = Parser {
+        s: src.as_bytes(),
+        i: 0,
+        src,
+    };
     let mut out = String::with_capacity(src.len() + 16);
     if p.value(&mut out, true).is_some() {
         p.ws();
@@ -459,7 +468,8 @@ impl Parser<'_> {
             self.i += 1;
         }
         while self.i < self.s.len()
-            && (self.s[self.i].is_ascii_digit() || matches!(self.s[self.i], b'.' | b'e' | b'E' | b'+' | b'-'))
+            && (self.s[self.i].is_ascii_digit()
+                || matches!(self.s[self.i], b'.' | b'e' | b'E' | b'+' | b'-'))
         {
             self.i += 1;
         }
@@ -526,9 +536,14 @@ impl Parser<'_> {
 
     fn ident(&mut self) -> &str {
         let start = self.i;
-        while self.i < self.s.len() && (self.s[self.i].is_ascii_alphanumeric() || matches!(self.s[self.i], b'_' | b':')) {
+        while self.i < self.s.len()
+            && (self.s[self.i].is_ascii_alphanumeric() || matches!(self.s[self.i], b'_' | b':'))
+        {
             // `a::b` paths, but stop before a `: ` field separator.
-            if self.s[self.i] == b':' && self.s.get(self.i + 1) != Some(&b':') && !(self.i > start && self.s[self.i - 1] == b':') {
+            if self.s[self.i] == b':'
+                && self.s.get(self.i + 1) != Some(&b':')
+                && !(self.i > start && self.s[self.i - 1] == b':')
+            {
                 break;
             }
             self.i += 1;
@@ -623,7 +638,10 @@ impl Parser<'_> {
             _ => {
                 self.i = after;
                 // A bare word: unit variant or something else; keep anything glued on (`Foo::Bar`).
-                if self.peek().is_some_and(|c| !matches!(c, b',' | b')' | b']' | b'}' | b' ' | b':')) {
+                if self
+                    .peek()
+                    .is_some_and(|c| !matches!(c, b',' | b')' | b']' | b'}' | b' ' | b':'))
+                {
                     self.i = save;
                     return self.word(out);
                 }
@@ -732,8 +750,14 @@ mod tests {
         let j = debug_to_json(&format!("{:?}", Ev::Teleport(st())));
         assert!(j.starts_with(r#"{"_t":"Teleport","id":3,"#), "{j}");
         assert_eq!(debug_to_json(&format!("{:?}", Ev::Unit)), r#""Unit""#);
-        assert_eq!(debug_to_json(&format!("{:?}", Ev::Pair(1, 2))), r#"{"_t":"Pair","v":[1,2]}"#);
-        assert_eq!(debug_to_json(&format!("{:?}", Ev::Named { a: -4 })), r#"{"_t":"Named","a":-4}"#);
+        assert_eq!(
+            debug_to_json(&format!("{:?}", Ev::Pair(1, 2))),
+            r#"{"_t":"Pair","v":[1,2]}"#
+        );
+        assert_eq!(
+            debug_to_json(&format!("{:?}", Ev::Named { a: -4 })),
+            r#"{"_t":"Named","a":-4}"#
+        );
         assert_eq!(variant_name(&Ev::Teleport(st())), "Teleport");
         assert_eq!(variant_name(&Ev::Named { a: 1 }), "Named");
     }
@@ -750,20 +774,30 @@ mod tests {
         let j = debug_to_json(&format!("{big:?}"));
         assert!(j.ends_with(r#","…+52"]"#), "{j}");
         assert_eq!(debug_to_json("not { valid"), r#""not { valid""#);
-        assert_eq!(debug_to_json(&format!("{:?}", u64::MAX)), u64::MAX.to_string());
+        assert_eq!(
+            debug_to_json(&format!("{:?}", u64::MAX)),
+            u64::MAX.to_string()
+        );
         assert_eq!(debug_to_json(&format!("{:?}", f32::NEG_INFINITY)), "null");
     }
 
     #[test]
     fn rec_builder() {
         let mut r = Rec::new(String::new());
-        r.str("a", "x").int("b", -1).num("c", 0.5).bool("d", true).v3("p", [1.0, 2.0, 3.0]);
+        r.str("a", "x")
+            .int("b", -1)
+            .num("c", 0.5)
+            .bool("d", true)
+            .v3("p", [1.0, 2.0, 3.0]);
         r.obj("o", |o| {
             o.uint("n", 7);
         });
         r.objs("arr", [1u8, 2], |o, v| {
             o.uint("v", u64::from(v));
         });
-        assert_eq!(r.buf, r#","a":"x","b":-1,"c":0.5,"d":true,"p":[1,2,3],"o":{"n":7},"arr":[{"v":1},{"v":2}]"#);
+        assert_eq!(
+            r.buf,
+            r#","a":"x","b":-1,"c":0.5,"d":true,"p":[1,2,3],"o":{"n":7},"arr":[{"v":1},{"v":2}]"#
+        );
     }
 }

@@ -17,6 +17,7 @@
 //! (`AMERICASM_DIAG_RUN`), so the folders land side by side and line up by `t` (wall clock, ms).
 //! See `docs/DIAG_RUNS.md`.
 
+pub mod detect;
 pub mod json;
 pub mod sync;
 
@@ -109,8 +110,16 @@ pub struct RunInfo {
 }
 
 enum Msg {
-    Line { stream: &'static str, ev: String, line: String, err: bool },
-    Attach { src: PathBuf, name: String },
+    Line {
+        stream: &'static str,
+        ev: String,
+        line: String,
+        err: bool,
+    },
+    Attach {
+        src: PathBuf,
+        name: String,
+    },
     Checkpoint,
     Finish,
 }
@@ -201,17 +210,30 @@ impl Settings {
 
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
         // A diagnostics build records by default (basic); `AMERICASM_DIAG=0` turns it off.
-        let level = get(ENV_DIAG).map_or(if COMPILED { Level::Basic } else { Level::Off }, |v| Level::parse(&v));
-        let hud = match get(ENV_HUD).unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        let level = get(ENV_DIAG).map_or(if COMPILED { Level::Basic } else { Level::Off }, |v| {
+            Level::parse(&v)
+        });
+        let hud = match get(ENV_HUD)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "1" | "on" | "true" | "yes" => 1,
             "2" | "all" | "full" => 2,
             _ => 0,
         };
         Self {
             level,
-            dir: get(ENV_DIR).filter(|s| !s.trim().is_empty()).map(PathBuf::from),
-            run_id: get(ENV_RUN).map(|s| sanitize_name(&s)).filter(|s| !s.is_empty()),
-            tag: get(ENV_TAG).map(|s| sanitize_name(&s)).filter(|s| !s.is_empty()),
+            dir: get(ENV_DIR)
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from),
+            run_id: get(ENV_RUN)
+                .map(|s| sanitize_name(&s))
+                .filter(|s| !s.is_empty()),
+            tag: get(ENV_TAG)
+                .map(|s| sanitize_name(&s))
+                .filter(|s| !s.is_empty()),
             sample_ms: get(ENV_SAMPLE_MS)
                 .and_then(|s| s.trim().parse().ok())
                 .unwrap_or(1000u64)
@@ -235,7 +257,13 @@ impl Settings {
 pub fn sanitize_name(raw: &str) -> String {
     raw.trim()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
         .take(64)
         .collect::<String>()
         .trim_matches(['-', '.'])
@@ -290,7 +318,11 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 ///
 /// Returns the participant folder, or `None` when off or when the folder cannot be created.
 /// Calling it again after a successful start returns the same folder.
-pub fn init(role: &str, default_parent: Option<&Path>, manifest: impl FnOnce(&mut Rec)) -> Option<PathBuf> {
+pub fn init(
+    role: &str,
+    default_parent: Option<&Path>,
+    manifest: impl FnOnce(&mut Rec),
+) -> Option<PathBuf> {
     init_with(Settings::from_env(), role, default_parent, manifest)
 }
 
@@ -313,9 +345,15 @@ pub fn init_with(
         .clone()
         .or_else(|| default_parent.map(|p| p.join("diag-runs")))
         .unwrap_or_else(|| PathBuf::from("diag-runs"));
-    let run_id = settings.run_id.clone().unwrap_or_else(|| new_run_id(started));
+    let run_id = settings
+        .run_id
+        .clone()
+        .unwrap_or_else(|| new_run_id(started));
     let pid = std::process::id();
-    let base_tag = settings.tag.clone().unwrap_or_else(|| format!("{role}-{pid}"));
+    let base_tag = settings
+        .tag
+        .clone()
+        .unwrap_or_else(|| format!("{role}-{pid}"));
     // Two processes with the same tag in one run (a restart) each get their own folder.
     let mut tag = base_tag.clone();
     let mut dir = parent.join(&run_id).join(&tag);
@@ -354,9 +392,16 @@ pub fn init_with(
         .str("diagrun_version", env!("CARGO_PKG_VERSION"));
     // Every AMERICASM_* / LARP_* setting the process started with, minus anything secret-looking.
     let mut env: Vec<(String, String)> = std::env::vars()
-        .filter(|(k, _)| k.starts_with("AMERICASM_") || k.starts_with("LARP_") || k.starts_with("CTA_") || k.starts_with("VICTORY_"))
+        .filter(|(k, _)| {
+            k.starts_with("AMERICASM_")
+                || k.starts_with("LARP_")
+                || k.starts_with("CTA_")
+                || k.starts_with("VICTORY_")
+        })
         .map(|(k, v)| {
-            let secret = ["TOKEN", "KEY", "SECRET", "PASS", "AUTH", "COOKIE"].iter().any(|s| k.to_ascii_uppercase().contains(s));
+            let secret = ["TOKEN", "KEY", "SECRET", "PASS", "AUTH", "COOKIE"]
+                .iter()
+                .any(|s| k.to_ascii_uppercase().contains(s));
             (k, if secret { "<redacted>".to_owned() } else { v })
         })
         .collect();
@@ -393,7 +438,10 @@ pub fn init_with(
     HUD.store(settings.hud, Ordering::Relaxed);
     LEVEL.store(settings.level as u8, Ordering::Release);
     emit("run", "start", |r| {
-        r.str("role", role).str("run_id", &run_id).str("tag", &tag).str("level", settings.level.as_str());
+        r.str("role", role)
+            .str("run_id", &run_id)
+            .str("tag", &tag)
+            .str("level", settings.level.as_str());
     });
     Some(dir)
 }
@@ -401,7 +449,8 @@ pub fn init_with(
 /// Event names that count as errors in the summary.
 fn is_error_event(stream: &str, ev: &str) -> bool {
     let e = ev.to_ascii_lowercase();
-    stream == "crashes" || stream == "incidents"
+    stream == "crashes"
+        || stream == "incidents"
         || e.contains("error")
         || e.contains("panic")
         || e.contains("crash")
@@ -469,7 +518,12 @@ fn emit_slow(stream: &'static str, ev: &str, force_err: bool, fill: impl FnOnce(
     let mut line = rec.buf;
     line.push_str("}\n");
     let err = force_err || is_error_event(stream, ev);
-    match state.tx.try_send(Msg::Line { stream, ev: ev.to_owned(), line, err }) {
+    match state.tx.try_send(Msg::Line {
+        stream,
+        ev: ev.to_owned(),
+        line,
+        err,
+    }) {
         Ok(()) => {}
         Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -487,7 +541,10 @@ pub fn attach_file(src: &Path, name: Option<&str>) {
         .map(sanitize_name)
         .or_else(|| src.file_name().map(|n| sanitize_name(&n.to_string_lossy())))
         .unwrap_or_else(|| "file".into());
-    let _ = state.tx.try_send(Msg::Attach { src: src.to_owned(), name });
+    let _ = state.tx.try_send(Msg::Attach {
+        src: src.to_owned(),
+        name,
+    });
 }
 
 /// Rewrites `summary.json` now (it is also rewritten every 10 s).
@@ -506,6 +563,7 @@ pub fn finish(timeout: Duration) {
     if FINISHED.load(Ordering::Relaxed) {
         return;
     }
+    detect::flush();
     emit("run", "finish", |r| {
         let (l, d, b) = counters();
         r.uint("lines", l).uint("dropped", d).uint("bytes", b);
@@ -530,13 +588,18 @@ pub fn hud_line() -> Option<String> {
     let info = info()?;
     let (l, d, b) = counters();
     Some(format!(
-        "DIAG {} {} [{}] {} lines {:.1} MiB{}",
+        "DIAG {} {} [{}] {} lines {:.1} MiB | incidents {}{}",
         info.run_id,
         info.tag,
         info.level.as_str(),
         l,
         b as f64 / (1024.0 * 1024.0),
-        if d > 0 { format!(" DROPPED {d}") } else { String::new() }
+        detect::started(),
+        if d > 0 {
+            format!(" DROPPED {d}")
+        } else {
+            String::new()
+        }
     ))
 }
 
@@ -579,7 +642,12 @@ fn writer_loop(rx: Receiver<Msg>, dir: PathBuf, cap: u64, info: RunInfo) {
         let msg = rx.recv_timeout(Duration::from_millis(100));
         let mut finish = false;
         match msg {
-            Ok(Msg::Line { stream, ev, line, err }) => {
+            Ok(Msg::Line {
+                stream,
+                ev,
+                line,
+                err,
+            }) => {
                 let t = line_t(&line);
                 let c = summary.counts.entry((stream, ev)).or_default();
                 if c.n == 0 {
@@ -607,7 +675,10 @@ fn writer_loop(rx: Receiver<Msg>, dir: PathBuf, cap: u64, info: RunInfo) {
                 if total + line.len() as u64 > cap {
                     if !capped {
                         capped = true;
-                        let note = format!("{{\"event\":\"disk_cap_reached\",\"utc_us\":{},\"cap_bytes\":{cap}}}\n", unix_us());
+                        let note = format!(
+                            "{{\"event\":\"disk_cap_reached\",\"utc_us\":{},\"cap_bytes\":{cap}}}\n",
+                            unix_us()
+                        );
                         let _ = fs::write(dir.join("CAPPED.json"), note);
                     }
                     DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -615,10 +686,14 @@ fn writer_loop(rx: Receiver<Msg>, dir: PathBuf, cap: u64, info: RunInfo) {
                     let f = files.entry(stream).or_insert_with(|| {
                         let path = dir.join(format!("{stream}.jsonl"));
                         let file = fs::OpenOptions::new().create(true).append(true).open(&path);
-                        BufWriter::with_capacity(64 * 1024, file.unwrap_or_else(|_| {
-                            // Fall back to a sink file name that cannot clash.
-                            File::create(dir.join(format!("{stream}.unwritable"))).unwrap_or_else(|_| tempfile_sink())
-                        }))
+                        BufWriter::with_capacity(
+                            64 * 1024,
+                            file.unwrap_or_else(|_| {
+                                // Fall back to a sink file name that cannot clash.
+                                File::create(dir.join(format!("{stream}.unwritable")))
+                                    .unwrap_or_else(|_| tempfile_sink())
+                            }),
+                        )
                     });
                     if f.write_all(line.as_bytes()).is_ok() {
                         LINES.fetch_add(1, Ordering::Relaxed);
@@ -638,7 +713,11 @@ fn writer_loop(rx: Receiver<Msg>, dir: PathBuf, cap: u64, info: RunInfo) {
                     json_lit(&src.to_string_lossy()),
                     json_lit(&name)
                 );
-                if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(dir.join("files.jsonl")) {
+                if let Ok(mut f) = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("files.jsonl"))
+                {
                     let _ = f.write_all(line.as_bytes());
                 }
             }
@@ -690,7 +769,10 @@ fn write_summary(dir: &Path, info: &RunInfo, s: &Summary, finished: bool) {
         .str("level", info.level.as_str())
         .uint("started_unix_ms", info.started_unix_ms)
         .uint("updated_unix_ms", now)
-        .num("duration_s", (now.saturating_sub(info.started_unix_ms)) as f64 / 1000.0)
+        .num(
+            "duration_s",
+            (now.saturating_sub(info.started_unix_ms)) as f64 / 1000.0,
+        )
         .bool("finished", finished)
         .uint("lines", lines)
         .uint("dropped", dropped)
@@ -702,7 +784,11 @@ fn write_summary(dir: &Path, info: &RunInfo, s: &Summary, finished: bool) {
         }
     });
     r.objs("events", s.counts.iter(), |o, ((stream, ev), c)| {
-        o.str("stream", stream).str("event", ev).uint("n", c.n).uint("first_t", c.first_t).uint("last_t", c.last_t);
+        o.str("stream", stream)
+            .str("event", ev)
+            .uint("n", c.n)
+            .uint("first_t", c.first_t)
+            .uint("last_t", c.last_t);
     });
     let errs: Vec<&str> = s.errors.iter().map(String::as_str).collect();
     r.raw("last_errors", &format!("[{}]", errs.join(",")));
@@ -724,11 +810,17 @@ pub struct Every {
 impl Every {
     /// Follows [`sample_interval`].
     pub const fn sample() -> Self {
-        Self { next: None, period: None }
+        Self {
+            next: None,
+            period: None,
+        }
     }
 
     pub const fn period(p: Duration) -> Self {
-        Self { next: None, period: Some(p) }
+        Self {
+            next: None,
+            period: Some(p),
+        }
     }
 
     pub fn due(&mut self, now: Instant) -> bool {
@@ -764,7 +856,10 @@ mod tests {
         assert_eq!(s.skip, vec!["frame", "net"]);
         assert_eq!(s.hud, 2);
         let unset = Settings::from_lookup(|_| None);
-        assert_eq!(unset.level, if COMPILED { Level::Basic } else { Level::Off });
+        assert_eq!(
+            unset.level,
+            if COMPILED { Level::Basic } else { Level::Off }
+        );
         assert_eq!(Level::parse("0"), Level::Off);
         assert_eq!(Level::parse("yes"), Level::Basic);
     }
@@ -810,11 +905,16 @@ mod tests {
         });
         finish(Duration::from_secs(5));
         let sync = fs::read_to_string(dir.join("sync.jsonl")).unwrap();
-        assert!(sync.contains("\"event\":\"tp\"") && sync.contains("\"client_id\":\"A\",\"pos\":[1,2,3]}"), "{sync}");
+        assert!(
+            sync.contains("\"event\":\"tp\"")
+                && sync.contains("\"client_id\":\"A\",\"pos\":[1,2,3]}"),
+            "{sync}"
+        );
         assert!(!dir.join("skipme.jsonl").exists());
         let summary = fs::read_to_string(dir.join("summary.json")).unwrap();
         assert!(summary.contains("\"finished\":true"), "{summary}");
-        assert!(summary.contains("\"errors_total\":1"), "{summary}");
+        // Other tests (detectors) may add errors to the shared recorder in parallel.
+        assert!(!summary.contains("\"errors_total\":0"), "{summary}");
         assert!(summary.contains("boom"));
         let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
         assert!(manifest.contains("\"version\":\"9.9.9\""));
