@@ -128,7 +128,39 @@ fn wrap(a: f64) -> f64 {
     a
 }
 
-pub fn write(root: &Path, q: Quality, seconds: f64, seed: u64) -> Result<()> {
+/// Stage at which `--fault` shifts player 2 by 0.8 m during 4.9-5.8 s (inside the frozen
+/// window of a bad run), so the walk has a known first divergent stage to find.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Fault {
+    None,
+    /// Stage 9: the server accepts a different position than it received.
+    Server,
+    /// Stage 12: the receiver decodes a different position than was published.
+    Decode,
+    /// Stage 15: the rendered target is off from the network truth.
+    Interp,
+    /// A 0.6 s jump at 1.0 s: the actor tucks its legs but the observer's copy keeps both feet
+    /// level (legs not animated), which `leg_pose_mismatch` must catch.
+    Jump,
+    /// Control case for `jump`: the same jump with the legs animated on the observer too.
+    JumpOk,
+}
+
+/// Jump window used by `Fault::Jump` / `Fault::JumpOk`, seconds.
+const JUMP: (f64, f64) = (1.0, 1.6);
+
+/// Ankle positions during the jump: (left, right). `tuck` scales how far the legs fold.
+fn jump_feet(pos: [f64; 3], t: f64, tuck: f64) -> ([f64; 3], [f64; 3]) {
+    let a = ((t - JUMP.0) / (JUMP.1 - JUMP.0)).clamp(0.0, 1.0);
+    let arc = (std::f64::consts::PI * a).sin();
+    let z = pos[2] - 0.95 + 0.45 * arc;
+    (
+        [pos[0] + 0.1, pos[1] + 0.1, z + tuck * 0.25 * arc],
+        [pos[0] - 0.1, pos[1] - 0.1, z + tuck * 0.03 * arc],
+    )
+}
+
+pub fn write_with(root: &Path, q: Quality, seconds: f64, seed: u64, fault: Fault) -> Result<()> {
     let bad = q == Quality::Bad;
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     fs::create_dir_all(root)?;
@@ -223,7 +255,23 @@ pub fn write(root: &Path, q: Quality, seconds: f64, seed: u64) -> Result<()> {
         let seq = f as u32 + 1;
         let src = json!({"source_tick": (t * 1000.0) as u64, "sequence": seq, "pos": pos, "vel": vel, "speed_mps": spd, "yaw_rad": yaw});
         let e2 = merge(ent(2), src.clone());
-        a.emit("timeline", "sync.local.sample", tu, f, e2.clone());
+        let in_fault = (4.9..5.8).contains(&t);
+        let shifted = |v: &Value| {
+            let mut v = v.clone();
+            v["pos"] = json!([pos[0] + 0.8, pos[1], pos[2]]);
+            v
+        };
+        // Like the real recorder: the sample is taken before seq is stamped (seq 0), and
+        // receiver rows from compact snapshots carry the server tick in `sequence`.
+        let tick = f + 5000;
+        let e2rx = merge(e2.clone(), json!({"sequence": tick}));
+        a.emit(
+            "timeline",
+            "sync.local.sample",
+            tu,
+            f,
+            merge(e2.clone(), json!({"sequence": 0})),
+        );
         a.emit("timeline", "sync.local.publish", tu + 300, f, e2.clone());
         let jitter = (rng.noise(4000.0)) as i64
             + if bad && (5.0..5.2).contains(&t) {
@@ -237,35 +285,69 @@ pub fn write(root: &Path, q: Quality, seconds: f64, seed: u64) -> Result<()> {
             "sync.server.receive",
             rs,
             f,
-            merge(e2.clone(), json!({"server_tick": f, "from": 2})),
+            merge(e2.clone(), json!({"server_tick": tick, "from": 2})),
         );
+        let e2 = if in_fault && fault == Fault::Server {
+            shifted(&e2)
+        } else {
+            e2
+        };
+        let e2rx = if in_fault && fault == Fault::Server {
+            shifted(&e2rx)
+        } else {
+            e2rx
+        };
         srv.emit(
             "timeline",
             "sync.server.accept",
             rs + 150,
             f,
-            merge(e2.clone(), json!({"server_tick": f})),
+            merge(e2.clone(), json!({"server_tick": tick})),
         );
+
         srv.emit(
             "timeline",
             "sync.server.publish",
             rs + 400,
             f,
-            merge(e2.clone(), json!({"server_tick": f, "observer": 3})),
+            merge(e2.clone(), json!({"server_tick": tick, "observer": 3, "server_time_ms": (rs + 400) as f64 / 1000.0})),
         );
         let rr = rs + 400 + lat_b + rng.noise(3000.0) as i64;
+        if matches!(fault, Fault::Jump | Fault::JumpOk) && (JUMP.0..=JUMP.1).contains(&t) {
+            // Feet rows carry contact (airborne) so the position-only foot screen stays out.
+            let feet = |l: [f64; 3], r: [f64; 3]| {
+                merge(
+                    ent(2),
+                    json!({"left_foot_pos": l, "right_foot_pos": r,
+                           "left_contact": false, "right_contact": false, "action": "jump"}),
+                )
+            };
+            let (l, r) = jump_feet(pos, t, 1.0);
+            a.emit("locomotion", "sync.local.feet", tu + 100, f, feet(l, r));
+            let tuck = if fault == Fault::JumpOk { 1.0 } else { 0.0 };
+            let (l, r) = jump_feet(pos, t, tuck);
+            b.emit("locomotion", "sync.remote.feet", rr + 1300, f, feet(l, r));
+        }
+        let e2 = if in_fault && fault == Fault::Decode {
+            shifted(&e2rx)
+        } else {
+            e2rx
+        };
         b.emit("timeline", "sync.remote.receive", rr, f, e2.clone());
-        b.emit("replay", "snap", rr, f, merge(e2.clone(), json!({"recv_ms": rr / 1000, "server_time_ms": (rs + 400) / 1000, "server_tick": f})));
+        b.emit("replay", "snap", rr, f, merge(e2.clone(), json!({"recv_ms": rr / 1000, "server_time_ms": (rs + 400) / 1000, "server_tick": tick})));
         let st = state_from(e2.as_object().unwrap(), 2);
         rp.push_snapshot_with_server_time(st, (rr / 1000) as u64, ((rs + 400) / 1000) as u64);
 
         // Receiver render: server time estimate minus 100 ms.
         let render_t = ((tu + lat_a) / 1000 - 100).max(0) as u64;
         let interp = rp.sample_rendered(render_t);
-        let target = interp
+        let mut target = interp
             .as_ref()
             .map(|s| [s.pos[0] as f64, s.pos[1] as f64, s.pos[2] as f64])
             .unwrap_or(pos);
+        if in_fault && fault == Fault::Interp {
+            target[0] += 0.8;
+        }
         let target_yaw = interp.as_ref().map(|s| s.heading as f64).unwrap_or(yaw);
         b.emit(
             "replay",
@@ -363,9 +445,11 @@ pub fn write(root: &Path, q: Quality, seconds: f64, seed: u64) -> Result<()> {
                 "body_vel": bvel, "engine_speed_mps": espd, "command": "GoToPoint",
                 "native_accepted": true, "native_executing": !frozen, "gait": gait,
                 "forced_write": snap_now, "grounded": true,
-                "left_foot_position": lf, "right_foot_position": rf,
-                "left_foot_contact_estimate": if contact { 0.8 } else { 0.1 },
-                "animation_phase": phase,
+                // Recorder spellings (americasm-diagschema). The right foot is modelled as
+                // never planted so only the left foot's native contact spans are judged.
+                "left_foot_pos": lf, "right_foot_pos": rf,
+                "left_contact": contact, "right_contact": false,
+                "anim_phase": phase,
             }),
         );
         if !correction.is_null() {
@@ -401,7 +485,7 @@ pub fn write(root: &Path, q: Quality, seconds: f64, seed: u64) -> Result<()> {
                 merge(ve.clone(), json!({"pos": vpos})),
             );
             a.emit("vehicles", "vehicle.body", tu + 50_000, f, merge(ve.clone(), json!({
-                "target_pos": vpos, "body_pos": vbody, "speed_mps": 12.0, "throttle": 0.7, "steering": 0.0, "gear": 3, "rpm": 0.6,
+                "target_pos": vpos, "body_pos": vbody, "target_speed_mps": 12.0, "body_speed_mps": 12.0, "throttle": 0.7, "steer": 0.0, "gear": 3, "rpm": 0.6,
                 "engine_health": 1000.0, "body_health": 1000.0,
             })));
             if f % 15 == 0 {

@@ -1,0 +1,13 @@
+[package]
+name = "americasm-diagschema"
+description = "Shared, versioned field registry and verdict vocabulary for the diagnostics recorder (americasm-diagrun) and analyser (am-diag). No dependencies, so the recorder can use it without cost."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

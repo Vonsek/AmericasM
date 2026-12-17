@@ -7,24 +7,11 @@ use serde::Serialize;
 
 use crate::bundle::{Bundle, Record};
 
-/// The nine pipeline stages, in order, from Codex's spec.
-pub const STAGES: [&str; 9] = [
-    "sync.local.sample",
-    "sync.local.publish",
-    "sync.server.receive",
-    "sync.server.accept",
-    "sync.server.publish",
-    "sync.remote.receive",
-    "sync.remote.interpolate",
-    "sync.remote.apply",
-    "sync.remote.body",
-];
-
-pub fn stage_index(event: &str) -> Option<usize> {
-    if event == "interp" {
-        return Some(6);
-    }
-    STAGES.iter().position(|s| *s == event)
+/// Whether an event evidences any stage of the shared chain (`americasm_diagschema::STAGES`).
+pub fn is_stage_event(event: &str) -> bool {
+    americasm_diagschema::STAGES
+        .iter()
+        .any(|s| s.events.contains(&event))
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -88,6 +75,9 @@ pub struct EntityMetrics {
     pub foot_slide_max_m: Option<f64>,
     pub foot_slide_p95_m: Option<f64>,
     pub foot_contact_source: Option<String>,
+    /// Foot samples with positions but no contact information (native or estimated). Sliding
+    /// cannot be judged from these; a non-zero count with no contact source is inconclusive.
+    pub foot_samples_without_contact: usize,
     pub actions_total: usize,
     pub actions_failed: usize,
     pub actions_by_type: BTreeMap<String, ActionTally>,
@@ -198,50 +188,51 @@ pub fn is_soft_correction(r: &Record) -> bool {
         && !is_hard_correction(r)
 }
 
-fn corr_key(r: &Record) -> Option<i64> {
-    // Agreed join key across processes: entity + sequence.
-    r.i64("sequence").or_else(|| r.i64("source_tick"))
-}
-
-/// Foot drift while planted, per contact span. Returns (spans' drift values, source label).
-fn foot_slides(recs: &[&Record]) -> (Vec<f64>, Option<String>) {
+/// Foot drift while planted, per contact span. Returns (spans' drift values, source label,
+/// samples with foot positions but no contact information).
+///
+/// A span is one observer's, one entity instance's, one side's consecutive planted samples.
+/// Positions without contact information never open a span: they are counted instead, so a
+/// run that only has positions reads as inconclusive, not as "no sliding".
+fn foot_slides(recs: &[&Record]) -> (Vec<f64>, Option<String>, usize) {
+    use crate::schema::{Contact, contact, foot_pos};
     let mut out = Vec::new();
-    let mut source = None;
-    for side in ["left", "right"] {
-        let pos_key = format!("{side}_foot_position");
-        let contact_key = format!("{side}_foot_contact");
-        let est_key = format!("{side}_foot_contact_estimate");
-        // (observer, anchor position, max drift)
-        let mut open: BTreeMap<&str, ([f64; 3], f64)> = BTreeMap::new();
+    let mut source: Option<String> = None;
+    let mut no_contact = 0;
+    for r in recs {
+        if r.side_reported_slide() {
+            out.push(r.f64("foot_slide_m").unwrap_or(0.0));
+            source.get_or_insert_with(|| "reported".to_string());
+        }
+    }
+    for side in americasm_diagschema::Side::BOTH {
+        // (observer, instance) -> (anchor position, max drift)
+        let mut open: BTreeMap<(&str, Option<i64>), ([f64; 3], f64)> = BTreeMap::new();
         for r in recs {
-            if let Some(v) = r.f64("foot_slide_m") {
-                if side == "left" {
-                    out.push(v);
-                    source.get_or_insert_with(|| "reported".to_string());
-                }
+            if r.side_reported_slide() {
                 continue;
             }
-            let Some(p) = r.vec3(&pos_key) else { continue };
-            let contact = match r.bool(&contact_key) {
-                Some(c) => {
-                    source = Some("native".into());
-                    Some(c)
+            let Some(p) = foot_pos(r, side) else { continue };
+            let c = contact(r, side);
+            match c {
+                Contact::Native(_) => source = Some("native".into()),
+                Contact::Estimated(_) => {
+                    if source.as_deref() != Some("native") {
+                        source = Some("estimate".into());
+                    }
                 }
-                None => r.f64(&est_key).map(|conf| {
-                    source.get_or_insert_with(|| "estimate".into());
-                    conf >= 0.5
-                }),
-            };
-            let obs = r.participant.as_str();
-            match (contact, open.get_mut(obs)) {
+                Contact::Unknown => no_contact += 1,
+            }
+            let key = (r.participant.as_str(), r.instance());
+            match (c.planted(), open.get_mut(&key)) {
                 (Some(true), Some((anchor, max))) => {
                     *max = max.max(dist_xy(*anchor, p));
                 }
                 (Some(true), None) => {
-                    open.insert(obs, (p, 0.0));
+                    open.insert(key, (p, 0.0));
                 }
                 (_, Some(_)) => {
-                    let (_, max) = open.remove(obs).unwrap();
+                    let (_, max) = open.remove(&key).unwrap();
                     out.push(max);
                 }
                 _ => {}
@@ -249,7 +240,13 @@ fn foot_slides(recs: &[&Record]) -> (Vec<f64>, Option<String>) {
         }
         out.extend(open.into_values().map(|(_, m)| m));
     }
-    (out, source)
+    (out, source, no_contact)
+}
+
+impl Record {
+    fn side_reported_slide(&self) -> bool {
+        self.f64("foot_slide_m").is_some()
+    }
 }
 
 pub fn entity_metrics(b: &Bundle, entity: &str) -> EntityMetrics {
@@ -286,8 +283,8 @@ pub fn entity_metrics(b: &Bundle, entity: &str) -> EntityMetrics {
             .iter()
             .filter_map(|r| {
                 Some(
-                    (r.f64_any(&["network_speed_mps", "network_speed"])?
-                        - r.f64_any(&["engine_speed_mps", "engine_speed"])?)
+                    (r.get_f64(&americasm_diagschema::f::NETWORK_SPEED)?
+                        - r.get_f64(&americasm_diagschema::f::ENGINE_SPEED)?)
                     .abs(),
                 )
             })
@@ -314,7 +311,7 @@ pub fn entity_metrics(b: &Bundle, entity: &str) -> EntityMetrics {
         }
     }
 
-    let (slides, src) = foot_slides(
+    let (slides, src, no_contact) = foot_slides(
         &bodies
             .iter()
             .copied()
@@ -330,6 +327,7 @@ pub fn entity_metrics(b: &Bundle, entity: &str) -> EntityMetrics {
         m.foot_slide_p95_m = Some(s.p95);
     }
     m.foot_contact_source = src;
+    m.foot_samples_without_contact = no_contact;
 
     // Actions: an observer-side instance is failed if it ended cancelled/rejected/timeout, or
     // completed with a vertical landing mismatch over 0.4 m.
@@ -367,48 +365,20 @@ pub fn entity_metrics(b: &Bundle, entity: &str) -> EntityMetrics {
     m.actions_total = m.actions_by_type.values().map(|t| t.total).sum();
     m.actions_failed = m.actions_by_type.values().map(|t| t.failed).sum();
 
-    // Pipeline latency.
-    let mut by_key: BTreeMap<i64, [Option<i64>; 9]> = BTreeMap::new();
-    let mut seen = [false; 9];
-    for r in &recs {
-        let Some(si) = stage_index(&r.event) else {
-            continue;
-        };
-        seen[si] = true;
-        let Some(k) = corr_key(r) else { continue };
-        let slot = &mut by_key.entry(k).or_insert([None; 9])[si];
-        if slot.is_none() {
-            *slot = Some(r.t_us);
-        }
-    }
-    m.missing_stages = STAGES
-        .iter()
-        .zip(seen)
-        .filter(|(_, s)| !s)
-        .map(|(n, _)| n.to_string())
-        .collect();
-    for i in 0..8 {
-        let lat: Vec<f64> = by_key
-            .values()
-            .filter_map(|s| Some((s[i + 1]? - s[i]?) as f64 / 1000.0))
-            .collect();
-        if let Some(ms) = Stats::of(&lat) {
+    // Pipeline latency along real chains (sender seq -> server publish bridge -> server tick).
+    let (hops, e2e) = crate::chain::hop_latencies(b, entity);
+    for (label, v) in hops {
+        let (from, to) = label.split_once(" -> ").unwrap_or((&label, ""));
+        if let Some(ms) = Stats::of(&v) {
             m.pipeline_latency.push(StageLatency {
-                from: STAGES[i].into(),
-                to: STAGES[i + 1].into(),
+                from: from.into(),
+                to: to.into(),
                 ms,
             });
         }
     }
-    m.end_to_end_ms = Stats::of(
-        &by_key
-            .values()
-            .filter_map(|s| {
-                let first = s.iter().flatten().next()?;
-                Some((s[8]? - first) as f64 / 1000.0)
-            })
-            .collect::<Vec<_>>(),
-    );
+    m.end_to_end_ms = Stats::of(&e2e);
+    m.missing_stages = crate::chain::missing_stages(b, entity);
     m
 }
 
@@ -424,7 +394,7 @@ pub fn action_vertical_mismatch(r: &Record) -> Option<f64> {
 pub fn tracked_entities(b: &Bundle) -> Vec<String> {
     let mut set = BTreeSet::new();
     for r in &b.records {
-        if (is_body_event(&r.event) || stage_index(&r.event).is_some())
+        if (is_body_event(&r.event) || is_stage_event(&r.event))
             && let Some(e) = r.entity()
         {
             set.insert(e);

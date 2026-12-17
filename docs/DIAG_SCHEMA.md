@@ -4,6 +4,24 @@ Machine format written by `americasm-diagrun` (client `americasm.asi` and `ameri
 built with `--features diag`). Human guide: `docs/DIAGNOSTICS.md`. Analysis tools:
 `tools/am-diag` (branch `team/diag-tools`).
 
+## Field registry and versions
+
+Field names are defined once, in `crates/americasm-diagschema` (`FIELDS` for measurements the
+analyser reads, `PASSTHROUGH` for known extras, `ENVELOPE`). Each field lists every spelling it
+has had, preferred first; recorders write the first, `am-diag` reads all of them. Spellings
+are only aliased when they mean the same measurement: `native_seat` is not `physical_seat`, a
+proposed ownership `new_epoch` is not `ownership_epoch`, a contact estimate is not a contact.
+
+`tools/am-diag/tests/recorder_compat.rs` drives the real recorder through every emitter and
+fails when it writes a field the registry does not know, or when the analyser stops using what
+the recorder measured. Fix a failure by registering the spelling, never by renaming in one
+place only.
+
+Recorders that know the registry write `record_schema: "americasm.diag.record/2"` into
+`manifest.json`; bundles without it are read as version 1. A bundle declaring a newer version
+than the analyser knows is reported as `UNSUPPORTED` instead of being half-read. Adding a field
+or a spelling does not change the version; changing what a field means does.
+
 ## Layout
 
 ```text

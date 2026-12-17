@@ -50,10 +50,6 @@ impl Record {
     pub fn utc_us(&self) -> Option<i64> {
         self.fields.get("utc_us").and_then(Value::as_i64)
     }
-    /// First present numeric field among `keys`.
-    pub fn f64_any(&self, keys: &[&str]) -> Option<f64> {
-        keys.iter().find_map(|k| self.f64(k))
-    }
 }
 
 pub fn vec3(v: &Value) -> Option<[f64; 3]> {
@@ -101,6 +97,9 @@ pub struct Incident {
     pub details: String,
     /// `recorder` when read from incidents.jsonl, `offline` when re-detected by am-diag.
     pub source: &'static str,
+    /// What the finding rests on: `measured`, `joined` (exactly matched neighbouring rows),
+    /// `estimated` (heuristic input; never confirms a failure on its own) or `recorder`.
+    pub evidence: &'static str,
 }
 
 #[derive(Clone, Debug)]
@@ -137,6 +136,8 @@ pub struct Bundle {
     pub bad_lines: BTreeMap<String, usize>,
     pub t0_us: i64,
     pub t1_us: i64,
+    /// Schema translation report (see `schema.rs`).
+    pub compat: crate::schema::Compat,
 }
 
 impl Bundle {
@@ -437,6 +438,8 @@ pub fn load(root: &Path) -> Result<Bundle> {
             .map(|(_, v)| v.clone())
             .unwrap_or(Value::Null);
     }
+    let compat = crate::schema::check(&mut b);
+    b.compat = compat;
     Ok(b)
 }
 
@@ -608,5 +611,6 @@ pub fn incident_from(r: &Map<String, Value>, source: &'static str) -> Incident {
         threshold: r.get("threshold").and_then(Value::as_f64),
         details,
         source,
+        evidence: "recorder",
     }
 }

@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use crate::bundle::{Bundle, Record, is_image};
 use crate::detect::{Thresholds, describe};
 use crate::metrics::{
-    STAGES, action_kind, action_vertical_mismatch, body_pos, heading_error, is_body_event,
-    is_hard_correction, is_soft_correction, position_error, stage_index,
+    action_kind, action_vertical_mismatch, body_pos, heading_error, is_body_event,
+    is_hard_correction, is_soft_correction, position_error,
 };
 use crate::summary::{build, round3};
 
@@ -73,13 +73,14 @@ fn entity_data(b: &Bundle, entity: &str) -> Value {
             &mut net,
             obs,
             t,
-            r.f64_any(&["network_speed_mps", "network_speed", "speed_mps"]),
+            r.get_f64(&americasm_diagschema::f::NETWORK_SPEED)
+                .or_else(|| r.f64("speed_mps")),
         );
         push(
             &mut eng,
             obs,
             t,
-            r.f64_any(&["engine_speed_mps", "engine_speed"]),
+            r.get_f64(&americasm_diagschema::f::ENGINE_SPEED),
         );
         push(&mut tz, obs, t, r.vec3("target_pos").map(|p| p[2]));
         push(&mut bz, obs, t, body_pos(r).map(|p| p[2]));
@@ -142,25 +143,16 @@ fn entity_data(b: &Bundle, entity: &str) -> Value {
         }
     }
 
-    // Pipeline: per sequence, first time of each stage.
-    let mut seqs: BTreeMap<i64, [Option<f64>; 9]> = BTreeMap::new();
-    for r in &recs {
-        let Some(si) = stage_index(&r.event) else {
-            continue;
-        };
-        let Some(k) = r.i64("sequence").or_else(|| r.i64("source_tick")) else {
-            continue;
-        };
-        let slot = &mut seqs.entry(k).or_insert([None; 9])[si];
-        if slot.is_none() {
-            *slot = Some(ts(b, r.t_us));
-        }
-    }
-    let step = seqs.len().div_ceil(MAX_PIPELINE_SEQS).max(1);
-    let pipeline: Vec<Value> = seqs
+    // Pipeline: one row per traced update (receiver body sample), joined through the chain.
+    let rows = crate::chain::chain_rows(b, entity);
+    let step = rows.len().div_ceil(MAX_PIPELINE_SEQS).max(1);
+    let pipeline: Vec<Value> = rows
         .iter()
         .step_by(step)
-        .map(|(k, s)| json!({"seq": k, "s": s}))
+        .map(|(seq, tick, lanes)| {
+            let s: Vec<Option<f64>> = lanes.iter().map(|t| t.map(|t| ts(b, t))).collect();
+            json!({"seq": seq.map(|s| format!("seq {s}")).or(tick.map(|t| format!("tick {t}"))), "s": s})
+        })
         .collect();
 
     json!({
@@ -276,7 +268,7 @@ pub fn render(b: &Bundle, th: &Thresholds, embed_budget: u64) -> Result<String> 
     let data = json!({
         "summary": summary,
         "duration": round3(b.duration_s()),
-        "stages": STAGES,
+        "stages": crate::chain::LANES.iter().map(|n| crate::chain::stage_by_n(*n).id).collect::<Vec<_>>(),
         "entities": entities,
         "perf": perf.into_iter().map(|(k, v)| (k.to_string(), series_json(v))).collect::<serde_json::Map<_, _>>(),
         "markers": markers,

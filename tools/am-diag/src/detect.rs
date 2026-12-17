@@ -30,6 +30,32 @@ pub struct Thresholds {
     pub recovery_mismatch_ms: i64,
     /// Samples further apart than this break a sustained condition (ms).
     pub max_gap_ms: i64,
+    /// Smallest target heading change that counts as a turn (deg).
+    pub turn_min_deg: f64,
+    /// Body crosses the half-turn heading this much later than the target (ms).
+    pub turn_delay_ms: i64,
+    /// Body crosses the half-turn heading this much earlier than the target (ms).
+    pub turn_early_ms: i64,
+    /// How long to wait for the body to turn at all (ms).
+    pub turn_window_ms: i64,
+    /// Target counts as still while it stays within this distance (m).
+    pub still_target_m: f64,
+    /// Body path while the target is still that counts as a runaway copy (m).
+    pub still_target_body_path_m: f64,
+    /// Low ankle horizontal travel without height change (m), contact unknown.
+    pub low_ankle_slide_m: f64,
+    /// Height change of the low ankle that still counts as "kept its height" (m).
+    pub low_ankle_height_m: f64,
+    /// Actor ankle height separation that means the legs are posed (m).
+    pub leg_sep_actor_m: f64,
+    /// Observer separation at or below which the copy's legs count as level (m).
+    pub leg_sep_observer_m: f64,
+    /// Largest time difference between an actor and observer feet sample to compare (ms).
+    pub leg_pair_ms: i64,
+    /// Growth of the copy's distance from its target during an action that counts as not following it (m).
+    pub action_follow_m: f64,
+    /// Time after an action completes that still belongs to it (ms).
+    pub action_grace_ms: i64,
 }
 
 impl Default for Thresholds {
@@ -49,6 +75,19 @@ impl Default for Thresholds {
             storm_window_ms: 2000,
             recovery_mismatch_ms: 500,
             max_gap_ms: 250,
+            turn_min_deg: 60.0,
+            turn_delay_ms: 500,
+            turn_early_ms: 300,
+            turn_window_ms: 5000,
+            still_target_m: 0.05,
+            still_target_body_path_m: 1.0,
+            low_ankle_slide_m: 0.25,
+            low_ankle_height_m: 0.01,
+            leg_sep_actor_m: 0.15,
+            leg_sep_observer_m: 0.05,
+            leg_pair_ms: 120,
+            action_follow_m: 1.0,
+            action_grace_ms: 300,
         }
     }
 }
@@ -148,6 +187,7 @@ fn mk(det: &str, p: String, e: String, s: i64, t: i64, v: f64, th: f64, d: Strin
         threshold: Some(th),
         details: d,
         source: "offline",
+        evidence: "measured",
     }
 }
 
@@ -187,8 +227,8 @@ pub fn detect(b: &Bundle, th: &Thresholds) -> Vec<Incident> {
         ));
     }
     for (p, e, s, t, v) in sustained(peds(), th.frozen_ms, th.max_gap_ms, |r| {
-        let net = r.f64_any(&["network_speed_mps", "network_speed"])?;
-        let eng = r.f64_any(&["engine_speed_mps", "engine_speed"])?;
+        let net = r.get_f64(&americasm_diagschema::f::NETWORK_SPEED)?;
+        let eng = r.get_f64(&americasm_diagschema::f::ENGINE_SPEED)?;
         Some((net >= th.frozen_target_mps && eng < th.frozen_body_mps, net))
     }) {
         out.push(mk(
@@ -204,8 +244,8 @@ pub fn detect(b: &Bundle, th: &Thresholds) -> Vec<Incident> {
     }
     for (p, e, s, t, v) in sustained(peds(), 150, th.max_gap_ms, |r| {
         // Backstep: body velocity points against the target direction.
-        let tv = r.vec3("target_vel")?;
-        let bv = r.vec3("body_vel")?;
+        let tv = r.get_vec3(&americasm_diagschema::f::TARGET_VEL)?;
+        let bv = r.get_vec3(&americasm_diagschema::f::BODY_VEL)?;
         let ts = (tv[0] * tv[0] + tv[1] * tv[1]).sqrt();
         let bs = (bv[0] * bv[0] + bv[1] * bv[1]).sqrt();
         if ts < 0.5 || bs < 0.3 {
@@ -249,10 +289,8 @@ pub fn detect(b: &Bundle, th: &Thresholds) -> Vec<Incident> {
         th.seat_mismatch_ms,
         th.max_gap_ms.max(1000),
         |r| {
-            let a = r
-                .i64("protocol_seat")
-                .or_else(|| r.i64("authoritative_seat"))?;
-            let ph = r.i64("physical_seat")?;
+            let a = r.get_i64(&americasm_diagschema::f::PROTOCOL_SEAT)?;
+            let ph = r.get_i64(&americasm_diagschema::f::PHYSICAL_SEAT)?;
             Some((a != ph, ph as f64))
         },
     ) {
@@ -316,48 +354,66 @@ pub fn detect(b: &Bundle, th: &Thresholds) -> Vec<Incident> {
         }
     }
 
-    // Foot sliding measured from foot positions while the foot is planted.
-    for side in ["left", "right"] {
-        let pk = format!("{side}_foot_position");
-        let ck = format!("{side}_foot_contact");
-        let ek = format!("{side}_foot_contact_estimate");
-        let mut open: BTreeMap<(String, String), ([f64; 3], i64, f64)> = BTreeMap::new();
+    // Foot sliding measured from foot positions while the foot is planted. A span is one
+    // observer's, entity instance's and side's consecutive planted samples; positions without
+    // contact information never open one.
+    for side in americasm_diagschema::Side::BOTH {
+        use crate::schema::{Contact, contact, foot_pos};
+        type Key = (String, String, Option<i64>);
+        // key -> (anchor, start, drift, native)
+        let mut open: BTreeMap<Key, ([f64; 3], i64, f64, bool)> = BTreeMap::new();
+        let close =
+            |out: &mut Vec<Incident>, key: Key, end: i64, span: ([f64; 3], i64, f64, bool)| {
+                let (_, start, drift, native) = span;
+                if drift > th.foot_slide_m {
+                    let mut i = mk(
+                        "foot_sliding",
+                        key.0,
+                        key.1,
+                        start,
+                        end,
+                        drift,
+                        th.foot_slide_m,
+                        format!(
+                            "{} foot drifted {:.0} cm while planted ({})",
+                            side.as_str(),
+                            drift * 100.0,
+                            if native {
+                                "native contact"
+                            } else {
+                                "estimated contact, unconfirmed"
+                            }
+                        ),
+                    );
+                    if !native {
+                        i.evidence = "estimated";
+                    }
+                    out.push(i);
+                }
+            };
         for r in b
             .records
             .iter()
             .filter(|r| r.event == "sync.remote.body" || r.event == "sync.remote.feet")
         {
-            let (Some(p), Some(e)) = (r.vec3(&pk), r.entity()) else {
+            let (Some(p), Some(e)) = (foot_pos(r, side), r.entity()) else {
                 continue;
             };
-            let contact = r.bool(&ck).or_else(|| r.f64(&ek).map(|c| c >= 0.5));
-            let key = (r.participant.clone(), e.clone());
-            if contact == Some(true) && !excluded(r) {
-                let s = open.entry(key).or_insert((p, r.t_us, 0.0));
+            let c = contact(r, side);
+            let key = (r.participant.clone(), e, r.instance());
+            if c.planted() == Some(true) && !excluded(r) {
+                let s = open.entry(key).or_insert((p, r.t_us, 0.0, true));
                 let d = ((p[0] - s.0[0]).powi(2) + (p[1] - s.0[1]).powi(2)).sqrt();
                 s.2 = s.2.max(d);
-            } else if let Some((_, start, drift)) = open.remove(&key)
-                && drift > th.foot_slide_m
-            {
-                let how = if r.bool(&ck).is_some() {
-                    "native contact"
-                } else {
-                    "estimated contact"
-                };
-                out.push(mk(
-                    "foot_sliding",
-                    r.participant.clone(),
-                    e,
-                    start,
-                    r.t_us,
-                    drift,
-                    th.foot_slide_m,
-                    format!(
-                        "{side} foot drifted {:.0} cm while planted ({how})",
-                        drift * 100.0
-                    ),
-                ));
+                s.3 &= matches!(c, Contact::Native(_));
+            } else if let Some(span) = open.remove(&key) {
+                close(&mut out, key, r.t_us, span);
             }
+        }
+        // Spans still planted at the end of the recording count too.
+        for (key, span) in std::mem::take(&mut open) {
+            let end = span.1;
+            close(&mut out, key, end, span);
         }
     }
 
@@ -464,9 +520,9 @@ pub fn detect(b: &Bundle, th: &Thresholds) -> Vec<Incident> {
     let mut alive: BTreeMap<(String, String, i64), Vec<i64>> = BTreeMap::new();
     for r in b.records.iter().filter(|r| r.event.starts_with("entity.")) {
         let Some(e) = r.entity() else { continue };
-        let generation = r.i64("generation").unwrap_or(0);
+        let generation = r.get_i64(&americasm_diagschema::f::GENERATION).unwrap_or(0);
         let k = (r.participant.clone(), e.clone(), generation);
-        let inst = r.i64("instance").unwrap_or(0);
+        let inst = r.instance().unwrap_or(0);
         match r.event.as_str() {
             "entity.spawned" | "entity.adopted" | "entity.recreated" => {
                 let v = alive.entry(k).or_default();
@@ -487,7 +543,7 @@ pub fn detect(b: &Bundle, th: &Thresholds) -> Vec<Incident> {
             "entity.destroyed" => {
                 if let Some(v) = alive.get_mut(&k) {
                     v.retain(|i| *i != inst);
-                    if r.i64("instance").is_none() {
+                    if r.instance().is_none() {
                         v.pop();
                     }
                 }
@@ -607,7 +663,10 @@ pub fn detect(b: &Bundle, th: &Thresholds) -> Vec<Incident> {
 /// Recorder incidents plus offline ones, without obvious duplicates (same detector+entity+overlap).
 pub fn merged_incidents(b: &Bundle, th: &Thresholds) -> Vec<Incident> {
     let mut all = b.incidents.clone();
-    for i in detect(b, th) {
+    for i in detect(b, th)
+        .into_iter()
+        .chain(crate::motion::detect(b, th))
+    {
         let dup = all.iter().any(|j| {
             j.detector == i.detector
                 && j.entity == i.entity
@@ -652,7 +711,42 @@ pub fn describe(th: &Thresholds) -> String {
         ),
         (
             "foot_sliding",
-            format!("planted foot drifts > {} cm", th.foot_slide_m * 100.0),
+            format!(
+                "planted foot drifts > {} cm (native contact: measured; estimate: unconfirmed); without contact data, a low ankle moving > {} cm within {} mm of its height is reported as estimated",
+                th.foot_slide_m * 100.0,
+                th.low_ankle_slide_m * 100.0,
+                th.low_ankle_height_m * 1000.0
+            ),
+        ),
+        (
+            "turn_delay / turn_early",
+            format!(
+                "target turns >= {}°: body crosses the half-turn heading > {} ms after (or > {} ms before) the target",
+                th.turn_min_deg, th.turn_delay_ms, th.turn_early_ms
+            ),
+        ),
+        (
+            "moving_while_target_still",
+            format!(
+                "body travels >= {} m while the target stays within {} m",
+                th.still_target_body_path_m, th.still_target_m
+            ),
+        ),
+        (
+            "leg_pose_mismatch",
+            format!(
+                "actor ankles >= {} cm apart in height while the observer copy's are <= {} cm (paired within {} ms)",
+                th.leg_sep_actor_m * 100.0,
+                th.leg_sep_observer_m * 100.0,
+                th.leg_pair_ms
+            ),
+        ),
+        (
+            "action_follow_error",
+            format!(
+                "copy's distance from its target grows >= {} m during an observer action window (+{} ms)",
+                th.action_follow_m, th.action_grace_ms
+            ),
         ),
         (
             "vault_failed",
@@ -720,4 +814,156 @@ pub fn describe(th: &Thresholds) -> String {
     }
     s.push_str("\nExcluded: records flagged teleport/loading/knockdown/ownership_change/exclude_reason,\nscenario.json exclusions, and ±1 s around teleport/loading markers.\n");
     s
+}
+
+/// What one detector needs before its silence means anything.
+pub struct Requirement {
+    pub detector: &'static str,
+    /// Rows the detector reads. No such rows = not applicable (nothing of that kind happened).
+    pub events: fn(&str) -> bool,
+    /// Every group must be present on the same row; a group is satisfied by any one field.
+    pub groups: &'static [&'static [americasm_diagschema::Field]],
+}
+
+fn ped_body(e: &str) -> bool {
+    americasm_diagschema::PED_BODY_EVENTS.contains(&e)
+}
+fn veh_body(e: &str) -> bool {
+    americasm_diagschema::VEHICLE_BODY_EVENTS.contains(&e)
+}
+fn feet_ev(e: &str) -> bool {
+    americasm_diagschema::FEET_EVENTS.contains(&e)
+}
+fn seat_ev(e: &str) -> bool {
+    e.starts_with("seat.") || e == "sync.vehicle.seat" || e == "sync.remote.seat"
+}
+fn life_ev(e: &str) -> bool {
+    matches!(e, "entity.spawned" | "entity.adopted" | "entity.recreated")
+}
+fn owner_ev(e: &str) -> bool {
+    matches!(
+        e,
+        "entity.owner_changed"
+            | "vehicle.handoff.completed"
+            | "ownership.completed"
+            | "ownership.accepted"
+    )
+}
+
+/// Per-detector input declarations (field ids from americasm-diagschema).
+pub const REQUIREMENTS: &[Requirement] = {
+    use americasm_diagschema::f::*;
+    &[
+        Requirement {
+            detector: "ped_position_error",
+            events: ped_body,
+            groups: &[&[POSITION_ERROR, TARGET_POS]],
+        },
+        Requirement {
+            detector: "ped_heading_error",
+            events: ped_body,
+            groups: &[&[HEADING_ERROR]],
+        },
+        Requirement {
+            detector: "ped_frozen",
+            events: ped_body,
+            groups: &[&[NETWORK_SPEED], &[ENGINE_SPEED]],
+        },
+        Requirement {
+            detector: "ped_backstep",
+            events: ped_body,
+            groups: &[&[TARGET_VEL], &[BODY_VEL]],
+        },
+        Requirement {
+            detector: "foot_sliding",
+            events: feet_ev,
+            groups: &[
+                &[LEFT_FOOT_POS, RIGHT_FOOT_POS, FOOT_SLIDE],
+                &[
+                    LEFT_CONTACT,
+                    RIGHT_CONTACT,
+                    LEFT_CONTACT_EST,
+                    RIGHT_CONTACT_EST,
+                    LEFT_CONTACT_PROB,
+                    RIGHT_CONTACT_PROB,
+                    FOOT_SLIDE,
+                ],
+            ],
+        },
+        Requirement {
+            detector: "vehicle_position_error",
+            events: veh_body,
+            groups: &[&[POSITION_ERROR, TARGET_POS]],
+        },
+        Requirement {
+            detector: "seat_mismatch",
+            events: seat_ev,
+            groups: &[&[PROTOCOL_SEAT], &[PHYSICAL_SEAT]],
+        },
+        Requirement {
+            detector: "duplicate_entity",
+            events: life_ev,
+            groups: &[&[INSTANCE], &[GENERATION]],
+        },
+        Requirement {
+            detector: "authority_conflict",
+            events: owner_ev,
+            groups: &[&[OWNERSHIP_EPOCH], &[OWNER_ID]],
+        },
+    ]
+};
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Coverage {
+    pub detector: &'static str,
+    /// PASS (inputs present), MISSING_DATA (rows exist but inputs do not) or
+    /// `NOT_APPLICABLE` (no rows of that kind in the run).
+    pub status: &'static str,
+    pub rows: usize,
+    pub rows_with_inputs: usize,
+    /// Field ids of the groups that were never satisfied.
+    pub missing: Vec<&'static str>,
+}
+
+pub fn coverage(b: &Bundle) -> Vec<Coverage> {
+    REQUIREMENTS
+        .iter()
+        .map(|req| {
+            let rows: Vec<&Record> = b
+                .records
+                .iter()
+                .filter(|r| (req.events)(&r.event))
+                .collect();
+            let ok = |r: &Record, g: &[americasm_diagschema::Field]| {
+                g.iter().any(|f| {
+                    f.spellings
+                        .iter()
+                        .any(|k| r.fields.get(*k).is_some_and(|v| !v.is_null()))
+                })
+            };
+            let with = rows
+                .iter()
+                .filter(|r| req.groups.iter().all(|g| ok(r, g)))
+                .count();
+            let missing: Vec<&'static str> = req
+                .groups
+                .iter()
+                .filter(|g| !rows.iter().any(|r| ok(r, g)))
+                .map(|g| g[0].id)
+                .collect();
+            Coverage {
+                detector: req.detector,
+                status: if rows.is_empty() {
+                    "NOT_APPLICABLE"
+                } else if with == 0 {
+                    "MISSING_DATA"
+                } else {
+                    "PASS"
+                },
+                rows: rows.len(),
+                rows_with_inputs: with,
+                missing,
+            }
+        })
+        .collect()
 }

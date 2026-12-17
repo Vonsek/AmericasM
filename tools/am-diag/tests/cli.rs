@@ -233,3 +233,132 @@ fn tolerates_garbage_lines_and_gzip() {
         .unwrap();
     assert!(p2["body_samples"].as_u64().unwrap() > 300);
 }
+
+fn frozen_record(dir: &Path) -> serde_json::Value {
+    let (s, _) = json(&["summary", "--json"], dir);
+    s["incident_records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["detector"] == "ped_frozen")
+        .cloned()
+        .unwrap_or_else(|| panic!("no ped_frozen record: {:#}", s["incident_records"]))
+}
+
+#[test]
+fn incident_walk_attributes_injected_faults_to_their_stage() {
+    for (fault, stage, category) in [
+        ("none", 21, "NATIVE_TASK"),
+        ("server", 9, "SERVER_AUTHORITY"),
+        ("decode", 12, ""),
+        ("interp", 15, ""),
+    ] {
+        let d = tmp(&format!("fault-{fault}"));
+        let ok = bin()
+            .arg("synth")
+            .arg(&d)
+            .args(["--quality", "bad", "--fault", fault])
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let r = frozen_record(&d);
+        assert_eq!(r["schema"], "am-diag.incident/1");
+        assert_eq!(r["attribution"], "FAIL", "{fault}: {r:#}");
+        assert_eq!(r["first_divergent_stage"]["index"], stage, "{fault}: {r:#}");
+        if !category.is_empty() {
+            assert_eq!(r["first_divergent_stage"]["category"], category, "{fault}");
+        }
+        assert!(r["missing_stages"].as_array().unwrap().is_empty());
+        let confirmed = r["suspected_root_cause"]["confirmed"].as_array().unwrap();
+        assert_eq!(confirmed[0]["stage"], stage, "{fault}");
+        assert!(r["incident_id"].as_str().unwrap().starts_with("inc-"));
+        assert_eq!(r["verification_status"], "unverified");
+    }
+}
+
+#[test]
+fn missing_stage_before_divergence_is_inconclusive() {
+    let d = tmp("gap");
+    let ok = bin()
+        .arg("synth")
+        .arg(&d)
+        .args(["--quality", "bad", "--fault", "server"])
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    for e in std::fs::read_dir(d.join("server")).unwrap() {
+        let p = e.unwrap().path();
+        if p.extension().is_some_and(|x| x == "jsonl") {
+            let s = std::fs::read_to_string(&p).unwrap();
+            let kept: String = s
+                .lines()
+                .filter(|l| !l.contains("\"sync.server.accept\""))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            std::fs::write(&p, kept).unwrap();
+        }
+    }
+    let r = frozen_record(&d);
+    assert_eq!(r["attribution"], "INCONCLUSIVE", "{r:#}");
+    assert_eq!(r["missing_stages"], serde_json::json!([9]));
+    assert!(
+        r["suspected_root_cause"]["confirmed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn detector_coverage_reports_inputs() {
+    let d = tmp("coverage");
+    synth(&d, "bad");
+    let (s, _) = json(&["summary", "--json"], &d);
+    let cov = s["detector_coverage"].as_array().unwrap();
+    assert!(!cov.is_empty());
+    for c in cov {
+        let st = c["status"].as_str().unwrap();
+        assert!(
+            ["PASS", "NOT_APPLICABLE"].contains(&st),
+            "full synthetic run should not lack inputs: {c:#}"
+        );
+    }
+}
+
+#[test]
+fn jump_without_leg_animation_is_caught_and_animated_jump_is_clean() {
+    let run = |fault: &str| {
+        let d = tmp(&format!("jump-{fault}"));
+        let ok = bin()
+            .arg("synth")
+            .arg(&d)
+            .args(["--quality", "good", "--fault", fault])
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        json(&["summary", "--json"], &d)
+    };
+
+    let (s, code) = run("jump");
+    assert_eq!(s["result"], "FAIL", "{:#}", s["incident_counts"]);
+    assert_eq!(code, 4);
+    assert_eq!(
+        s["incident_counts"],
+        serde_json::json!({"leg_pose_mismatch": 1}),
+        "only the legs should fire"
+    );
+    let inc = &s["incidents"][0];
+    assert_eq!(inc["entity"], "player:2");
+    assert!(
+        (1.0..1.6).contains(&inc["start_s"].as_f64().unwrap()),
+        "{inc:#}"
+    );
+    let r = &s["incident_records"][0];
+    assert_eq!(r["category"], "ANIMATION");
+    assert_eq!(r["attribution"], "INCONCLUSIVE");
+    assert_eq!(r["suspected_root_cause"]["hypotheses"][0]["stage"], 23);
+
+    let (s, code) = run("jump-ok");
+    assert_eq!(s["result"], "PASS", "{:#}", s["incident_counts"]);
+    assert_eq!(code, 0);
+}
