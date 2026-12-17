@@ -14,10 +14,10 @@
 
 mod audio_lua;
 mod blip_lua;
-mod hash_literals;
-mod natives_lua;
 mod discord_lua;
 mod gearbox_lua;
+mod hash_literals;
+mod natives_lua;
 mod ped_audio_lua;
 pub use gearbox_lua::{GearboxState, MAX_GEAR_RATIO, VehicleGearboxHost};
 pub use natives_lua::{
@@ -28,9 +28,9 @@ pub mod controls;
 mod controls_lua;
 pub mod convert;
 mod draw_lua;
+mod dui_lua;
 pub mod language_tag;
 pub mod sandbox;
-mod dui_lua;
 mod settings_tab_lua;
 mod world_env_lua;
 
@@ -62,19 +62,18 @@ use americasm_scripting::{
     AceEngine, AppearancePatch, CONVAR_GAMETYPE, CONVAR_MAPNAME, CapabilitiesManifest,
     CapabilityPolicy, ClientWorldOp, ConVarScope, ConVarStore, DEFAULT_RPC_TIMEOUT_MS, DbBridge,
     DbRow, DbValue, DeferralAction, DeferralKind, DisposalReport, EVENT_NOTIFY, EVENT_RPC_REQUEST,
-    EVENT_RPC_RESPONSE, EconomyBridge, EntityOrphanMode, HttpBridge, HudNotice, InMemoryKvpStore,
-    KvpBridge, KvpFindHandleTable, KvpValue, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE,
-    MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_DB_SQL_LEN, MAX_MARKERS_PER_RESOURCE,
-    MAX_RPC_TIMEOUT_MS,
-    MAX_WORLD_TEXTS_PER_RESOURCE, NoticeKind, OutboundEvent, PersistentTaskBridge,
-    RESERVED_SYSTEM_EVENT_PREFIX, ResourceCapability, ResourceMetrics, RoutingBucketOp, ScriptBlip,
-    ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp,
-    PlaySoundOpts, HttpResponse, WebSocketBridge, WebSocketEvent, SpawnServerPedOpts, SpawnVehicleOpts, SpawnWorldPropOpts,
-    TYPED_EVENT_ENVELOPE_FIELDS_KEY,
-    TYPED_EVENT_ENVELOPE_VERSION_KEY, TypedEventRegistry, encode_typed_event_envelope,
-    normalize_control_name, parse_schedule_job_request, resource_db_table_prefix,
-    validate_convar_key, validate_economy_account_name, validate_resource_sql,
-    validate_typed_event_args,
+    EVENT_RPC_RESPONSE, EconomyBridge, EntityOrphanMode, HttpBridge, HttpResponse, HudNotice,
+    InMemoryKvpStore, KvpBridge, KvpFindHandleTable, KvpValue, LocalPlayerSnapshot,
+    MAX_BLIPS_PER_RESOURCE, MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_DB_SQL_LEN,
+    MAX_MARKERS_PER_RESOURCE, MAX_RPC_TIMEOUT_MS, MAX_WORLD_TEXTS_PER_RESOURCE, NoticeKind,
+    OutboundEvent, PersistentTaskBridge, PlaySoundOpts, RESERVED_SYSTEM_EVENT_PREFIX,
+    ResourceCapability, ResourceMetrics, RoutingBucketOp, ScriptBlip, ScriptError, ScriptEvent,
+    ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp, SpawnServerPedOpts,
+    SpawnVehicleOpts, SpawnWorldPropOpts, TYPED_EVENT_ENVELOPE_FIELDS_KEY,
+    TYPED_EVENT_ENVELOPE_VERSION_KEY, TypedEventRegistry, WebSocketBridge, WebSocketEvent,
+    encode_typed_event_envelope, normalize_control_name, parse_schedule_job_request,
+    resource_db_table_prefix, validate_convar_key, validate_economy_account_name,
+    validate_resource_sql, validate_typed_event_args,
 };
 use mlua::{Function, Lua, MultiValue, RegistryKey, Table, Thread, ThreadStatus, Value};
 
@@ -107,6 +106,112 @@ const EVENT_HTTP_RESPONSE: &str = "__am:http_response";
 
 /// Lua registry table holding a resource's waiting `PerformHttpRequest` callbacks by id.
 const HTTP_CALLBACKS_REGISTRY: &str = "__am_http_callbacks";
+
+/// Hashes running at once on the whole server (each needs about 19 MiB).
+const MAX_CONCURRENT_PASSWORD_JOBS: usize = 4;
+static PASSWORD_JOBS_RUNNING: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Lua side of the password natives. The callback of the Async forms gets the hash (a string) or
+/// a boolean; on a refusal (too busy, too many waiting) it gets `nil, message`. The blocking forms
+/// wait inside a Citizen thread and retry while the server is busy.
+const PASSWORD_LUA_WRAPPERS: &str = r#"
+local hashAsync, verifyAsync = GetPasswordHashAsync, VerifyPasswordHashAsync
+GetPasswordHashAsync = function(password, cb)
+  return hashAsync(tostring(password), function(status, body, _, err)
+    if status == 200 then cb(body) else cb(nil, err or 'could not hash') end
+  end)
+end
+VerifyPasswordHashAsync = function(password, stored, cb)
+  return verifyAsync(tostring(password), tostring(stored), function(status, body, _, err)
+    if status == 200 then cb(body == '1') else cb(nil, err or 'could not verify') end
+  end)
+end
+local function waitFor(start)
+  local tries, done, a, b = 0, false, nil, nil
+  while true do
+    done, a, b = false, nil, nil
+    local id = start(function(x, y) done, a, b = true, x, y end)
+    if id then
+      while not done do Citizen.Wait(0) end
+      return a, b
+    end
+    tries = tries + 1
+    if tries > 200 then return nil, 'password hashing is too busy' end
+    Citizen.Wait(25)
+  end
+end
+GetPasswordHash = function(password)
+  return (waitFor(function(cb) return GetPasswordHashAsync(password, cb) end))
+end
+VerifyPasswordHash = function(password, stored)
+  return (waitFor(function(cb) return VerifyPasswordHashAsync(password, stored, cb) end)) == true
+end
+"#;
+
+/// Starts a password job on its own thread and registers the callback that receives its answer.
+/// Returns the request id, or `nil, message` when the server is busy.
+fn queue_password_job(
+    lua: &Lua,
+    cb: Function,
+    results: &Arc<Mutex<VecDeque<(Arc<str>, u64, HttpResponse)>>>,
+    next_id: &Arc<std::sync::atomic::AtomicU64>,
+    owner: &Arc<str>,
+    job: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+) -> mlua::Result<(Value, Value)> {
+    use std::sync::atomic::Ordering;
+    let fail = |msg: &str| -> mlua::Result<(Value, Value)> {
+        Ok((Value::Nil, Value::String(lua.create_string(msg)?)))
+    };
+    let cbs: Table = match lua.named_registry_value::<Table>(HTTP_CALLBACKS_REGISTRY) {
+        Ok(t) => t,
+        Err(_) => {
+            let t = lua.create_table()?;
+            lua.set_named_registry_value(HTTP_CALLBACKS_REGISTRY, &t)?;
+            t
+        }
+    };
+    if cbs.pairs::<Value, Value>().count() >= MAX_PENDING_HTTP_CALLBACKS {
+        return fail("too many requests waiting for an answer (max 32)");
+    }
+    if PASSWORD_JOBS_RUNNING.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_PASSWORD_JOBS {
+        PASSWORD_JOBS_RUNNING.fetch_sub(1, Ordering::AcqRel);
+        return fail("password hashing is busy, try again");
+    }
+    let id = next_id.fetch_add(1, Ordering::Relaxed);
+    let Ok(lua_id) = i64::try_from(id) else {
+        PASSWORD_JOBS_RUNNING.fetch_sub(1, Ordering::AcqRel);
+        return fail("request id overflow");
+    };
+    let sink = Arc::clone(results);
+    let owner = Arc::clone(owner);
+    let spawned = std::thread::Builder::new()
+        .name("americasm-password".to_owned())
+        .spawn(move || {
+            let resp = match job() {
+                Ok(body) => HttpResponse {
+                    status: 200,
+                    body,
+                    headers: Vec::new(),
+                    error: None,
+                },
+                Err(e) => HttpResponse {
+                    status: 500,
+                    body: Vec::new(),
+                    headers: Vec::new(),
+                    error: Some(e),
+                },
+            };
+            PASSWORD_JOBS_RUNNING.fetch_sub(1, Ordering::AcqRel);
+            sink.lock_recover().push_back((owner, id, resp));
+        });
+    if spawned.is_err() {
+        PASSWORD_JOBS_RUNNING.fetch_sub(1, Ordering::AcqRel);
+        return fail("could not start the hashing thread");
+    }
+    cbs.raw_set(lua_id, cb)?;
+    Ok((Value::Integer(lua_id), Value::Nil))
+}
 
 /// Maximum events queued in one VM execution turn while at least one of them goes over the
 /// network: to clients (server VM) or to the server (client VM). A resource that splits a large
@@ -417,8 +522,14 @@ struct BridgeState {
     persistent_task_bridge: Option<Arc<dyn PersistentTaskBridge>>,
     presentation_bridge: Option<Arc<dyn americasm_scripting::PresentationBridge>>,
     player_block_query: Option<Arc<dyn americasm_scripting::PlayerBlockQueryBridge>>,
-    instance_env_ops: Vec<(Arc<str>, americasm_scripting::instance_world_api::InstanceEnvOp)>,
-    instance_var_ops: Vec<(Arc<str>, americasm_scripting::instance_world_api::InstanceVarOp)>,
+    instance_env_ops: Vec<(
+        Arc<str>,
+        americasm_scripting::instance_world_api::InstanceEnvOp,
+    )>,
+    instance_var_ops: Vec<(
+        Arc<str>,
+        americasm_scripting::instance_world_api::InstanceVarOp,
+    )>,
     instance_vars_cache: BTreeMap<(u32, String), BagValue>,
     kvp_bridge: Arc<dyn KvpBridge>,
     ground_probe: Option<GroundProbe>,
@@ -688,11 +799,8 @@ impl BridgeState {
             .max(host.next_world_text_id_hint().max(1));
         self.next_entity_id = self.next_entity_id.max(host.next_entity_id_hint().max(1));
         let host_bag_epoch = host.synced_state_bags_epoch();
-        let bag_cache_fresh =
-            host_bag_epoch.is_some() && self.bag_cache_epoch == host_bag_epoch;
-        if !bag_cache_fresh
-            && let Some(snapshot) = host.synced_state_bags_snapshot()
-        {
+        let bag_cache_fresh = host_bag_epoch.is_some() && self.bag_cache_epoch == host_bag_epoch;
+        if !bag_cache_fresh && let Some(snapshot) = host.synced_state_bags_snapshot() {
             LuaScriptRuntime::apply_host_cache_full(self, snapshot);
             self.bag_cache_epoch = host_bag_epoch;
         }
@@ -1270,8 +1378,10 @@ impl BridgeState {
         self.commands.retain(|(res, _, _)| res.as_ref() != name);
         self.key_mappings
             .retain(|(res, _, _, _, _)| res.as_ref() != name);
-        self.settings_tabs.retain(|(res, _), _| res.as_ref() != name);
-        self.settings_tab_ops.retain(|(res, _)| res.as_ref() != name);
+        self.settings_tabs
+            .retain(|(res, _), _| res.as_ref() != name);
+        self.settings_tab_ops
+            .retain(|(res, _)| res.as_ref() != name);
         self.bag_writes
             .retain(|(res, _, _, _, _)| res.as_ref() != name);
         self.private_state_ops
@@ -1659,12 +1769,25 @@ impl LuaScriptRuntime {
             let id = |id: u64| ScriptValue::Int(i64::try_from(id).unwrap_or(i64::MAX));
             let (name, args) = match event {
                 WebSocketEvent::Open { id: i } => ("onWebSocketOpen", vec![id(i)]),
-                WebSocketEvent::Message { id: i, data, binary } => {
-                    ("onWebSocketMessage", vec![id(i), ScriptValue::Bytes(data), ScriptValue::Bool(binary)])
-                }
-                WebSocketEvent::Close { id: i, code, reason } => (
+                WebSocketEvent::Message {
+                    id: i,
+                    data,
+                    binary,
+                } => (
+                    "onWebSocketMessage",
+                    vec![id(i), ScriptValue::Bytes(data), ScriptValue::Bool(binary)],
+                ),
+                WebSocketEvent::Close {
+                    id: i,
+                    code,
+                    reason,
+                } => (
                     "onWebSocketClose",
-                    vec![id(i), ScriptValue::Int(i64::from(code)), ScriptValue::Str(reason)],
+                    vec![
+                        id(i),
+                        ScriptValue::Int(i64::from(code)),
+                        ScriptValue::Str(reason),
+                    ],
                 ),
                 WebSocketEvent::Error { id: i, message } => {
                     ("onWebSocketError", vec![id(i), ScriptValue::Str(message)])
@@ -2193,10 +2316,7 @@ impl LuaScriptRuntime {
     }
 
     /// Server side: replaces the `ServerPed` health cache behind `GetPedHealth` / `IsPedDead`.
-    pub fn sync_server_peds(
-        &self,
-        peds: impl IntoIterator<Item = (NetEntityId, ScriptServerPed)>,
-    ) {
+    pub fn sync_server_peds(&self, peds: impl IntoIterator<Item = (NetEntityId, ScriptServerPed)>) {
         let mut br = self.bridge.lock_recover();
         br.server_peds.clear();
         br.server_peds.extend(peds);
@@ -2512,18 +2632,19 @@ impl LuaScriptRuntime {
         watchdog: &Arc<WatchdogState>,
         manifest_events: Arc<TypedEventsManifest>,
     ) -> Result<(), mlua::Error> {
-        let normalize_lua_table_to_map = |val: Value, ctx: &str| -> mlua::Result<BTreeMap<String, ScriptValue>> {
-            if matches!(val, Value::Nil) {
-                return Ok(BTreeMap::new());
-            }
-            match lua_to_script_value(val, 0)? {
-                ScriptValue::Map(map) => Ok(map),
-                ScriptValue::Array(arr) if arr.is_empty() => Ok(BTreeMap::new()),
-                _ => Err(mlua::Error::RuntimeError(format!(
-                    "{ctx} must be a key-value table"
-                ))),
-            }
-        };
+        let normalize_lua_table_to_map =
+            |val: Value, ctx: &str| -> mlua::Result<BTreeMap<String, ScriptValue>> {
+                if matches!(val, Value::Nil) {
+                    return Ok(BTreeMap::new());
+                }
+                match lua_to_script_value(val, 0)? {
+                    ScriptValue::Map(map) => Ok(map),
+                    ScriptValue::Array(arr) if arr.is_empty() => Ok(BTreeMap::new()),
+                    _ => Err(mlua::Error::RuntimeError(format!(
+                        "{ctx} must be a key-value table"
+                    ))),
+                }
+            };
 
         // F12: `RegisterTypedNetEvent(name, handler)` (network-only; never triggered by local TriggerEvent)
         {
@@ -2966,7 +3087,9 @@ impl LuaScriptRuntime {
                         if g.instance_env_ops.len() < MAX_PENDING_OPS {
                             g.instance_env_ops.push((
                                 Arc::clone(&res),
-                                americasm_scripting::instance_world_api::InstanceEnvOp::ClearTime { bucket },
+                                americasm_scripting::instance_world_api::InstanceEnvOp::ClearTime {
+                                    bucket,
+                                },
                             ));
                         }
                         Ok(true)
@@ -3237,15 +3360,15 @@ impl LuaScriptRuntime {
                     "PausePresentationEvent",
                     lua.create_function(move |_, event_id: u64| {
                         wd.check_budget()?;
-                        let pbridge = br
-                            .lock_recover()
-                            .presentation_bridge
-                            .clone()
-                            .ok_or_else(|| {
-                                mlua::Error::RuntimeError(
-                                    "presentation bridge unavailable".to_owned(),
-                                )
-                            })?;
+                        let pbridge =
+                            br.lock_recover()
+                                .presentation_bridge
+                                .clone()
+                                .ok_or_else(|| {
+                                    mlua::Error::RuntimeError(
+                                        "presentation bridge unavailable".to_owned(),
+                                    )
+                                })?;
                         pbridge
                             .pause_presentation(&res, event_id)
                             .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
@@ -3259,22 +3382,24 @@ impl LuaScriptRuntime {
                 let wd = Arc::clone(watchdog);
                 globals.set(
                     "ResumePresentationEvent",
-                    lua.create_function(move |_, (event_id, start_delay_ms): (u64, Option<u64>)| {
-                        wd.check_budget()?;
-                        let pbridge = br
-                            .lock_recover()
-                            .presentation_bridge
-                            .clone()
-                            .ok_or_else(|| {
-                                mlua::Error::RuntimeError(
-                                    "presentation bridge unavailable".to_owned(),
-                                )
-                            })?;
-                        pbridge
-                            .resume_presentation(&res, event_id, start_delay_ms.unwrap_or(0))
-                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                        Ok(true)
-                    })?,
+                    lua.create_function(
+                        move |_, (event_id, start_delay_ms): (u64, Option<u64>)| {
+                            wd.check_budget()?;
+                            let pbridge = br
+                                .lock_recover()
+                                .presentation_bridge
+                                .clone()
+                                .ok_or_else(|| {
+                                    mlua::Error::RuntimeError(
+                                        "presentation bridge unavailable".to_owned(),
+                                    )
+                                })?;
+                            pbridge
+                                .resume_presentation(&res, event_id, start_delay_ms.unwrap_or(0))
+                                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                            Ok(true)
+                        },
+                    )?,
                 )?;
             }
             {
@@ -3285,15 +3410,15 @@ impl LuaScriptRuntime {
                     "SeekPresentationEvent",
                     lua.create_function(move |_, (event_id, target_media_ms): (u64, u32)| {
                         wd.check_budget()?;
-                        let pbridge = br
-                            .lock_recover()
-                            .presentation_bridge
-                            .clone()
-                            .ok_or_else(|| {
-                                mlua::Error::RuntimeError(
-                                    "presentation bridge unavailable".to_owned(),
-                                )
-                            })?;
+                        let pbridge =
+                            br.lock_recover()
+                                .presentation_bridge
+                                .clone()
+                                .ok_or_else(|| {
+                                    mlua::Error::RuntimeError(
+                                        "presentation bridge unavailable".to_owned(),
+                                    )
+                                })?;
                         pbridge
                             .seek_presentation(&res, event_id, target_media_ms)
                             .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
@@ -3309,15 +3434,15 @@ impl LuaScriptRuntime {
                     "CancelPresentationEvent",
                     lua.create_function(move |_, event_id: u64| {
                         wd.check_budget()?;
-                        let pbridge = br
-                            .lock_recover()
-                            .presentation_bridge
-                            .clone()
-                            .ok_or_else(|| {
-                                mlua::Error::RuntimeError(
-                                    "presentation bridge unavailable".to_owned(),
-                                )
-                            })?;
+                        let pbridge =
+                            br.lock_recover()
+                                .presentation_bridge
+                                .clone()
+                                .ok_or_else(|| {
+                                    mlua::Error::RuntimeError(
+                                        "presentation bridge unavailable".to_owned(),
+                                    )
+                                })?;
                         pbridge
                             .cancel_presentation(&res, event_id)
                             .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
@@ -3334,11 +3459,13 @@ impl LuaScriptRuntime {
                     "IsPlayerVoiceBlocked",
                     lua.create_function(move |_, (listener, speaker): (u16, u16)| {
                         wd.check_budget()?;
-                        let blocked = br
-                            .lock_recover()
-                            .player_block_query
-                            .as_ref()
-                            .is_some_and(|q| q.is_voice_blocked(PlayerId(listener), PlayerId(speaker)));
+                        let blocked =
+                            br.lock_recover()
+                                .player_block_query
+                                .as_ref()
+                                .is_some_and(|q| {
+                                    q.is_voice_blocked(PlayerId(listener), PlayerId(speaker))
+                                });
                         Ok(blocked)
                     })?,
                 )?;
@@ -3350,16 +3477,16 @@ impl LuaScriptRuntime {
                     "IsPlayerTextBlocked",
                     lua.create_function(move |_, (listener, sender): (u16, u16)| {
                         wd.check_budget()?;
-                        let blocked = br
-                            .lock_recover()
-                            .player_block_query
-                            .as_ref()
-                            .is_some_and(|q| {
-                                q.is_text_blocked(
-                                    PlayerId(listener),
-                                    americasm_proto::MessageOrigin::Player(PlayerId(sender)),
-                                )
-                            });
+                        let blocked =
+                            br.lock_recover()
+                                .player_block_query
+                                .as_ref()
+                                .is_some_and(|q| {
+                                    q.is_text_blocked(
+                                        PlayerId(listener),
+                                        americasm_proto::MessageOrigin::Player(PlayerId(sender)),
+                                    )
+                                });
                         Ok(blocked)
                     })?,
                 )?;
@@ -5145,9 +5272,7 @@ impl LuaScriptRuntime {
                         let id = of(&kind).or_else(|| {
                             matches!(kind.as_str(), "license" | "license2").then(|| {
                                 of("cta").map(|c| {
-                                    let rest = c
-                                        .split_once(':')
-                                        .map_or(c.as_str(), |(_, v)| v);
+                                    let rest = c.split_once(':').map_or(c.as_str(), |(_, v)| v);
                                     format!("{kind}:{rest}")
                                 })
                             })?
@@ -5508,15 +5633,9 @@ impl LuaScriptRuntime {
                 // Internal handler that runs the waiting callback when its answer arrives.
                 {
                     let handler = lua.create_function(
-                        |lua,
-                         (id, status, body, headers, err): (
-                            i64,
-                            i64,
-                            Value,
-                            Value,
-                            Value,
-                        )| {
-                            let Ok(cbs) = lua.named_registry_value::<Table>(HTTP_CALLBACKS_REGISTRY)
+                        |lua, (id, status, body, headers, err): (i64, i64, Value, Value, Value)| {
+                            let Ok(cbs) =
+                                lua.named_registry_value::<Table>(HTTP_CALLBACKS_REGISTRY)
                             else {
                                 return Ok(());
                             };
@@ -5534,6 +5653,43 @@ impl LuaScriptRuntime {
                         .entry(EVENT_HTTP_RESPONSE.to_owned())
                         .or_default()
                         .push(key);
+                }
+                // Password hashing (P3). Argon2 takes tens of milliseconds, far over a script's
+                // per-call budget, so the work runs on its own thread and the answer comes back
+                // through the same waiting-callback machinery as `PerformHttpRequest`.
+                // `GetPasswordHash` / `VerifyPasswordHash` (FiveM's blocking forms) are wrappers that
+                // wait inside a Citizen thread, so ported scripts keep working.
+                {
+                    let owner = Arc::clone(&res);
+                    let sink = Arc::clone(&results);
+                    let ids = Arc::clone(&next_cb_id);
+                    globals.set(
+                        "GetPasswordHashAsync",
+                        lua.create_function(move |lua, (password, cb): (String, Function)| {
+                            queue_password_job(lua, cb, &sink, &ids, &owner, move || {
+                                americasm_platform::password::hash_password(&password)
+                                    .map(String::into_bytes)
+                                    .map_err(|e| e.to_string())
+                            })
+                        })?,
+                    )?;
+                    let owner = Arc::clone(&res);
+                    let sink = Arc::clone(&results);
+                    let ids = Arc::clone(&next_cb_id);
+                    globals.set(
+                        "VerifyPasswordHashAsync",
+                        lua.create_function(
+                            move |lua, (password, stored, cb): (String, String, Function)| {
+                                queue_password_job(lua, cb, &sink, &ids, &owner, move || {
+                                    let ok = americasm_platform::password::verify_password(
+                                        &password, &stored,
+                                    );
+                                    Ok(vec![if ok { b'1' } else { b'0' }])
+                                })
+                            },
+                        )?,
+                    )?;
+                    lua.load(PASSWORD_LUA_WRAPPERS).exec()?;
                 }
                 globals.set(
                     "PerformHttpRequest",
@@ -5702,7 +5858,10 @@ impl LuaScriptRuntime {
                             let Some(ws) = ws else {
                                 return Ok((
                                     false,
-                                    Some("outbound WebSockets are disabled on this server".to_owned()),
+                                    Some(
+                                        "outbound WebSockets are disabled on this server"
+                                            .to_owned(),
+                                    ),
                                 ));
                             };
                             let Ok(id) = u64::try_from(id) else {
@@ -5713,7 +5872,10 @@ impl LuaScriptRuntime {
                             if !binary && std::str::from_utf8(&bytes).is_err() {
                                 return Ok((
                                     false,
-                                    Some("text messages must be valid UTF-8 (pass isBinary = true)".to_owned()),
+                                    Some(
+                                        "text messages must be valid UTF-8 (pass isBinary = true)"
+                                            .to_owned(),
+                                    ),
                                 ));
                             }
                             match ws.send(&res, id, &bytes, binary) {
@@ -5735,7 +5897,10 @@ impl LuaScriptRuntime {
                             let Some(ws) = ws else {
                                 return Ok((
                                     false,
-                                    Some("outbound WebSockets are disabled on this server".to_owned()),
+                                    Some(
+                                        "outbound WebSockets are disabled on this server"
+                                            .to_owned(),
+                                    ),
                                 ));
                             };
                             let Ok(id) = u64::try_from(id) else {
@@ -8689,12 +8854,7 @@ impl LuaScriptRuntime {
                 ..
             }) = &res
             {
-                vm.record_watchdog_strike(
-                    &format!("export:{export}"),
-                    *elapsed_us,
-                    *budget_us,
-                    now,
-                )
+                vm.record_watchdog_strike(&format!("export:{export}"), *elapsed_us, *budget_us, now)
             } else {
                 None
             };
@@ -8776,13 +8936,7 @@ impl ScriptRuntime for LuaScriptRuntime {
         }));
         let manifest_events = Arc::new(res.manifest.events.clone());
         if let Err(e) = self
-            .install_bindings(
-                &name,
-                &lua,
-                local_reg.clone(),
-                &watchdog,
-                manifest_events,
-            )
+            .install_bindings(&name, &lua, local_reg.clone(), &watchdog, manifest_events)
             .and_then(|()| controls_lua::install(&lua, self.side, &self.controls))
         {
             self.typed_events.unregister_resource(&name);
@@ -10686,10 +10840,10 @@ mod watchdog_strike_tests {
         let rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
         {
             let mut br = rt.bridge.lock_recover();
-            br.bag_cache.entry(BagTarget::Global).or_default().insert(
-                "__cta_lp_health".to_owned(),
-                (BagValue::Int(100), false),
-            );
+            br.bag_cache
+                .entry(BagTarget::Global)
+                .or_default()
+                .insert("__cta_lp_health".to_owned(), (BagValue::Int(100), false));
         }
         for cycle in 1..=1_200u16 {
             let pid = PlayerId(cycle);
@@ -10786,15 +10940,17 @@ mod watchdog_strike_tests {
                 true,
             );
         }
-        assert!(rt.replace_host_cache_full_if_changed(HashMap::new(), 10, || {
-            calls += 1;
-            vec![(
-                BagTarget::Global,
-                "world:weather".to_owned(),
-                BagValue::Str("CLEAR".to_owned()),
-                true,
-            )]
-        }));
+        assert!(
+            rt.replace_host_cache_full_if_changed(HashMap::new(), 10, || {
+                calls += 1;
+                vec![(
+                    BagTarget::Global,
+                    "world:weather".to_owned(),
+                    BagValue::Str("CLEAR".to_owned()),
+                    true,
+                )]
+            })
+        );
         assert_eq!(calls, 2);
         assert_eq!(
             rt.bridge
@@ -10833,10 +10989,12 @@ mod watchdog_strike_tests {
         assert!(rt.replace_host_cache_full_if_changed(
             players.clone(),
             store.mutation_epoch(),
-            || store
-                .iter_entries()
-                .map(|(t, k, v, _, rep)| (t, k.to_owned(), v.clone(), rep))
-                .collect::<Vec<_>>(),
+            || {
+                store
+                    .iter_entries()
+                    .map(|(t, k, v, _, rep)| (t, k.to_owned(), v.clone(), rep))
+                    .collect::<Vec<_>>()
+            },
         ));
         rt.tick(40, &host).expect("tick 1");
         assert_eq!(
@@ -10876,10 +11034,12 @@ mod watchdog_strike_tests {
         assert!(rt.replace_host_cache_full_if_changed(
             players.clone(),
             store.mutation_epoch(),
-            || store
-                .iter_entries()
-                .map(|(t, k, v, _, rep)| (t, k.to_owned(), v.clone(), rep))
-                .collect::<Vec<_>>(),
+            || {
+                store
+                    .iter_entries()
+                    .map(|(t, k, v, _, rep)| (t, k.to_owned(), v.clone(), rep))
+                    .collect::<Vec<_>>()
+            },
         ));
         rt.tick(40, &host).expect("tick after delete");
         assert_eq!(rt.bag_cache_rebuild_count(), 2);

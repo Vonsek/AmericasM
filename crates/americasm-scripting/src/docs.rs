@@ -1042,6 +1042,84 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "SetTimeout(2000, function() print('2s elapsed') end)",
     },
     ApiDocEntry {
+        name: "GetPasswordHashAsync",
+        category: "Passwords",
+        side: "server",
+        summary: "Hashes a password with Argon2id and a random salt on its own thread, so the script never stalls. Returns a request id, or nil and a message when the server is busy.",
+        params: &[
+            ApiParamDoc {
+                name: "password",
+                lua_type: "string",
+                description: "The password to hash (up to 1024 bytes).",
+            },
+            ApiParamDoc {
+                name: "callback",
+                lua_type: "function",
+                description: "Called as callback(hash) with an Argon2id PHC string, or callback(nil, message) when hashing failed.",
+            },
+        ],
+        returns: "integer?",
+        example: "GetPasswordHashAsync(password, function(hash) MySQL.update('UPDATE users SET pw = ? WHERE id = ?', { hash, id }) end)",
+    },
+    ApiDocEntry {
+        name: "VerifyPasswordHashAsync",
+        category: "Passwords",
+        side: "server",
+        summary: "Checks a password against a stored hash on its own thread. Returns a request id, or nil and a message when the server is busy.",
+        params: &[
+            ApiParamDoc {
+                name: "password",
+                lua_type: "string",
+                description: "The password to check.",
+            },
+            ApiParamDoc {
+                name: "stored",
+                lua_type: "string",
+                description: "A hash made by GetPasswordHash or GetPasswordHashAsync.",
+            },
+            ApiParamDoc {
+                name: "callback",
+                lua_type: "function",
+                description: "Called as callback(ok): true only when the password matches. A malformed hash is false.",
+            },
+        ],
+        returns: "integer?",
+        example: "VerifyPasswordHashAsync(password, stored, function(ok) if ok then print('welcome') end end)",
+    },
+    ApiDocEntry {
+        name: "GetPasswordHash",
+        category: "Passwords",
+        side: "server",
+        summary: "FiveM-compatible blocking form. Call it inside a CreateThread: the thread waits for the answer while the server keeps running. Returns the hash, or nil and a message.",
+        params: &[ApiParamDoc {
+            name: "password",
+            lua_type: "string",
+            description: "The password to hash (up to 1024 bytes).",
+        }],
+        returns: "string?",
+        example: "CreateThread(function() local hash = GetPasswordHash('hunter2') print(hash) end)",
+    },
+    ApiDocEntry {
+        name: "VerifyPasswordHash",
+        category: "Passwords",
+        side: "server",
+        summary: "FiveM-compatible blocking form of VerifyPasswordHashAsync. Call it inside a CreateThread. Returns true only when the password matches.",
+        params: &[
+            ApiParamDoc {
+                name: "password",
+                lua_type: "string",
+                description: "The password to check.",
+            },
+            ApiParamDoc {
+                name: "stored",
+                lua_type: "string",
+                description: "A stored hash.",
+            },
+        ],
+        returns: "boolean",
+        example: "CreateThread(function() print(VerifyPasswordHash('hunter2', stored)) end)",
+    },
+    ApiDocEntry {
         name: "GetConvar",
         category: "ConVars",
         side: "shared",
@@ -1409,13 +1487,11 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         category: "Discord",
         side: "client",
         summary: "Sets the Discord application whose name and art assets the player's Rich Presence shows, and turns the presence on. Pass large ids as a string or an integer, not a float. Players can turn presence off with AMERICASM_DISCORD_PRESENCE=0; Streamer Mode hides everything scripts set.",
-        params: &[
-            ApiParamDoc {
-                name: "appId",
-                lua_type: "string|integer",
-                description: "Discord application id (digits).",
-            },
-        ],
+        params: &[ApiParamDoc {
+            name: "appId",
+            lua_type: "string|integer",
+            description: "Discord application id (digits).",
+        }],
         returns: "boolean",
         example: "SetDiscordAppId(\"1181000000000000001\")",
     },
@@ -1424,13 +1500,11 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         category: "Discord",
         side: "client",
         summary: "Sets the first line of the player's Discord Rich Presence. The server name stays on the second line.",
-        params: &[
-            ApiParamDoc {
-                name: "text",
-                lua_type: "string",
-                description: "Text to show; empty clears it.",
-            },
-        ],
+        params: &[ApiParamDoc {
+            name: "text",
+            lua_type: "string",
+            description: "Text to show; empty clears it.",
+        }],
         returns: "boolean",
         example: "SetRichPresence(GetPlayerName(PlayerId()))",
     },
@@ -1439,13 +1513,11 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         category: "Discord",
         side: "client",
         summary: "Sets the large image, by its key in the application's Rich Presence art assets (or an https image URL).",
-        params: &[
-            ApiParamDoc {
-                name: "key",
-                lua_type: "string",
-                description: "Art asset key; empty clears it.",
-            },
-        ],
+        params: &[ApiParamDoc {
+            name: "key",
+            lua_type: "string",
+            description: "Art asset key; empty clears it.",
+        }],
         returns: "boolean",
         example: "SetDiscordRichPresenceAsset(\"logo\")",
     },
@@ -1454,13 +1526,11 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         category: "Discord",
         side: "client",
         summary: "Sets the large image's hover text.",
-        params: &[
-            ApiParamDoc {
-                name: "text",
-                lua_type: "string",
-                description: "Text to show; empty clears it.",
-            },
-        ],
+        params: &[ApiParamDoc {
+            name: "text",
+            lua_type: "string",
+            description: "Text to show; empty clears it.",
+        }],
         returns: "boolean",
         example: "SetDiscordRichPresenceAssetText(\"Coastal Roleplay\")",
     },
@@ -1469,13 +1539,11 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         category: "Discord",
         side: "client",
         summary: "Sets the small image, by its art asset key (or an https image URL).",
-        params: &[
-            ApiParamDoc {
-                name: "key",
-                lua_type: "string",
-                description: "Art asset key; empty clears it.",
-            },
-        ],
+        params: &[ApiParamDoc {
+            name: "key",
+            lua_type: "string",
+            description: "Art asset key; empty clears it.",
+        }],
         returns: "boolean",
         example: "SetDiscordRichPresenceAssetSmall(\"badge\")",
     },
@@ -1484,13 +1552,11 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         category: "Discord",
         side: "client",
         summary: "Sets the small image's hover text.",
-        params: &[
-            ApiParamDoc {
-                name: "text",
-                lua_type: "string",
-                description: "Text to show; empty clears it.",
-            },
-        ],
+        params: &[ApiParamDoc {
+            name: "text",
+            lua_type: "string",
+            description: "Text to show; empty clears it.",
+        }],
         returns: "boolean",
         example: "SetDiscordRichPresenceAssetSmallText(\"On duty\")",
     },
@@ -1544,13 +1610,11 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         category: "Audio",
         side: "client",
         summary: "Fades out and ends an audio stream.",
-        params: &[
-            ApiParamDoc {
-                name: "id",
-                lua_type: "integer",
-                description: "The id PlayAudioStream returned.",
-            },
-        ],
+        params: &[ApiParamDoc {
+            name: "id",
+            lua_type: "integer",
+            description: "The id PlayAudioStream returned.",
+        }],
         returns: "boolean",
         example: "StopAudioStream(id)",
     },
@@ -1639,13 +1703,11 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         category: "Audio",
         side: "client",
         summary: "Takes an audio stream out of the world: it plays at the same level in both ears.",
-        params: &[
-            ApiParamDoc {
-                name: "id",
-                lua_type: "integer",
-                description: "The id PlayAudioStream returned.",
-            },
-        ],
+        params: &[ApiParamDoc {
+            name: "id",
+            lua_type: "integer",
+            description: "The id PlayAudioStream returned.",
+        }],
         returns: "boolean",
         example: "DetachAudioStream(id)",
     },
@@ -2701,13 +2763,11 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         category: "Vehicles",
         side: "shared",
         summary: "The car a player sits in and the seat: (netId, seat), or (0, -1) when the player is on foot. Seat 0 is the driver.",
-        params: &[
-            ApiParamDoc {
-                name: "playerId",
-                lua_type: "integer?",
-                description: "The player; the local player when left out.",
-            },
-        ],
+        params: &[ApiParamDoc {
+            name: "playerId",
+            lua_type: "integer?",
+            description: "The player; the local player when left out.",
+        }],
         returns: "integer, integer",
         example: "local netId, seat = GetPlayerVehicle()",
     },
@@ -2725,13 +2785,11 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         category: "Vehicles",
         side: "shared",
         summary: "A car's tracked state by network id, or nil for an unknown car. Fields: model, x, y, z, heading, speed, occupants (seat to player id). From the flags the driver's client sends: lights (0 off or game-controlled normal, 1 low beam, 2 high beam: the game's real light state cannot be read, so the H key and script light calls are what is tracked), indicators ({left, right}, set by script calls and the three indicator keys) and engine_on (true unless a script called SetVehicleEngineOn(false)). A car known only from a player's report has no lights, indicators or engine_on (nil). gear (0 is reverse, 1 first, same as GetVehicleGear) is set on a client only, and only while the game has the car's gearbox awake. No rpm, no exact light state and no true neutral yet.",
-        params: &[
-            ApiParamDoc {
-                name: "netId",
-                lua_type: "integer",
-                description: "The car's network id.",
-            },
-        ],
+        params: &[ApiParamDoc {
+            name: "netId",
+            lua_type: "integer",
+            description: "The car's network id.",
+        }],
         returns: "table?",
         example: "local s = GetVehicleState(netId); if s and s.indicators.left then print('left') end",
     },
@@ -2740,13 +2798,11 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         category: "Players",
         side: "client",
         summary: "Sets the local player's seatbelt flag, shared with everyone through the player state bag (player:custom:seatbelt). Only a flag for dashboards and scripts: the game has no seatbelt physics. false when there is no local player.",
-        params: &[
-            ApiParamDoc {
-                name: "on",
-                lua_type: "boolean",
-                description: "Belted or not.",
-            },
-        ],
+        params: &[ApiParamDoc {
+            name: "on",
+            lua_type: "boolean",
+            description: "Belted or not.",
+        }],
         returns: "boolean",
         example: "SetPlayerSeatbelt(true)",
     },
@@ -2755,13 +2811,11 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         category: "Players",
         side: "shared",
         summary: "The seatbelt flag set with SetPlayerSeatbelt; false when never set.",
-        params: &[
-            ApiParamDoc {
-                name: "playerId",
-                lua_type: "integer?",
-                description: "The player; the local player when left out.",
-            },
-        ],
+        params: &[ApiParamDoc {
+            name: "playerId",
+            lua_type: "integer?",
+            description: "The player; the local player when left out.",
+        }],
         returns: "boolean",
         example: "if GetPlayerSeatbelt() then print('belted') end",
     },
@@ -2795,13 +2849,11 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         category: "Players",
         side: "client",
         summary: "A ped's current stamina in the game's own units; divide by GetPedMaxStamina for a 0..1 bar.",
-        params: &[
-            ApiParamDoc {
-                name: "ped",
-                lua_type: "integer|table",
-                description: "A ped handle, for example PlayerPedId().",
-            },
-        ],
+        params: &[ApiParamDoc {
+            name: "ped",
+            lua_type: "integer|table",
+            description: "A ped handle, for example PlayerPedId().",
+        }],
         returns: "number",
         example: "local pct = GetPedStamina(ped) / GetPedMaxStamina(ped)",
     },
@@ -2810,13 +2862,11 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         category: "Players",
         side: "client",
         summary: "A ped's maximum stamina in the game's own units.",
-        params: &[
-            ApiParamDoc {
-                name: "ped",
-                lua_type: "integer|table",
-                description: "A ped handle, for example PlayerPedId().",
-            },
-        ],
+        params: &[ApiParamDoc {
+            name: "ped",
+            lua_type: "integer|table",
+            description: "A ped handle, for example PlayerPedId().",
+        }],
         returns: "number",
         example: "local max = GetPedMaxStamina(PlayerPedId())",
     },
@@ -2834,10 +2884,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         category: "Vehicles",
         side: "client",
         summary: "Puts a car in a gear it has (0 is reverse). The game's own gearbox keeps shifting afterwards; set the highest gear too to hold a gear. false for a gear the car does not have. Works on the client's own copy of the car: other players do not see the change.",
-        params: &[
-            GEARBOX_VEHICLE_PARAM,
-            GEAR_PARAM,
-        ],
+        params: &[GEARBOX_VEHICLE_PARAM, GEAR_PARAM],
         returns: "boolean",
         example: "SetVehicleGear(veh, 1)",
     },
@@ -2855,10 +2902,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         category: "Vehicles",
         side: "client",
         summary: "Sets the highest gear a car shifts up to, with the game's own setter: a forward gear the car has, not below its lowest. A car in a higher gear shifts down to it. false otherwise. Works on the client's own copy of the car: other players do not see the change.",
-        params: &[
-            GEARBOX_VEHICLE_PARAM,
-            GEAR_PARAM,
-        ],
+        params: &[GEARBOX_VEHICLE_PARAM, GEAR_PARAM],
         returns: "boolean",
         example: "SetVehicleHighGear(veh, 3)",
     },
@@ -2867,10 +2911,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         category: "Vehicles",
         side: "client",
         summary: "A gear's ratio (gear 0 is reverse), or nil for a gear the car does not have.",
-        params: &[
-            GEARBOX_VEHICLE_PARAM,
-            GEAR_PARAM,
-        ],
+        params: &[GEARBOX_VEHICLE_PARAM, GEAR_PARAM],
         returns: "number?",
         example: "for g = 0, GetVehicleHighGear(veh) do print(g, GetVehicleGearRatio(veh, g)) end",
     },

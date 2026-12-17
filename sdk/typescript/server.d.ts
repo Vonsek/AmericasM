@@ -447,6 +447,34 @@ declare function GetNumPlayerIdentifiers(this: void, playerId: number): number;
 declare function GetPlayerIdentifierByType(this: void, playerId: number, type: string): string | undefined;
 
 /**
+ * Hashes a password with Argon2id and a random salt on its own thread, so the script never stalls. Returns a request id, or nil and a message when the server is busy.
+ * @param password - The password to hash (up to 1024 bytes).
+ * @param callback - Called as callback(hash) with an Argon2id PHC string, or callback(nil, message) when hashing failed.
+ */
+declare function GetPasswordHashAsync(this: void, password: string, callback: (this: void, ...args: any[]) => any): number | undefined;
+
+/**
+ * Checks a password against a stored hash on its own thread. Returns a request id, or nil and a message when the server is busy.
+ * @param password - The password to check.
+ * @param stored - A hash made by GetPasswordHash or GetPasswordHashAsync.
+ * @param callback - Called as callback(ok): true only when the password matches. A malformed hash is false.
+ */
+declare function VerifyPasswordHashAsync(this: void, password: string, stored: string, callback: (this: void, ...args: any[]) => any): number | undefined;
+
+/**
+ * FiveM-compatible blocking form. Call it inside a CreateThread: the thread waits for the answer while the server keeps running. Returns the hash, or nil and a message.
+ * @param password - The password to hash (up to 1024 bytes).
+ */
+declare function GetPasswordHash(this: void, password: string): string | undefined;
+
+/**
+ * FiveM-compatible blocking form of VerifyPasswordHashAsync. Call it inside a CreateThread. Returns true only when the password matches.
+ * @param password - The password to check.
+ * @param stored - A stored hash.
+ */
+declare function VerifyPasswordHash(this: void, password: string, stored: string): boolean;
+
+/**
  * Sets a server-only ConVar (max 128 B key, 4096 B value, no NUL/CRLF, 512 ConVars total). Never replicated to clients; nil on client VMs.
  * @param name - ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]).
  * @param value - ConVar string value (<= 4096 bytes, no NUL/CRLF).

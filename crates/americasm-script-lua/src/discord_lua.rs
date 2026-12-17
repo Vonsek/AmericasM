@@ -78,9 +78,18 @@ impl LuaScriptRuntime {
         let text_natives: [(&str, fn(String) -> DiscordPresenceOp); 5] = [
             ("SetRichPresence", DiscordPresenceOp::Text),
             ("SetDiscordRichPresenceAsset", DiscordPresenceOp::LargeImage),
-            ("SetDiscordRichPresenceAssetText", DiscordPresenceOp::LargeText),
-            ("SetDiscordRichPresenceAssetSmall", DiscordPresenceOp::SmallImage),
-            ("SetDiscordRichPresenceAssetSmallText", DiscordPresenceOp::SmallText),
+            (
+                "SetDiscordRichPresenceAssetText",
+                DiscordPresenceOp::LargeText,
+            ),
+            (
+                "SetDiscordRichPresenceAssetSmall",
+                DiscordPresenceOp::SmallImage,
+            ),
+            (
+                "SetDiscordRichPresenceAssetSmallText",
+                DiscordPresenceOp::SmallText,
+            ),
         ];
         for (name, make) in text_natives {
             let queue = queue.clone();
@@ -117,9 +126,18 @@ mod tests {
     fn app_ids_are_digits_from_any_lua_form() {
         let lua = Lua::new();
         let s = |v: &str| Value::String(lua.create_string(v).unwrap());
-        assert_eq!(app_id_arg(&Value::Integer(1_181_000_000_000_000_001)).as_deref(), Some("1181000000000000001"));
-        assert_eq!(app_id_arg(&s(" 1181000000000000001 ")).as_deref(), Some("1181000000000000001"));
-        assert_eq!(app_id_arg(&Value::Number(12345.0)).as_deref(), Some("12345"));
+        assert_eq!(
+            app_id_arg(&Value::Integer(1_181_000_000_000_000_001)).as_deref(),
+            Some("1181000000000000001")
+        );
+        assert_eq!(
+            app_id_arg(&s(" 1181000000000000001 ")).as_deref(),
+            Some("1181000000000000001")
+        );
+        assert_eq!(
+            app_id_arg(&Value::Number(12345.0)).as_deref(),
+            Some("12345")
+        );
         assert_eq!(app_id_arg(&s("YourApplicationIDHere")), None);
         assert_eq!(app_id_arg(&Value::Nil), None);
         assert_eq!(app_id_arg(&Value::Integer(-5)), None);
@@ -134,6 +152,9 @@ mod tests {
         assert_eq!(text_arg(&Value::Integer(12)).as_deref(), Some("12"));
         assert_eq!(text_arg(&Value::Nil).as_deref(), Some(""));
         assert_eq!(text_arg(&Value::Boolean(true)), None);
-        assert_eq!(text_arg(&s(&"é".repeat(400))).map(|t| t.len()), Some(MAX_ARG_BYTES));
+        assert_eq!(
+            text_arg(&s(&"é".repeat(400))).map(|t| t.len()),
+            Some(MAX_ARG_BYTES)
+        );
     }
 }

@@ -235,6 +235,7 @@ dependencies = [
 name = "americasm-script-lua"
 version = "3.5.0"
 dependencies = [
+ "americasm-platform",
  "americasm-proto",
  "americasm-resources",
  "americasm-scripting",

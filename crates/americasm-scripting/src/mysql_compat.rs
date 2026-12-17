@@ -366,7 +366,10 @@ fn lex_with(sql: &str, split: bool) -> Result<Vec<Tok>, String> {
             );
         }
         let two: String = chars[i..(i + 2).min(chars.len())].iter().collect();
-        if ["<=", ">=", "<>", "!=", "==", "||", "&&", "<<", ">>", ":=", "->"].contains(&two.as_str())
+        if [
+            "<=", ">=", "<>", "!=", "==", "||", "&&", "<<", ">>", ":=", "->",
+        ]
+        .contains(&two.as_str())
         {
             if two == "->" && chars.get(i + 2) == Some(&'>') {
                 out.push(Tok::sym("->>"));

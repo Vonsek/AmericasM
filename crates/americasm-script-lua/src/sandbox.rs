@@ -538,8 +538,7 @@ pub(crate) fn skip_lua_short_string(b: &[u8], open: usize) -> usize {
             match b[i] {
                 b'z' => {
                     i += 1;
-                    while i < b.len()
-                        && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
+                    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
                     {
                         i += 1;
                     }
@@ -1679,10 +1678,7 @@ mod io_credit_tests {
         ];
         for (idx, code) in attacks.iter().enumerate() {
             let res = lua.load(*code).exec();
-            assert!(
-                res.is_err(),
-                "attack #{idx} unexpectedly succeeded: {code}"
-            );
+            assert!(res.is_err(), "attack #{idx} unexpectedly succeeded: {code}");
         }
 
         // 2. Generic-for 4th control value cannot acquire `__close`, so Lua 5.4 rejects the

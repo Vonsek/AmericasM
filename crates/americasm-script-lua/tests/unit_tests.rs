@@ -59,7 +59,8 @@ fn citizen_invoke_native_shares_the_client_binding_only() {
     fs::write(
         dir.join("client.lua"),
         "assert(type(Citizen.InvokeNative) == 'function' and Citizen.InvokeNative == InvokeNative)",
-    ).unwrap();
+    )
+    .unwrap();
     let client = ResourceBundle::load_from_dir(&dir).unwrap();
     LuaScriptRuntime::new(ScriptSide::Client, roomy_config())
         .load_resource(&client, &host)
@@ -6860,7 +6861,9 @@ GlobalState.fired = fired
         .unwrap();
     let mut collected = false;
     for _ in 0..40 {
-        if rt.call_export("timer-pause", "churn", vec![], &host).unwrap()
+        if rt
+            .call_export("timer-pause", "churn", vec![], &host)
+            .unwrap()
             == ScriptValue::Bool(true)
         {
             collected = true;
@@ -7361,17 +7364,11 @@ end)
     let parked = NativeArg::Handle([0x55, 0x66]);
     assert_eq!(
         args_of(ADD_VEHICLE_CUSTOM_ITEM),
-        vec![vec![
-            parked.clone(),
-            NativeArg::Int(0x1234_5678)
-        ]]
+        vec![vec![parked.clone(), NativeArg::Int(0x1234_5678)]]
     );
     assert_eq!(
         args_of(REMOVE_VEHICLE_CUSTOM_ITEM),
-        vec![vec![
-            parked.clone(),
-            NativeArg::Int(0x1234_5678)
-        ]]
+        vec![vec![parked.clone(), NativeArg::Int(0x1234_5678)]]
     );
     assert_eq!(
         args_of(GET_PETROL_CAPACITY_AND_LEVEL)[0],
@@ -7672,7 +7669,10 @@ end)
     // FiveM-style scripts pass the ids GetPlayers gives them, which are strings.
     assert_eq!(get("drivingById"), ScriptValue::Bool(true));
     assert_eq!(get("carById"), ScriptValue::Int(7));
-    assert_eq!((get("car"), get("seat")), (ScriptValue::Int(7), ScriptValue::Int(0)));
+    assert_eq!(
+        (get("car"), get("seat")),
+        (ScriptValue::Int(7), ScriptValue::Int(0))
+    );
     assert_eq!(get("walkerCar"), ScriptValue::Int(0));
     assert_eq!(get("driver"), ScriptValue::Int(3));
     assert_eq!(get("known"), ScriptValue::Int(2));
@@ -8119,11 +8119,23 @@ end)
         &host,
     )
     .unwrap();
-    assert_eq!(host.get_state_bag(BagTarget::Global, "blocked"), Some(BagValue::Bool(true)));
-    assert_eq!(host.get_state_bag(BagTarget::Global, "legacy"), Some(BagValue::Bool(true)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "blocked"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "legacy"),
+        Some(BagValue::Bool(true))
+    );
     let (url, method, headers, done) = mock.pending.lock().unwrap().pop().unwrap();
-    assert_eq!((url.as_str(), method.as_str()), ("http://127.0.0.1:3000/api", "POST"));
-    assert_eq!(headers, vec![("Authorization".to_owned(), "Bearer t".to_owned())]);
+    assert_eq!(
+        (url.as_str(), method.as_str()),
+        ("http://127.0.0.1:3000/api", "POST")
+    );
+    assert_eq!(
+        headers,
+        vec![("Authorization".to_owned(), "Bearer t".to_owned())]
+    );
     // Nothing runs until the answer arrives and the next tick delivers it.
     rt.tick(25, &host).unwrap();
     assert_eq!(host.get_state_bag(BagTarget::Global, "cb_status"), None);
@@ -8134,7 +8146,10 @@ end)
         error: None,
     });
     rt.tick(25, &host).unwrap();
-    assert_eq!(host.get_state_bag(BagTarget::Global, "cb_status"), Some(BagValue::Int(200)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "cb_status"),
+        Some(BagValue::Int(200))
+    );
     assert_eq!(
         host.get_state_bag(BagTarget::Global, "cb_body"),
         Some(BagValue::Str("{\"ok\":true}".to_owned()))
@@ -8161,8 +8176,16 @@ fn websocket_bindings_deliver_events_and_close_on_stop() {
         events: Mutex<Vec<(String, WebSocketEvent)>>,
     }
     impl WebSocketBridge for MockWs {
-        fn connect(&self, resource: &str, url: &str, h: &[(String, String)]) -> Result<u64, String> {
-            self.log.lock().unwrap().push(format!("connect {resource} {url} {}", h.len()));
+        fn connect(
+            &self,
+            resource: &str,
+            url: &str,
+            h: &[(String, String)],
+        ) -> Result<u64, String> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("connect {resource} {url} {}", h.len()));
             Ok(7)
         }
         fn send(&self, _: &str, id: u64, data: &[u8], binary: bool) -> Result<(), String> {
@@ -8173,11 +8196,17 @@ fn websocket_bindings_deliver_events_and_close_on_stop() {
             Ok(())
         }
         fn close(&self, _: &str, id: u64, code: u16, reason: &str) -> Result<(), String> {
-            self.log.lock().unwrap().push(format!("close {id} {code} {reason}"));
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("close {id} {code} {reason}"));
             Ok(())
         }
         fn close_resource(&self, resource: &str) {
-            self.log.lock().unwrap().push(format!("close_resource {resource}"));
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("close_resource {resource}"));
         }
         fn drain_events(&self, max: usize) -> Vec<(String, WebSocketEvent)> {
             let mut e = self.events.lock().unwrap();
@@ -8214,25 +8243,51 @@ end)
     let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
     rt.set_websocket_bridge(Some(mock.clone()));
     rt.load_resource(&bundle, &host).unwrap();
-    assert_eq!(host.get_state_bag(BagTarget::Global, "ws_id"), Some(BagValue::Int(7)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "ws_id"),
+        Some(BagValue::Int(7))
+    );
     mock.events.lock().unwrap().extend([
         ("core-ws".to_owned(), WebSocketEvent::Open { id: 7 }),
         (
             "core-ws".to_owned(),
-            WebSocketEvent::Message { id: 7, data: b"{\"x\":1}".to_vec(), binary: false },
+            WebSocketEvent::Message {
+                id: 7,
+                data: b"{\"x\":1}".to_vec(),
+                binary: false,
+            },
         ),
-        ("core-ws".to_owned(), WebSocketEvent::Close { id: 7, code: 1000, reason: "bye".to_owned() }),
+        (
+            "core-ws".to_owned(),
+            WebSocketEvent::Close {
+                id: 7,
+                code: 1000,
+                reason: "bye".to_owned(),
+            },
+        ),
         ("gone-resource".to_owned(), WebSocketEvent::Open { id: 9 }),
     ]);
     rt.tick(25, &host).unwrap();
-    assert_eq!(host.get_state_bag(BagTarget::Global, "opened"), Some(BagValue::Int(7)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "opened"),
+        Some(BagValue::Int(7))
+    );
     assert_eq!(
         host.get_state_bag(BagTarget::Global, "msg"),
         Some(BagValue::Str("{\"x\":1}".to_owned()))
     );
-    assert_eq!(host.get_state_bag(BagTarget::Global, "bin"), Some(BagValue::Bool(false)));
-    assert_eq!(host.get_state_bag(BagTarget::Global, "bad_text"), Some(BagValue::Bool(true)));
-    assert_eq!(host.get_state_bag(BagTarget::Global, "closed"), Some(BagValue::Int(1000)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "bin"),
+        Some(BagValue::Bool(false))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "bad_text"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "closed"),
+        Some(BagValue::Int(1000))
+    );
     assert_eq!(
         host.get_state_bag(BagTarget::Global, "reason"),
         Some(BagValue::Str("bye".to_owned()))
@@ -8264,7 +8319,10 @@ GlobalState.ws_off = (id == nil and string.find(err, "disabled") ~= nil)
     let host = InMemoryHostApi::new();
     let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
     rt.load_resource(&bundle, &host).unwrap();
-    assert_eq!(host.get_state_bag(BagTarget::Global, "ws_off"), Some(BagValue::Bool(true)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "ws_off"),
+        Some(BagValue::Bool(true))
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -8308,9 +8366,18 @@ GlobalState.bad_button = SetDiscordRichPresenceAction(2, "Nope", "https://exampl
     let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
     rt.load_resource(&bundle, &host).unwrap();
 
-    assert_eq!(host.get_state_bag(BagTarget::Global, "app"), Some(BagValue::Bool(true)));
-    assert_eq!(host.get_state_bag(BagTarget::Global, "bad_app"), Some(BagValue::Bool(false)));
-    assert_eq!(host.get_state_bag(BagTarget::Global, "bad_button"), Some(BagValue::Bool(false)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "app"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "bad_app"),
+        Some(BagValue::Bool(false))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "bad_button"),
+        Some(BagValue::Bool(false))
+    );
     let ops: Vec<Op> = host
         .drain_client_world_ops()
         .into_iter()
@@ -8440,7 +8507,10 @@ end)
         Some(ScriptValue::Bool(b)) => *b,
         other => panic!("{k}: {other:?}"),
     };
-    assert_eq!((num("byNet"), num("byHandle"), num("high")), (2.0, 2.0, 5.0));
+    assert_eq!(
+        (num("byNet"), num("byHandle"), num("high")),
+        (2.0, 2.0, 5.0)
+    );
     assert_eq!((num("reverse"), num("top")), (-3.5, f64::from(0.8f32)));
     assert!(flag("pastTop") && flag("unknownIsNil") && flag("textIsNil"));
     assert!(flag("setGear") && flag("setHigh") && flag("setRatio"));
@@ -8477,11 +8547,7 @@ exports("probe", function()
 end)
 "#;
     fs::write(dir.join("lua/server.lua"), script).unwrap();
-    fs::write(
-        dir.join("lua/client.lua"),
-        script,
-    )
-    .unwrap();
+    fs::write(dir.join("lua/client.lua"), script).unwrap();
     let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
     let host = InMemoryHostApi::new();
     let probe = |rt: &mut LuaScriptRuntime| match rt
@@ -8509,4 +8575,63 @@ end)
     server.load_resource(&bundle, &host).unwrap();
     assert_eq!(probe(&mut server), "absent", "client only");
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn password_hashing_runs_off_thread_and_the_blocking_forms_wait_in_a_citizen_thread() {
+    let (dir, bundle) = make_resource(
+        "pw_hash",
+        "pw-hash",
+        r#"
+AddEventHandler("test:hash", function()
+    -- Callback form.
+    GetPasswordHashAsync("hunter2", function(h)
+        GlobalState.async_hash = h
+        VerifyPasswordHashAsync("hunter2", h, function(ok) GlobalState.async_ok = ok end)
+        VerifyPasswordHashAsync("wrong", h, function(ok) GlobalState.async_bad = ok end)
+    end)
+    -- Blocking form, as ported FiveM scripts call it.
+    Citizen.CreateThread(function()
+        local h = GetPasswordHash("correct horse")
+        GlobalState.sync_hash = h
+        GlobalState.sync_ok = VerifyPasswordHash("correct horse", h)
+        GlobalState.sync_bad = VerifyPasswordHash("nope", h)
+        GlobalState.sync_junk = VerifyPasswordHash("x", "not a hash")
+    end)
+end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.load_resource(&bundle, &host).unwrap();
+    rt.tick(25, &host).unwrap();
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "test:hash".to_owned(),
+            source: None,
+            args: vec![],
+        },
+        &host,
+    )
+    .unwrap();
+    let start = std::time::Instant::now();
+    let done = |host: &InMemoryHostApi| {
+        host.get_state_bag(BagTarget::Global, "sync_junk").is_some()
+            && host.get_state_bag(BagTarget::Global, "async_bad").is_some()
+    };
+    while !done(&host) && start.elapsed() < std::time::Duration::from_secs(60) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        rt.tick(25, &host).unwrap();
+    }
+    let get = |k: &str| host.get_state_bag(BagTarget::Global, k);
+    match get("async_hash") {
+        Some(BagValue::Str(h)) => assert!(h.starts_with("$argon2id$")),
+        other => panic!("no async hash: {other:?}"),
+    }
+    assert_eq!(get("async_ok"), Some(BagValue::Bool(true)));
+    assert_eq!(get("async_bad"), Some(BagValue::Bool(false)));
+    assert_eq!(get("sync_ok"), Some(BagValue::Bool(true)));
+    assert_eq!(get("sync_bad"), Some(BagValue::Bool(false)));
+    assert_eq!(get("sync_junk"), Some(BagValue::Bool(false)));
+    let _ = fs::remove_dir_all(&dir);
 }

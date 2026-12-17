@@ -213,11 +213,7 @@ impl AceEngine {
     }
 
     /// Adds a config-derived principal inheritance edge `child -> parent` (never persisted to SQLite).
-    pub fn add_config_principal(
-        &mut self,
-        child: &str,
-        parent: &str,
-    ) -> Result<bool, ScriptError> {
+    pub fn add_config_principal(&mut self, child: &str, parent: &str) -> Result<bool, ScriptError> {
         let norm_child = normalize_ace_token(child)?;
         let norm_parent = normalize_ace_token(parent)?;
         if norm_child == norm_parent {
@@ -710,11 +706,7 @@ impl AceEngine {
         self.build_effective_view(&seeds, &norm_object)
     }
 
-    fn build_effective_view(
-        &self,
-        seeds: &[String],
-        norm_object: &str,
-    ) -> EffectivePermissionView {
+    fn build_effective_view(&self, seeds: &[String], norm_object: &str) -> EffectivePermissionView {
         let (reachable, truncated) = self.collect_principals_for(seeds);
         let allowed = !truncated && self.evaluate_reachable(&reachable, norm_object);
         let mut reachable_principals: Vec<String> = reachable.iter().cloned().collect();
@@ -831,11 +823,7 @@ mod tests {
             "identifier.cta:independent_mod".to_owned(),
             "group.mod".to_owned(),
         )];
-        let mut persisted_rules = vec![(
-            "group.mod".to_owned(),
-            "command.kick".to_owned(),
-            true,
-        )];
+        let mut persisted_rules = vec![("group.mod".to_owned(), "command.kick".to_owned(), true)];
 
         {
             let mut ace = AceEngine::new();
@@ -867,12 +855,14 @@ mod tests {
             persisted_rules = ace.persistent_rules();
 
             // Neither config admin nor built-in defaults may leak into the persistent snapshot.
-            assert!(!persisted_principals
-                .iter()
-                .any(|(c, _)| c.contains("temp_owner") || c.contains("temp_cfg_admin")));
-            assert!(!persisted_rules
-                .iter()
-                .any(|(p, _, _)| p == "group.owner" || p == "group.admin" || p == "group.cfg_special"));
+            assert!(
+                !persisted_principals
+                    .iter()
+                    .any(|(c, _)| c.contains("temp_owner") || c.contains("temp_cfg_admin"))
+            );
+            assert!(!persisted_rules.iter().any(|(p, _, _)| p == "group.owner"
+                || p == "group.admin"
+                || p == "group.cfg_special"));
         }
 
         // Boot 2 & Boot 3: temp admins removed from server.toml; reload from persisted snapshot twice.
@@ -911,14 +901,8 @@ mod tests {
         // Legacy SQLite database before origin separation contains both an independently stored
         // grant and a legacy copy of a configured principal.
         let legacy_principals = vec![
-            (
-                "identifier.cta:alice".to_owned(),
-                "group.mod".to_owned(),
-            ),
-            (
-                "identifier.cta:alice".to_owned(),
-                "group.owner".to_owned(),
-            ),
+            ("identifier.cta:alice".to_owned(), "group.mod".to_owned()),
+            ("identifier.cta:alice".to_owned(), "group.owner".to_owned()),
         ];
         let legacy_rules = vec![("group.mod".to_owned(), "command.kick".to_owned(), true)];
 
@@ -939,18 +923,21 @@ mod tests {
         // Effective view exposes both Config and Persistent provenances.
         let view = ace.effective_permissions_for_identity("cta:alice", "command.kick");
         assert!(view.allowed);
-        assert!(view
-            .principal_grants
-            .iter()
-            .any(|g| g.parent == "group.owner" && g.origin == AceOrigin::Config));
-        assert!(view
-            .principal_grants
-            .iter()
-            .any(|g| g.parent == "group.owner" && g.origin == AceOrigin::Persistent));
-        assert!(view
-            .principal_grants
-            .iter()
-            .any(|g| g.parent == "group.mod" && g.origin == AceOrigin::Persistent));
+        assert!(
+            view.principal_grants
+                .iter()
+                .any(|g| g.parent == "group.owner" && g.origin == AceOrigin::Config)
+        );
+        assert!(
+            view.principal_grants
+                .iter()
+                .any(|g| g.parent == "group.owner" && g.origin == AceOrigin::Persistent)
+        );
+        assert!(
+            view.principal_grants
+                .iter()
+                .any(|g| g.parent == "group.mod" && g.origin == AceOrigin::Persistent)
+        );
 
         // Explicit operator removal of the legacy persisted copy keeps the independent mod role
         // while config grant remains governed strictly by server.toml.
@@ -976,13 +963,15 @@ mod tests {
 
         let view = ace.effective_permissions_for_identity("cta:alice", "admin.dangerous");
         assert!(!view.allowed);
-        assert!(view
-            .matching_rules
-            .iter()
-            .any(|r| !r.allow && r.origin == AceOrigin::Persistent));
-        assert!(view
-            .matching_rules
-            .iter()
-            .any(|r| r.allow && r.origin == AceOrigin::Config));
+        assert!(
+            view.matching_rules
+                .iter()
+                .any(|r| !r.allow && r.origin == AceOrigin::Persistent)
+        );
+        assert!(
+            view.matching_rules
+                .iter()
+                .any(|r| r.allow && r.origin == AceOrigin::Config)
+        );
     }
 }

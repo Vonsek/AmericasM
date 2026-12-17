@@ -13,9 +13,9 @@ use americasm_proto::instance_state::{
 use americasm_proto::{BagValue, MAX_BAG_KEY_LEN, MAX_BAG_STR_LEN};
 use americasm_resources::{CapabilitiesManifest, ResourceCapability};
 
+use crate::ScriptError;
 use crate::docs::{ApiDocEntry, ApiParamDoc};
 use crate::host::CapabilityPolicy;
-use crate::ScriptError;
 
 /// Hard cap on queued instance environment / state operations per tick.
 pub const MAX_PENDING_INSTANCE_OPS: usize = 512;
@@ -92,7 +92,12 @@ impl InstanceVarOpQueue {
         caps: &CapabilitiesManifest,
         op: InstanceVarOp,
     ) -> Result<bool, ScriptError> {
-        policy.check(resource, api_version, caps, ResourceCapability::RoutingBuckets)?;
+        policy.check(
+            resource,
+            api_version,
+            caps,
+            ResourceCapability::RoutingBuckets,
+        )?;
         if self.ops.len() >= MAX_PENDING_INSTANCE_OPS {
             self.dropped = self.dropped.saturating_add(1);
             return Ok(false);
@@ -335,7 +340,12 @@ impl InstanceEnvOpQueue {
         caps: &CapabilitiesManifest,
         op: InstanceEnvOp,
     ) -> Result<bool, ScriptError> {
-        policy.check(resource, api_version, caps, ResourceCapability::RoutingBuckets)?;
+        policy.check(
+            resource,
+            api_version,
+            caps,
+            ResourceCapability::RoutingBuckets,
+        )?;
         if self.ops.len() >= MAX_PENDING_INSTANCE_OPS {
             self.dropped = self.dropped.saturating_add(1);
             return Ok(false);
@@ -380,7 +390,11 @@ pub fn validate_script_transition_secs(secs: f32) -> Result<f32, ScriptError> {
 }
 
 /// Validates a script time-of-day triple `(hour, minute, second)`.
-pub fn validate_script_time(hour: i64, minute: i64, second: i64) -> Result<(u8, u8, u8), ScriptError> {
+pub fn validate_script_time(
+    hour: i64,
+    minute: i64,
+    second: i64,
+) -> Result<(u8, u8, u8), ScriptError> {
     if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
         return Err(ScriptError::InvalidPayload(format!(
             "invalid instance time {hour:02}:{minute:02}:{second:02}: expected 0..=23, 0..=59, 0..=59"

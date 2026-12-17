@@ -91,7 +91,10 @@ impl LuaScriptRuntime {
     pub(crate) fn install_gearbox(&self, globals: &Table, lua: &Lua) -> mlua::Result<()> {
         type Bridge = Arc<std::sync::Mutex<BridgeState>>;
         // The vehicle's handle and the gearbox access, or `None` without either.
-        fn resolve(bridge: &Bridge, raw: &Value) -> Option<([u64; 2], Arc<dyn VehicleGearboxHost>)> {
+        fn resolve(
+            bridge: &Bridge,
+            raw: &Value,
+        ) -> Option<([u64; 2], Arc<dyn VehicleGearboxHost>)> {
             let br = bridge.lock_recover();
             let host = br.gearbox.clone()?;
             Some((vehicle_handle(&br, raw)?, host))
@@ -153,8 +156,7 @@ impl LuaScriptRuntime {
                     let Some(gear) = gear_arg(&gear) else {
                         return Ok(false);
                     };
-                    Ok(resolve(&bridge, &raw)
-                        .is_some_and(|(v, host)| host.set_high_gear(v, gear)))
+                    Ok(resolve(&bridge, &raw).is_some_and(|(v, host)| host.set_high_gear(v, gear)))
                 })?,
             )?;
         }

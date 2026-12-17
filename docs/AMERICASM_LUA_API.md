@@ -2105,6 +2105,60 @@ How many game natives InvokeNative can call (0 until the table is built, a momen
 print(GetNativeCount())
 ```
 
+## Passwords
+
+### `GetPasswordHashAsync(password: string, callback: function) -> integer?` (`server`)
+
+Hashes a password with Argon2id and a random salt on its own thread, so the script never stalls. Returns a request id, or nil and a message when the server is busy.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `password` | `string` | The password to hash (up to 1024 bytes). |
+| `callback` | `function` | Called as callback(hash) with an Argon2id PHC string, or callback(nil, message) when hashing failed. |
+
+```lua
+GetPasswordHashAsync(password, function(hash) MySQL.update('UPDATE users SET pw = ? WHERE id = ?', { hash, id }) end)
+```
+
+### `VerifyPasswordHashAsync(password: string, stored: string, callback: function) -> integer?` (`server`)
+
+Checks a password against a stored hash on its own thread. Returns a request id, or nil and a message when the server is busy.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `password` | `string` | The password to check. |
+| `stored` | `string` | A hash made by GetPasswordHash or GetPasswordHashAsync. |
+| `callback` | `function` | Called as callback(ok): true only when the password matches. A malformed hash is false. |
+
+```lua
+VerifyPasswordHashAsync(password, stored, function(ok) if ok then print('welcome') end end)
+```
+
+### `GetPasswordHash(password: string) -> string?` (`server`)
+
+FiveM-compatible blocking form. Call it inside a CreateThread: the thread waits for the answer while the server keeps running. Returns the hash, or nil and a message.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `password` | `string` | The password to hash (up to 1024 bytes). |
+
+```lua
+CreateThread(function() local hash = GetPasswordHash('hunter2') print(hash) end)
+```
+
+### `VerifyPasswordHash(password: string, stored: string) -> boolean` (`server`)
+
+FiveM-compatible blocking form of VerifyPasswordHashAsync. Call it inside a CreateThread. Returns true only when the password matches.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `password` | `string` | The password to check. |
+| `stored` | `string` | A stored hash. |
+
+```lua
+CreateThread(function() print(VerifyPasswordHash('hunter2', stored)) end)
+```
+
 ## Permissions
 
 ### `IsPrincipalAceAllowed(principal: string, ace: string) -> boolean` (`server`)
@@ -3541,6 +3595,32 @@ Reference AmericasM V2 freeroam template demonstrating @americasm-lib/init.lua c
 |---|---|---|---|
 | `exports["americasm-freeroam-template"].getWelcomeMessage` | `()` | `string` | Returns the configured freeroam welcome message. |
 
+### `americasm-gamemodes` (`v1.0.0`)
+
+Round-based game modes on any server: races, deathmatch and team deathmatch in their own world, with a lobby, countdown, scoreboard, results and a vote for the next round. Players open it with Page Up or /modes.
+
+#### Server Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["americasm-gamemodes"].RegisterMode` | `(mode: table)` | `boolean, string?` | Adds a game mode: { id, label, description, minPlayers, maxPlayers, durationSecs, teams, spawns }. Lifecycle arrives as events (gamemodes:roundStarted, gamemodes:playerKilled, gamemodes:roundEnded ...) or as functions in the table (onStart, onKill, onTick, onEnd). |
+| `exports["americasm-gamemodes"].AddScore` | `(lobbyId: integer, playerId: integer, points: number)` | `boolean` | Adds points to a player in a running round (and to their team in a team mode). |
+| `exports["americasm-gamemodes"].EndRound` | `(lobbyId: integer)` | `boolean` | Ends a running round now and shows the results. |
+| `exports["americasm-gamemodes"].GetLobby` | `(lobbyId: integer)` | `table?` | A copy of a lobby: { id, mode, state, bucket, timeLeft, players = { ids }, scores = { { id, score, kills, deaths, team } }, teamScores = { red, blue } }. |
+| `exports["americasm-gamemodes"].GetPlayerLobby` | `(playerId: integer)` | `integer?` | The lobby a player is in, if any. |
+| `exports["americasm-gamemodes"].JoinMode` | `(playerId: integer, modeId: string)` | `boolean, string?` | Puts a player in the queue for a mode. |
+| `exports["americasm-gamemodes"].LeaveLobby` | `(playerId: integer)` | `boolean` | Takes a player out of their lobby and back to where they were. |
+| `exports["americasm-gamemodes"].ListModes` | `()` | `table[]` | The registered modes: { id, label, description, minPlayers, maxPlayers }. |
+| `exports["americasm-gamemodes"].RegisterRaceTrack` | `(id: string, label: string, track: table)` | `boolean, string?` | Adds a race track as its own mode `race_<id>` in the menu and the vote: { radius?, grid = { {x, y, z, heading} }, checkpoints = { {x, y, z, label?} } }. Studio calls this on Publish. |
+| `exports["americasm-gamemodes"].RemoveMode` | `(modeId: string)` | `boolean, string?` | Takes a mode out of the menu and the vote (refused while a round of it runs). |
+
+#### Client Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["americasm-gamemodes"].OpenMenu` | `()` | `boolean` | Opens the game modes menu. |
+| `exports["americasm-gamemodes"].IsInRound` | `()` | `boolean` | True while the local player is in a running round. |
+
 ### `americasm-garage` (`v2.0.0`)
 
 Persistent SQLite personal vehicle garages with map blips, 3D markers, [E] lib.target NUI garage menu & SpawnServerVehicle
@@ -3770,6 +3850,19 @@ Authoritative Harbor/Westside spawn point & ServerRespawn coordinator with RPC s
 | Export | Signature | Returns | Description |
 |---|---|---|---|
 | `exports["americasm-spawnmanager"].getLastSpawn` | `()` | `table?` | Returns the most recent ServerRespawn directive received by the client. |
+
+### `americasm-studio` (`v1.0.0`)
+
+Build the world in game: place props and vehicles, build race tracks, save scenes on the server and publish them for everyone. Players with the ACE studio.edit open it with /studio.
+
+#### Server Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["americasm-studio"].ListScenes` | `()` | `table[]` | Saved scenes: { id, name, kind, author, objects, published }. |
+| `exports["americasm-studio"].GetScene` | `(id: string)` | `table?` | A saved scene: { id, name, kind, objects = { {t, m, x, y, z, h} }, grid, checkpoints, published }. |
+| `exports["americasm-studio"].PublishScene` | `(id: string)` | `boolean, string?` | Shows a scene to everyone (and a race in game modes). Survives restarts. |
+| `exports["americasm-studio"].UnpublishScene` | `(id: string)` | `boolean` | Takes a published scene away again. |
 
 ### `americasm-tuning` (`v1.0.0`)
 

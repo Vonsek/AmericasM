@@ -248,9 +248,14 @@ end)
             frozen: false,
         });
 
-        let mut srv = LuaScriptRuntime::new(ScriptSide::Server, crate::sandbox::LuaSandboxConfig::default());
+        let mut srv = LuaScriptRuntime::new(
+            ScriptSide::Server,
+            crate::sandbox::LuaSandboxConfig::default(),
+        );
         srv.load_resource(&bundle, &host).unwrap();
-        let read = srv.call_export("env_demo", "readEnv", vec![], &host).unwrap();
+        let read = srv
+            .call_export("env_demo", "readEnv", vec![], &host)
+            .unwrap();
         let ScriptValue::Map(rm) = read else {
             panic!("expected readEnv map");
         };
@@ -258,9 +263,14 @@ end)
         assert_eq!(rm.get("m"), Some(&ScriptValue::Int(15)));
         assert_eq!(rm.get("s"), Some(&ScriptValue::Int(45)));
         assert_eq!(rm.get("frozen"), Some(&ScriptValue::Bool(false)));
-        assert_eq!(rm.get("weather"), Some(&ScriptValue::Str("CLEAR".to_owned())));
+        assert_eq!(
+            rm.get("weather"),
+            Some(&ScriptValue::Str("CLEAR".to_owned()))
+        );
 
-        let mut_res = srv.call_export("env_demo", "mutate", vec![], &host).unwrap();
+        let mut_res = srv
+            .call_export("env_demo", "mutate", vec![], &host)
+            .unwrap();
         let ScriptValue::Map(mm) = mut_res else {
             panic!("expected mutate map");
         };
@@ -274,7 +284,12 @@ end)
         assert_eq!(ops.len(), 3);
         assert!(matches!(
             &ops[0],
-            ServerWorldOp::SetWorldEnv(WorldEnvPatch { hour: Some(14), minute: Some(30), weather: None, frozen: None })
+            ServerWorldOp::SetWorldEnv(WorldEnvPatch {
+                hour: Some(14),
+                minute: Some(30),
+                weather: None,
+                frozen: None
+            })
         ));
         assert!(matches!(
             &ops[1],
@@ -282,14 +297,23 @@ end)
         ));
         assert!(matches!(
             &ops[2],
-            ServerWorldOp::SetWorldEnv(WorldEnvPatch { hour: None, minute: None, weather: None, frozen: Some(true) })
+            ServerWorldOp::SetWorldEnv(WorldEnvPatch {
+                hour: None,
+                minute: None,
+                weather: None,
+                frozen: Some(true)
+            })
         ));
 
         // Client side must NOT expose server-only world env mutators.
-        let mut cli = LuaScriptRuntime::new(ScriptSide::Client, crate::sandbox::LuaSandboxConfig::default());
+        let mut cli = LuaScriptRuntime::new(
+            ScriptSide::Client,
+            crate::sandbox::LuaSandboxConfig::default(),
+        );
         cli.load_resource(&bundle, &host).unwrap();
         assert_eq!(
-            cli.call_export("env_demo", "hasSetWorldTime", vec![], &host).unwrap(),
+            cli.call_export("env_demo", "hasSetWorldTime", vec![], &host)
+                .unwrap(),
             ScriptValue::Bool(false)
         );
 
@@ -304,10 +328,8 @@ end)
             WorldEnvView,
         };
 
-        let root = std::env::temp_dir().join(format!(
-            "americasm_world_env_client_{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("americasm_world_env_client_{}", std::process::id()));
         std::fs::create_dir_all(root.join("client")).unwrap();
         std::fs::write(
             root.join("resource.toml"),
@@ -330,11 +352,15 @@ end)
         .unwrap();
         let bundle = ResourceBundle::load_from_dir(&root).unwrap();
         let host = InMemoryHostApi::new();
-        let mut cli =
-            LuaScriptRuntime::new(ScriptSide::Client, crate::sandbox::LuaSandboxConfig::default());
+        let mut cli = LuaScriptRuntime::new(
+            ScriptSide::Client,
+            crate::sandbox::LuaSandboxConfig::default(),
+        );
         cli.load_resource(&bundle, &host).unwrap();
         let read = |cli: &mut LuaScriptRuntime| {
-            let ScriptValue::Map(m) = cli.call_export("env_client", "read", vec![], &host).unwrap()
+            let ScriptValue::Map(m) = cli
+                .call_export("env_client", "read", vec![], &host)
+                .unwrap()
             else {
                 panic!("expected a map");
             };

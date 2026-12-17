@@ -485,11 +485,16 @@ impl LuaScriptRuntime {
             globals.set(
                 "UiPromptSetText",
                 lua.create_function(move |_, (prompt, text): (i64, String)| {
-                    let host = bridge.lock_recover().prompt_text_host.clone().ok_or_else(|| {
-                        mlua::Error::RuntimeError(
-                            "game prompts are not available here (client only, in game)".to_owned(),
-                        )
-                    })?;
+                    let host = bridge
+                        .lock_recover()
+                        .prompt_text_host
+                        .clone()
+                        .ok_or_else(|| {
+                            mlua::Error::RuntimeError(
+                                "game prompts are not available here (client only, in game)"
+                                    .to_owned(),
+                            )
+                        })?;
                     host(prompt, &text).map_err(mlua::Error::RuntimeError)
                 })?,
             )?;
@@ -578,14 +583,18 @@ mod tests {
         let seen_ref = Arc::clone(&seen);
         rt.set_native_host(
             Some(Arc::new(move |_hash, _args, _want_str, _ret| {
-                seen_ref.lock().unwrap().push(calling_resource().map(|r| r.to_string()));
+                seen_ref
+                    .lock()
+                    .unwrap()
+                    .push(calling_resource().map(|r| r.to_string()));
                 Ok(NativeResult::default())
             })),
             None,
             1,
         );
         let lua = Lua::new();
-        rt.install_natives(&lua.globals(), &lua, &Arc::from("res-a")).expect("install");
+        rt.install_natives(&lua.globals(), &lua, &Arc::from("res-a"))
+            .expect("install");
         lua.load("InvokeNative(0x1)").exec().expect("call");
         assert_eq!(*seen.lock().unwrap(), vec![Some("res-a".to_owned())]);
         assert!(calling_resource().is_none());
@@ -598,15 +607,23 @@ mod tests {
             crate::sandbox::LuaSandboxConfig::default(),
         );
         let lua = Lua::new();
-        rt.install_natives(&lua.globals(), &lua, &Arc::from("res-a")).expect("install");
-        assert!(lua.load(r#"UiPromptSetText(5, "Pick the lock")"#).exec().is_err());
+        rt.install_natives(&lua.globals(), &lua, &Arc::from("res-a"))
+            .expect("install");
+        assert!(
+            lua.load(r#"UiPromptSetText(5, "Pick the lock")"#)
+                .exec()
+                .is_err()
+        );
         let seen = Arc::new(Mutex::new(Vec::<(i64, String)>::new()));
         let seen_ref = Arc::clone(&seen);
         rt.set_prompt_text_host(Some(Arc::new(move |p, t| {
             seen_ref.lock().unwrap().push((p, t.to_owned()));
             Ok(true)
         })));
-        let ok: bool = lua.load(r#"return UiPromptSetText(5, "Pick the lock")"#).eval().expect("set");
+        let ok: bool = lua
+            .load(r#"return UiPromptSetText(5, "Pick the lock")"#)
+            .eval()
+            .expect("set");
         assert!(ok);
         assert_eq!(*seen.lock().unwrap(), vec![(5, "Pick the lock".to_owned())]);
     }
@@ -633,7 +650,8 @@ mod tests {
         );
 
         let lua = Lua::new();
-        rt.install_natives(&lua.globals(), &lua, &Arc::from("res-a")).expect("install");
+        rt.install_natives(&lua.globals(), &lua, &Arc::from("res-a"))
+            .expect("install");
 
         // 1. Vector and Handle variants request return_count == 2; Int requests 1.
         lua.load(
@@ -662,11 +680,16 @@ mod tests {
             )
             .eval()
             .expect("cap loop");
-        assert!(hit_cap, "InvokeNative must abort once per-tick call cap is reached");
+        assert!(
+            hit_cap,
+            "InvokeNative must abort once per-tick call cap is reached"
+        );
 
         // 3. Resetting the tick budget allows fresh calls on the next tick.
         rt.reset_native_tick_budget();
-        lua.load("InvokeNative(0x1)").exec().expect("next tick call");
+        lua.load("InvokeNative(0x1)")
+            .exec()
+            .expect("next tick call");
 
         // 4. Credit cap strictly bounds cumulative credited_us per tick.
         let mut budget = NativeTickBudget {
@@ -698,7 +721,8 @@ mod tests {
             1,
         );
         let lua = Lua::new();
-        rt.install_natives(&lua.globals(), &lua, &Arc::from("res-a")).expect("install");
+        rt.install_natives(&lua.globals(), &lua, &Arc::from("res-a"))
+            .expect("install");
         lua.load(
             r#"
             local nan = 0 / 0

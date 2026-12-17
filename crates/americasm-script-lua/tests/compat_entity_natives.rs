@@ -65,7 +65,11 @@ fn probe() -> BTreeMap<String, ScriptValue> {
         },
     );
     rt.sync_host_cache(
-        [(PlayerId(3), [1.0, 2.0, 3.0]), (PlayerId(5), [40.0, 12.0, 32.0])].into(),
+        [
+            (PlayerId(3), [1.0, 2.0, 3.0]),
+            (PlayerId(5), [40.0, 12.0, 32.0]),
+        ]
+        .into(),
         [],
     );
     rt.sync_player_healths([(PlayerId(3), 150.0), (PlayerId(5), 200.0)].into());
@@ -105,7 +109,10 @@ fn probe() -> BTreeMap<String, ScriptValue> {
     let mut bundle = ResourceBundle::load_from_dir(&dir).unwrap();
     bundle.resolve_imports_from(&loaded).unwrap();
     rt.load_resource(&bundle, &host).unwrap();
-    let out = match rt.call_export("entity-probe", "probe", vec![], &host).unwrap() {
+    let out = match rt
+        .call_export("entity-probe", "probe", vec![], &host)
+        .unwrap()
+    {
         ScriptValue::Map(m) => m,
         other => panic!("probe: {other:?}"),
     };
@@ -216,7 +223,10 @@ fn client_session_latent_event_nui_string_and_screen_fades() {
     let mut bundle = ResourceBundle::load_from_dir(&dir).unwrap();
     bundle.resolve_imports_from(&loaded).unwrap();
     rt.load_resource(&bundle, &host).unwrap();
-    let m = match rt.call_export("client-probe", "probe", vec![], &host).unwrap() {
+    let m = match rt
+        .call_export("client-probe", "probe", vec![], &host)
+        .unwrap()
+    {
         ScriptValue::Map(m) => m,
         other => panic!("probe: {other:?}"),
     };
