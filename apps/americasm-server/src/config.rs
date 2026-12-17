@@ -2878,8 +2878,8 @@ pub struct ServerConfig {
     /// `character.group.<name>` (default none).
     pub locked_character_groups: Vec<americasm_proto::ped_catalog::PedGroup>,
     /// Lua sandbox limits (memory, CPU watchdog) for every server resource. `[scripting]
-    /// watchdog_hard_us` in `server.toml` sets `hard_budget_us` (default 2000, valid range
-    /// 2000..=20000); embedders and behaviour tests on shared CI machines may still override
+    /// watchdog_hard_us` in `server.toml` sets `hard_budget_us` (default 5000000, valid range
+    /// 2000..=60000000); embedders and behaviour tests on shared CI machines may still override
     /// `lua_sandbox` directly.
     pub lua_sandbox: americasm_script_lua::sandbox::LuaSandboxConfig,
 }
