@@ -3509,6 +3509,7 @@ impl AsiRuntime {
         self.last_voice_tx_active = false;
         // Script sounds end and a script's game volume or mute is undone with the session.
         crate::script_audio::reset();
+        crate::custom_radio::reset();
         // V04 / SND-03: mute session audio on disconnect only if a live world session had started.
         if should_mute_audio_on_session_end(self.entered_world_notified) {
             crate::process_audio::set_muted(true);
@@ -6765,6 +6766,48 @@ fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
                 }
                 rt.discord_presence_dirty = true;
             }
+            ClientWorldOp::AudioStream { resource, op } => match op {
+                americasm_scripting::AudioStreamOp::Station {
+                    name,
+                    url,
+                    volume,
+                    picture,
+                } => {
+                    crate::custom_radio::configure(&resource, Some((name, url, volume)));
+                    let png = picture.as_deref().map(|file| {
+                        let path = rt
+                            .resources
+                            .resource_sound_path(&resource, file)
+                            .ok_or_else(|| format!("{file} is not a file the resource sends to players"))?;
+                        let meta = std::fs::metadata(&path).map_err(|e| format!("{file}: {e}"))?;
+                        if meta.len() > crate::custom_radio::MAX_PICTURE_FILE {
+                            return Err(format!("{file} is bigger than 4 MB"));
+                        }
+                        // Page files may sit scrambled in the private cache.
+                        americasm_resources::private_cache::read(&path)
+                            .map_err(|e| format!("{file}: {e}"))
+                    });
+                    let done = match png.transpose() {
+                        Ok(png) => crate::custom_radio::set_picture(&resource, png.as_deref()),
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = done {
+                        crate::diag_log::log(
+                            "custom_radio",
+                            &format!("{resource}: the station picture: {e}"),
+                        );
+                    }
+                }
+                americasm_scripting::AudioStreamOp::StationOff => {
+                    crate::custom_radio::configure(&resource, None);
+                }
+                op => {
+                    let resources = &rt.resources;
+                    crate::script_audio::stream_op(&resource, op, |res, file| {
+                        resources.resource_sound_path(res, file)
+                    });
+                }
+            },
         }
     }
 }
@@ -11463,6 +11506,11 @@ fn run_script_tick_inner(paused: bool) {
                 current_shop: None,
                 weapons: rt_ref.owned_weapons.clone(),
                 held_weapon: rt_ref.held_weapon,
+                radio: {
+                    // The server's wheel station: installs once the game's radio is loaded.
+                    crate::custom_radio::tick(title.base, title.size);
+                    crate::game_radio::read(title.base, title.size)
+                },
                 vehicles: crate::client_resources::script_vehicles(
                     &rt_ref.scratch_remote_vehs,
                     rt_ref
@@ -11732,6 +11780,17 @@ fn run_script_tick_inner(paused: bool) {
                     &mut rt_ref.transport,
                     now,
                 );
+                // Streamer Mode keeps the car radio quiet on purpose: neither share nor follow.
+                if !rt_ref.car_radio_suppressor.is_suppressed() {
+                    rt_ref.world_sync.sync_vehicle_radio(
+                        title,
+                        local_veh_ptr,
+                        local_drives,
+                        lp.veh_net_id,
+                        &mut rt_ref.transport,
+                        now,
+                    );
+                }
                 rt_ref
                     .world_sync
                     .sync_explosions(lp.pos, &mut rt_ref.transport, now);
@@ -11914,6 +11973,19 @@ fn run_script_tick_inner(paused: bool) {
                 crate::script_audio::apply(cmd, |res, file| {
                     resources.resource_sound_path(res, file)
                 });
+            }
+            // Client scripts hear how their audio streams go (`audioStreamState`).
+            for (res, id, state, detail) in crate::script_audio::drain_stream_events() {
+                let flush = rt_ref.resources.dispatch_resource_event(
+                    &res,
+                    "audioStreamState",
+                    vec![
+                        ScriptValue::Int(i64::from(id)),
+                        ScriptValue::Str(state.to_owned()),
+                        ScriptValue::Str(detail),
+                    ],
+                );
+                apply_client_script_flush(rt_ref, flush);
             }
 
             // Bodies for script-spawned server peds: server-owned health, hits by the local

@@ -78,6 +78,8 @@ pub struct LocalPlayerNativeState {
     pub world_env: Option<americasm_scripting::WorldEnvView>,
     /// The game's pause menu, map or settings screen is up (`IsPauseMenuActive`).
     pub game_paused: bool,
+    /// The game's radio for the player (`GetPlayerRadioState`).
+    pub radio: americasm_scripting::GameRadioState,
 }
 
 impl Default for LocalPlayerNativeState {
@@ -94,6 +96,7 @@ impl Default for LocalPlayerNativeState {
             vehicles: Vec::new(),
             world_env: None,
             game_paused: false,
+            radio: americasm_scripting::GameRadioState::default(),
         }
     }
 }
@@ -949,6 +952,7 @@ impl ClientResourceManager {
         crate::settings_tabs::server_tabs::resource_stopped(name);
         crate::script_audio::resource_stopped(name);
         crate::native_prompts::resource_stopped(name);
+        crate::custom_radio::resource_stopped(name);
         crate::overlay_d3d12::on_palette_resource_stopped(name);
         crate::overlay_d3d12::unregister_resource_hud_widgets(name);
         if self.loadscreen.as_ref().is_some_and(|ls| ls.resource == name) {
@@ -1653,6 +1657,27 @@ impl ClientResourceManager {
         (block_cbs, processed)
     }
 
+    /// Fires a client-local event (no source player) at one client resource only.
+    pub fn dispatch_resource_event(
+        &mut self,
+        resource: &str,
+        name: &str,
+        args: Vec<ScriptValue>,
+    ) -> ClientScriptFlush {
+        if !self.active_bundles.contains_key(resource) {
+            return ClientScriptFlush::default();
+        }
+        let ev = ScriptEvent {
+            name: name.to_owned(),
+            source: None,
+            args,
+        };
+        if let Err(e) = self.runtime.dispatch_event_to_resource(resource, &ev, &self.host) {
+            self.note_script_error(&e);
+        }
+        self.drain_flush()
+    }
+
     /// Fires a client-local event (no source player) at every loaded client resource, for
     /// built-in client state changes such as `americasm:photoMode`.
     pub fn dispatch_local_event(
@@ -2199,7 +2224,17 @@ impl ClientResourceManager {
                 held_weapon: lp.held_weapon,
                 vehicles: lp.vehicles.clone(),
                 game_paused: lp.game_paused,
+                radio: lp.radio,
             };
+            crate::script_audio::update_places(
+                &crate::script_audio::Listener {
+                    pos: lp.pos,
+                    heading_deg: lp.heading_deg,
+                    player: local_pid,
+                },
+                &lp.vehicles,
+                &player_map,
+            );
             match &lp.world_env {
                 Some(env) => self.host.set_world_env_snapshot(env.clone()),
                 None => self.host.clear_world_env_snapshot(),
@@ -4960,14 +4995,17 @@ RegisterCommand("spin", function() CreateThread(function() while true do end end
 
 /// Whether a downloaded `[stream]` file belongs in the engine's virtual file table. Only files
 /// under `stream/` with a game asset type go there; anything else a resource streams, such as
-/// the `.ogg` / `.wav` files `PlayPlayerSound` reads straight from the download cache, stays a
-/// plain downloaded file instead of being refused as an unsafe mount.
+/// the `.ogg` / `.wav` files `PlayPlayerSound` and the music `PlayAudioStream` read straight
+/// from the download cache, stays a plain downloaded file instead of being refused as an unsafe
+/// mount.
 fn is_vfs_stream_path(rel_path: &str) -> bool {
     let lower = rel_path.to_ascii_lowercase();
     if !lower.starts_with("stream/") {
         return false;
     }
-    let is_sound = lower.ends_with(".ogg") || lower.ends_with(".wav");
+    let is_sound = [".ogg", ".wav", ".mp3", ".m4a", ".aac"]
+        .iter()
+        .any(|ext| lower.ends_with(ext));
     !is_sound || americasm_vfs::AssetCategory::classify_path(rel_path).is_ok()
 }
 
@@ -4982,6 +5020,7 @@ mod vfs_stream_path_tests {
         assert!(!is_vfs_stream_path("sounds/ding.wav"));
         assert!(!is_vfs_stream_path("sounds/loop.ogg"));
         assert!(!is_vfs_stream_path("stream/sounds/ding.wav"));
+        assert!(!is_vfs_stream_path("stream/music/song.mp3"));
     }
 }
 

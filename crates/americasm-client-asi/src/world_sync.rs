@@ -3478,6 +3478,13 @@ pub struct StandaloneWorldSync {
     /// Car look sync: when each car's look is next checked, and the copy it was planned for.
     look_next_check: HashMap<NetEntityId, (u64, u32)>,
     look_tracker: VehicleAppearanceSyncTracker,
+    /// Car radio sync for the car the local player sits in (issue #163).
+    radio: crate::vehicle_radio::RadioSync,
+    /// Car radio sync for the cars near the player: the radio put on each copy.
+    radio_copies: HashMap<NetEntityId, crate::vehicle_radio::CopyRadio>,
+    radio_copies_next_ms: u64,
+    /// The player's own car, while the client plays the server's station from it.
+    radio_own_from_car: Option<NetEntityId>,
     /// Explosions seen here lately (ours reported, others' shown).
     explosions_seen: americasm_proto::explosion_sync::SeenExplosions,
     /// Explosions other players saw, to show next frame.
@@ -4188,6 +4195,167 @@ impl StandaloneWorldSync {
                     diff.items_to_remove.len()
                 ),
             );
+        }
+    }
+
+    /// Car radio sync (issue #163): the driver shares the car radio as the `entity:radio` state
+    /// bag; everyone else in the car, and a new driver at first, puts it on their copy.
+    ///
+    /// # Safety
+    /// Main script thread only, while `title` is valid and `local_veh_ptr` is live or `None`.
+    pub unsafe fn sync_vehicle_radio(
+        &mut self,
+        title: DiscoveredTitle,
+        local_veh_ptr: Option<usize>,
+        local_drives: bool,
+        local_veh_net_id: NetEntityId,
+        transport: &mut americasm_proto::ClientTransport,
+        now: Instant,
+    ) {
+        use crate::vehicle_radio::{self as radio, RadioAction, RadioState, RadioTick};
+
+        if !radio::enabled() {
+            return;
+        }
+        let now_ms = self.sync_ms(now);
+        let base = title.base;
+        let cv = &title.combat_veh_sync;
+        let car = local_veh_ptr
+            .filter(|&ptr| ptr != 0 && local_veh_net_id.is_valid())
+            .and_then(|ptr| Some((ptr, read_u32_safe(ptr + ENTITY_HANDLE_OFF)?)));
+        // Cars near the player: their shared radio on our copy, so it is heard around them.
+        if now_ms >= self.radio_copies_next_ms {
+            self.radio_copies_next_ms = now_ms + radio::COPY_CHECK_MS;
+            let mine = car.map(|_| local_veh_net_id);
+            self.radio_copies.retain(|id, _| self.vehicles.contains_key(id) && Some(*id) != mine);
+            let ids: Vec<NetEntityId> = self.vehicles.keys().copied().collect();
+            // Cars the client plays the server's own station from.
+            let mut from_car: Vec<u32> = self.radio_own_from_car.iter().map(|id| id.raw()).collect();
+            for id in ids {
+                if Some(id) == mine {
+                    continue;
+                }
+                let Some(want) = transport
+                    .get_state_bag(BagTarget::Entity(id), radio::RADIO_BAG_KEY)
+                    .and_then(RadioState::from_bag)
+                else {
+                    continue;
+                };
+                // Our applies keep a nearby copy's game radio off for that station.
+                if radio::plays_station_from_car(want, None) {
+                    from_car.push(id.raw());
+                }
+                let Some(rv) = self.vehicles.get(&id) else {
+                    continue;
+                };
+                let (ptr, handle) = (rv.veh_ptr, rv.handle);
+                if !is_valid_vehicle_entity(ptr, handle, rv.vtable) {
+                    continue;
+                }
+                let prev = self.radio_copies.get(&id).copied();
+                if prev.is_some_and(|p| p.handle == handle && p.state == want && now_ms < p.next_ms)
+                {
+                    continue;
+                }
+                let Some(guid) = (unsafe { entity_ptr_to_native_guid(base, cv, ptr) }) else {
+                    continue;
+                };
+                let heard = unsafe { radio::read(guid) };
+                let (rec, attempt) = radio::plan_copy(prev, handle, want, heard, now_ms);
+                self.radio_copies.insert(id, rec);
+                if let Some(attempt) = attempt {
+                    let calls = unsafe { radio::apply(guid, want, attempt) };
+                    crate::diag_log::log(
+                        "veh_radio_nearby",
+                        &format!(
+                            "vid={} want={} heard={} attempt={attempt} calls={calls}",
+                            id.raw(),
+                            radio::describe(Some(want)),
+                            radio::describe(heard)
+                        ),
+                    );
+                }
+            }
+            crate::custom_radio::play_from_cars(&from_car);
+        }
+        if car.is_none() {
+            self.radio_own_from_car = None;
+        }
+        if !self.radio.due(
+            now_ms,
+            car.map(|(_, h)| (local_veh_net_id, h)),
+            local_drives,
+        ) {
+            return;
+        }
+        let guid = car.and_then(|(ptr, _)| unsafe { entity_ptr_to_native_guid(base, cv, ptr) });
+        let shared = match transport
+            .get_state_bag(BagTarget::Entity(local_veh_net_id), radio::RADIO_BAG_KEY)
+        {
+            Some(value) if car.is_some() => RadioState::from_bag(value),
+            _ => None,
+        };
+        let heard = guid.and_then(|g| unsafe { radio::read(g) });
+        // Our car's game radio cannot play the server's station unless picked on our wheel.
+        self.radio_own_from_car = shared
+            .filter(|&s| guid.is_some() && radio::plays_station_from_car(s, heard))
+            .map(|_| local_veh_net_id);
+        let action = self.radio.step(RadioTick {
+            now_ms,
+            car: car
+                .filter(|_| guid.is_some())
+                .map(|(_, h)| (local_veh_net_id, h)),
+            drives: local_drives,
+            shared,
+            heard,
+        });
+        let (Some(action), Some(guid)) = (action, guid) else {
+            return;
+        };
+        let vid = local_veh_net_id.raw();
+        match action {
+            RadioAction::Publish(state) => {
+                let sent = transport
+                    .set_state_bag(
+                        BagTarget::Entity(local_veh_net_id),
+                        radio::RADIO_BAG_KEY,
+                        state.to_bag(),
+                        true,
+                    )
+                    .is_ok();
+                crate::diag_log::log(
+                    "veh_radio_publish",
+                    &format!(
+                        "vid={vid} state={} sent={sent}",
+                        radio::describe(Some(state))
+                    ),
+                );
+            }
+            RadioAction::Apply { state, attempt } => {
+                let calls = unsafe { radio::apply(guid, state, attempt) };
+                crate::diag_log::log(
+                    "veh_radio_apply",
+                    &format!(
+                        "vid={vid} drives={local_drives} want={} heard={} attempt={attempt} calls={calls}",
+                        radio::describe(Some(state)),
+                        radio::describe(heard)
+                    ),
+                );
+            }
+            RadioAction::ReleaseOverride => {
+                let ok = unsafe { radio::release_override(guid) };
+                crate::diag_log::log("veh_radio_release", &format!("vid={vid} ok={ok}"));
+            }
+            RadioAction::GiveUp(state) => {
+                crate::diag_log::log(
+                    "veh_radio_give_up",
+                    &format!(
+                        "vid={vid} drives={local_drives} want={} heard={}",
+                        radio::describe(Some(state)),
+                        radio::describe(heard)
+                    ),
+                );
+            }
         }
     }
 

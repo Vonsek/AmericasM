@@ -223,6 +223,21 @@ pub struct LocalPlayerSnapshot {
     pub vehicles: Vec<ScriptVehicle>,
     /// The game's pause menu, map or settings screen is up (`IsPauseMenuActive`).
     pub game_paused: bool,
+    /// The game's own radio as the local player hears it (`GetPlayerRadioState`).
+    pub radio: GameRadioState,
+}
+
+/// The game's radio for the local player.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GameRadioState {
+    /// The radio could be read on this game build.
+    pub known: bool,
+    /// The player sits in a vehicle (driver or passenger).
+    pub in_vehicle: bool,
+    /// A station is playing for the player.
+    pub on: bool,
+    /// The station's name hash (0 when off).
+    pub station: u32,
 }
 
 /// A vehicle client scripts can see: one a player sits in, as the players' own reports say.
@@ -376,6 +391,138 @@ pub enum ClientWorldOp {
     },
     /// A change to the player's Discord Rich Presence (`SetRichPresence` and friends).
     DiscordPresence(DiscordPresenceOp),
+    /// A client script's audio stream (`PlayAudioStream` and friends).
+    AudioStream { resource: String, op: AudioStreamOp },
+}
+
+/// Longest address or file name `PlayAudioStream` takes (bytes).
+pub const MAX_AUDIO_SOURCE_BYTES: usize = 1024;
+/// Farthest a placed audio stream is heard (metres).
+pub const MAX_AUDIO_RANGE: f32 = 500.0;
+/// How far a placed audio stream is heard when the script gives no range (metres).
+pub const DEFAULT_AUDIO_RANGE: f32 = 30.0;
+
+/// Where a stream's audio comes from: an internet address or a file of the resource.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AudioStreamSource {
+    /// `http://` or `https://`; the client checks the host.
+    Url(String),
+    /// A file the calling resource ships to clients (`music/song.mp3`).
+    File(String),
+}
+
+/// Where in the world an audio stream plays. Without a place it plays at the same level in
+/// both ears, like the game's own radio inside a car.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AudioPlace {
+    None,
+    /// A fixed point, heard up to `range` metres.
+    Coords { pos: [f32; 3], range: f32 },
+    /// A vehicle by network id: heard around it, and fully inside it.
+    Vehicle { net_id: u32, range: f32 },
+    /// A player's ped.
+    Player { id: PlayerId, range: f32 },
+}
+
+/// One change to a client script's audio streams. Ids belong to the resource.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AudioStreamOp {
+    Play {
+        id: u32,
+        source: AudioStreamSource,
+        volume: f32,
+        fade_in: f32,
+        place: AudioPlace,
+    },
+    Stop { id: u32 },
+    Volume { id: u32, volume: f32 },
+    Place { id: u32, place: AudioPlace },
+    /// The server's own station on the game's radio wheel (`SetCustomRadioStation`): `name` on
+    /// the wheel, `url` a live stream every player tunes in to, `picture` a PNG the resource
+    /// ships to players, shown on the wheel.
+    Station {
+        name: String,
+        url: String,
+        volume: f32,
+        picture: Option<String>,
+    },
+    /// Takes the server's station off the air (`ClearCustomRadioStation`).
+    StationOff,
+}
+
+/// Longest station name `SetCustomRadioStation` takes (bytes).
+pub const MAX_STATION_NAME_BYTES: usize = 48;
+/// Name hash of the server's own station on the radio wheel, as `GetPlayerRadioState` reports it.
+pub const CUSTOM_RADIO_STATION_HASH: u32 = crate::blips::joaat("americasm_radio_custom");
+
+/// Whether `url` may be streamed: `http://` or `https://` with a public host name or address.
+/// Local and private addresses (`localhost`, `127.0.0.1`, `192.168.x.x`, ...) are refused so
+/// a server's script cannot reach into the player's own network.
+pub fn valid_audio_url(url: &str) -> bool {
+    if url.len() > MAX_AUDIO_SOURCE_BYTES || url.chars().any(|c| c.is_control() || c == ' ') {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') || authority.is_empty() {
+        return false;
+    }
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        match v6.split_once(']') {
+            Some((h, _)) => h,
+            None => return false,
+        }
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() || host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                !(v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64))
+            }
+            std::net::IpAddr::V6(v6) => {
+                let first = v6.segments()[0];
+                !(v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (first & 0xfe00) == 0xfc00
+                    || (first & 0xffc0) == 0xfe80
+                    || v6.to_ipv4_mapped().is_some())
+            }
+        };
+    }
+    // A bare number host (`http://2130706433/`) is an address in disguise.
+    !host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+/// Whether `file` may name an audio file of a resource for `PlayAudioStream`: a relative path
+/// with forward slashes, no `..`, at most 200 bytes, ending in `.mp3`, `.m4a`, `.aac`, `.ogg`
+/// or `.wav`.
+pub fn valid_audio_file(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    !file.is_empty()
+        && file.len() <= 200
+        && [".mp3", ".m4a", ".aac", ".ogg", ".wav"]
+            .iter()
+            .any(|e| lower.ends_with(e))
+        && !file.starts_with('/')
+        && !file.contains('\\')
+        && !file.contains(':')
+        && !file.split('/').any(|p| p.is_empty() || p == "." || p == "..")
 }
 
 /// One Discord Rich Presence change from a client script. The client checks lengths and URLs.
@@ -463,6 +610,19 @@ pub const MAX_SOUND_FADE_IN_SECS: f32 = 30.0;
 /// Whether `file` may name a sound inside a resource: a relative `.ogg` or `.wav` path with
 /// forward slashes, no `..`, no drive or root, at most 200 bytes. The server also checks that the
 /// resource ships the file to clients.
+/// A resource's PNG file for the radio wheel: a relative path of its own, `.png`.
+pub fn valid_picture_path(file: &str) -> bool {
+    file.len() <= 200
+        && file.to_ascii_lowercase().ends_with(".png")
+        && !file.starts_with('/')
+        && !file.contains('\\')
+        && !file.contains(':')
+        && file
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        && file.chars().all(|c| !c.is_control())
+}
+
 pub fn valid_sound_path(file: &str) -> bool {
     let lower = file.to_ascii_lowercase();
     !file.is_empty()
@@ -2248,6 +2408,17 @@ impl ScriptHostApi for InMemoryHostApi {
         let mut st = self.inner.lock().expect("host lock");
         if st.client_world_ops.len() < 128 {
             st.client_world_ops.push(ClientWorldOp::DiscordPresence(op));
+        }
+        Ok(())
+    }
+
+    fn audio_stream(&self, resource: &str, op: AudioStreamOp) -> Result<(), ScriptError> {
+        let mut st = self.inner.lock().expect("host lock");
+        if st.client_world_ops.len() < 128 {
+            st.client_world_ops.push(ClientWorldOp::AudioStream {
+                resource: resource.to_owned(),
+                op,
+            });
         }
         Ok(())
     }

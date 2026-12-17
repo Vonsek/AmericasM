@@ -571,6 +571,69 @@ declare function SetDiscordRichPresenceAssetSmallText(this: void, text: string):
 declare function SetDiscordRichPresenceAction(this: void, index: number, label: string, url: string): boolean;
 
 /**
+ * Plays an internet stream (http or https, MP3 or AAC, such as an internet radio station) or an audio file the resource sends to players (.mp3, .m4a, .aac, .ogg, .wav; list it under files) for this player, decoded while it plays. Local and private network addresses are refused. Returns the stream id, or nil when the source or options are not valid. The resource hears how it goes through the local event audioStreamState(id, state, detail) with state playing, ended or error. Streams end with their resource.
+ * @param source - An http:// or https:// address, or a file path inside the resource (music/song.mp3).
+ * @param opts - volume (0.0-1.0, default 1), fadeIn (seconds), coords (vector3) or entity (a vehicle or player ped) to place it in the world, range (metres heard, default 30, at most 500).
+ */
+declare function PlayAudioStream(this: void, source: string, opts?: Record<string, any>): number | undefined;
+
+/**
+ * Fades out and ends an audio stream.
+ * @param id - The id PlayAudioStream returned.
+ */
+declare function StopAudioStream(this: void, id: number): boolean;
+
+/**
+ * Changes an audio stream's volume.
+ * @param id - The id PlayAudioStream returned.
+ * @param volume - 0.0 to 1.0.
+ */
+declare function SetAudioStreamVolume(this: void, id: number, volume: number): boolean;
+
+/**
+ * Places an audio stream at a point: it fades with distance and comes from that side. Takes x, y, z or a vector3.
+ * @param id - The id PlayAudioStream returned.
+ * @param x - X, or a vector3.
+ * @param y - Y (or the range after a vector3).
+ * @param z - Z.
+ * @param range - Metres it is heard, default 30.
+ */
+declare function SetAudioStreamCoords(this: void, id: number, x: number, y: number, z: number, range?: number): boolean;
+
+/**
+ * Makes an audio stream follow a vehicle or a player's ped. In the vehicle it plays at full volume, like the car's radio; outside it fades with distance.
+ * @param id - The id PlayAudioStream returned.
+ * @param entity - A vehicle handle or a player ped.
+ * @param range - Metres it is heard, default 30.
+ */
+declare function AttachAudioStreamToEntity(this: void, id: number, entity: number, range?: number): boolean;
+
+/**
+ * Takes an audio stream out of the world: it plays at the same level in both ears.
+ * @param id - The id PlayAudioStream returned.
+ */
+declare function DetachAudioStream(this: void, id: number): boolean;
+
+/**
+ * Reads the game's own radio for this player: { known, inVehicle, on, station, custom }. station is the playing station's name hash (0 when off); custom is true while it is the server's own station (SetCustomRadioStation). known is false when this game build's radio cannot be read. The station is known for the driver; a passenger reads 0.
+ */
+declare function GetPlayerRadioState(this: void): Record<string, any>;
+
+/**
+ * Puts the server's own 24/7 station on the game's radio wheel: name is shown on the wheel, url is a live MP3 or AAC stream (public http or https address). The stream plays through the game's own car radio (car speakers, doors, distance, the player's radio volume) and every player tunes in to the same live stream. picture is a PNG the resource ships under [stream] assets, shown on the wheel (cropped to a square, scaled to 256 x 256; 4 MB at most). Calling it again changes the name, address, volume or picture. Returns false for a bad name, address or picture path.
+ * @param name - Name on the radio wheel (48 bytes at most).
+ * @param url - Live stream address: http:// or https:// with a public host.
+ * @param volume - 0.0 to 1.0 (default 1.0), on top of the player's radio volume.
+ * @param picture - The resource's PNG for the wheel, such as "media/station.png" (listed under [stream] assets).
+ */
+declare function SetCustomRadioStation(this: void, name: string, url: string, volume?: number, picture?: string): boolean;
+
+/**
+ * Takes the server's station off the air. It stays on the wheel as "Off air" until a station is set again; it also goes quiet when the resource that set it stops.
+ */
+declare function ClearCustomRadioStation(this: void): boolean;
+
+/**
  * Invokes a server RPC callback asynchronously over reserved `__am:rpc:req` / `__am:rpc:res` with automatic 10 s timeout cleanup.
  * @param name - Registered server callback name.
  * @param cb - Client callback invoked with `(ok, payloadOrError)`.

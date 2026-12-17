@@ -56,7 +56,10 @@ pub use db::{
 };
 pub use docs::{ApiDocEntry, ApiParamDoc, BUILTIN_API_DOCS};
 pub use host::{
-    AppearancePatch, CapabilityPolicy, ClientWorldOp, CoalescedBagQueue, DiscordPresenceOp,
+    AppearancePatch, AudioPlace, AudioStreamOp, AudioStreamSource, CapabilityPolicy,
+    ClientWorldOp, CoalescedBagQueue, DEFAULT_AUDIO_RANGE, DiscordPresenceOp, GameRadioState,
+    CUSTOM_RADIO_STATION_HASH, MAX_AUDIO_RANGE, MAX_AUDIO_SOURCE_BYTES, MAX_STATION_NAME_BYTES,
+    valid_audio_file, valid_audio_url,
     DEFAULT_DEFERRAL_TIMEOUT_MS, DeferralAction, DeferralKind, EntityOrphanMode, InMemoryHostApi,
     LoadingScreenOp, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_LOADING_SCREEN_OPS, MAX_HUD_TEXT_BYTES, MAX_MARKERS_PER_RESOURCE,
     MAX_NUI_CALLBACKS_PER_TICK, MAX_NUI_JSON_BYTES, MAX_WORLD_TEXTS_PER_RESOURCE,
@@ -64,7 +67,7 @@ pub use host::{
     RoutingBucketOp, ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping,
     ScriptVehicle, MAX_SCRIPT_VEHICLES, script_vehicles,
     ScriptWorldMarker, ScriptWorldText, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts,
-    SpawnWorldPropOpts, DuiOp, MAX_SOUND_FADE_IN_SECS, PlaySoundOpts, valid_sound_path,
+    SpawnWorldPropOpts, DuiOp, MAX_SOUND_FADE_IN_SECS, PlaySoundOpts, valid_picture_path, valid_sound_path,
     WorldEnvPatch, WorldEnvView, normalize_control_name,
 };
 pub use kvp::{
@@ -541,6 +544,11 @@ pub trait ScriptHostApi: Send + Sync {
         _resource: &str,
         _op: host::DiscordPresenceOp,
     ) -> Result<(), ScriptError> {
+        Ok(())
+    }
+
+    /// Starts, changes or stops one of the resource's audio streams (client scripts only).
+    fn audio_stream(&self, _resource: &str, _op: host::AudioStreamOp) -> Result<(), ScriptError> {
         Ok(())
     }
 

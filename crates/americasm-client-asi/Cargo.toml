@@ -23,6 +23,7 @@ americasm-vfs.workspace = true
 americasm-voice.workspace = true
 americasm-proto.workspace = true
 blake3.workspace = true
+png.workspace = true
 swash = "0.2"
 tracing.workspace = true
 

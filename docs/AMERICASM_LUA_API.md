@@ -4,6 +4,118 @@
 
 ## Audio
 
+### `PlayAudioStream(source: string, opts: table?) -> integer?` (`client`)
+
+Plays an internet stream (http or https, MP3 or AAC, such as an internet radio station) or an audio file the resource sends to players (.mp3, .m4a, .aac, .ogg, .wav; list it under files) for this player, decoded while it plays. Local and private network addresses are refused. Returns the stream id, or nil when the source or options are not valid. The resource hears how it goes through the local event audioStreamState(id, state, detail) with state playing, ended or error. Streams end with their resource.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `source` | `string` | An http:// or https:// address, or a file path inside the resource (music/song.mp3). |
+| `opts` | `table?` | volume (0.0-1.0, default 1), fadeIn (seconds), coords (vector3) or entity (a vehicle or player ped) to place it in the world, range (metres heard, default 30, at most 500). |
+
+```lua
+local id = PlayAudioStream("https://radio.example.com/live.mp3", { entity = GetVehiclePedIsIn(PlayerPedId(), false), range = 25 })
+```
+
+### `StopAudioStream(id: integer) -> boolean` (`client`)
+
+Fades out and ends an audio stream.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `id` | `integer` | The id PlayAudioStream returned. |
+
+```lua
+StopAudioStream(id)
+```
+
+### `SetAudioStreamVolume(id: integer, volume: number) -> boolean` (`client`)
+
+Changes an audio stream's volume.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `id` | `integer` | The id PlayAudioStream returned. |
+| `volume` | `number` | 0.0 to 1.0. |
+
+```lua
+SetAudioStreamVolume(id, 0.4)
+```
+
+### `SetAudioStreamCoords(id: integer, x: number, y: number, z: number, range: number?) -> boolean` (`client`)
+
+Places an audio stream at a point: it fades with distance and comes from that side. Takes x, y, z or a vector3.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `id` | `integer` | The id PlayAudioStream returned. |
+| `x` | `number` | X, or a vector3. |
+| `y` | `number` | Y (or the range after a vector3). |
+| `z` | `number` | Z. |
+| `range` | `number?` | Metres it is heard, default 30. |
+
+```lua
+SetAudioStreamCoords(id, 120.0, -40.5, 30.0, 40.0)
+```
+
+### `AttachAudioStreamToEntity(id: integer, entity: integer, range: number?) -> boolean` (`client`)
+
+Makes an audio stream follow a vehicle or a player's ped. In the vehicle it plays at full volume, like the car's radio; outside it fades with distance.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `id` | `integer` | The id PlayAudioStream returned. |
+| `entity` | `integer` | A vehicle handle or a player ped. |
+| `range` | `number?` | Metres it is heard, default 30. |
+
+```lua
+AttachAudioStreamToEntity(id, vehicle, 25.0)
+```
+
+### `DetachAudioStream(id: integer) -> boolean` (`client`)
+
+Takes an audio stream out of the world: it plays at the same level in both ears.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `id` | `integer` | The id PlayAudioStream returned. |
+
+```lua
+DetachAudioStream(id)
+```
+
+### `GetPlayerRadioState() -> table` (`client`)
+
+Reads the game's own radio for this player: { known, inVehicle, on, station, custom }. station is the playing station's name hash (0 when off); custom is true while it is the server's own station (SetCustomRadioStation). known is false when this game build's radio cannot be read. The station is known for the driver; a passenger reads 0.
+
+```lua
+local radio = GetPlayerRadioState()
+if radio.on then StopAudioStream(id) end
+```
+
+### `SetCustomRadioStation(name: string, url: string, volume: number?, picture: string?) -> boolean` (`client`)
+
+Puts the server's own 24/7 station on the game's radio wheel: name is shown on the wheel, url is a live MP3 or AAC stream (public http or https address). The stream plays through the game's own car radio (car speakers, doors, distance, the player's radio volume) and every player tunes in to the same live stream. picture is a PNG the resource ships under [stream] assets, shown on the wheel (cropped to a square, scaled to 256 x 256; 4 MB at most). Calling it again changes the name, address, volume or picture. Returns false for a bad name, address or picture path.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `name` | `string` | Name on the radio wheel (48 bytes at most). |
+| `url` | `string` | Live stream address: http:// or https:// with a public host. |
+| `volume` | `number?` | 0.0 to 1.0 (default 1.0), on top of the player's radio volume. |
+| `picture` | `string?` | The resource's PNG for the wheel, such as "media/station.png" (listed under [stream] assets). |
+
+```lua
+SetCustomRadioStation("Night FM", "https://example.com/live.mp3", 0.8, "media/station.png")
+```
+
+### `ClearCustomRadioStation() -> boolean` (`client`)
+
+Takes the server's station off the air. It stays on the wheel as "Off air" until a station is set again; it also goes quiet when the resource that set it stops.
+
+```lua
+ClearCustomRadioStation()
+```
+
 ### `SetPlayerGameVolume(source: integer, volume: number) -> boolean` (`server`)
 
 Sets the volume of one player's game sound (world, radio, weapons), from 0.0 (silent) to 1.0 (normal) (`audio` capability required on `api_version >= 2`). Voice chat and PlayPlayerSound sounds are not affected. The player's own volume comes back when the resource stops or the player leaves the server.
@@ -3846,6 +3958,17 @@ ASX police: cuffs, escort, search, fines, jail, dispatch calls and the MDT (peop
 | `exports["asx-police"].Alert` | `(kind: string, x: number, y: number, z: number, text: string)` | `integer` | Sends a dispatch call to every on-duty officer (for example a shop robbery). Returns how many officers got it. |
 | `exports["asx-police"].IsCuffed` | `(src: integer)` | `boolean` | True while the player is in cuffs. |
 | `exports["asx-police"].JailedUntil` | `(src: integer)` | `integer` | Unix time the player's jail time ends, or 0. |
+
+### `asx-radiostation` (`v0.2.0`)
+
+The server's own 24/7 station on the radio wheel, with its name and picture. With car radio sync on, everyone in and around the car hears it.
+
+#### Server Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["asx-radiostation"].GetStation` | `()` | `table` | The station: { name, url }. |
+| `exports["asx-radiostation"].IsVehiclePlayingStation` | `(netId: integer)` | `boolean` | Whether a car's radio plays the station. |
 
 ### `asx-shops` (`v0.1.0`)
 
