@@ -647,9 +647,8 @@ pub fn replay_input(kind: &str, e: Option<&Ent>, fill: impl FnOnce(&mut Rec)) {
 // Tracing selection, frames, physical instances
 // ---------------------------------------------------------------------------------------------
 
-/// `AMERICASM_DIAG_TRACE`: which entities get per-tick records. `all` (default at full level),
-/// `players`, `vehicles`, or a list `player:2,vehicle:15,npc:*`. At basic level the default is
-/// none (only the once-per-sample snapshots).
+/// `AMERICASM_DIAG_TRACE`: which entities get per-tick records. `all` (the default), `none`,
+/// `players`, `vehicles`, or a list `player:2,vehicle:15,npc:*`.
 pub const ENV_TRACE: &str = "AMERICASM_DIAG_TRACE";
 
 #[derive(Debug, Default)]
@@ -679,7 +678,7 @@ fn load_selection(sel: &mut Selection) {
     let raw = std::env::var(ENV_TRACE).unwrap_or_default().to_ascii_lowercase();
     let raw = raw.trim();
     if raw.is_empty() {
-        sel.all = full();
+        sel.all = true;
         return;
     }
     for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
