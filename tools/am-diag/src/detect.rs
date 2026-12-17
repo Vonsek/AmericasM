@@ -52,6 +52,10 @@ pub struct Thresholds {
     pub leg_sep_observer_m: f64,
     /// Largest time difference between an actor and observer feet sample to compare (ms).
     pub leg_pair_ms: i64,
+    /// Growth of the copy's distance from its target during an action that counts as not following it (m).
+    pub action_follow_m: f64,
+    /// Time after an action completes that still belongs to it (ms).
+    pub action_grace_ms: i64,
 }
 
 impl Default for Thresholds {
@@ -82,6 +86,8 @@ impl Default for Thresholds {
             leg_sep_actor_m: 0.15,
             leg_sep_observer_m: 0.05,
             leg_pair_ms: 120,
+            action_follow_m: 1.0,
+            action_grace_ms: 300,
         }
     }
 }
@@ -733,6 +739,13 @@ pub fn describe(th: &Thresholds) -> String {
                 th.leg_sep_actor_m * 100.0,
                 th.leg_sep_observer_m * 100.0,
                 th.leg_pair_ms
+            ),
+        ),
+        (
+            "action_follow_error",
+            format!(
+                "copy's distance from its target grows >= {} m during an observer action window (+{} ms)",
+                th.action_follow_m, th.action_grace_ms
             ),
         ),
         (

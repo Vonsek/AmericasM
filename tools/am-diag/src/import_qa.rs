@@ -120,6 +120,162 @@ fn ent(id: i64) -> Map<String, Value> {
     m
 }
 
+fn kv<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+    s.split_whitespace().find_map(|t| t.strip_prefix(key))
+}
+
+/// First `[x,y,z]` after `marker` in `s`.
+fn pos_after(s: &str, marker: &str) -> Option<[f64; 3]> {
+    let r = s.split_once(marker)?.1;
+    let v = floats(r.split(']').next()?);
+    (v.len() == 3).then(|| [v[0], v[1], v[2]])
+}
+
+/// Action log lines → `action.*` records. Ids are per-client counters: the logs carry no
+/// shared action id, so actor and observer actions are matched by time, not by id.
+#[derive(Default)]
+struct Actions {
+    next: u64,
+    local_open: Option<(String, u64)>,
+    remote_open: BTreeMap<i64, (String, u64)>,
+}
+
+impl Actions {
+    #[allow(clippy::too_many_arguments)]
+    fn emit(
+        w: &mut Writer,
+        t: i64,
+        role: &str,
+        frame: u64,
+        id: i64,
+        event: &str,
+        kind: &str,
+        action_id: Option<u64>,
+        extra: &[(&str, Value)],
+    ) {
+        let mut m = ent(id);
+        m.insert("event".into(), json!(event));
+        m.insert("frame_id".into(), json!(frame));
+        m.insert("action".into(), json!(kind));
+        if let Some(a) = action_id {
+            m.insert("action_id".into(), json!(a));
+        }
+        for (k, v) in extra {
+            if !v.is_null() {
+                m.insert((*k).into(), v.clone());
+            }
+        }
+        w.push("actions", t, role, m);
+    }
+
+    /// `[local_action] <kind> at [x,y,z] vz=..`; `land` completes the open action.
+    fn local(&mut self, w: &mut Writer, t: i64, role: &str, frame: u64, id: i64, rest: &str) {
+        let Some(kind) = rest.split_whitespace().next() else {
+            return;
+        };
+        let extra = [
+            ("pos", json!(pos_after(rest, " at "))),
+            (
+                "vz",
+                json!(kv(rest, "vz=").and_then(|v| v.parse::<f64>().ok())),
+            ),
+        ];
+        if kind == "land" {
+            let (k, a) = self
+                .local_open
+                .take()
+                .map_or(("jump".to_string(), None), |(k, a)| (k, Some(a)));
+            Self::emit(w, t, role, frame, id, "action.completed", &k, a, &extra);
+        } else {
+            self.next += 1;
+            self.local_open = Some((kind.to_string(), self.next));
+            Self::emit(
+                w,
+                t,
+                role,
+                frame,
+                id,
+                "action.started",
+                kind,
+                Some(self.next),
+                &extra,
+            );
+        }
+    }
+
+    /// `[remote_ped_action] pid=1 n=5 none -> vault net_z=.. engine_z=..`
+    fn remote_state(&mut self, w: &mut Writer, t: i64, role: &str, frame: u64, rest: &str) {
+        let Some(pid) = kv(rest, "pid=").and_then(|v| v.parse::<i64>().ok()) else {
+            return;
+        };
+        let tok: Vec<&str> = rest.split_whitespace().collect();
+        let Some(arrow) = tok.iter().position(|t| *t == "->") else {
+            return;
+        };
+        let (Some(from), Some(to)) = (arrow.checked_sub(1).map(|i| tok[i]), tok.get(arrow + 1))
+        else {
+            return;
+        };
+        let num = |k| json!(kv(rest, k).and_then(|v| v.parse::<f64>().ok()));
+        let extra = [
+            (
+                "seq",
+                json!(kv(rest, "n=").and_then(|v| v.parse::<i64>().ok())),
+            ),
+            ("net_z", num("net_z=")),
+            ("engine_z", num("engine_z=")),
+        ];
+        if from != "none" {
+            let a = self.remote_open.remove(&pid).map(|(_, a)| a);
+            Self::emit(w, t, role, frame, pid, "action.completed", from, a, &extra);
+        }
+        if *to != "none" {
+            self.next += 1;
+            self.remote_open.insert(pid, (to.to_string(), self.next));
+            Self::emit(
+                w,
+                t,
+                role,
+                frame,
+                pid,
+                "action.started",
+                to,
+                Some(self.next),
+                &extra,
+            );
+        }
+    }
+
+    /// `[remote_action] pid=1 jump n=1 played=true at=[x,y,z]`
+    fn remote_received(&mut self, w: &mut Writer, t: i64, role: &str, frame: u64, rest: &str) {
+        let Some(pid) = kv(rest, "pid=").and_then(|v| v.parse::<i64>().ok()) else {
+            return;
+        };
+        let Some(kind) = rest.split_whitespace().nth(1) else {
+            return;
+        };
+        let extra = [
+            (
+                "seq",
+                json!(kv(rest, "n=").and_then(|v| v.parse::<i64>().ok())),
+            ),
+            ("played", json!(kv(rest, "played=").map(|v| v == "true"))),
+            ("pos", json!(pos_after(rest, "at="))),
+        ];
+        Self::emit(
+            w,
+            t,
+            role,
+            frame,
+            pid,
+            "action.received",
+            kind,
+            None,
+            &extra,
+        );
+    }
+}
+
 pub struct Options {
     pub from_us: Option<i64>,
     pub to_us: Option<i64>,
@@ -193,6 +349,7 @@ pub fn import(archive: &Path, out: &Path, opt: &Options) -> Result<Imported> {
         fs::create_dir_all(&dir)?;
         let mut w = Writer::default();
         let mut frame = 0u64;
+        let mut actions = Actions::default();
         for line in &logs[role] {
             let Some(t) = stamp_us(line) else { continue };
             if !in_window(t) {
@@ -294,6 +451,14 @@ pub fn import(archive: &Path, out: &Path, opt: &Options) -> Result<Imported> {
                 m.insert("yaw_rad".into(), json!(v[3]));
                 m.insert("gait".into(), json!(gait));
                 w.push("timeline", t, role, m);
+            } else if let Some(rest) = after(line, "[local_action] ") {
+                if let (true, Some(id)) = (is_actor, actor_id) {
+                    actions.local(&mut w, t, role, frame, id, rest);
+                }
+            } else if let Some(rest) = after(line, "[remote_ped_action] ") {
+                actions.remote_state(&mut w, t, role, frame, rest);
+            } else if let Some(rest) = after(line, "[remote_action] ") {
+                actions.remote_received(&mut w, t, role, frame, rest);
             } else if let Some(rest) = after(line, "[qa_capture] ") {
                 let Some(path) = rest
                     .split_whitespace()

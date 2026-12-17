@@ -113,9 +113,22 @@ fn legs_animated_on_actor_but_flat_on_observer() {
 }
 
 #[test]
+fn copy_left_behind_during_vault() {
+    // Observer's own vault window (13:26:20.72..21.92 plus grace): the copy falls ~2 m
+    // further behind while the target vaults ~3 m.
+    let (s, _) = summary("5ff1577f-vault");
+    let a = incidents(&s, "action_follow_error");
+    let hit = a
+        .iter()
+        .find(|i| i["details"].as_str().unwrap().starts_with("vault:"))
+        .unwrap_or_else(|| panic!("action_follow_error: {a:?}"));
+    assert!((2.8..=3.3).contains(&val(hit)), "{hit}");
+}
+
+#[test]
 fn vault_window_shows_large_position_error() {
-    // The vault itself has no action events in these logs; the 2.9 m deviation must still
-    // surface as a position error.
+    // Independently of the action windows, the deviation must also surface as a plain
+    // position error.
     let (s, _) = summary("5ff1577f-vault");
     let p = incidents(&s, "ped_position_error");
     assert!(

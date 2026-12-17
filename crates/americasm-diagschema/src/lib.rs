@@ -773,6 +773,11 @@ pub const PASSTHROUGH: &[(&str, &[&str])] = &[
             "native_result",
             "motion_request",
             "clip",
+            "engine_z",
+            "net_z",
+            "played",
+            "seq",
+            "vz",
         ],
     ),
     // Ownership request fields: a destination and a proposed epoch, not accepted authority.

@@ -68,7 +68,80 @@ pub fn detect(b: &Bundle, th: &Thresholds) -> Vec<Incident> {
     }
     low_ankle_screen(b, th, &mut out);
     leg_pose(b, th, &mut out);
+    action_follow(b, &series, th, &mut out);
     out
+}
+
+/// A copy that does not follow its target through an action (the vault that left the
+/// observer's copy behind). Windows are the observer's own `action.started` to
+/// `action.completed` for the entity, plus `action_grace_ms`. Fires when the copy's distance
+/// from its target grows by `action_follow_m` inside the window, and says how far each moved.
+fn action_follow(
+    b: &Bundle,
+    series: &BTreeMap<(String, String), Vec<&Record>>,
+    th: &Thresholds,
+    out: &mut Vec<Incident>,
+) {
+    let mut open: BTreeMap<(String, String), (String, i64)> = BTreeMap::new();
+    let mut windows: Vec<((String, String), String, i64, i64)> = Vec::new();
+    for r in b
+        .records
+        .iter()
+        .filter(|r| r.event == "action.started" || r.event == "action.completed")
+    {
+        let Some(e) = r.entity() else { continue };
+        let key = (r.participant.clone(), e);
+        let kind = r.str("action").unwrap_or("action").to_string();
+        if r.event == "action.started" {
+            if let Some((k, s)) = open.insert(key.clone(), (kind, r.t_us)) {
+                windows.push((key, k, s, r.t_us));
+            }
+        } else if let Some((k, s)) = open.remove(&key) {
+            windows.push((key, k, s, r.t_us));
+        }
+    }
+    for (key, kind, start, end) in windows {
+        let Some(rows) = series.get(&key) else {
+            continue;
+        };
+        let until = end + th.action_grace_ms * 1000;
+        let w: Vec<(&Record, f64, [f64; 3], [f64; 3])> = rows
+            .iter()
+            .filter(|r| r.t_us >= start && r.t_us <= until)
+            .filter_map(|r| {
+                Some((
+                    *r,
+                    r.get_f64(&f::POSITION_ERROR)?,
+                    r.get_vec3(&f::TARGET_POS)?,
+                    r.vec3("body_after").or_else(|| r.vec3("body_pos"))?,
+                ))
+            })
+            .collect();
+        let (Some(first), Some(last)) = (w.first(), w.last()) else {
+            continue;
+        };
+        let Some(peak) = w.iter().max_by(|a, b| a.1.total_cmp(&b.1)) else {
+            continue;
+        };
+        let growth = peak.1 - first.1;
+        if growth < th.action_follow_m {
+            continue;
+        }
+        let (tt, bt) = (xy(first.2, last.2), xy(first.3, last.3));
+        out.push(incident(
+            "action_follow_error",
+            peak.0,
+            &key.1,
+            start,
+            until,
+            peak.1,
+            th.action_follow_m,
+            format!(
+                "{kind}: copy {:.2} m from its target (was {:.2} m at the start); target moved {tt:.2} m, copy {bt:.2} m",
+                peak.1, first.1
+            ),
+        ));
+    }
 }
 
 /// Turn timing. A target turn is a heading change of at least `turn_min_deg` within two
