@@ -132,6 +132,11 @@ struct Cli {
     #[arg(long, requires = "init")]
     preset: Option<WorldPreset>,
 
+    /// With --init: also apply a recipe (rp, freeroam or race), the same as the panel's
+    /// "What kind of server?" step.
+    #[arg(long, requires = "init")]
+    recipe: Option<String>,
+
     /// Never prompt on stdin (generate safe default `server.cfg` + `admin_token.txt` automatically).
     #[arg(long, default_value_t = false)]
     non_interactive: bool,
@@ -1097,6 +1102,25 @@ fn run_init_setup(cli: &Cli, config_path: &Path) -> Result<()> {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_ADMIN_TOKEN_FILE));
     let (_token, created) = ensure_admin_token_file(&token_path)
         .with_context(|| format!("failed to write {}", token_path.display()))?;
+    if let Some(raw) = cli.recipe.as_deref() {
+        let recipe: americasm_server::recipes::Recipe = raw
+            .parse()
+            .map_err(|()| anyhow::anyhow!("unknown recipe '{raw}' (use rp, freeroam or race)"))?;
+        let resources_dir = cli.resources_dir.clone().unwrap_or_else(|| {
+            config_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map_or_else(|| PathBuf::from("resources"), |p| p.join("resources"))
+        });
+        let (status, body) = americasm_server::recipes::apply_recipe(
+            Some(config_path),
+            &resources_dir,
+            recipe,
+        );
+        if status != 200 {
+            anyhow::bail!("could not apply the {} recipe: {body}", recipe.id());
+        }
+    }
 
     let udp_port = parse_bind_port(&setup.bind, americasm_proto::DEFAULT_PORT);
     let asset_port = cli
