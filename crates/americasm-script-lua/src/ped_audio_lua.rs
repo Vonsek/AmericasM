@@ -26,7 +26,10 @@ const MAX_PED_HEALTH: f64 = 10_000.0;
 /// A `ServerPed` net id from a script value; `None` for anything that cannot be one.
 fn ped_net_id(raw: Value) -> Option<NetEntityId> {
     let id = parse_lua_non_neg_int(raw).ok()?;
-    u32::try_from(id).ok().filter(|&v| v != 0).map(NetEntityId)
+    u32::try_from(id)
+        .ok()
+        .filter(|&v| v != 0)
+        .map(NetEntityId)
 }
 
 /// A health value from a script number, clamped to `0..=MAX_PED_HEALTH`.
@@ -164,7 +167,13 @@ impl LuaScriptRuntime {
                         .server_peds
                         .get(&net_id)
                         .filter(|p| p.resource == res)
-                        .map(|p| f64::from(if field == 0 { p.health } else { p.max_health })))
+                        .map(|p| {
+                            f64::from(if field == 0 {
+                                p.health
+                            } else {
+                                p.max_health
+                            })
+                        }))
                 })?,
             )?;
         }

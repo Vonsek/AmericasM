@@ -66,9 +66,7 @@ impl NetEventLimiter {
             return refuse("the event name is empty".to_owned());
         }
         if event.len() > MAX_STRING_LEN {
-            return refuse(format!(
-                "the event name is longer than {MAX_STRING_LEN} bytes"
-            ));
+            return refuse(format!("the event name is longer than {MAX_STRING_LEN} bytes"));
         }
         let lower = event.trim().to_ascii_lowercase();
         if lower.starts_with("__am:") || lower.starts_with("__americasm:") {

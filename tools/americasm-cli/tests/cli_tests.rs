@@ -90,15 +90,10 @@ fn scaffold_validate_and_test_all_three_templates() {
             val.errors
         );
 
-        let test_rep = run_resource_tests(&scaffold.root_dir, Some(&bundled_resources))
-            .expect("headless test");
+        let test_rep =
+            run_resource_tests(&scaffold.root_dir, Some(&bundled_resources)).expect("headless test");
         assert_eq!(test_rep.target_resource, name);
-        assert!(
-            test_rep
-                .loaded_resources
-                .iter()
-                .any(|r| r == "americasm-lib")
-        );
+        assert!(test_rep.loaded_resources.iter().any(|r| r == "americasm-lib"));
         assert_eq!(test_rep.test_files_executed, 1);
         assert_eq!(test_rep.server_leaked_handles, 0);
         assert_eq!(test_rep.client_leaked_handles, 0);
@@ -133,16 +128,12 @@ fn validate_flags_gradients_by_owner_and_rejects_csp_violations() {
         val.errors
     );
     assert!(
-        !val.errors
-            .iter()
-            .any(|e| e.contains("Design #2 CSS violation")),
+        !val.errors.iter().any(|e| e.contains("Design #2 CSS violation")),
         "third-party gradients must not be errors, got {:?}",
         val.errors
     );
     assert!(
-        !val.warnings
-            .iter()
-            .any(|w| w.to_ascii_lowercase().contains("gradient")),
+        !val.warnings.iter().any(|w| w.to_ascii_lowercase().contains("gradient")),
         "third-party gradients must not be warned about, got {:?}",
         val.warnings
     );
@@ -152,9 +143,7 @@ fn validate_flags_gradients_by_owner_and_rejects_csp_violations() {
     fs::write(own.root_dir.join("ui/style.css"), gradient_css).expect("write css");
     let val = validate_path(&own.root_dir, Some(&bundled_resources)).expect("validate");
     assert!(
-        val.errors
-            .iter()
-            .any(|e| e.contains("Design #2 CSS violation")),
+        val.errors.iter().any(|e| e.contains("Design #2 CSS violation")),
         "expected Design #2 CSS violation, got {:?}",
         val.errors
     );
@@ -244,20 +233,8 @@ resolve = "direct"
     assert!(!mixed_rep.all_passed());
     assert_eq!(mixed_rep.passed_count(), 1);
     assert_eq!(mixed_rep.failed_count(), 2);
-    assert!(
-        mixed_rep.outcomes[1]
-            .status
-            .as_ref()
-            .unwrap_err()
-            .contains("NOT_FOUND")
-    );
-    assert!(
-        mixed_rep.outcomes[2]
-            .status
-            .as_ref()
-            .unwrap_err()
-            .contains("AMBIGUOUS")
-    );
+    assert!(mixed_rep.outcomes[1].status.as_ref().unwrap_err().contains("NOT_FOUND"));
+    assert!(mixed_rep.outcomes[2].status.as_ref().unwrap_err().contains("AMBIGUOUS"));
 }
 
 /// Builds a minimal valid 128-byte DDS header (either FourCC BC1/DXT1 or 32-bit uncompressed).
@@ -280,11 +257,7 @@ fn build_minimal_dds(width: u32, height: u32, mip_count: u32, fourcc: Option<&[u
     // append it for every mip level: 8-byte 4x4 blocks for DXT1, 4 bytes per pixel for RGBA.
     let (mut w, mut h, mut payload) = (width as usize, height as usize, 0usize);
     for _ in 0..mip_count.max(1) {
-        payload += if fourcc.is_some() {
-            w.div_ceil(4) * h.div_ceil(4) * 8
-        } else {
-            w * h * 4
-        };
+        payload += if fourcc.is_some() { w.div_ceil(4) * h.div_ceil(4) * 8 } else { w * h * 4 };
         (w, h) = ((w / 2).max(1), (h / 2).max(1));
     }
     buf.resize(128 + payload, 0);
@@ -325,11 +298,7 @@ fn asset_check_validates_dds_wav_rejects_pe_smuggling_and_vram_overflow() {
     fs::write(valid_dir.join("siren.wav"), build_minimal_wav()).expect("write wav");
 
     let ok_rep = check_assets(&valid_dir, Some(64)).expect("check valid assets");
-    assert!(
-        ok_rep.all_passed(),
-        "expected all valid assets to pass: {:?}",
-        ok_rep.outcomes
-    );
+    assert!(ok_rep.all_passed(), "expected all valid assets to pass: {:?}", ok_rep.outcomes);
     assert_eq!(ok_rep.passed_count(), 2);
     assert_eq!(ok_rep.failed_count(), 0);
     assert_eq!(ok_rep.total_vram_bytes, 131_072); // 512x512 BC1 = (128*128)*8 bytes
@@ -340,11 +309,8 @@ fn asset_check_validates_dds_wav_rejects_pe_smuggling_and_vram_overflow() {
     // 2. Smuggled PE-as-DDS must fail!
     let smuggle_dir = tmp.join("smuggle_stream");
     fs::create_dir_all(&smuggle_dir).expect("mkdir smuggle");
-    fs::write(
-        smuggle_dir.join("fake_tex.dds"),
-        build_minimal_pe64(&[0x90; 64]),
-    )
-    .expect("write pe-as-dds");
+    fs::write(smuggle_dir.join("fake_tex.dds"), build_minimal_pe64(&[0x90; 64]))
+        .expect("write pe-as-dds");
     let smuggle_rep = check_assets(&smuggle_dir, Some(64)).expect("check smuggle");
     assert!(!smuggle_rep.all_passed(), "PE-as-DDS must be rejected");
     assert_eq!(smuggle_rep.failed_count(), 1);
@@ -366,10 +332,7 @@ fn asset_check_validates_dds_wav_rejects_pe_smuggling_and_vram_overflow() {
     fs::write(vram_dir.join("b_albedo.dds"), &tex_16mb).expect("write tex B");
 
     let vram_rep = check_assets(&vram_dir, Some(20)).expect("check vram overflow");
-    assert!(
-        !vram_rep.all_passed(),
-        "cumulative 32 MiB must exceed 20 MiB budget"
-    );
+    assert!(!vram_rep.all_passed(), "cumulative 32 MiB must exceed 20 MiB budget");
     assert_eq!(vram_rep.passed_count(), 1);
     assert_eq!(vram_rep.failed_count(), 1);
     assert!(
@@ -389,8 +352,7 @@ fn asset_check_validates_dds_wav_rejects_pe_smuggling_and_vram_overflow() {
 fn dev_once_triggers_hot_reload_http_and_watcher_detects_edit_quickly() {
     let tmp = unique_tmp_dir("dev_watch");
     fs::create_dir_all(&tmp).expect("mkdir");
-    let scaffold =
-        scaffold_resource("hot-reload-demo", TemplateKind::Basic, &tmp).expect("scaffold");
+    let scaffold = scaffold_resource("hot-reload-demo", TemplateKind::Basic, &tmp).expect("scaffold");
     let token_path = tmp.join("admin_token.txt");
     fs::write(&token_path, "super-secret-v3-token\n").expect("write token");
 
@@ -475,20 +437,13 @@ fn scaffold_ts_template_compiles_and_runs_without_any_install() {
     assert!(scaffold.root_dir.join("server/main.ts").is_file());
     assert!(scaffold.root_dir.join("client/main.ts").is_file());
     assert!(scaffold.root_dir.join("shared/config.ts").is_file());
-    let tsconfig =
-        fs::read_to_string(scaffold.root_dir.join("server/tsconfig.json")).expect("read tsconfig");
-    assert!(
-        tsconfig.contains(".americasm/types/server.d.ts"),
-        "{tsconfig}"
-    );
+    let tsconfig = fs::read_to_string(scaffold.root_dir.join("server/tsconfig.json"))
+        .expect("read tsconfig");
+    assert!(tsconfig.contains(".americasm/types/server.d.ts"), "{tsconfig}");
     assert!(tsconfig.contains(".americasm/types/lib.d.ts"), "{tsconfig}");
 
     let val = validate_path(&scaffold.root_dir, Some(&bundled_resources)).expect("validate ts");
-    assert!(
-        val.is_ok(),
-        "ts template validation errors: {:?}",
-        val.errors
-    );
+    assert!(val.is_ok(), "ts template validation errors: {:?}", val.errors);
 
     let test_rep =
         run_resource_tests(&scaffold.root_dir, Some(&bundled_resources)).expect("test ts");

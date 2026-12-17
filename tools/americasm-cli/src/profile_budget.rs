@@ -799,7 +799,9 @@ server = ["server/main.lua"]
 
     #[test]
     fn parse_profile_override_rejects_negative_or_invalid_budget() {
-        assert!(parse_profile_override_from_toml("[profile]\nidle_budget_ms = -0.01\n").is_err());
+        assert!(
+            parse_profile_override_from_toml("[profile]\nidle_budget_ms = -0.01\n").is_err()
+        );
         assert!(
             parse_profile_override_from_toml("[profile]\nidle_budget_ms = \"fast\"\n").is_err()
         );

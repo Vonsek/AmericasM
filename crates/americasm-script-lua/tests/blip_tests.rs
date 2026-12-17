@@ -234,16 +234,11 @@ GlobalState.blip_id = b
     let blips = host.blips();
     assert_eq!(blips.len(), 1);
     assert_eq!(blips[0].pos, [10.0, 20.0, 30.0]);
-    assert_eq!(
-        blips[0].label.len(),
-        americasm_scripting::blips::BLIP_NAME_MAX_BYTES
-    );
+    assert_eq!(blips[0].label.len(), americasm_scripting::blips::BLIP_NAME_MAX_BYTES);
     assert!(!blips[0].label.chars().any(char::is_control));
 
     // Disposing the resource removes its blips cleanly from host + runtime.
-    let report = rt
-        .unload_resource_with_host("blips-hardening", &host)
-        .unwrap();
+    let report = rt.unload_resource_with_host("blips-hardening", &host).unwrap();
     assert!(report.total_disposed() >= 1);
     assert!(host.blips().is_empty());
 }

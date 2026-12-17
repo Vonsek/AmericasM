@@ -233,9 +233,7 @@ impl PresentationBridge for QueuedPresentationBridge {
             ));
         }
         if event_id == 0 {
-            return Err(ScriptError::InvalidPayload(
-                "event_id must be > 0".to_owned(),
-            ));
+            return Err(ScriptError::InvalidPayload("event_id must be > 0".to_owned()));
         }
         let mut guard = self.inner.lock().expect("presentation bridge lock");
         if guard.ops.len() >= MAX_PRESENTATION_OPS_PER_TICK {
@@ -262,9 +260,7 @@ impl PresentationBridge for QueuedPresentationBridge {
             ));
         }
         if event_id == 0 {
-            return Err(ScriptError::InvalidPayload(
-                "event_id must be > 0".to_owned(),
-            ));
+            return Err(ScriptError::InvalidPayload("event_id must be > 0".to_owned()));
         }
         let mut guard = self.inner.lock().expect("presentation bridge lock");
         if guard.ops.len() >= MAX_PRESENTATION_OPS_PER_TICK {
@@ -292,9 +288,7 @@ impl PresentationBridge for QueuedPresentationBridge {
             ));
         }
         if event_id == 0 {
-            return Err(ScriptError::InvalidPayload(
-                "event_id must be > 0".to_owned(),
-            ));
+            return Err(ScriptError::InvalidPayload("event_id must be > 0".to_owned()));
         }
         let mut guard = self.inner.lock().expect("presentation bridge lock");
         if guard.ops.len() >= MAX_PRESENTATION_OPS_PER_TICK {
@@ -317,9 +311,7 @@ impl PresentationBridge for QueuedPresentationBridge {
             ));
         }
         if event_id == 0 {
-            return Err(ScriptError::InvalidPayload(
-                "event_id must be > 0".to_owned(),
-            ));
+            return Err(ScriptError::InvalidPayload("event_id must be > 0".to_owned()));
         }
         let mut guard = self.inner.lock().expect("presentation bridge lock");
         if guard.ops.len() >= MAX_PRESENTATION_OPS_PER_TICK {

@@ -52,24 +52,23 @@ pub use convars::{
 };
 pub use db::{
     ColumnChange, DbBridge, DbRow, DbValue, MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_DB_QUERY_ROWS,
-    MAX_DB_SQL_LEN, TableSchema, resource_db_table_prefix, run_column_change,
-    validate_resource_sql,
+    MAX_DB_SQL_LEN, TableSchema, resource_db_table_prefix, run_column_change, validate_resource_sql,
 };
 pub use docs::{ApiDocEntry, ApiParamDoc, BUILTIN_API_DOCS};
 pub use host::{
-    AppearancePatch, AudioPlace, AudioStreamOp, AudioStreamSource, CUSTOM_RADIO_STATION_HASH,
-    CapabilityPolicy, ClientWorldOp, CoalescedBagQueue, DEFAULT_AUDIO_RANGE,
-    DEFAULT_DEFERRAL_TIMEOUT_MS, DeferralAction, DeferralKind, DiscordPresenceOp, DuiOp,
-    EntityOrphanMode, GameRadioState, InMemoryHostApi, LoadingScreenOp, LocalPlayerSnapshot,
-    MAX_AUDIO_RANGE, MAX_AUDIO_SOURCE_BYTES, MAX_BLIPS_PER_RESOURCE, MAX_HUD_TEXT_BYTES,
-    MAX_LOADING_SCREEN_OPS, MAX_MARKERS_PER_RESOURCE, MAX_NUI_CALLBACKS_PER_TICK,
-    MAX_NUI_JSON_BYTES, MAX_SCRIPT_VEHICLES, MAX_SOUND_FADE_IN_SECS, MAX_STATION_NAME_BYTES,
-    MAX_WORLD_TEXTS_PER_RESOURCE, NuiFocusKeepInputUpdate, NuiFocusUpdate, NuiOutboundMessage,
-    OutboundEvent, OwnedWeapon, PlaySoundOpts, RoutingBucketOp, ScriptBlip, ScriptCommand,
-    ScriptHudNotice, ScriptKeyMapping, ScriptVehicle, ScriptWorldMarker, ScriptWorldText,
-    ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts, SpawnWorldPropOpts, WorldEnvPatch,
-    WorldEnvView, normalize_control_name, script_vehicles, valid_audio_file, valid_audio_url,
-    valid_picture_path, valid_sound_path,
+    AppearancePatch, AudioPlace, AudioStreamOp, AudioStreamSource, CapabilityPolicy,
+    ClientWorldOp, CoalescedBagQueue, DEFAULT_AUDIO_RANGE, DiscordPresenceOp, GameRadioState,
+    CUSTOM_RADIO_STATION_HASH, MAX_AUDIO_RANGE, MAX_AUDIO_SOURCE_BYTES, MAX_STATION_NAME_BYTES,
+    valid_audio_file, valid_audio_url,
+    DEFAULT_DEFERRAL_TIMEOUT_MS, DeferralAction, DeferralKind, EntityOrphanMode, InMemoryHostApi,
+    LoadingScreenOp, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_LOADING_SCREEN_OPS, MAX_HUD_TEXT_BYTES, MAX_MARKERS_PER_RESOURCE,
+    MAX_NUI_CALLBACKS_PER_TICK, MAX_NUI_JSON_BYTES, MAX_WORLD_TEXTS_PER_RESOURCE,
+    NuiFocusKeepInputUpdate, NuiFocusUpdate, NuiOutboundMessage, OutboundEvent, OwnedWeapon,
+    RoutingBucketOp, ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping,
+    ScriptVehicle, MAX_SCRIPT_VEHICLES, script_vehicles,
+    ScriptWorldMarker, ScriptWorldText, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts,
+    SpawnWorldPropOpts, DuiOp, MAX_SOUND_FADE_IN_SECS, PlaySoundOpts, valid_picture_path, valid_sound_path,
+    WorldEnvPatch, WorldEnvView, normalize_control_name,
 };
 pub use kvp::{
     InMemoryKvpStore, KvpBridge, KvpFindHandleTable, KvpKind, KvpValue,
@@ -220,11 +219,7 @@ pub enum WebSocketEvent {
     /// The handshake finished and the socket is ready for `WebSocketSend`.
     Open { id: u64 },
     /// One complete (reassembled) message from the backend.
-    Message {
-        id: u64,
-        data: Vec<u8>,
-        binary: bool,
-    },
+    Message { id: u64, data: Vec<u8>, binary: bool },
     /// The connection ended. `code` is the close code (1006 when it dropped without one).
     Close { id: u64, code: u16, reason: String },
     /// A failure before or during the connection. A `Close` always follows.
@@ -237,12 +232,8 @@ pub enum WebSocketEvent {
 /// [`WebSocketBridge::drain_events`] once per tick and delivers them to the owning resource.
 pub trait WebSocketBridge: Send + Sync {
     /// Starts connecting to `url` (`wss://` or `ws://`) and returns the connection id at once.
-    fn connect(
-        &self,
-        resource: &str,
-        url: &str,
-        headers: &[(String, String)],
-    ) -> Result<u64, String>;
+    fn connect(&self, resource: &str, url: &str, headers: &[(String, String)])
+    -> Result<u64, String>;
     /// Queues one text (`binary == false`) or binary message on an open connection.
     fn send(&self, resource: &str, id: u64, data: &[u8], binary: bool) -> Result<(), String>;
     /// Starts a clean close of one connection.
@@ -1355,7 +1346,11 @@ pub trait ScriptHostApi: Send + Sync {
 
     /// Passes a client script's message or shutdown to the server's loading screen page
     /// (`SendLoadingScreenMessage`, `ShutdownLoadingScreenNui`).
-    fn loading_screen_op(&self, _resource: &str, _op: LoadingScreenOp) -> Result<(), ScriptError> {
+    fn loading_screen_op(
+        &self,
+        _resource: &str,
+        _op: LoadingScreenOp,
+    ) -> Result<(), ScriptError> {
         Ok(())
     }
 

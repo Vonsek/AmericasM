@@ -242,13 +242,7 @@ end)
 
     // Trip #1 at t = 0s -> 1/3 strikes, NOT quarantined.
     let (ok, _) = rt
-        .dispatch_server_callback(
-            PlayerId(1),
-            1,
-            "work:op",
-            vec![ScriptValue::Bool(true)],
-            &host,
-        )
+        .dispatch_server_callback(PlayerId(1), 1, "work:op", vec![ScriptValue::Bool(true)], &host)
         .unwrap();
     assert!(!ok);
     assert!(!rt.is_quarantined("rolling-clock"));
@@ -257,13 +251,7 @@ end)
     // Trip #2 at t = 30s -> 2/3 strikes, NOT quarantined.
     offset_secs.store(30, Ordering::Relaxed);
     let (ok, _) = rt
-        .dispatch_server_callback(
-            PlayerId(1),
-            2,
-            "work:op",
-            vec![ScriptValue::Bool(true)],
-            &host,
-        )
+        .dispatch_server_callback(PlayerId(1), 2, "work:op", vec![ScriptValue::Bool(true)], &host)
         .unwrap();
     assert!(!ok);
     assert!(!rt.is_quarantined("rolling-clock"));
@@ -275,13 +263,7 @@ end)
 
     // Trip #3 at t = 91s -> pruned to 1/3, NOT quarantined!
     let (ok, _) = rt
-        .dispatch_server_callback(
-            PlayerId(1),
-            3,
-            "work:op",
-            vec![ScriptValue::Bool(true)],
-            &host,
-        )
+        .dispatch_server_callback(PlayerId(1), 3, "work:op", vec![ScriptValue::Bool(true)], &host)
         .unwrap();
     assert!(!ok);
     assert!(
@@ -306,13 +288,7 @@ end)
     // Sliding window check: t = 141s (50s after t = 91s) -> 2/3.
     offset_secs.store(141, Ordering::Relaxed);
     let (ok, _) = rt
-        .dispatch_server_callback(
-            PlayerId(1),
-            5,
-            "work:op",
-            vec![ScriptValue::Bool(true)],
-            &host,
-        )
+        .dispatch_server_callback(PlayerId(1), 5, "work:op", vec![ScriptValue::Bool(true)], &host)
         .unwrap();
     assert!(!ok);
     assert!(!rt.is_quarantined("rolling-clock"));
@@ -322,13 +298,7 @@ end)
     // New trip at t = 156s brings active count to 2/3, still NOT quarantined.
     offset_secs.store(156, Ordering::Relaxed);
     let (ok, _) = rt
-        .dispatch_server_callback(
-            PlayerId(1),
-            6,
-            "work:op",
-            vec![ScriptValue::Bool(true)],
-            &host,
-        )
+        .dispatch_server_callback(PlayerId(1), 6, "work:op", vec![ScriptValue::Bool(true)], &host)
         .unwrap();
     assert!(!ok);
     assert!(!rt.is_quarantined("rolling-clock"));
@@ -337,13 +307,7 @@ end)
     // At t = 161s: strikes at 141s, 156s, and 161s are all inside 60s -> 3/3 QUARANTINED!
     offset_secs.store(161, Ordering::Relaxed);
     let (ok, _) = rt
-        .dispatch_server_callback(
-            PlayerId(1),
-            7,
-            "work:op",
-            vec![ScriptValue::Bool(true)],
-            &host,
-        )
+        .dispatch_server_callback(PlayerId(1), 7, "work:op", vec![ScriptValue::Bool(true)], &host)
         .unwrap();
     assert!(!ok);
     assert!(
@@ -486,49 +450,26 @@ end)
 
     // Strike 1 on NUI callback -> aborts, NOT quarantined, next NUI callback succeeds.
     let (ok1, reply1) = cli_rt
-        .dispatch_nui_callback(
-            Some("multi-entry-cli"),
-            "ui:work",
-            r#"{"spin":true}"#,
-            &cli_host,
-        )
+        .dispatch_nui_callback(Some("multi-entry-cli"), "ui:work", r#"{"spin":true}"#, &cli_host)
         .unwrap();
     assert!(!ok1);
     assert!(reply1.contains("watchdog_timeout"));
     assert!(!cli_rt.is_quarantined("multi-entry-cli"));
 
     let (ok_good, reply_good) = cli_rt
-        .dispatch_nui_callback(
-            Some("multi-entry-cli"),
-            "ui:work",
-            r#"{"spin":false}"#,
-            &cli_host,
-        )
+        .dispatch_nui_callback(Some("multi-entry-cli"), "ui:work", r#"{"spin":false}"#, &cli_host)
         .unwrap();
-    assert!(
-        ok_good,
-        "NUI callback must still work after 1 trip: {reply_good}"
-    );
+    assert!(ok_good, "NUI callback must still work after 1 trip: {reply_good}");
 
     // Strikes 2 & 3 quarantine the client resource.
     let (ok2, _) = cli_rt
-        .dispatch_nui_callback(
-            Some("multi-entry-cli"),
-            "ui:work",
-            r#"{"spin":true}"#,
-            &cli_host,
-        )
+        .dispatch_nui_callback(Some("multi-entry-cli"), "ui:work", r#"{"spin":true}"#, &cli_host)
         .unwrap();
     assert!(!ok2);
     assert!(!cli_rt.is_quarantined("multi-entry-cli"));
 
     let (ok3, _) = cli_rt
-        .dispatch_nui_callback(
-            Some("multi-entry-cli"),
-            "ui:work",
-            r#"{"spin":true}"#,
-            &cli_host,
-        )
+        .dispatch_nui_callback(Some("multi-entry-cli"), "ui:work", r#"{"spin":true}"#, &cli_host)
         .unwrap();
     assert!(!ok3);
     assert!(cli_rt.is_quarantined("multi-entry-cli"));

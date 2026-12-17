@@ -95,12 +95,7 @@ impl Drop for TempNuiResource {
     }
 }
 
-fn http_request(
-    addr: SocketAddr,
-    method: &str,
-    path: &str,
-    body: Option<&str>,
-) -> (u16, String, String) {
+fn http_request(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> (u16, String, String) {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
         .expect("connect to workbench server");
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -328,9 +323,7 @@ fn http_api_covers_viewports_focus_input_mocks_latency_timeout_and_console() {
         addr,
         "POST",
         "/api/mocks",
-        Some(
-            r#"{"callback":"ui:hang","response":{},"ok":true,"forceTimeout":true,"latencyMs":40}"#,
-        ),
+        Some(r#"{"callback":"ui:hang","response":{},"ok":true,"forceTimeout":true,"latencyMs":40}"#),
     );
     assert_eq!(st, 200);
 
@@ -384,9 +377,7 @@ fn http_api_covers_viewports_focus_input_mocks_latency_timeout_and_console() {
         addr,
         "POST",
         "/api/console",
-        Some(
-            r#"{"level":"error","source":"nui-frame","message":"TypeError: x is null","file":"ui/app.js","line":42}"#,
-        ),
+        Some(r#"{"level":"error","source":"nui-frame","message":"TypeError: x is null","file":"ui/app.js","line":42}"#),
     );
     assert_eq!(st, 200);
     let (st, _, console_body) = http_request(addr, "GET", "/api/console", None);
@@ -429,10 +420,7 @@ fn live_file_watcher_auto_reloads_and_catches_csp_regression() {
         }
         thread::sleep(Duration::from_millis(30));
     }
-    assert!(
-        reloaded,
-        "auto-watcher should reload edited NUI asset within 3s"
-    );
+    assert!(reloaded, "auto-watcher should reload edited NUI asset within 3s");
 
     let (st, _, css_body) = http_request(
         addr,
@@ -500,10 +488,7 @@ fn mock_file_loading_rp_policy_parity_webview2_fallback_and_ring_bounds() {
 
     // RP-policy guard parity: character:create denied once character_locked = true, even with a mock!
     session
-        .upsert_mock(MockCallbackRule::ok(
-            "character:create",
-            r#"{"bypass":true}"#,
-        ))
+        .upsert_mock(MockCallbackRule::ok("character:create", r#"{"bypass":true}"#))
         .expect("register mock for character:create");
     session.nui_manager_mut().set_rp_policy(RpUiPolicyState {
         character_locked: true,

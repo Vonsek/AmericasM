@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use americasm_proto::PlayerId;
 use americasm_scripting::{
     AudioPlace, AudioStreamOp, AudioStreamSource, CUSTOM_RADIO_STATION_HASH, ClientWorldOp,
-    DEFAULT_AUDIO_RANGE, MAX_AUDIO_RANGE, MAX_SOUND_FADE_IN_SECS, MAX_STATION_NAME_BYTES,
-    valid_audio_file, valid_audio_url, valid_picture_path,
+    DEFAULT_AUDIO_RANGE,
+    MAX_AUDIO_RANGE, MAX_SOUND_FADE_IN_SECS, MAX_STATION_NAME_BYTES, valid_audio_file, valid_audio_url, valid_picture_path,
 };
 use mlua::{Lua, Table, Value};
 
@@ -232,50 +232,46 @@ impl LuaScriptRuntime {
             let queue = queue.clone();
             globals.set(
                 "SetCustomRadioStation",
-                lua.create_function(
-                    move |_, (name, url, vol, pic): (Value, Value, Value, Value)| {
-                        let (Value::String(name), Value::String(url)) = (name, url) else {
-                            return Ok(false);
-                        };
-                        let (Ok(name), Ok(url)) = (name.to_str(), url.to_str()) else {
-                            return Ok(false);
-                        };
-                        let name = name.trim();
-                        if name.is_empty()
-                            || name.len() > MAX_STATION_NAME_BYTES
-                            || name.chars().any(char::is_control)
-                            || !valid_audio_url(&url)
-                        {
-                            return Ok(false);
-                        }
-                        let volume = match vol {
-                            Value::Nil => 1.0,
-                            v => match volume(&v) {
-                                Some(v) => v,
-                                None => return Ok(false),
-                            },
-                        };
-                        let picture = match pic {
-                            Value::Nil => None,
-                            Value::String(p) => {
-                                let p = p
-                                    .to_str()
-                                    .map(|p| p.trim().trim_start_matches("./").to_owned());
-                                match p {
-                                    Ok(p) if valid_picture_path(&p) => Some(p),
-                                    _ => return Ok(false),
-                                }
+                lua.create_function(move |_, (name, url, vol, pic): (Value, Value, Value, Value)| {
+                    let (Value::String(name), Value::String(url)) = (name, url) else {
+                        return Ok(false);
+                    };
+                    let (Ok(name), Ok(url)) = (name.to_str(), url.to_str()) else {
+                        return Ok(false);
+                    };
+                    let name = name.trim();
+                    if name.is_empty()
+                        || name.len() > MAX_STATION_NAME_BYTES
+                        || name.chars().any(char::is_control)
+                        || !valid_audio_url(&url)
+                    {
+                        return Ok(false);
+                    }
+                    let volume = match vol {
+                        Value::Nil => 1.0,
+                        v => match volume(&v) {
+                            Some(v) => v,
+                            None => return Ok(false),
+                        },
+                    };
+                    let picture = match pic {
+                        Value::Nil => None,
+                        Value::String(p) => {
+                            let p = p.to_str().map(|p| p.trim().trim_start_matches("./").to_owned());
+                            match p {
+                                Ok(p) if valid_picture_path(&p) => Some(p),
+                                _ => return Ok(false),
                             }
-                            _ => return Ok(false),
-                        };
-                        Ok(queue(AudioStreamOp::Station {
-                            name: name.to_owned(),
-                            url: url.to_owned(),
-                            volume,
-                            picture,
-                        }))
-                    },
-                )?,
+                        }
+                        _ => return Ok(false),
+                    };
+                    Ok(queue(AudioStreamOp::Station {
+                        name: name.to_owned(),
+                        url: url.to_owned(),
+                        volume,
+                        picture,
+                    }))
+                })?,
             )?;
         }
         {
@@ -333,9 +329,7 @@ mod tests {
     fn sources_are_public_addresses_or_resource_files() {
         assert_eq!(
             source("https://radio.example.com/live.mp3"),
-            Some(AudioStreamSource::Url(
-                "https://radio.example.com/live.mp3".into()
-            ))
+            Some(AudioStreamSource::Url("https://radio.example.com/live.mp3".into()))
         );
         assert_eq!(
             source("./music/song.mp3"),
@@ -393,9 +387,6 @@ mod tests {
             .eval()
             .unwrap();
         assert_eq!(play_options(&both), None, "a stream has one place");
-        assert_eq!(
-            play_options(&Value::Nil),
-            Some((1.0, 0.0, AudioPlace::None))
-        );
+        assert_eq!(play_options(&Value::Nil), Some((1.0, 0.0, AudioPlace::None)));
     }
 }

@@ -10,12 +10,11 @@ use americasm_cli::{
     ConflictsCliOptions, DEFAULT_DEV_POLL_INTERVAL_MS, DEFAULT_DISCONTINUITY_THRESHOLD_M,
     DEFAULT_SNAPBACK_THRESHOLD_M, DEFAULT_STRESS_ADDR, DEFAULT_STRESS_CLIENTS,
     DEFAULT_STRESS_DURATION_SECS, DEFAULT_STRESS_RAMP_MS, DEFAULT_STRESS_TICK_HZ,
-    DEFAULT_WORKBENCH_POLL_MS, DEFAULT_WORKBENCH_PORT, DevWatchConfig, ImportOutcome, NetMix,
-    StressConfig, SwarmConfig, TemplateKind, WorkbenchConfig, check_assets,
-    evaluate_conflicts_exit_code, format_extraction_json, generate_docs, import_fivem, load_places,
-    run_conflicts_check, run_dev_watch, run_i18n_check, run_i18n_extract, run_i18n_template,
-    run_resource_tests_profiled, run_stress_test, run_swarm, run_workbench, scaffold_resource,
-    validate_path, verify_signatures,
+    DEFAULT_WORKBENCH_POLL_MS, DEFAULT_WORKBENCH_PORT, DevWatchConfig, ImportOutcome, NetMix, StressConfig, SwarmConfig, load_places, run_swarm,
+    TemplateKind, WorkbenchConfig, check_assets, evaluate_conflicts_exit_code,
+    format_extraction_json, generate_docs, import_fivem, run_conflicts_check, run_dev_watch,
+    run_i18n_check, run_i18n_extract, run_i18n_template, run_resource_tests_profiled, run_stress_test,
+    run_workbench, scaffold_resource, validate_path, verify_signatures,
 };
 use americasm_nui::workbench::{DEFAULT_TIMEOUT_MS, LatencyConfig, ViewportConfig, ViewportPreset};
 use clap::{Parser, Subcommand};
@@ -533,9 +532,7 @@ fn real_main() -> ExitCode {
                 if report.is_ok() {
                     println!(
                         "PASS: validated {} resource(s), {} Lua file(s), {} NUI file(s) with 0 errors",
-                        report.resources_checked,
-                        report.lua_files_checked,
-                        report.nui_files_checked
+                        report.resources_checked, report.lua_files_checked, report.nui_files_checked
                     );
                     ExitCode::SUCCESS
                 } else {
@@ -614,23 +611,8 @@ fn real_main() -> ExitCode {
                 }
             }
         }
-        Commands::Unprotect {
-            file,
-            name,
-            key,
-            out_dir,
-        } => match protect_cmd::unprotect(&file, &name, &key, &out_dir) {
-            Ok(msg) => {
-                println!("{msg}");
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
-            }
-        },
-        Commands::SignResource { path, key, version } => {
-            match sign_resource(&path, &key, version) {
+        Commands::Unprotect { file, name, key, out_dir } => {
+            match protect_cmd::unprotect(&file, &name, &key, &out_dir) {
                 Ok(msg) => {
                     println!("{msg}");
                     ExitCode::SUCCESS
@@ -641,6 +623,16 @@ fn real_main() -> ExitCode {
                 }
             }
         }
+        Commands::SignResource { path, key, version } => match sign_resource(&path, &key, version) {
+            Ok(msg) => {
+                println!("{msg}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Commands::Test {
             path,
             resources_dir,
@@ -652,8 +644,9 @@ fn real_main() -> ExitCode {
                 || (profile.is_some() && (json || !path.join("resource.toml").is_file()));
             if is_budget_or_folder_profile {
                 let cfg = americasm_cli::harness::profile_budget::ProfileBudgetConfig {
-                    idle_ticks: profile
-                        .unwrap_or(americasm_cli::harness::profile_budget::DEFAULT_IDLE_TICKS),
+                    idle_ticks: profile.unwrap_or(
+                        americasm_cli::harness::profile_budget::DEFAULT_IDLE_TICKS,
+                    ),
                     default_budget_ms: budget_ms,
                     ..Default::default()
                 };

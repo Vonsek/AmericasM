@@ -367,13 +367,7 @@ mod tests {
             .unwrap();
         assert!(ok);
         let masks = lock(&c).block_masks(t0);
-        assert!(
-            !masks.blocks_vk(0x45),
-            "E kept enabled by DisableControlAction(0, 38, false)"
-        );
-        assert!(
-            masks.blocks_vk(0x51),
-            "Q still blocked by DisableAllControlActions"
-        );
+        assert!(!masks.blocks_vk(0x45), "E kept enabled by DisableControlAction(0, 38, false)");
+        assert!(masks.blocks_vk(0x51), "Q still blocked by DisableAllControlActions");
     }
 }

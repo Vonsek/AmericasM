@@ -189,24 +189,11 @@ pub struct WorldEnvPatch {
 #[derive(Clone, Debug, PartialEq)]
 pub enum DuiOp {
     /// A new DUI `id` showing `url` (already mapped to the NUI host) at `w` x `h`.
-    Create {
-        id: u32,
-        url: String,
-        w: u32,
-        h: u32,
-    },
-    Destroy {
-        id: u32,
-    },
-    SetUrl {
-        id: u32,
-        url: String,
-    },
+    Create { id: u32, url: String, w: u32, h: u32 },
+    Destroy { id: u32 },
+    SetUrl { id: u32, url: String },
     /// A JSON message to the page (`SendDuiMessage`).
-    Message {
-        id: u32,
-        json: String,
-    },
+    Message { id: u32, json: String },
     /// Show the DUI this tick as a 2D sprite: centre `x, y`, size `w, h` (0..1 of the screen,
     /// the `DrawSprite` convention) turned by `heading` degrees.
     Sprite {
@@ -215,13 +202,8 @@ pub enum DuiOp {
         heading: f32,
     },
     /// Show the DUI on a world quad: top-left, top-right, bottom-right, bottom-left corners.
-    World {
-        id: u32,
-        corners: [[f32; 3]; 4],
-    },
-    ClearWorld {
-        id: u32,
-    },
+    World { id: u32, corners: [[f32; 3]; 4] },
+    ClearWorld { id: u32 },
 }
 
 /// Snapshot of the local client player's live engine state exposed to client Lua 5.4 natives.
@@ -301,12 +283,7 @@ pub fn script_vehicles<'a>(
             pos: st.pos,
             heading: finite(heading_from_quat(st.rot_quat)),
             speed: speed_of(&st.vel),
-            occupants: st
-                .seat_occupants
-                .iter()
-                .take(16)
-                .map(|&(s, p)| (s, p))
-                .collect(),
+            occupants: st.seat_occupants.iter().take(16).map(|&(s, p)| (s, p)).collect(),
             flags: Some(st.flags),
         })
         .collect();
@@ -420,10 +397,7 @@ pub enum ClientWorldOp {
     /// A change to the player's Discord Rich Presence (`SetRichPresence` and friends).
     DiscordPresence(DiscordPresenceOp),
     /// A client script's audio stream (`PlayAudioStream` and friends).
-    AudioStream {
-        resource: String,
-        op: AudioStreamOp,
-    },
+    AudioStream { resource: String, op: AudioStreamOp },
 }
 
 /// Longest address or file name `PlayAudioStream` takes (bytes).
@@ -448,20 +422,11 @@ pub enum AudioStreamSource {
 pub enum AudioPlace {
     None,
     /// A fixed point, heard up to `range` metres.
-    Coords {
-        pos: [f32; 3],
-        range: f32,
-    },
+    Coords { pos: [f32; 3], range: f32 },
     /// A vehicle by network id: heard around it, and fully inside it.
-    Vehicle {
-        net_id: u32,
-        range: f32,
-    },
+    Vehicle { net_id: u32, range: f32 },
     /// A player's ped.
-    Player {
-        id: PlayerId,
-        range: f32,
-    },
+    Player { id: PlayerId, range: f32 },
 }
 
 /// One change to a client script's audio streams. Ids belong to the resource.
@@ -474,17 +439,9 @@ pub enum AudioStreamOp {
         fade_in: f32,
         place: AudioPlace,
     },
-    Stop {
-        id: u32,
-    },
-    Volume {
-        id: u32,
-        volume: f32,
-    },
-    Place {
-        id: u32,
-        place: AudioPlace,
-    },
+    Stop { id: u32 },
+    Volume { id: u32, volume: f32 },
+    Place { id: u32, place: AudioPlace },
     /// The server's own station on the game's radio wheel (`SetCustomRadioStation`): `name` on
     /// the wheel, `url` a live stream every player tunes in to, `picture` a PNG the resource
     /// ships to players, shown on the wheel.
@@ -529,11 +486,7 @@ pub fn valid_audio_url(url: &str) -> bool {
     } else {
         authority.split(':').next().unwrap_or("")
     };
-    if host.is_empty()
-        || host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-    {
+    if host.is_empty() || host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
         return false;
     }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
@@ -558,9 +511,7 @@ pub fn valid_audio_url(url: &str) -> bool {
     }
     // A bare number host (`http://2130706433/`) is an address in disguise.
     !host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
 /// Whether `file` may name an audio file of a resource for `PlayAudioStream`: a relative path
@@ -576,9 +527,7 @@ pub fn valid_audio_file(file: &str) -> bool {
         && !file.starts_with('/')
         && !file.contains('\\')
         && !file.contains(':')
-        && !file
-            .split('/')
-            .any(|p| p.is_empty() || p == "." || p == "..")
+        && !file.split('/').any(|p| p.is_empty() || p == "." || p == "..")
 }
 
 /// One Discord Rich Presence change from a client script. The client checks lengths and URLs.
@@ -597,11 +546,7 @@ pub enum DiscordPresenceOp {
     /// `SetDiscordRichPresenceAssetSmallText`: the small image's hover text.
     SmallText(String),
     /// `SetDiscordRichPresenceAction`: button 0 or 1. An empty label removes it.
-    Button {
-        index: u8,
-        label: String,
-        url: String,
-    },
+    Button { index: u8, label: String, url: String },
 }
 
 /// Optional metadata supplied to server Lua `SpawnWorldProp(modelHash, x, y, z, heading, opts)`.
@@ -1483,7 +1428,10 @@ impl InMemoryHostApi {
 
     /// Attaches (or clears) a restart-safe [`PersistentTaskBridge`] for server-side F13 tasks.
     pub fn set_persistent_task_bridge(&self, bridge: Option<Arc<dyn PersistentTaskBridge>>) {
-        self.inner.lock().expect("host lock").persistent_task_bridge = bridge;
+        self.inner
+            .lock()
+            .expect("host lock")
+            .persistent_task_bridge = bridge;
     }
 
     /// Sets the active originating player for synchronous chat attribution (`M2-F06-01`),
@@ -3379,13 +3327,10 @@ impl ScriptHostApi for InMemoryHostApi {
             .unwrap_or((1, CapabilitiesManifest::default()));
         let policy = inner.capability_policy.clone();
         let res_arc: Arc<str> = Arc::from(resource);
-        let pushed = inner.instance_var_ops.push_checked(
-            &policy,
-            &res_arc,
-            api_version,
-            &caps,
-            op.clone(),
-        )?;
+        let pushed =
+            inner
+                .instance_var_ops
+                .push_checked(&policy, &res_arc, api_version, &caps, op.clone())?;
         if pushed {
             match op {
                 crate::instance_world_api::InstanceVarOp::Set { bucket, key, value } => {

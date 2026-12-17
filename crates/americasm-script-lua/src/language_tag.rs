@@ -50,15 +50,7 @@ mod tests {
 
     #[test]
     fn windows_locale_names_keep_their_form() {
-        for tag in [
-            "pl-PL",
-            "pt-BR",
-            "en-US",
-            "en-GB",
-            "de-DE",
-            "sr-Latn-RS",
-            "es-419",
-        ] {
+        for tag in ["pl-PL", "pt-BR", "en-US", "en-GB", "de-DE", "sr-Latn-RS", "es-419"] {
             assert_eq!(normalize_language_tag(tag).as_deref(), Some(tag));
         }
     }
@@ -67,10 +59,7 @@ mod tests {
     fn casing_and_separators_are_normalized() {
         assert_eq!(normalize_language_tag("pt_br").as_deref(), Some("pt-BR"));
         assert_eq!(normalize_language_tag("PL-pl").as_deref(), Some("pl-PL"));
-        assert_eq!(
-            normalize_language_tag("zh-hant-tw").as_deref(),
-            Some("zh-Hant-TW")
-        );
+        assert_eq!(normalize_language_tag("zh-hant-tw").as_deref(), Some("zh-Hant-TW"));
         assert_eq!(normalize_language_tag(" fr ").as_deref(), Some("fr"));
         assert_eq!(normalize_language_tag("FIL-ph").as_deref(), Some("fil-PH"));
     }

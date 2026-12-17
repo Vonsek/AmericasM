@@ -658,18 +658,16 @@ fn voluntary_exit_emits_seat_changed_minus_one_and_clears_committed() {
     let exit_events: Vec<_> = host
         .drain_outbound_events()
         .into_iter()
-        .filter(|e| {
-            matches!(
-                e,
-                OutboundEvent::Client { name, args, .. }
-                    if name == "cta:vehicles:seatChanged"
-                        && args.as_slice() == [
-                            ScriptValue::Int(car.net_id.raw().into()),
-                            ScriptValue::Int(other.raw().into()),
-                            ScriptValue::Int(-1),
-                        ]
-            )
-        })
+        .filter(|e| matches!(
+            e,
+            OutboundEvent::Client { name, args, .. }
+                if name == "cta:vehicles:seatChanged"
+                    && args.as_slice() == [
+                        ScriptValue::Int(car.net_id.raw().into()),
+                        ScriptValue::Int(other.raw().into()),
+                        ScriptValue::Int(-1),
+                    ]
+        ))
         .collect();
     assert!(
         !exit_events.is_empty(),

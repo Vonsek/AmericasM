@@ -123,8 +123,11 @@ pub fn validate_path_with_wasm_max_pages(
         .collect();
 
     for (dir_name, dir_path) in &pool_dirs {
-        let is_target = target_canonical
-            .contains(&dir_path.canonicalize().unwrap_or_else(|_| dir_path.clone()));
+        let is_target = target_canonical.contains(
+            &dir_path
+                .canonicalize()
+                .unwrap_or_else(|_| dir_path.clone()),
+        );
         let manifest_path = dir_path.join("resource.toml");
         if !manifest_path.is_file() {
             continue;
@@ -208,8 +211,8 @@ pub fn validate_path_with_wasm_max_pages(
         };
 
         // TypeScript compiles as the server would compile it; its Lua is checked below.
-        let typescript =
-            runtime_kind == Some(ScriptRuntimeKind::Lua) && !bundle.typescript_scripts().is_empty();
+        let typescript = runtime_kind == Some(ScriptRuntimeKind::Lua)
+            && !bundle.typescript_scripts().is_empty();
         if typescript {
             let compiler = americasm_typescript::ResourceCompiler::new(
                 std::env::temp_dir().join("americasm-cli-typescript"),
@@ -246,9 +249,7 @@ pub fn validate_path_with_wasm_max_pages(
                     ScriptRuntimeKind::Js => {
                         match fs::read_to_string(&full_path) {
                             Ok(source) => {
-                                if let Err(err) =
-                                    americasm_script_js::parser::parse_program(&source)
-                                {
+                                if let Err(err) = americasm_script_js::parser::parse_program(&source) {
                                     report.errors.push(format!(
                                         "[{res_name}] JavaScript syntax error in '{rel}': {err}"
                                     ));
@@ -583,11 +584,7 @@ mod r05_tests {
 
         // Runtime startup agrees with validation on 16 (pass), 17 (fail), and 256 (fail).
         let host = americasm_scripting::InMemoryHostApi::new();
-        for (dir, pages, expect_ok) in [
-            (&dir16, 16, true),
-            (&dir17, 17, false),
-            (&dir256, 256, false),
-        ] {
+        for (dir, pages, expect_ok) in [(&dir16, 16, true), (&dir17, 17, false), (&dir256, 256, false)] {
             let bundle = ResourceBundle::load_from_dir(dir).unwrap();
             let mut rt = americasm_script_wasm::WasmScriptRuntime::new(
                 americasm_scripting::ScriptSide::Server,

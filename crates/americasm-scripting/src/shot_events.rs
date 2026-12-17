@@ -265,7 +265,13 @@ mod tests {
 
         let e2 = c
             .record(
-                ShotFiredEvent::single(p1, 0x1b06_d571, [4.0, 5.0, 6.0], true, Some(PlayerId(9))),
+                ShotFiredEvent::single(
+                    p1,
+                    0x1b06_d571,
+                    [4.0, 5.0, 6.0],
+                    true,
+                    Some(PlayerId(9)),
+                ),
                 t0 + SHOT_FIRED_MIN_INTERVAL,
             )
             .expect("shot at interval boundary emits immediately");
@@ -336,27 +342,24 @@ mod tests {
         let t0 = Instant::now();
         let p1 = PlayerId(12);
 
-        assert!(
-            c.record(
+        assert!(c
+            .record(
                 ShotFiredEvent::single(p1, 0x1353_2244, [0.0; 3], false, None),
                 t0
             )
-            .is_some()
-        );
-        assert!(
-            c.record(
+            .is_some());
+        assert!(c
+            .record(
                 ShotFiredEvent::single(p1, 0x1353_2244, [1.0, 0.0, 0.0], false, None),
                 t0 + Duration::from_millis(20)
             )
-            .is_none()
-        );
-        assert!(
-            c.record(
+            .is_none());
+        assert!(c
+            .record(
                 ShotFiredEvent::single(p1, 0x1353_2244, [2.0, 0.0, 0.0], true, Some(PlayerId(99))),
                 t0 + Duration::from_millis(40)
             )
-            .is_none()
-        );
+            .is_none());
 
         let trailing = c
             .remove_player(p1)

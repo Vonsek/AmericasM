@@ -692,7 +692,9 @@ pub fn validate_resource_sql(
                 i = skip_optional_table_alias(&upper, i)?;
                 continue;
             }
-            if is_table_list_terminator(kw) && upper.get(i + 1).map(String::as_str) != Some(",") {
+            if is_table_list_terminator(kw)
+                && upper.get(i + 1).map(String::as_str) != Some(",")
+            {
                 table_list_depths.pop();
             }
         }

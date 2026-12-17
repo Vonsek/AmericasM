@@ -63,14 +63,7 @@ pub fn format_ts_api_params(params: &[ApiParamDoc], d: Dialect) -> String {
                 // One doc row may name several numbers ("x1, y1, z1").
                 p.name
                     .split(',')
-                    .map(|n| {
-                        (
-                            sanitize_ts_param_name(n.trim()),
-                            optional,
-                            false,
-                            ty.clone(),
-                        )
-                    })
+                    .map(|n| (sanitize_ts_param_name(n.trim()), optional, false, ty.clone()))
                     .collect()
             }
         })

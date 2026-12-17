@@ -593,10 +593,7 @@ impl DueJobDispatch {
             "lease_expires_utc_ms".to_owned(),
             ScriptValue::Int(self.lease_expires_utc_ms as i64),
         );
-        map.insert(
-            "is_catch_up".to_owned(),
-            ScriptValue::Bool(self.is_catch_up),
-        );
+        map.insert("is_catch_up".to_owned(), ScriptValue::Bool(self.is_catch_up));
         map.insert("is_retry".to_owned(), ScriptValue::Bool(self.is_retry));
         map.insert("manual_ack".to_owned(), ScriptValue::Bool(self.manual_ack));
         map.insert("payload".to_owned(), self.payload.clone());
@@ -732,10 +729,7 @@ impl JobInspectionView {
             "owner_resource".to_owned(),
             ScriptValue::Str(self.owner_resource.clone()),
         );
-        jm.insert(
-            "job_name".to_owned(),
-            ScriptValue::Str(self.job_name.clone()),
-        );
+        jm.insert("job_name".to_owned(), ScriptValue::Str(self.job_name.clone()));
         jm.insert(
             "handler_event".to_owned(),
             ScriptValue::Str(self.handler_event.clone()),
@@ -744,10 +738,7 @@ impl JobInspectionView {
             "state".to_owned(),
             ScriptValue::Str(self.state.as_str().to_owned()),
         );
-        jm.insert(
-            "is_recurring".to_owned(),
-            ScriptValue::Bool(self.is_recurring),
-        );
+        jm.insert("is_recurring".to_owned(), ScriptValue::Bool(self.is_recurring));
         jm.insert(
             "missed_policy".to_owned(),
             ScriptValue::Str(self.missed_policy.clone()),
@@ -782,10 +773,7 @@ impl JobInspectionView {
             ScriptValue::Int(self.pending_catch_up_count as i64),
         );
         if let Some(did) = self.active_dispatch_id {
-            jm.insert(
-                "active_dispatch_id".to_owned(),
-                ScriptValue::Int(did as i64),
-            );
+            jm.insert("active_dispatch_id".to_owned(), ScriptValue::Int(did as i64));
         }
         let next_idem = self.active_idempotency_key.clone().unwrap_or_else(|| {
             format!(
@@ -1053,9 +1041,11 @@ impl PersistentScheduler {
         dispatch_id: u64,
         now_utc_ms: u64,
     ) -> Result<bool, ScriptError> {
-        let Some(owner) = self.jobs.iter().find_map(|(k, j)| {
-            (j.active_dispatch_id == Some(dispatch_id)).then_some(k.owner_resource.clone())
-        }) else {
+        let Some(owner) = self
+            .jobs
+            .iter()
+            .find_map(|(k, j)| (j.active_dispatch_id == Some(dispatch_id)).then_some(k.owner_resource.clone()))
+        else {
             return Ok(false);
         };
         if owner != owner_resource {
@@ -1075,9 +1065,11 @@ impl PersistentScheduler {
         error_msg: &str,
         now_utc_ms: u64,
     ) -> Result<bool, ScriptError> {
-        let Some(owner) = self.jobs.iter().find_map(|(k, j)| {
-            (j.active_dispatch_id == Some(dispatch_id)).then_some(k.owner_resource.clone())
-        }) else {
+        let Some(owner) = self
+            .jobs
+            .iter()
+            .find_map(|(k, j)| (j.active_dispatch_id == Some(dispatch_id)).then_some(k.owner_resource.clone()))
+        else {
             return Ok(false);
         };
         if owner != owner_resource {
@@ -1307,10 +1299,10 @@ impl PersistentScheduler {
                         };
                         if should_purge {
                             if let Some(job) = self.jobs.remove(&key) {
-                                let idem =
-                                    job.active_idempotency_key.clone().unwrap_or_else(|| {
-                                        job.idempotency_key_for(job.occurrence_index)
-                                    });
+                                let idem = job
+                                    .active_idempotency_key
+                                    .clone()
+                                    .unwrap_or_else(|| job.idempotency_key_for(job.occurrence_index));
                                 self.metrics.total_orphans_purged =
                                     self.metrics.total_orphans_purged.saturating_add(1);
                                 self.pending_ops
@@ -1440,7 +1432,8 @@ impl PersistentScheduler {
                                     .to_owned(),
                             );
                             report.in_flight_dead_lettered += 1;
-                            self.metrics.total_failed = self.metrics.total_failed.saturating_add(1);
+                            self.metrics.total_failed =
+                                self.metrics.total_failed.saturating_add(1);
                             advance_after_exhausted_occurrence(job, now_utc_ms);
                             history_to_add.push(JobExecutionRecord {
                                 timestamp_utc_ms: now_utc_ms,
@@ -1602,7 +1595,8 @@ impl PersistentScheduler {
                     } else {
                         job.idempotency_key_for(job.occurrence_index)
                     };
-                    let lease_expires_utc_ms = now_utc_ms.saturating_add(job.execution_timeout_ms);
+                    let lease_expires_utc_ms =
+                        now_utc_ms.saturating_add(job.execution_timeout_ms);
 
                     job.state = JobState::Running;
                     job.current_attempt = attempt;
@@ -1613,7 +1607,8 @@ impl PersistentScheduler {
                     job.updated_at_utc_ms = now_utc_ms;
                     mutated = true;
 
-                    self.metrics.total_dispatched = self.metrics.total_dispatched.saturating_add(1);
+                    self.metrics.total_dispatched =
+                        self.metrics.total_dispatched.saturating_add(1);
                     if is_catch_up {
                         self.metrics.total_catch_up_runs =
                             self.metrics.total_catch_up_runs.saturating_add(1);
@@ -1966,9 +1961,8 @@ fn apply_missed_policy_if_overdue(
                         .next_run_utc_ms
                         .saturating_add(dropped.saturating_mul(interval_ms));
                     for i in 0..to_run {
-                        job.pending_catch_up.push_back(
-                            first_replayed.saturating_add(i.saturating_mul(interval_ms)),
-                        );
+                        job.pending_catch_up
+                            .push_back(first_replayed.saturating_add(i.saturating_mul(interval_ms)));
                     }
                     job.next_run_utc_ms = next_future_slot;
                     job.total_missed_skipped = job.total_missed_skipped.saturating_add(dropped);
@@ -2400,7 +2394,11 @@ pub fn parse_schedule_job_request(
     };
 
     // Allow common policy fields either inside `options` or directly on `schedule_spec`.
-    let lookup = |k: &str| opts_map.and_then(|m| m.get(k)).or_else(|| sched_map.get(k));
+    let lookup = |k: &str| {
+        opts_map
+            .and_then(|m| m.get(k))
+            .or_else(|| sched_map.get(k))
+    };
 
     let max_catch_up_opt = match lookup("max_catch_up") {
         Some(v) if !matches!(v, ScriptValue::Null) => Some(sv_as_u32(v, "max_catch_up")?),
@@ -2726,8 +2724,7 @@ mod tests {
         assert_eq!(d1_retry[0].attempt, 2);
         assert!(d1_retry[0].is_retry);
         assert_eq!(d1_retry[0].idempotency_key, slot1_key);
-        rec.report_success(d1_retry[0].dispatch_id, 130_060)
-            .unwrap();
+        rec.report_success(d1_retry[0].dispatch_id, 130_060).unwrap();
 
         // Remaining 2 catch-up slots execute cleanly at t=130_100 and t=130_200.
         let d2 = rec.poll_due(130_100, &active, 8);

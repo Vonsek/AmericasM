@@ -223,7 +223,8 @@ pub fn run_dev_watch(config: &DevWatchConfig) -> Result<DevWatchReport, String> 
     let files_tracked = snapshot.files.len();
 
     if config.once {
-        let (status, body) = trigger_resource_restart(&config.server_url, &token, &resource_name)?;
+        let (status, body) =
+            trigger_resource_restart(&config.server_url, &token, &resource_name)?;
         if !(200..300).contains(&status) {
             return Err(format!(
                 "POST /v1/resource/restart failed with HTTP {status}: {body}"
@@ -330,7 +331,8 @@ fn file_mtime_nanos(meta: &fs::Metadata) -> u128 {
 }
 
 fn hash_file(path: &Path) -> Result<[u8; 32], String> {
-    let bytes = fs::read(path).map_err(|e| format!("failed to hash {}: {e}", path.display()))?;
+    let bytes = fs::read(path)
+        .map_err(|e| format!("failed to hash {}: {e}", path.display()))?;
     Ok(*blake3::hash(&bytes).as_bytes())
 }
 
@@ -339,8 +341,8 @@ fn capture_recursive(
     dir: &Path,
     out: &mut BTreeMap<String, FileStamp>,
 ) -> Result<(), String> {
-    let entries =
-        fs::read_dir(dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("dir entry error in {}: {e}", dir.display()))?;
         let full = entry.path();
@@ -376,8 +378,8 @@ fn capture_incremental_recursive(
     prev: &BTreeMap<String, FileStamp>,
     out: &mut BTreeMap<String, FileStamp>,
 ) -> Result<(), String> {
-    let entries =
-        fs::read_dir(dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("dir entry error in {}: {e}", dir.display()))?;
         let full = entry.path();

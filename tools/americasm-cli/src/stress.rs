@@ -331,7 +331,11 @@ impl StressReport {
             out,
             "=== AmericasM LMP2/LMP3 Stress Verification [{verdict}] ==="
         );
-        let _ = writeln!(out, "{:<28} : {}", "Target Server", self.addr);
+        let _ = writeln!(
+            out,
+            "{:<28} : {}",
+            "Target Server", self.addr
+        );
         let _ = writeln!(
             out,
             "{:<28} : {}/{} connected ({} AEAD encrypted, {} handshake fail, {} disconnect)",
@@ -799,9 +803,7 @@ pub fn run_stress_test(config: &StressConfig) -> Result<StressReport, String> {
             if let Some(sample) = tracker.first_discontinuity_sample {
                 errors.push(format!(
                     "client {} observed player {} jump between samples {} and {sample}",
-                    c.idx,
-                    pid.raw(),
-                    sample - 1
+                    c.idx, pid.raw(), sample - 1
                 ));
             }
             total_remote_samples_checked += tracker.samples_processed;
@@ -825,7 +827,10 @@ pub fn run_stress_test(config: &StressConfig) -> Result<StressReport, String> {
     } else {
         loss_samples.iter().copied().sum::<f32>() / (loss_samples.len() as f32)
     };
-    let max_packet_loss_pct = loss_samples.iter().copied().fold(0.0f32, f32::max);
+    let max_packet_loss_pct = loss_samples
+        .iter()
+        .copied()
+        .fold(0.0f32, f32::max);
     let avg_rx_pps = if rx_pps_samples.is_empty() {
         0.0
     } else {
@@ -846,11 +851,7 @@ pub fn run_stress_test(config: &StressConfig) -> Result<StressReport, String> {
         total_state_updates_sent,
         total_snapshots_received,
         total_remote_samples_checked,
-        min_peer_samples: if min_peer_samples == u64::MAX {
-            0
-        } else {
-            min_peer_samples
-        },
+        min_peer_samples: if min_peer_samples == u64::MAX { 0 } else { min_peer_samples },
         chat_sent,
         chat_received,
         state_bags_sent,
