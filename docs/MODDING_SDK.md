@@ -47,7 +47,8 @@ Each resource runs in its own Lua 5.4 VM. These are the defaults in `crates/amer
 - The sandbox accepts Lua source text. It removes `io`, `package`, `debug`, `dofile`, `loadfile`, `load`, `require`, `collectgarbage`, `os.execute`, `os.remove`, `os.getenv` and `os.exit`. You can still call `os.time()`, `os.clock()`, `os.date()` and `os.difftime()`.
 - The default memory limit is 16 MiB per VM. The CPU watchdog warns at 0.5 ms per tick and interrupts a script when it detects that the script has exceeded 2 ms. Lua uses generational garbage collection with a 16 KiB step per tick.
 - Use `RegisterNetEvent` and `AddEventHandler` to listen for events. Send events locally with `TriggerEvent`, to the server with `TriggerServerEvent` or to a client with `TriggerClientEvent`.
-- Keep values a client sends to the server small: under about 16 KiB in total. The server accepts at most 12 events a second from each client (24 at once), so the client sends script events at most 8 a second and queues the rest. A larger value split into parts still arrives in order, but slowly (1 MiB takes about 3 minutes), and F8 says so. For large data, keep it on the server and let the client send only small requests or changes.
+- One event carries at most 900 bytes of encoded arguments (`MAX_EVENT_PAYLOAD_LEN`), and a name of at most 256 bytes. That is the limit for a single value too: a string, table or byte buffer whose encoded form is larger cannot be sent in one event. A client script event over the limit is refused: nothing is queued, the other events are not affected, and F8 prints a `[script]` line with the size and the limit. The server drops a larger event it would send to a client and logs a warning. Split a larger value into parts of about 700 bytes (room is left for the other arguments), one event each, with an index and a total, and put them back together in order on the other side.
+- Keep what a client sends to the server small: under about 16 KiB in total. The server accepts at most 12 events a second from each client (24 at once), so the client sends script events at most 8 a second and queues the rest. A larger value split into parts, as above, still arrives in order, but slowly (1 MiB takes about 3 minutes), and F8 says so. For large data, keep it on the server and let the client send only small requests or changes.
 - A server script can cap one event further for each player: `SetNetEventRateLimit('shop:buy', 3, 10000)` lets each player send `shop:buy` at most 3 times in any 10 seconds (count 1 to 1000, window 1 ms to 1 hour). The server limit above applies first. Extra events are dropped before any handler in any resource runs, the player is not kicked, and the server logs it and raises `onNetEventRateLimited(player, eventName)` at most once per window (and at most once a second) for that player and event. If several resources limit the same event, an event must pass all of their limits. A limit ends when the resource that set it stops or restarts; events without a limit behave as before.
 - To share a function, register it with `exports("fn", fn)`. Another resource can call it with `exports["other_res"]:fn(...)`.
 - For commands and controls, see `RegisterCommand` and `RegisterKeyMapping`. To share values, use `GlobalState.key`, `GetStateBag` or `SetStateBag`. The runtime combines changes each tick and skips unchanged values.
@@ -102,9 +103,24 @@ Put HTML, stylesheets and scripts in the manifest’s `[nui]` file list. The cli
 
 Keep JavaScript in separate files. The policy blocks inline scripts, `onclick=` handlers, `eval()` and external URLs. Display text from other players with `textContent`.
 
-Resource pages run in an `<iframe sandbox="allow-scripts allow-forms">` with an opaque origin. The page has no access to cookies, IndexedDB, `localStorage` or the contents of other frames. Use relative URLs for fonts and other assets.
+Each resource page runs in its own `<iframe>` with its own origin, `https://<label>.americasm-nui.local`, where the label is the resource name in lower case plus a short hash. A page has its own `localStorage`, IndexedDB and caches, and it cannot read other pages or the host page. Cookies are off. There is no limit on the number of pages: the browser loads them a few at a time and holds messages for a page until it has loaded. Use relative URLs for fonts and other assets.
 
-Send callbacks with `parent.postMessage({ callback, reqId, payload }, "https://americasm-nui.local")`. Check `event.source === window.parent` before handling a reply.
+Page options in `[nui]`:
+
+```toml
+[nui]
+page = "ui/index.html"
+lazy = true                    # load the page the first time it is used, not at resource start
+callback_strict_mode = true    # default: only this resource's own page may call its callbacks
+```
+
+A lazy page loads when the resource first sends it a message, asks for focus with `SetNuiFocus`, or is reloaded. It also receives the latest broadcast messages it missed. A manifest in the other format can set strict mode with `nui_callback_strict_mode 'true'` or `'false'`.
+
+Call a callback from the page with `fetch(`https://${GetParentResourceName()}/<callback>`, { method: 'POST', body: JSON.stringify(data) })`. The client script registers it with `RegisterNUICallback(name, function(data, cb) ... end)` and must call `cb(reply)`. It may call `cb` later, for example after a server reply. If it never does, the page gets `{}` once `cb` is collected. A callback that does not exist answers 404.
+
+A page may call another resource's callbacks with `https://<other>/<callback>` only if that resource sets `callback_strict_mode = false`. Build that URL in script, as in ``fetch(`https://${other}/<callback>`)``: the file check refuses a literal URL whose host is not the page's own resource. Otherwise the request resolves with a non-ok response, status 403 and an empty body, and the console logs that strict mode blocked it. To share data with other resources while strict mode stays on, use exports, plus a callback of your own that calls the export.
+
+A page can also post `parent.postMessage({ callback, reqId, payload }, "https://americasm-nui.local")` and check `event.source === window.parent` before handling the reply.
 
 WebView2 renders on a separate DirectComposition surface. Under Proton or Wine, the client can draw some interface elements itself if WebView2 is unavailable. Test custom menus on the platform you plan to use.
 
@@ -282,7 +298,7 @@ const balance = exports.bank.balance(1);       // typed when bank lists it under
 - Globals of the resource's other scripts on the same side are known to the type checker, so `shared/config.ts` can declare `const Config` for the others, as in Lua.
 - Lines match: a runtime error names the TypeScript file and line, for example `shop/server/main.ts:7`. For an imported file, the server log lists the line where it starts inside the script.
 - A syntax error stops the resource and names the file, line and column. Type errors are printed as warnings and the resource starts, unless `check = "error"`.
-- The compiled Lua is kept in `cache/typescript/` next to the resources folder, so an unchanged resource starts at once. Compiling takes about a second per script. Hot reload compiles a changed resource in the background before it restarts it; a `restart` that has to compile holds the server for that long. On a server with `require_signed_resources`, the TypeScript is what is signed and checked, and it is compiled fresh on every start.
+- Compiled Lua lives in `cache/typescript/` next to the resources folder. Unsigned servers can reuse it and precompile changes during hot reload. With `require_signed_resources`, the server verifies the TypeScript sources and compiles fresh on every start. Console, panel and hot reload restarts of signed TypeScript resources queue compilation in the background. The old version keeps running until the replacement passes validation. A queued reply (HTTP 202 in the panel API) confirms receipt. Check the server log for the result.
 - Lua rules apply: numbers are Lua numbers, `undefined` and `null` are `nil` (so an array cannot hold holes), and arrays count from 0 in TypeScript as usual. A function returning several values is typed `LuaMultiReturn<[...]>`; destructure it (`const [ok, x, y] = World3dToScreen2d(...)`). `Promise` and `async`/`await` work; use `Wait` inside `CreateThread` as in Lua.
 - `.d.ts` files in the resource are read for types. `.json` files can be imported. Folders with their own `package.json` (a web page's project, say) and `node_modules` are not read.
 

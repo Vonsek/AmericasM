@@ -21,6 +21,20 @@ pub struct ApiDocEntry {
     pub example: &'static str,
 }
 
+/// The vehicle parameter of the gearbox functions.
+const GEARBOX_VEHICLE_PARAM: ApiParamDoc = ApiParamDoc {
+    name: "vehicle",
+    lua_type: "integer|table",
+    description: "Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.",
+};
+
+/// The gear parameter of the gearbox functions.
+const GEAR_PARAM: ApiParamDoc = ApiParamDoc {
+    name: "gear",
+    lua_type: "integer",
+    description: "Gear number: 0 is reverse, 1 the first forward gear.",
+};
+
 /// The blip id parameter of the blip functions.
 const BLIP_PARAM: ApiParamDoc = ApiParamDoc {
     name: "blip",
@@ -345,6 +359,15 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "local gz = GetGroundZAt(x, y)",
     },
     ApiDocEntry {
+        name: "GetPlayerLanguage",
+        category: "Players",
+        side: "client",
+        summary: "Returns the player's language as a BCP 47 tag from their Windows settings, such as `pl-PL` or `pt-BR`, or `en-US` (English) when it cannot be read. Use it to pick a translation; it is the player's own setting, not the server's.",
+        params: &[],
+        returns: "string",
+        example: "local lang = GetPlayerLanguage() -- \"pl-PL\"\nlocal primary = lang:match('^%a+') -- \"pl\"",
+    },
+    ApiDocEntry {
         name: "GetScreenEffects",
         category: "Screen Effects",
         side: "client",
@@ -518,6 +541,28 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "local hp = GetPlayerHealth()",
     },
     ApiDocEntry {
+        name: "GetPlayerArmour",
+        category: "Players",
+        side: "client",
+        summary: "Returns the local player's armor from 0 to 100: the armor pieces they wear, as a share of their full value. Returns 0 when they wear no armor. Another player's armor is the `ped:armor` value of their `player:<id>` state bag.",
+        params: &[],
+        returns: "number",
+        example: "if GetPlayerArmour() < 50 then print('Armor low') end",
+    },
+    ApiDocEntry {
+        name: "SetPlayerArmour",
+        category: "Players",
+        side: "client",
+        summary: "Fills the armor pieces the local player wears to a value from 0 to 100 (clamped). Returns false when they wear no armor: the game cannot give armor to a player without an armor piece. Other players see the new value within a second.",
+        params: &[ApiParamDoc {
+            name: "armour",
+            lua_type: "number",
+            description: "Armor from 0 (empty) to 100 (full).",
+        }],
+        returns: "boolean",
+        example: "if not SetPlayerArmour(100) then print('No vest to fill') end",
+    },
+    ApiDocEntry {
         name: "IsPlayerInVehicle",
         category: "Players",
         side: "shared",
@@ -552,7 +597,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "AddBlipForCoord",
         category: "Blips",
         side: "client",
-        summary: "Creates a resource-owned map blip for a place (shown on the pause map and minimap, max 64 per resource) and returns its id. Optional 5th and 6th arguments set the sprite and colour as SetBlipSprite and SetBlipColour do.",
+        summary: "Creates a resource-owned map blip for a place (shown on the pause map and minimap, max 64 per resource) and returns its id. The optional sprite and colour work as SetBlipSprite and SetBlipColour.",
         params: &[
             ApiParamDoc {
                 name: "x",
@@ -573,6 +618,16 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
                 name: "label?",
                 lua_type: "string",
                 description: "Name on the map (<= 64 bytes). `BeginTextCommandSetBlipName` sets it too.",
+            },
+            ApiParamDoc {
+                name: "sprite?",
+                lua_type: "integer|string",
+                description: "Blip sprite, as for SetBlipSprite.",
+            },
+            ApiParamDoc {
+                name: "colour?",
+                lua_type: "integer|string",
+                description: "Blip colour, as for SetBlipColour.",
             },
         ],
         returns: "integer",
@@ -877,19 +932,6 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         }],
         returns: "nil",
         example: "BeginTextCommandSetBlipName('STRING')",
-    },
-    ApiDocEntry {
-        name: "AddTextComponentString",
-        category: "Blips",
-        side: "client",
-        summary: "Adds text to the text command being built. `AddTextComponentSubstringPlayerName` and `AddTextComponentSubstringPlainText` are the same.",
-        params: &[ApiParamDoc {
-            name: "text",
-            lua_type: "string",
-            description: "Text to add (a name is at most 64 bytes in all).",
-        }],
-        returns: "nil",
-        example: "AddTextComponentString('Garage')",
     },
     ApiDocEntry {
         name: "EndTextCommandSetBlipName",
@@ -1495,6 +1537,184 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         ],
         returns: "boolean",
         example: "SetDiscordRichPresenceAction(0, \"Join\", \"americasm://connect/play.example.com:30120\")",
+    },
+    ApiDocEntry {
+        name: "PlayAudioStream",
+        category: "Audio",
+        side: "client",
+        summary: "Plays an internet stream (http or https, MP3 or AAC, such as an internet radio station) or an audio file the resource sends to players (.mp3, .m4a, .aac, .ogg, .wav; list it under files) for this player, decoded while it plays. Local and private network addresses are refused. Returns the stream id, or nil when the source or options are not valid. The resource hears how it goes through the local event audioStreamState(id, state, detail) with state playing, ended or error. Streams end with their resource.",
+        params: &[
+            ApiParamDoc {
+                name: "source",
+                lua_type: "string",
+                description: "An http:// or https:// address, or a file path inside the resource (music/song.mp3).",
+            },
+            ApiParamDoc {
+                name: "opts",
+                lua_type: "table?",
+                description: "volume (0.0-1.0, default 1), fadeIn (seconds), coords (vector3) or entity (a vehicle or player ped) to place it in the world, range (metres heard, default 30, at most 500).",
+            },
+        ],
+        returns: "integer?",
+        example: "local id = PlayAudioStream(\"https://radio.example.com/live.mp3\", { entity = GetVehiclePedIsIn(PlayerPedId(), false), range = 25 })",
+    },
+    ApiDocEntry {
+        name: "StopAudioStream",
+        category: "Audio",
+        side: "client",
+        summary: "Fades out and ends an audio stream.",
+        params: &[
+            ApiParamDoc {
+                name: "id",
+                lua_type: "integer",
+                description: "The id PlayAudioStream returned.",
+            },
+        ],
+        returns: "boolean",
+        example: "StopAudioStream(id)",
+    },
+    ApiDocEntry {
+        name: "SetAudioStreamVolume",
+        category: "Audio",
+        side: "client",
+        summary: "Changes an audio stream's volume.",
+        params: &[
+            ApiParamDoc {
+                name: "id",
+                lua_type: "integer",
+                description: "The id PlayAudioStream returned.",
+            },
+            ApiParamDoc {
+                name: "volume",
+                lua_type: "number",
+                description: "0.0 to 1.0.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetAudioStreamVolume(id, 0.4)",
+    },
+    ApiDocEntry {
+        name: "SetAudioStreamCoords",
+        category: "Audio",
+        side: "client",
+        summary: "Places an audio stream at a point: it fades with distance and comes from that side. Takes x, y, z or a vector3.",
+        params: &[
+            ApiParamDoc {
+                name: "id",
+                lua_type: "integer",
+                description: "The id PlayAudioStream returned.",
+            },
+            ApiParamDoc {
+                name: "x",
+                lua_type: "number",
+                description: "X, or a vector3.",
+            },
+            ApiParamDoc {
+                name: "y",
+                lua_type: "number",
+                description: "Y (or the range after a vector3).",
+            },
+            ApiParamDoc {
+                name: "z",
+                lua_type: "number",
+                description: "Z.",
+            },
+            ApiParamDoc {
+                name: "range",
+                lua_type: "number?",
+                description: "Metres it is heard, default 30.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetAudioStreamCoords(id, 120.0, -40.5, 30.0, 40.0)",
+    },
+    ApiDocEntry {
+        name: "AttachAudioStreamToEntity",
+        category: "Audio",
+        side: "client",
+        summary: "Makes an audio stream follow a vehicle or a player's ped. In the vehicle it plays at full volume, like the car's radio; outside it fades with distance.",
+        params: &[
+            ApiParamDoc {
+                name: "id",
+                lua_type: "integer",
+                description: "The id PlayAudioStream returned.",
+            },
+            ApiParamDoc {
+                name: "entity",
+                lua_type: "integer",
+                description: "A vehicle handle or a player ped.",
+            },
+            ApiParamDoc {
+                name: "range",
+                lua_type: "number?",
+                description: "Metres it is heard, default 30.",
+            },
+        ],
+        returns: "boolean",
+        example: "AttachAudioStreamToEntity(id, vehicle, 25.0)",
+    },
+    ApiDocEntry {
+        name: "DetachAudioStream",
+        category: "Audio",
+        side: "client",
+        summary: "Takes an audio stream out of the world: it plays at the same level in both ears.",
+        params: &[
+            ApiParamDoc {
+                name: "id",
+                lua_type: "integer",
+                description: "The id PlayAudioStream returned.",
+            },
+        ],
+        returns: "boolean",
+        example: "DetachAudioStream(id)",
+    },
+    ApiDocEntry {
+        name: "GetPlayerRadioState",
+        category: "Audio",
+        side: "client",
+        summary: "Reads the game's own radio for this player: { known, inVehicle, on, station, custom }. station is the playing station's name hash (0 when off); custom is true while it is the server's own station (SetCustomRadioStation). known is false when this game build's radio cannot be read. The station is known for the driver; a passenger reads 0.",
+        params: &[],
+        returns: "table",
+        example: "local radio = GetPlayerRadioState()\nif radio.on then StopAudioStream(id) end",
+    },
+    ApiDocEntry {
+        name: "SetCustomRadioStation",
+        category: "Audio",
+        side: "client",
+        summary: "Puts the server's own 24/7 station on the game's radio wheel: name is shown on the wheel, url is a live MP3 or AAC stream (public http or https address). The stream plays through the game's own car radio (car speakers, doors, distance, the player's radio volume) and every player tunes in to the same live stream. picture is a PNG the resource ships under [stream] assets, shown on the wheel (cropped to a square, scaled to 256 x 256; 4 MB at most). Calling it again changes the name, address, volume or picture. Returns false for a bad name, address or picture path.",
+        params: &[
+            ApiParamDoc {
+                name: "name",
+                lua_type: "string",
+                description: "Name on the radio wheel (48 bytes at most).",
+            },
+            ApiParamDoc {
+                name: "url",
+                lua_type: "string",
+                description: "Live stream address: http:// or https:// with a public host.",
+            },
+            ApiParamDoc {
+                name: "volume",
+                lua_type: "number?",
+                description: "0.0 to 1.0 (default 1.0), on top of the player's radio volume.",
+            },
+            ApiParamDoc {
+                name: "picture",
+                lua_type: "string?",
+                description: "The resource's PNG for the wheel, such as \"media/station.png\" (listed under [stream] assets).",
+            },
+        ],
+        returns: "boolean",
+        example: "SetCustomRadioStation(\"Night FM\", \"https://example.com/live.mp3\", 0.8, \"media/station.png\")",
+    },
+    ApiDocEntry {
+        name: "ClearCustomRadioStation",
+        category: "Audio",
+        side: "client",
+        summary: "Takes the server's station off the air. It stays on the wheel as \"Off air\" until a station is set again; it also goes quiet when the resource that set it stops.",
+        params: &[],
+        returns: "boolean",
+        example: "ClearCustomRadioStation()",
     },
     ApiDocEntry {
         name: "SetPlayerRoutingBucket",
@@ -2256,7 +2476,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
             ApiParamDoc {
                 name: "handler",
                 lua_type: "fun(data: table, cb: fun(reply: any))",
-                description: "Lua handler receiving parsed JSON payload and reply callback `cb(table)`.",
+                description: "Lua handler receiving the parsed JSON payload and the reply callback `cb(table)`. Call `cb` once, now or later (for example after a server reply); the page's `fetch` waits for it. If `cb` is never called, the page gets `{}` once `cb` is collected. With callback strict mode on (the default, `[nui] callback_strict_mode`), only this resource's own page can call it; other pages get HTTP 403 with an empty body.",
             },
         ],
         returns: "boolean",
@@ -2494,6 +2714,201 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         ],
         returns: "boolean",
         example: "SetVehicleDirt(netId, 0.0)",
+    },
+    ApiDocEntry {
+        name: "GetPlayerVehicle",
+        category: "Vehicles",
+        side: "shared",
+        summary: "The car a player sits in and the seat: (netId, seat), or (0, -1) when the player is on foot. Seat 0 is the driver.",
+        params: &[
+            ApiParamDoc {
+                name: "playerId",
+                lua_type: "integer?",
+                description: "The player; the local player when left out.",
+            },
+        ],
+        returns: "integer, integer",
+        example: "local netId, seat = GetPlayerVehicle()",
+    },
+    ApiDocEntry {
+        name: "GetKnownVehicles",
+        category: "Vehicles",
+        side: "shared",
+        summary: "The network ids of every car the script side knows about: on a client the cars in its snapshot, on the server every world car.",
+        params: &[],
+        returns: "integer[]",
+        example: "for _, netId in ipairs(GetKnownVehicles()) do print(netId) end",
+    },
+    ApiDocEntry {
+        name: "GetVehicleState",
+        category: "Vehicles",
+        side: "shared",
+        summary: "A car's tracked state by network id, or nil for an unknown car. Fields: model, x, y, z, heading, speed, occupants (seat to player id). From the flags the driver's client sends: lights (0 off or game-controlled normal, 1 low beam, 2 high beam: the game's real light state cannot be read, so the H key and script light calls are what is tracked), indicators ({left, right}, set by script calls and the three indicator keys) and engine_on (true unless a script called SetVehicleEngineOn(false)). A car known only from a player's report has no lights, indicators or engine_on (nil). gear (0 is reverse, 1 first, same as GetVehicleGear) is set on a client only, and only while the game has the car's gearbox awake. No rpm, no exact light state and no true neutral yet.",
+        params: &[
+            ApiParamDoc {
+                name: "netId",
+                lua_type: "integer",
+                description: "The car's network id.",
+            },
+        ],
+        returns: "table?",
+        example: "local s = GetVehicleState(netId); if s and s.indicators.left then print('left') end",
+    },
+    ApiDocEntry {
+        name: "SetPlayerSeatbelt",
+        category: "Players",
+        side: "client",
+        summary: "Sets the local player's seatbelt flag, shared with everyone through the player state bag (player:custom:seatbelt). Only a flag for dashboards and scripts: the game has no seatbelt physics. false when there is no local player.",
+        params: &[
+            ApiParamDoc {
+                name: "on",
+                lua_type: "boolean",
+                description: "Belted or not.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetPlayerSeatbelt(true)",
+    },
+    ApiDocEntry {
+        name: "GetPlayerSeatbelt",
+        category: "Players",
+        side: "shared",
+        summary: "The seatbelt flag set with SetPlayerSeatbelt; false when never set.",
+        params: &[
+            ApiParamDoc {
+                name: "playerId",
+                lua_type: "integer?",
+                description: "The player; the local player when left out.",
+            },
+        ],
+        returns: "boolean",
+        example: "if GetPlayerSeatbelt() then print('belted') end",
+    },
+    ApiDocEntry {
+        name: "GetStreetNameAtCoord",
+        category: "World",
+        side: "client",
+        summary: "The street at a position. Gives two integers, the street name hash and the crossing street hash (0 for none). This build has no native that turns a hash into text, so match the hashes against a table of your own street names; zone names are not available yet.",
+        params: &[
+            ApiParamDoc {
+                name: "x",
+                lua_type: "number",
+                description: "World x.",
+            },
+            ApiParamDoc {
+                name: "y",
+                lua_type: "number",
+                description: "World y.",
+            },
+            ApiParamDoc {
+                name: "z",
+                lua_type: "number",
+                description: "World z.",
+            },
+        ],
+        returns: "integer, integer",
+        example: "local street, crossing = GetStreetNameAtCoord(x, y, z)",
+    },
+    ApiDocEntry {
+        name: "GetPedStamina",
+        category: "Players",
+        side: "client",
+        summary: "A ped's current stamina in the game's own units; divide by GetPedMaxStamina for a 0..1 bar.",
+        params: &[
+            ApiParamDoc {
+                name: "ped",
+                lua_type: "integer|table",
+                description: "A ped handle, for example PlayerPedId().",
+            },
+        ],
+        returns: "number",
+        example: "local pct = GetPedStamina(ped) / GetPedMaxStamina(ped)",
+    },
+    ApiDocEntry {
+        name: "GetPedMaxStamina",
+        category: "Players",
+        side: "client",
+        summary: "A ped's maximum stamina in the game's own units.",
+        params: &[
+            ApiParamDoc {
+                name: "ped",
+                lua_type: "integer|table",
+                description: "A ped handle, for example PlayerPedId().",
+            },
+        ],
+        returns: "number",
+        example: "local max = GetPedMaxStamina(PlayerPedId())",
+    },
+    ApiDocEntry {
+        name: "GetVehicleGear",
+        category: "Vehicles",
+        side: "client",
+        summary: "The gear a car is in: 0 is reverse, 1 the first forward gear. nil for anything that is not a car with a gearbox, and for a parked car whose gearbox the game has not woken yet (one nobody has driven); every gearbox function answers nil or false for such a car until it moves.",
+        params: &[GEARBOX_VEHICLE_PARAM],
+        returns: "integer?",
+        example: "local gear = GetVehicleGear(GetVehicleNativeHandle(netId))",
+    },
+    ApiDocEntry {
+        name: "SetVehicleGear",
+        category: "Vehicles",
+        side: "client",
+        summary: "Puts a car in a gear it has (0 is reverse). The game's own gearbox keeps shifting afterwards; set the highest gear too to hold a gear. false for a gear the car does not have. Works on the client's own copy of the car: other players do not see the change.",
+        params: &[
+            GEARBOX_VEHICLE_PARAM,
+            GEAR_PARAM,
+        ],
+        returns: "boolean",
+        example: "SetVehicleGear(veh, 1)",
+    },
+    ApiDocEntry {
+        name: "GetVehicleHighGear",
+        category: "Vehicles",
+        side: "client",
+        summary: "The highest gear a car shifts up to, or nil.",
+        params: &[GEARBOX_VEHICLE_PARAM],
+        returns: "integer?",
+        example: "local top = GetVehicleHighGear(veh)",
+    },
+    ApiDocEntry {
+        name: "SetVehicleHighGear",
+        category: "Vehicles",
+        side: "client",
+        summary: "Sets the highest gear a car shifts up to, with the game's own setter: a forward gear the car has, not below its lowest. A car in a higher gear shifts down to it. false otherwise. Works on the client's own copy of the car: other players do not see the change.",
+        params: &[
+            GEARBOX_VEHICLE_PARAM,
+            GEAR_PARAM,
+        ],
+        returns: "boolean",
+        example: "SetVehicleHighGear(veh, 3)",
+    },
+    ApiDocEntry {
+        name: "GetVehicleGearRatio",
+        category: "Vehicles",
+        side: "client",
+        summary: "A gear's ratio (gear 0 is reverse), or nil for a gear the car does not have.",
+        params: &[
+            GEARBOX_VEHICLE_PARAM,
+            GEAR_PARAM,
+        ],
+        returns: "number?",
+        example: "for g = 0, GetVehicleHighGear(veh) do print(g, GetVehicleGearRatio(veh, g)) end",
+    },
+    ApiDocEntry {
+        name: "SetVehicleGearRatio",
+        category: "Vehicles",
+        side: "client",
+        summary: "Sets a gear's ratio: finite, not 0, at most 100 either way, and with the sign the gear has now. false otherwise. Works on the client's own copy of the car: other players do not see the change.",
+        params: &[
+            GEARBOX_VEHICLE_PARAM,
+            GEAR_PARAM,
+            ApiParamDoc {
+                name: "ratio",
+                lua_type: "number",
+                description: "The new ratio.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetVehicleGearRatio(veh, 1, GetVehicleGearRatio(veh, 1) * 1.2)",
     },
     ApiDocEntry {
         name: "SetDoorState",
@@ -3647,7 +4062,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
             },
         ],
         returns: "nil",
-        example: "DrawSprite('my_tv', 'screen', 0.8, 0.2, 0.3, 0.3, 0.0, 255, 255, 255, 255)",
+        example: "DrawSprite('my_tv', 'screen', 0.8, 0.2, 0.3, 0.3, 0.0)",
     },
     ApiDocEntry {
         name: "SetDuiWorldQuad",
@@ -3728,6 +4143,210 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         params: &[DUI_PARAM],
         returns: "nil",
         example: "ClearDuiWorldQuad(dui)",
+    },
+    ApiDocEntry {
+        name: "SendDuiMouseMove",
+        category: "DUI",
+        side: "client",
+        summary: "Moves the mouse over a DUI page of this resource, in the page's own pixels (pointer and mouse move events in the page). The DUI id or its GetDuiHandle string.",
+        params: &[
+            DUI_PARAM,
+            ApiParamDoc {
+                name: "x",
+                lua_type: "integer",
+                description: "Page x in CSS pixels.",
+            },
+            ApiParamDoc {
+                name: "y",
+                lua_type: "integer",
+                description: "Page y in CSS pixels.",
+            },
+        ],
+        returns: "nil",
+        example: "SendDuiMouseMove(dui, 320, 180)",
+    },
+    ApiDocEntry {
+        name: "SendDuiMouseDown",
+        category: "DUI",
+        side: "client",
+        summary: "Presses a mouse button over a DUI page of this resource at the last SendDuiMouseMove position.",
+        params: &[
+            DUI_PARAM,
+            ApiParamDoc {
+                name: "button?",
+                lua_type: "string",
+                description: "'left' (default), 'middle' or 'right'.",
+            },
+        ],
+        returns: "nil",
+        example: "SendDuiMouseDown(dui, 'left')",
+    },
+    ApiDocEntry {
+        name: "SendDuiMouseUp",
+        category: "DUI",
+        side: "client",
+        summary: "Releases a mouse button over a DUI page of this resource (a down then up makes a click).",
+        params: &[
+            DUI_PARAM,
+            ApiParamDoc {
+                name: "button?",
+                lua_type: "string",
+                description: "'left' (default), 'middle' or 'right'.",
+            },
+        ],
+        returns: "nil",
+        example: "SendDuiMouseUp(dui, 'left')",
+    },
+    ApiDocEntry {
+        name: "SendDuiMouseWheel",
+        category: "DUI",
+        side: "client",
+        summary: "Scrolls the mouse wheel over a DUI page of this resource, in pixels.",
+        params: &[
+            DUI_PARAM,
+            ApiParamDoc {
+                name: "deltaY",
+                lua_type: "integer",
+                description: "Vertical scroll in pixels (positive scrolls down).",
+            },
+            ApiParamDoc {
+                name: "deltaX?",
+                lua_type: "integer",
+                description: "Horizontal scroll in pixels.",
+            },
+        ],
+        returns: "nil",
+        example: "SendDuiMouseWheel(dui, 120)",
+    },
+    ApiDocEntry {
+        name: "DrawSpritePoly",
+        category: "DUI",
+        side: "client",
+        summary: "Draws one textured world triangle this tick. Only DUI textures for now: two triangles of the same texture whose texture coordinates together reach the four page corners show the page on that quad, projected with the live camera (the page follows the texture coordinates, so a mirrored mesh still reads the right way). Call both triangles every tick (Wait(0) loop). Drawn over the world (no depth test yet).",
+        params: &[
+            ApiParamDoc {
+                name: "x1",
+                lua_type: "number",
+                description: "Vertex 1 world X.",
+            },
+            ApiParamDoc {
+                name: "y1",
+                lua_type: "number",
+                description: "Vertex 1 world Y.",
+            },
+            ApiParamDoc {
+                name: "z1",
+                lua_type: "number",
+                description: "Vertex 1 world Z.",
+            },
+            ApiParamDoc {
+                name: "x2",
+                lua_type: "number",
+                description: "Vertex 2 world X.",
+            },
+            ApiParamDoc {
+                name: "y2",
+                lua_type: "number",
+                description: "Vertex 2 world Y.",
+            },
+            ApiParamDoc {
+                name: "z2",
+                lua_type: "number",
+                description: "Vertex 2 world Z.",
+            },
+            ApiParamDoc {
+                name: "x3",
+                lua_type: "number",
+                description: "Vertex 3 world X.",
+            },
+            ApiParamDoc {
+                name: "y3",
+                lua_type: "number",
+                description: "Vertex 3 world Y.",
+            },
+            ApiParamDoc {
+                name: "z3",
+                lua_type: "number",
+                description: "Vertex 3 world Z.",
+            },
+            ApiParamDoc {
+                name: "r",
+                lua_type: "integer",
+                description: "Red (ignored).",
+            },
+            ApiParamDoc {
+                name: "g",
+                lua_type: "integer",
+                description: "Green (ignored).",
+            },
+            ApiParamDoc {
+                name: "b",
+                lua_type: "integer",
+                description: "Blue (ignored).",
+            },
+            ApiParamDoc {
+                name: "a",
+                lua_type: "integer",
+                description: "Alpha (ignored).",
+            },
+            ApiParamDoc {
+                name: "txd",
+                lua_type: "string",
+                description: "Texture dictionary.",
+            },
+            ApiParamDoc {
+                name: "name",
+                lua_type: "string",
+                description: "Texture name.",
+            },
+            ApiParamDoc {
+                name: "u1",
+                lua_type: "number",
+                description: "Vertex 1 texture U (0..1).",
+            },
+            ApiParamDoc {
+                name: "v1",
+                lua_type: "number",
+                description: "Vertex 1 texture V (0..1).",
+            },
+            ApiParamDoc {
+                name: "w1",
+                lua_type: "number",
+                description: "Vertex 1 texture W (ignored).",
+            },
+            ApiParamDoc {
+                name: "u2",
+                lua_type: "number",
+                description: "Vertex 2 texture U (0..1).",
+            },
+            ApiParamDoc {
+                name: "v2",
+                lua_type: "number",
+                description: "Vertex 2 texture V (0..1).",
+            },
+            ApiParamDoc {
+                name: "w2",
+                lua_type: "number",
+                description: "Vertex 2 texture W (ignored).",
+            },
+            ApiParamDoc {
+                name: "u3",
+                lua_type: "number",
+                description: "Vertex 3 texture U (0..1).",
+            },
+            ApiParamDoc {
+                name: "v3",
+                lua_type: "number",
+                description: "Vertex 3 texture V (0..1).",
+            },
+            ApiParamDoc {
+                name: "w3",
+                lua_type: "number",
+                description: "Vertex 3 texture W (ignored).",
+            },
+        ],
+        returns: "nil",
+        example: "DrawSpritePoly(tl.x, tl.y, tl.z, tr.x, tr.y, tr.z, br.x, br.y, br.z, 255, 255, 255, 255, 'my_tv', 'screen', 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0)",
     },
     // ---- Drawing: per-frame HUD text and boxes (client) ----
     ApiDocEntry {
@@ -3874,7 +4493,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "AddTextComponentString",
         category: "Drawing",
         side: "client",
-        summary: "Adds text to the current text command (also `AddTextComponentSubstringPlayerName`; `AddTextComponentSubstringTextLabel(label)` adds a label's text). At most 32 components, 1024 bytes of text.",
+        summary: "Adds text to the current text command: drawn text, or a blip name after `BeginTextCommandSetBlipName` (a name is at most 64 bytes in all). `AddTextComponentSubstringPlayerName`, `AddTextComponentSubstringPlainText`, `AddTextComponentSubstringWebsite` and `AddTextComponentSubstringKeyboardDisplay` are the same; `AddTextComponentSubstringTextLabel(label)` adds a label's text. At most 32 components, 1024 bytes of text.",
         params: &[ApiParamDoc {
             name: "text",
             lua_type: "string",
@@ -4060,7 +4679,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
             },
         ],
         returns: "nil",
-        example: "SetDrawOrigin(c.x, c.y, c.z + 1.0, 0)\nSetTextCentre(true)\nBeginTextCommandDisplayText('STRING')\nAddTextComponentString('Hello')\nEndTextCommandDisplayText(0.0, 0.0)\nClearDrawOrigin()",
+        example: "SetDrawOrigin(c.x, c.y, c.z + 1.0)\nSetTextCentre(true)\nBeginTextCommandDisplayText('STRING')\nAddTextComponentString('Hello')\nEndTextCommandDisplayText(0.0, 0.0)\nClearDrawOrigin()",
     },
     ApiDocEntry {
         name: "ClearDrawOrigin",
@@ -4118,11 +4737,18 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         category: "Natives",
         side: "client",
         summary: "InvokeNative, with the result read as a float.",
-        params: &[ApiParamDoc {
-            name: "hash",
-            lua_type: "integer|string",
-            description: "Native hash.",
-        }],
+        params: &[
+            ApiParamDoc {
+                name: "hash",
+                lua_type: "integer|string",
+                description: "Native hash.",
+            },
+            ApiParamDoc {
+                name: "...",
+                lua_type: "any",
+                description: "The native's arguments, as for InvokeNative (at most 24).",
+            },
+        ],
         returns: "number, ...",
         example: "local v = InvokeNativeFloat('0xb6ffecab2549fe11')",
     },
@@ -4131,11 +4757,18 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         category: "Natives",
         side: "client",
         summary: "InvokeNative, with the result read as a boolean.",
-        params: &[ApiParamDoc {
-            name: "hash",
-            lua_type: "integer|string",
-            description: "Native hash.",
-        }],
+        params: &[
+            ApiParamDoc {
+                name: "hash",
+                lua_type: "integer|string",
+                description: "Native hash.",
+            },
+            ApiParamDoc {
+                name: "...",
+                lua_type: "any",
+                description: "The native's arguments, as for InvokeNative (at most 24).",
+            },
+        ],
         returns: "boolean, ...",
         example: "local yes = InvokeNativeBool(hash, entity)",
     },
@@ -4144,11 +4777,18 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         category: "Natives",
         side: "client",
         summary: "InvokeNative, with the result read as a vector (two slots: x, y then z).",
-        params: &[ApiParamDoc {
-            name: "hash",
-            lua_type: "integer|string",
-            description: "Native hash.",
-        }],
+        params: &[
+            ApiParamDoc {
+                name: "hash",
+                lua_type: "integer|string",
+                description: "Native hash.",
+            },
+            ApiParamDoc {
+                name: "...",
+                lua_type: "any",
+                description: "The native's arguments, as for InvokeNative (at most 24).",
+            },
+        ],
         returns: "table, ...",
         example: "local pos = InvokeNativeVector(hash, entity) -- pos.x, pos.y, pos.z",
     },
@@ -4157,22 +4797,67 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         category: "Natives",
         side: "client",
         summary: "InvokeNative, with the result read as a pointer to text (nil when unreadable).",
-        params: &[ApiParamDoc {
-            name: "hash",
-            lua_type: "integer|string",
-            description: "Native hash.",
-        }],
+        params: &[
+            ApiParamDoc {
+                name: "hash",
+                lua_type: "integer|string",
+                description: "Native hash.",
+            },
+            ApiParamDoc {
+                name: "...",
+                lua_type: "any",
+                description: "The native's arguments, as for InvokeNative (at most 24).",
+            },
+        ],
         returns: "string?, ...",
         example: "local name = InvokeNativeString(hash, ...)",
+    },
+    ApiDocEntry {
+        name: "UiPromptSetText",
+        category: "Natives",
+        side: "client",
+        summary: "Sets the label of one of the game's own interaction prompts (made with UiPromptRegisterBegin; set its button, mode and type with the UiPrompt natives, then UiPromptRegisterEnd). Up to 120 bytes, control characters dropped. True when set. Prompts a resource made are deleted when it stops.",
+        params: &[
+            ApiParamDoc {
+                name: "prompt",
+                lua_type: "integer",
+                description: "Prompt handle from UiPromptRegisterBegin.",
+            },
+            ApiParamDoc {
+                name: "text",
+                lua_type: "string",
+                description: "The label shown next to the button.",
+            },
+        ],
+        returns: "boolean",
+        example: "local p = InvokeNative(0xA5AE6BE6FB06821B) -- UiPromptRegisterBegin\nUiPromptSetText(p, 'Pick the lock')",
     },
     ApiDocEntry {
         name: "PointerValueInt",
         category: "Natives",
         side: "client",
-        summary: "An out-argument for InvokeNative*: the native writes an integer there, returned after the result. PointerValueFloat and PointerValueVector work the same way.",
+        summary: "An out-argument for InvokeNative*: the native writes an integer there, returned after the result. See also PointerValueFloat and PointerValueVector.",
         params: &[],
         returns: "table",
         example: "local ok, value = InvokeNativeBool(hash, PointerValueInt())",
+    },
+    ApiDocEntry {
+        name: "PointerValueFloat",
+        category: "Natives",
+        side: "client",
+        summary: "An out-argument for InvokeNative*: the native writes a float there, returned after the result.",
+        params: &[],
+        returns: "table",
+        example: "local ok, z = InvokeNativeBool(hash, x, y, 1000.0, PointerValueFloat(), false)",
+    },
+    ApiDocEntry {
+        name: "PointerValueVector",
+        category: "Natives",
+        side: "client",
+        summary: "An out-argument for InvokeNative*: the native writes a vector there (x, y, z), returned after the result.",
+        params: &[],
+        returns: "table",
+        example: "local ok, pos = InvokeNativeBool(hash, entity, PointerValueVector())",
     },
     ApiDocEntry {
         name: "DoesNativeExist",

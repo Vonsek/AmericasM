@@ -4,6 +4,118 @@
 
 ## Audio
 
+### `PlayAudioStream(source: string, opts: table?) -> integer?` (`client`)
+
+Plays an internet stream (http or https, MP3 or AAC, such as an internet radio station) or an audio file the resource sends to players (.mp3, .m4a, .aac, .ogg, .wav; list it under files) for this player, decoded while it plays. Local and private network addresses are refused. Returns the stream id, or nil when the source or options are not valid. The resource hears how it goes through the local event audioStreamState(id, state, detail) with state playing, ended or error. Streams end with their resource.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `source` | `string` | An http:// or https:// address, or a file path inside the resource (music/song.mp3). |
+| `opts` | `table?` | volume (0.0-1.0, default 1), fadeIn (seconds), coords (vector3) or entity (a vehicle or player ped) to place it in the world, range (metres heard, default 30, at most 500). |
+
+```lua
+local id = PlayAudioStream("https://radio.example.com/live.mp3", { entity = GetVehiclePedIsIn(PlayerPedId(), false), range = 25 })
+```
+
+### `StopAudioStream(id: integer) -> boolean` (`client`)
+
+Fades out and ends an audio stream.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `id` | `integer` | The id PlayAudioStream returned. |
+
+```lua
+StopAudioStream(id)
+```
+
+### `SetAudioStreamVolume(id: integer, volume: number) -> boolean` (`client`)
+
+Changes an audio stream's volume.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `id` | `integer` | The id PlayAudioStream returned. |
+| `volume` | `number` | 0.0 to 1.0. |
+
+```lua
+SetAudioStreamVolume(id, 0.4)
+```
+
+### `SetAudioStreamCoords(id: integer, x: number, y: number, z: number, range: number?) -> boolean` (`client`)
+
+Places an audio stream at a point: it fades with distance and comes from that side. Takes x, y, z or a vector3.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `id` | `integer` | The id PlayAudioStream returned. |
+| `x` | `number` | X, or a vector3. |
+| `y` | `number` | Y (or the range after a vector3). |
+| `z` | `number` | Z. |
+| `range` | `number?` | Metres it is heard, default 30. |
+
+```lua
+SetAudioStreamCoords(id, 120.0, -40.5, 30.0, 40.0)
+```
+
+### `AttachAudioStreamToEntity(id: integer, entity: integer, range: number?) -> boolean` (`client`)
+
+Makes an audio stream follow a vehicle or a player's ped. In the vehicle it plays at full volume, like the car's radio; outside it fades with distance.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `id` | `integer` | The id PlayAudioStream returned. |
+| `entity` | `integer` | A vehicle handle or a player ped. |
+| `range` | `number?` | Metres it is heard, default 30. |
+
+```lua
+AttachAudioStreamToEntity(id, vehicle, 25.0)
+```
+
+### `DetachAudioStream(id: integer) -> boolean` (`client`)
+
+Takes an audio stream out of the world: it plays at the same level in both ears.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `id` | `integer` | The id PlayAudioStream returned. |
+
+```lua
+DetachAudioStream(id)
+```
+
+### `GetPlayerRadioState() -> table` (`client`)
+
+Reads the game's own radio for this player: { known, inVehicle, on, station, custom }. station is the playing station's name hash (0 when off); custom is true while it is the server's own station (SetCustomRadioStation). known is false when this game build's radio cannot be read. The station is known for the driver; a passenger reads 0.
+
+```lua
+local radio = GetPlayerRadioState()
+if radio.on then StopAudioStream(id) end
+```
+
+### `SetCustomRadioStation(name: string, url: string, volume: number?, picture: string?) -> boolean` (`client`)
+
+Puts the server's own 24/7 station on the game's radio wheel: name is shown on the wheel, url is a live MP3 or AAC stream (public http or https address). The stream plays through the game's own car radio (car speakers, doors, distance, the player's radio volume) and every player tunes in to the same live stream. picture is a PNG the resource ships under [stream] assets, shown on the wheel (cropped to a square, scaled to 256 x 256; 4 MB at most). Calling it again changes the name, address, volume or picture. Returns false for a bad name, address or picture path.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `name` | `string` | Name on the radio wheel (48 bytes at most). |
+| `url` | `string` | Live stream address: http:// or https:// with a public host. |
+| `volume` | `number?` | 0.0 to 1.0 (default 1.0), on top of the player's radio volume. |
+| `picture` | `string?` | The resource's PNG for the wheel, such as "media/station.png" (listed under [stream] assets). |
+
+```lua
+SetCustomRadioStation("Night FM", "https://example.com/live.mp3", 0.8, "media/station.png")
+```
+
+### `ClearCustomRadioStation() -> boolean` (`client`)
+
+Takes the server's station off the air. It stays on the wheel as "Off air" until a station is set again; it also goes quiet when the resource that set it stops.
+
+```lua
+ClearCustomRadioStation()
+```
+
 ### `SetPlayerGameVolume(source: integer, volume: number) -> boolean` (`server`)
 
 Sets the volume of one player's game sound (world, radio, weapons), from 0.0 (silent) to 1.0 (normal) (`audio` capability required on `api_version >= 2`). Voice chat and PlayPlayerSound sounds are not affected. The player's own volume comes back when the resource stops or the player leaves the server.
@@ -95,9 +207,9 @@ StopAllPlayerSounds(source)
 
 ## Blips
 
-### `AddBlipForCoord(x: number, y: number, z: number, label?: string) -> integer` (`client`)
+### `AddBlipForCoord(x: number, y: number, z: number, label?: string, sprite?: integer|string, colour?: integer|string) -> integer` (`client`)
 
-Creates a resource-owned map blip for a place (shown on the pause map and minimap, max 64 per resource) and returns its id. Optional 5th and 6th arguments set the sprite and colour as SetBlipSprite and SetBlipColour do.
+Creates a resource-owned map blip for a place (shown on the pause map and minimap, max 64 per resource) and returns its id. The optional sprite and colour work as SetBlipSprite and SetBlipColour.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -105,6 +217,8 @@ Creates a resource-owned map blip for a place (shown on the pause map and minima
 | `y` | `number` | World Y coordinate. |
 | `z` | `number` | World Z coordinate. |
 | `label?` | `string` | Name on the map (<= 64 bytes). `BeginTextCommandSetBlipName` sets it too. |
+| `sprite?` | `integer|string` | Blip sprite, as for SetBlipSprite. |
+| `colour?` | `integer|string` | Blip colour, as for SetBlipColour. |
 
 ```lua
 local blip = AddBlipForCoord(298.5, -584.2, 43.3, 'Hospital')
@@ -364,18 +478,6 @@ Starts a blip name. Pass 'STRING' and add the text with `AddTextComponentString`
 
 ```lua
 BeginTextCommandSetBlipName('STRING')
-```
-
-### `AddTextComponentString(text: string) -> nil` (`client`)
-
-Adds text to the text command being built. `AddTextComponentSubstringPlayerName` and `AddTextComponentSubstringPlainText` are the same.
-
-| Parameter | Type | Description |
-|---|---|---|
-| `text` | `string` | Text to add (a name is at most 64 bytes in all). |
-
-```lua
-AddTextComponentString('Garage')
 ```
 
 ### `EndTextCommandSetBlipName(blip: integer) -> boolean` (`client`)
@@ -925,7 +1027,7 @@ Shows a DUI texture for this tick as a 2D sprite: centre and size in 0..1 of the
 | `heading` | `number?` | Rotation in degrees. |
 
 ```lua
-DrawSprite('my_tv', 'screen', 0.8, 0.2, 0.3, 0.3, 0.0, 255, 255, 255, 255)
+DrawSprite('my_tv', 'screen', 0.8, 0.2, 0.3, 0.3, 0.0)
 ```
 
 ### `SetDuiWorldQuad(dui: integer, x1: number, y1: number, z1: number, x2: number, y2: number, z2: number, x3: number, y3: number, z3: number, x4: number, y4: number, z4: number) -> boolean` (`client`)
@@ -962,6 +1064,95 @@ Stops showing a DUI on its world quad.
 
 ```lua
 ClearDuiWorldQuad(dui)
+```
+
+### `SendDuiMouseMove(dui: integer, x: integer, y: integer) -> nil` (`client`)
+
+Moves the mouse over a DUI page of this resource, in the page's own pixels (pointer and mouse move events in the page). The DUI id or its GetDuiHandle string.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `dui` | `integer` | DUI id from CreateDui. |
+| `x` | `integer` | Page x in CSS pixels. |
+| `y` | `integer` | Page y in CSS pixels. |
+
+```lua
+SendDuiMouseMove(dui, 320, 180)
+```
+
+### `SendDuiMouseDown(dui: integer, button?: string) -> nil` (`client`)
+
+Presses a mouse button over a DUI page of this resource at the last SendDuiMouseMove position.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `dui` | `integer` | DUI id from CreateDui. |
+| `button?` | `string` | 'left' (default), 'middle' or 'right'. |
+
+```lua
+SendDuiMouseDown(dui, 'left')
+```
+
+### `SendDuiMouseUp(dui: integer, button?: string) -> nil` (`client`)
+
+Releases a mouse button over a DUI page of this resource (a down then up makes a click).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `dui` | `integer` | DUI id from CreateDui. |
+| `button?` | `string` | 'left' (default), 'middle' or 'right'. |
+
+```lua
+SendDuiMouseUp(dui, 'left')
+```
+
+### `SendDuiMouseWheel(dui: integer, deltaY: integer, deltaX?: integer) -> nil` (`client`)
+
+Scrolls the mouse wheel over a DUI page of this resource, in pixels.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `dui` | `integer` | DUI id from CreateDui. |
+| `deltaY` | `integer` | Vertical scroll in pixels (positive scrolls down). |
+| `deltaX?` | `integer` | Horizontal scroll in pixels. |
+
+```lua
+SendDuiMouseWheel(dui, 120)
+```
+
+### `DrawSpritePoly(x1: number, y1: number, z1: number, x2: number, y2: number, z2: number, x3: number, y3: number, z3: number, r: integer, g: integer, b: integer, a: integer, txd: string, name: string, u1: number, v1: number, w1: number, u2: number, v2: number, w2: number, u3: number, v3: number, w3: number) -> nil` (`client`)
+
+Draws one textured world triangle this tick. Only DUI textures for now: two triangles of the same texture whose texture coordinates together reach the four page corners show the page on that quad, projected with the live camera (the page follows the texture coordinates, so a mirrored mesh still reads the right way). Call both triangles every tick (Wait(0) loop). Drawn over the world (no depth test yet).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `x1` | `number` | Vertex 1 world X. |
+| `y1` | `number` | Vertex 1 world Y. |
+| `z1` | `number` | Vertex 1 world Z. |
+| `x2` | `number` | Vertex 2 world X. |
+| `y2` | `number` | Vertex 2 world Y. |
+| `z2` | `number` | Vertex 2 world Z. |
+| `x3` | `number` | Vertex 3 world X. |
+| `y3` | `number` | Vertex 3 world Y. |
+| `z3` | `number` | Vertex 3 world Z. |
+| `r` | `integer` | Red (ignored). |
+| `g` | `integer` | Green (ignored). |
+| `b` | `integer` | Blue (ignored). |
+| `a` | `integer` | Alpha (ignored). |
+| `txd` | `string` | Texture dictionary. |
+| `name` | `string` | Texture name. |
+| `u1` | `number` | Vertex 1 texture U (0..1). |
+| `v1` | `number` | Vertex 1 texture V (0..1). |
+| `w1` | `number` | Vertex 1 texture W (ignored). |
+| `u2` | `number` | Vertex 2 texture U (0..1). |
+| `v2` | `number` | Vertex 2 texture V (0..1). |
+| `w2` | `number` | Vertex 2 texture W (ignored). |
+| `u3` | `number` | Vertex 3 texture U (0..1). |
+| `v3` | `number` | Vertex 3 texture V (0..1). |
+| `w3` | `number` | Vertex 3 texture W (ignored). |
+
+```lua
+DrawSpritePoly(tl.x, tl.y, tl.z, tr.x, tr.y, tr.z, br.x, br.y, br.z, 255, 255, 255, 255, 'my_tv', 'screen', 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0)
 ```
 
 ## Database
@@ -1215,7 +1406,7 @@ BeginTextCommandDisplayText('STRING')
 
 ### `AddTextComponentString(text: string) -> nil` (`client`)
 
-Adds text to the current text command (also `AddTextComponentSubstringPlayerName`; `AddTextComponentSubstringTextLabel(label)` adds a label's text). At most 32 components, 1024 bytes of text.
+Adds text to the current text command: drawn text, or a blip name after `BeginTextCommandSetBlipName` (a name is at most 64 bytes in all). `AddTextComponentSubstringPlayerName`, `AddTextComponentSubstringPlainText`, `AddTextComponentSubstringWebsite` and `AddTextComponentSubstringKeyboardDisplay` are the same; `AddTextComponentSubstringTextLabel(label)` adds a label's text. At most 32 components, 1024 bytes of text.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -1342,7 +1533,7 @@ Makes this frame's later text and boxes offsets from a world point (drawn where 
 | `z` | `number` | World Z. |
 
 ```lua
-SetDrawOrigin(c.x, c.y, c.z + 1.0, 0)
+SetDrawOrigin(c.x, c.y, c.z + 1.0)
 SetTextCentre(true)
 BeginTextCommandDisplayText('STRING')
 AddTextComponentString('Hello')
@@ -1882,7 +2073,7 @@ Registers a client Lua handler invoked when this resource's sandboxed NUI page p
 | Parameter | Type | Description |
 |---|---|---|
 | `name` | `string` | Callback identifier (`[a-zA-Z0-9_:-]`, 1..=64 bytes). |
-| `handler` | `fun(data: table, cb: fun(reply: any))` | Lua handler receiving parsed JSON payload and reply callback `cb(table)`. |
+| `handler` | `fun(data: table, cb: fun(reply: any))` | Lua handler receiving the parsed JSON payload and the reply callback `cb(table)`. Call `cb` once, now or later (for example after a server reply); the page's `fetch` waits for it. If `cb` is never called, the page gets `{}` once `cb` is collected. With callback strict mode on (the default, `[nui] callback_strict_mode`), only this resource's own page can call it; other pages get HTTP 403 with an empty body. |
 
 ```lua
 RegisterNUICallback('ui:close', function(data, cb) SetNuiFocus(false, false); cb({ ok = true }) end)
@@ -1903,60 +2094,94 @@ Calls any game native by its 64-bit hash on the game's script thread and returns
 local hour = InvokeNative('0x47dc2440b1e9ddce')
 ```
 
-### `InvokeNativeFloat(hash: integer|string) -> number, ...` (`client`)
+### `InvokeNativeFloat(hash: integer|string, ...: any) -> number, ...` (`client`)
 
 InvokeNative, with the result read as a float.
 
 | Parameter | Type | Description |
 |---|---|---|
 | `hash` | `integer|string` | Native hash. |
+| `...` | `any` | The native's arguments, as for InvokeNative (at most 24). |
 
 ```lua
 local v = InvokeNativeFloat('0xb6ffecab2549fe11')
 ```
 
-### `InvokeNativeBool(hash: integer|string) -> boolean, ...` (`client`)
+### `InvokeNativeBool(hash: integer|string, ...: any) -> boolean, ...` (`client`)
 
 InvokeNative, with the result read as a boolean.
 
 | Parameter | Type | Description |
 |---|---|---|
 | `hash` | `integer|string` | Native hash. |
+| `...` | `any` | The native's arguments, as for InvokeNative (at most 24). |
 
 ```lua
 local yes = InvokeNativeBool(hash, entity)
 ```
 
-### `InvokeNativeVector(hash: integer|string) -> table, ...` (`client`)
+### `InvokeNativeVector(hash: integer|string, ...: any) -> table, ...` (`client`)
 
 InvokeNative, with the result read as a vector (two slots: x, y then z).
 
 | Parameter | Type | Description |
 |---|---|---|
 | `hash` | `integer|string` | Native hash. |
+| `...` | `any` | The native's arguments, as for InvokeNative (at most 24). |
 
 ```lua
 local pos = InvokeNativeVector(hash, entity) -- pos.x, pos.y, pos.z
 ```
 
-### `InvokeNativeString(hash: integer|string) -> string?, ...` (`client`)
+### `InvokeNativeString(hash: integer|string, ...: any) -> string?, ...` (`client`)
 
 InvokeNative, with the result read as a pointer to text (nil when unreadable).
 
 | Parameter | Type | Description |
 |---|---|---|
 | `hash` | `integer|string` | Native hash. |
+| `...` | `any` | The native's arguments, as for InvokeNative (at most 24). |
 
 ```lua
 local name = InvokeNativeString(hash, ...)
 ```
 
+### `UiPromptSetText(prompt: integer, text: string) -> boolean` (`client`)
+
+Sets the label of one of the game's own interaction prompts (made with UiPromptRegisterBegin; set its button, mode and type with the UiPrompt natives, then UiPromptRegisterEnd). Up to 120 bytes, control characters dropped. True when set. Prompts a resource made are deleted when it stops.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `prompt` | `integer` | Prompt handle from UiPromptRegisterBegin. |
+| `text` | `string` | The label shown next to the button. |
+
+```lua
+local p = InvokeNative(0xA5AE6BE6FB06821B) -- UiPromptRegisterBegin
+UiPromptSetText(p, 'Pick the lock')
+```
+
 ### `PointerValueInt() -> table` (`client`)
 
-An out-argument for InvokeNative*: the native writes an integer there, returned after the result. PointerValueFloat and PointerValueVector work the same way.
+An out-argument for InvokeNative*: the native writes an integer there, returned after the result. See also PointerValueFloat and PointerValueVector.
 
 ```lua
 local ok, value = InvokeNativeBool(hash, PointerValueInt())
+```
+
+### `PointerValueFloat() -> table` (`client`)
+
+An out-argument for InvokeNative*: the native writes a float there, returned after the result.
+
+```lua
+local ok, z = InvokeNativeBool(hash, x, y, 1000.0, PointerValueFloat(), false)
+```
+
+### `PointerValueVector() -> table` (`client`)
+
+An out-argument for InvokeNative*: the native writes a vector there (x, y, z), returned after the result.
+
+```lua
+local ok, pos = InvokeNativeBool(hash, entity, PointerValueVector())
 ```
 
 ### `DoesNativeExist(hash: integer|string) -> boolean` (`client`)
@@ -2086,6 +2311,15 @@ Returns this client's server player ID, or nil before the join completes.
 local me = GetLocalPlayerServerId()
 ```
 
+### `GetPlayerLanguage() -> string` (`client`)
+
+Returns the player's language as a BCP 47 tag from their Windows settings, such as `pl-PL` or `pt-BR`, or `en-US` (English) when it cannot be read. Use it to pick a translation; it is the player's own setting, not the server's.
+
+```lua
+local lang = GetPlayerLanguage() -- "pl-PL"
+local primary = lang:match('^%a+') -- "pl"
+```
+
 ### `GetPlayerIdentifier(playerId: integer, index?: integer) -> string?` (`server`)
 
 Returns one identifier of a connected player, or nil. Without `index` it is the verified persistent Ed25519 `cta:<hex>` identity; with it, entry `index` (from 0) of `GetPlayerIdentifiers`.
@@ -2184,6 +2418,26 @@ Returns a player's current health value (or local player health when omitted on 
 local hp = GetPlayerHealth()
 ```
 
+### `GetPlayerArmour() -> number` (`client`)
+
+Returns the local player's armor from 0 to 100: the armor pieces they wear, as a share of their full value. Returns 0 when they wear no armor. Another player's armor is the `ped:armor` value of their `player:<id>` state bag.
+
+```lua
+if GetPlayerArmour() < 50 then print('Armor low') end
+```
+
+### `SetPlayerArmour(armour: number) -> boolean` (`client`)
+
+Fills the armor pieces the local player wears to a value from 0 to 100 (clamped). Returns false when they wear no armor: the game cannot give armor to a player without an armor piece. Other players see the new value within a second.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `armour` | `number` | Armor from 0 (empty) to 100 (full). |
+
+```lua
+if not SetPlayerArmour(100) then print('No vest to fill') end
+```
+
 ### `IsPlayerInVehicle(playerId?: integer) -> boolean` (`shared`)
 
 Returns true if the specified player (or local player when omitted on client) is seated in a vehicle.
@@ -2249,6 +2503,54 @@ Authoritatively bans (persisted to ban list) and disconnects a connected player 
 
 ```lua
 BanPlayer(targetSrc, 'Banned by administrator')
+```
+
+### `SetPlayerSeatbelt(on: boolean) -> boolean` (`client`)
+
+Sets the local player's seatbelt flag, shared with everyone through the player state bag (player:custom:seatbelt). Only a flag for dashboards and scripts: the game has no seatbelt physics. false when there is no local player.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `on` | `boolean` | Belted or not. |
+
+```lua
+SetPlayerSeatbelt(true)
+```
+
+### `GetPlayerSeatbelt(playerId: integer?) -> boolean` (`shared`)
+
+The seatbelt flag set with SetPlayerSeatbelt; false when never set.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `playerId` | `integer?` | The player; the local player when left out. |
+
+```lua
+if GetPlayerSeatbelt() then print('belted') end
+```
+
+### `GetPedStamina(ped: integer|table) -> number` (`client`)
+
+A ped's current stamina in the game's own units; divide by GetPedMaxStamina for a 0..1 bar.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `ped` | `integer|table` | A ped handle, for example PlayerPedId(). |
+
+```lua
+local pct = GetPedStamina(ped) / GetPedMaxStamina(ped)
+```
+
+### `GetPedMaxStamina(ped: integer|table) -> number` (`client`)
+
+A ped's maximum stamina in the game's own units.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `ped` | `integer|table` | A ped handle, for example PlayerPedId(). |
+
+```lua
+local max = GetPedMaxStamina(PlayerPedId())
 ```
 
 ## RPC
@@ -2621,6 +2923,115 @@ Sets a server vehicle's dirt level (0 clean to 15 filthy, clamped) and syncs it 
 SetVehicleDirt(netId, 0.0)
 ```
 
+### `GetPlayerVehicle(playerId: integer?) -> integer, integer` (`shared`)
+
+The car a player sits in and the seat: (netId, seat), or (0, -1) when the player is on foot. Seat 0 is the driver.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `playerId` | `integer?` | The player; the local player when left out. |
+
+```lua
+local netId, seat = GetPlayerVehicle()
+```
+
+### `GetKnownVehicles() -> integer[]` (`shared`)
+
+The network ids of every car the script side knows about: on a client the cars in its snapshot, on the server every world car.
+
+```lua
+for _, netId in ipairs(GetKnownVehicles()) do print(netId) end
+```
+
+### `GetVehicleState(netId: integer) -> table?` (`shared`)
+
+A car's tracked state by network id, or nil for an unknown car. Fields: model, x, y, z, heading, speed, occupants (seat to player id). From the flags the driver's client sends: lights (0 off or game-controlled normal, 1 low beam, 2 high beam: the game's real light state cannot be read, so the H key and script light calls are what is tracked), indicators ({left, right}, set by script calls and the three indicator keys) and engine_on (true unless a script called SetVehicleEngineOn(false)). A car known only from a player's report has no lights, indicators or engine_on (nil). gear (0 is reverse, 1 first, same as GetVehicleGear) is set on a client only, and only while the game has the car's gearbox awake. No rpm, no exact light state and no true neutral yet.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `netId` | `integer` | The car's network id. |
+
+```lua
+local s = GetVehicleState(netId); if s and s.indicators.left then print('left') end
+```
+
+### `GetVehicleGear(vehicle: integer|table) -> integer?` (`client`)
+
+The gear a car is in: 0 is reverse, 1 the first forward gear. nil for anything that is not a car with a gearbox, and for a parked car whose gearbox the game has not woken yet (one nobody has driven); every gearbox function answers nil or false for such a car until it moves.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `vehicle` | `integer|table` | Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle. |
+
+```lua
+local gear = GetVehicleGear(GetVehicleNativeHandle(netId))
+```
+
+### `SetVehicleGear(vehicle: integer|table, gear: integer) -> boolean` (`client`)
+
+Puts a car in a gear it has (0 is reverse). The game's own gearbox keeps shifting afterwards; set the highest gear too to hold a gear. false for a gear the car does not have. Works on the client's own copy of the car: other players do not see the change.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `vehicle` | `integer|table` | Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle. |
+| `gear` | `integer` | Gear number: 0 is reverse, 1 the first forward gear. |
+
+```lua
+SetVehicleGear(veh, 1)
+```
+
+### `GetVehicleHighGear(vehicle: integer|table) -> integer?` (`client`)
+
+The highest gear a car shifts up to, or nil.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `vehicle` | `integer|table` | Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle. |
+
+```lua
+local top = GetVehicleHighGear(veh)
+```
+
+### `SetVehicleHighGear(vehicle: integer|table, gear: integer) -> boolean` (`client`)
+
+Sets the highest gear a car shifts up to, with the game's own setter: a forward gear the car has, not below its lowest. A car in a higher gear shifts down to it. false otherwise. Works on the client's own copy of the car: other players do not see the change.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `vehicle` | `integer|table` | Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle. |
+| `gear` | `integer` | Gear number: 0 is reverse, 1 the first forward gear. |
+
+```lua
+SetVehicleHighGear(veh, 3)
+```
+
+### `GetVehicleGearRatio(vehicle: integer|table, gear: integer) -> number?` (`client`)
+
+A gear's ratio (gear 0 is reverse), or nil for a gear the car does not have.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `vehicle` | `integer|table` | Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle. |
+| `gear` | `integer` | Gear number: 0 is reverse, 1 the first forward gear. |
+
+```lua
+for g = 0, GetVehicleHighGear(veh) do print(g, GetVehicleGearRatio(veh, g)) end
+```
+
+### `SetVehicleGearRatio(vehicle: integer|table, gear: integer, ratio: number) -> boolean` (`client`)
+
+Sets a gear's ratio: finite, not 0, at most 100 either way, and with the sign the gear has now. false otherwise. Works on the client's own copy of the car: other players do not see the change.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `vehicle` | `integer|table` | Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle. |
+| `gear` | `integer` | Gear number: 0 is reverse, 1 the first forward gear. |
+| `ratio` | `number` | The new ratio. |
+
+```lua
+SetVehicleGearRatio(veh, 1, GetVehicleGearRatio(veh, 1) * 1.2)
+```
+
 ## Webhooks
 
 ### `PerformHttpRequest(url: string, callbackOrMethod?: any, methodOrBody?: string, bodyOrHeaders?: any, headers?: table<string, string>) -> any, string?` (`server`)
@@ -2771,6 +3182,20 @@ Whether the game's pause menu, map or settings screen is up (for example to hide
 
 ```lua
 if IsPauseMenuActive() then return end
+```
+
+### `GetStreetNameAtCoord(x: number, y: number, z: number) -> integer, integer` (`client`)
+
+The street at a position. Gives two integers, the street name hash and the crossing street hash (0 for none). This build has no native that turns a hash into text, so match the hashes against a table of your own street names; zone names are not available yet.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `x` | `number` | World x. |
+| `y` | `number` | World y. |
+| `z` | `number` | World z. |
+
+```lua
+local street, crossing = GetStreetNameAtCoord(x, y, z)
 ```
 
 ### `SetDoorState(doorHash: integer|string, locked: boolean, openRatio: number) -> boolean` (`server`)
@@ -3465,6 +3890,17 @@ Authoritative Harbor/Westside spawn point & ServerRespawn coordinator with RPC s
 |---|---|---|---|
 | `exports["americasm-spawnmanager"].getLastSpawn` | `()` | `table?` | Returns the most recent ServerRespawn directive received by the client. |
 
+### `americasm-tuning` (`v1.0.0`)
+
+Driver-only tuning shop with a model-specific parts catalogue and saved builds.
+
+#### Server Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["americasm-tuning"].RegisterTuningPart` | `(model: string, category: string, hash: string, label: string)` | `boolean` | Registers a tested model-specific item using hexadecimal model and item hashes. |
+| `exports["americasm-tuning"].PlanTune` | `(model: string, fitted: string, choices: table, previous?: string)` | `table` | Validates choices and returns removals and additions for a packed hex item list. |
+
 ### `americasm-vehicles` (`v2.0.0`)
 
 Server-authoritative vehicle spawning, seat locking, headlights/engine state, and owner cleanup (/veh, /dv, /vlock, /seat)
@@ -3746,6 +4182,17 @@ ASX police: cuffs, escort, search, fines, jail, dispatch calls and the MDT (peop
 | `exports["asx-police"].Alert` | `(kind: string, x: number, y: number, z: number, text: string)` | `integer` | Sends a dispatch call to every on-duty officer (for example a shop robbery). Returns how many officers got it. |
 | `exports["asx-police"].IsCuffed` | `(src: integer)` | `boolean` | True while the player is in cuffs. |
 | `exports["asx-police"].JailedUntil` | `(src: integer)` | `integer` | Unix time the player's jail time ends, or 0. |
+
+### `asx-radiostation` (`v0.2.0`)
+
+The server's own 24/7 station on the radio wheel, with its name and picture. With car radio sync on, everyone in and around the car hears it.
+
+#### Server Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["asx-radiostation"].GetStation` | `()` | `table` | The station: { name, url }. |
+| `exports["asx-radiostation"].IsVehiclePlayingStation` | `(netId: integer)` | `boolean` | Whether a car's radio plays the station. |
 
 ### `asx-shops` (`v0.1.0`)
 

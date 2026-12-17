@@ -32,7 +32,8 @@ A `;` inside double quotes does not split the line.
 ## Developer mode
 
 Some commands are for server developers. Without developer mode they answer
-`Access denied: <command> needs developer mode`.
+`Access denied: <command> needs developer mode`, and they stay out of `help`, `cmdlist`
+and the console menus.
 
 Developer mode is on when either is true:
 
@@ -67,7 +68,10 @@ Developer mode is on when either is true:
 | `devmode` | Says whether developer mode is on. |
 | `strlist [filter]` | Developer. Every streamed asset a resource mounted, and the files the game registered. |
 | `strmem [filter]` | Developer. Streamed assets by size, with a total per resource. |
-| `nui_devtools` | Developer. Opens the WebView2 dev tools of the page browser. |
+| `nui_devtools [1\|0\|true\|false]` | Developer. Opens the page browser's dev tools (with no argument: on), or closes them. |
+| `nui_list` | Every resource page: origin, layer, load stage, load time, messages, callbacks and focus. |
+| `nui_stats` | Page counters, the browser's process count, memory and CPU time. |
+| `nui_reload <resource>` | Developer. Reloads one resource's page (a lazy page loads now). |
 | `devhud [on\|off]` | Position, heading and nearby player counts. |
 | `netdump [start\|stop]` | Records anonymised network frames. |
 | `capture` | Logs every nearby player and car this client holds. |
@@ -76,6 +80,7 @@ Developer mode is on when either is true:
 | `gadget <rod\|binoculars\|flashlight\|off>` | Holds a gadget. |
 | `hudhide <wheel\|off\|id,id,...>`, `hudshow <id\|off>` | Hide or keep game HUD parts. |
 | `streamproof [folder]` | Checks custom content mounting. |
+| `streamreset` | Forget the current server's saved game-file choice for the next join. Verified servers still skip the prompt. Restart the game to unload files already mounted. |
 | `voice_vol <id> <0.0-2.0>`, `voice_mute <id>`, `voice_vad [on\|off]`, `voice_test` | Voice settings. |
 | `block`, `unblock`, `blocks` | Player blocking, see [player blocking](PLAYER_BLOCKING.md). |
 

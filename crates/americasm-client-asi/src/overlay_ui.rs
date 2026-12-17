@@ -15,6 +15,8 @@
 
 mod browser_home;
 mod browser_shell;
+mod creator_looks;
+pub use creator_looks::LookAction;
 #[cfg(test)]
 mod browser_shots_tests;
 mod hero_art;
@@ -142,6 +144,8 @@ pub const MAX_DIRECT_CONNECT_LEN: usize = 128;
 mod chat;
 mod console_cmds;
 mod console_view;
+#[cfg(test)]
+pub(crate) use console_view::TEST_CLIPBOARD;
 pub mod hud_editor;
 pub mod notifications;
 pub mod palette;
@@ -944,6 +948,8 @@ pub struct CreatorAppearanceDraft {
     pub body_muscle: Option<f32>,
     pub body_hip: Option<f32>,
     pub body_shoulder: Option<f32>,
+    /// Per-part adjustments in thousandths. None follows the group slider.
+    pub body_controls: crate::metaped_wardrobe::BodyParts,
     /// A game character's outfit hash (0 = its default outfit).
     pub outfit: u32,
 }
@@ -1005,6 +1011,7 @@ impl PartialEq for CreatorAppearanceDraft {
             && opt_f32_eq(self.body_muscle, other.body_muscle)
             && opt_f32_eq(self.body_hip, other.body_hip)
             && opt_f32_eq(self.body_shoulder, other.body_shoulder)
+            && self.body_controls == other.body_controls
             && self.outfit == other.outfit
     }
 }
@@ -1094,6 +1101,10 @@ pub enum HitAction {
     },
     /// F8 console: the rest of the panel, so nothing under it is clicked.
     ConsoleBackdrop,
+    /// F8 console: the log lines; pressing and dragging picks lines to copy.
+    ConsoleLog,
+    /// F8 console: copies the whole log.
+    ConsoleCopyAll,
     /// Resource monitor: close, fold, grab the title bar, sort by a column, anything else.
     ResmonClose,
     ResmonFold,
@@ -1103,9 +1114,12 @@ pub enum HitAction {
     CreatorPrevModel,
     CreatorNextModel,
     CreatorAdjust(CreatorField, i8),
+    CreatorBodyPage(i8),
+    CreatorBodyPart(usize, i8),
     CreatorRotate(i8),
     CreatorToggleZoom,
     CreatorRandomize,
+    CreatorLook(LookAction),
     /// Creator tab: 0 Look, 1 Hair, 2 Clothes, 3 Body.
     CreatorTab(u8),
     CreatorSubmit,
@@ -1140,8 +1154,15 @@ pub enum OverlayCommand {
     QuitWithReason(String),
     /// F8 `storymode`: leaves the server and restarts the game in story mode.
     StoryMode,
-    /// F8 `nui_devtools`: opens the WebView2 dev tools of the page browser.
-    NuiDevTools,
+    /// F8 `nui_devtools [1|0]`: opens (`true`) or closes (`false`) the WebView2 dev tools of
+    /// the page browser.
+    NuiDevTools(bool),
+    /// F8 `nui_list`: every resource page with its state.
+    NuiList,
+    /// F8 `nui_stats`: page counters, browser processes and memory.
+    NuiStats,
+    /// F8 `nui_reload <resource>`: reloads a resource's page.
+    NuiReload(String),
     /// F8 `strlist [filter]` (`by_size == false`) and `strmem [filter]` (`by_size == true`).
     StreamingReport {
         by_size: bool,
@@ -3201,6 +3222,15 @@ pub struct StandaloneOverlayUi {
     console_visible_lines: usize,
     /// The open menu of the console's menu bar.
     console_menu: Option<u8>,
+    /// Log lines picked with the mouse to copy: (where the pick started, where it ends), as
+    /// indexes into `console_logs`.
+    console_sel: Option<(usize, usize)>,
+    /// The left button went down on the log and is still down: moving the mouse extends the pick.
+    console_sel_drag: bool,
+    /// Where the log lines were last drawn: (top of the first line, its index, how many).
+    console_log_rows: (i32, usize, usize),
+    /// Until when the copy button reads "Copied".
+    console_copied_until: Option<Instant>,
     /// The console's commands, variables, binds and developer mode (`crate::dev_console`).
     pub dev: crate::dev_console::DevConsole,
     pub cached_status_summary: String,
@@ -3222,9 +3252,11 @@ pub struct StandaloneOverlayUi {
     pub creator_name_select_all: bool,
     pub creator_preset_idx: usize,
     pub creator_appearance: CreatorAppearanceDraft,
+    look_book: creator_looks::LookBook,
     pub creator_face_zoom: bool,
     /// Open Creator tab (see [`HitAction::CreatorTab`]).
     pub creator_tab: u8,
+    creator_body_page: u8,
     /// Start times of the short hover, tab and open transitions.
     anim: UiAnim,
     pub creator_rand_seed: u64,
@@ -3336,6 +3368,10 @@ impl StandaloneOverlayUi {
             console_scroll: 0,
             console_visible_lines: 1,
             console_menu: None,
+            console_sel: None,
+            console_sel_drag: false,
+            console_log_rows: (0, 0, 0),
+            console_copied_until: None,
             dev: crate::dev_console::DevConsole::new(crate::dev_console::local_dev_flag_from_env()),
             cached_status_summary: "STATUS: DISCONNECTED | PING: 0 MS | ID: 0 | VOICE: OFF"
                 .to_owned(),
@@ -3355,12 +3391,14 @@ impl StandaloneOverlayUi {
             creator_name: String::new(),
             creator_name_select_all: false,
             creator_preset_idx: 0,
+            look_book: Default::default(),
             creator_appearance: CreatorAppearanceDraft {
                 ped_model: DEFAULT_RP_PED_MODEL,
                 ..CreatorAppearanceDraft::default()
             },
             creator_face_zoom: false,
             creator_tab: 0,
+            creator_body_page: 0,
             anim: UiAnim::default(),
             creator_rand_seed: 0x9E37_79B9_7F4A_7C15,
             creator_error: None,
@@ -3428,6 +3466,7 @@ impl StandaloneOverlayUi {
     /// Configures `<data-mp>\` persistence for F04 HUD layouts (`hud_layouts.json`) and
     /// F01 Command Palette preferences (`command_palette.json`).
     pub fn configure_ui_storage_dir(&mut self, data_mp_dir: &Path) {
+        self.look_book.directory = Some(data_mp_dir.to_owned());
         self.hud_layout.configure_storage_dir(data_mp_dir);
         self.configure_palette_storage_dir(data_mp_dir);
         self.configure_console_storage(data_mp_dir);
@@ -3615,6 +3654,7 @@ impl StandaloneOverlayUi {
 
     pub fn open_character_creator(&mut self, default_name: &str) {
         if !self.creator_open {
+            self.look_book.reset_history();
             self.anim.creator_opened = Some(Instant::now());
         }
         self.creator_open = true;
@@ -3696,6 +3736,9 @@ impl StandaloneOverlayUi {
         self.console_history_idx = None;
         if self.console_open {
             self.console_scroll = 0;
+        } else {
+            self.console_sel = None;
+            self.console_sel_drag = false;
         }
     }
 
@@ -3707,6 +3750,7 @@ impl StandaloneOverlayUi {
         }
         if self.console_logs.len() >= MAX_CONSOLE_LOGS {
             self.console_logs.remove(0);
+            self.shift_console_selection();
         }
         self.console_logs.push(text);
     }
@@ -4135,7 +4179,7 @@ impl StandaloneOverlayUi {
         if self.servers.is_empty() {
             self.status_banner = last_error
                 .as_ref()
-                .map(|_| "Server directory offline — use Direct Connect or LAN".to_owned());
+                .map(|_| "Server list is offline. Use Direct Connect or LAN".to_owned());
         } else if stale {
             self.status_banner = Some("Offline \u{2013} cached list".to_owned());
         } else {
@@ -4479,11 +4523,15 @@ impl StandaloneOverlayUi {
         if let Some((dx, dy)) = self.resmon_window.grab {
             self.resmon_window.pos = Some((x - dx, y - dy));
         }
+        if self.console_sel_drag {
+            self.drag_console_selection(y);
+        }
     }
 
     /// The left button went up: lets go of a dragged window.
     pub fn on_left_release(&mut self) {
         self.resmon_window.grab = None;
+        self.console_sel_drag = false;
     }
 
     /// Handles mouse wheel scrolling inside the `F8` console or Startup Server Browser.
@@ -4587,7 +4635,8 @@ impl StandaloneOverlayUi {
             self.console_menu = None;
         }
 
-        match hit? {
+        let before = self.creator_appearance;
+        let command = match hit? {
             HitAction::ConsoleMenu(menu) => {
                 self.click_console_menu(menu);
                 None
@@ -4598,6 +4647,14 @@ impl StandaloneOverlayUi {
                 None
             }
             HitAction::ConsoleMenuGap | HitAction::ConsoleBackdrop | HitAction::ResmonBackdrop => {
+                None
+            }
+            HitAction::ConsoleLog => {
+                self.start_console_selection(y);
+                None
+            }
+            HitAction::ConsoleCopyAll => {
+                self.copy_console_all(now);
                 None
             }
             HitAction::ResmonClose => self.execute_console_command("resmon false"),
@@ -4710,7 +4767,7 @@ impl StandaloneOverlayUi {
                     } else {
                         self.direct_ping_ms = None;
                         self.direct_ping_status =
-                            Some("No UDP reply yet — you can still connect directly.".to_owned());
+                            Some("No reply yet, but you can still connect directly.".to_owned());
                     }
                 }
                 None
@@ -4929,6 +4986,7 @@ impl StandaloneOverlayUi {
                 None
             }
             HitAction::ClickConnectButton => self.submit_connect(),
+            HitAction::CreatorLook(action) => return self.handle_look(action),
             HitAction::CreatorPrevModel => self.step_creator_model(-1),
             HitAction::CreatorNextModel => self.step_creator_model(1),
             HitAction::CreatorBrowseToggle => {
@@ -4954,6 +5012,15 @@ impl StandaloneOverlayUi {
             }
             HitAction::CreatorAdjust(CreatorField::Outfit, delta) => {
                 self.step_creator_outfit(delta)
+            }
+            HitAction::CreatorBodyPage(delta) => {
+                self.creator_body_page =
+                    (i16::from(self.creator_body_page) + i16::from(delta)).rem_euclid(3) as u8;
+                None
+            }
+            HitAction::CreatorBodyPart(key, delta) => {
+                self.creator_appearance.step_body_part(key, delta);
+                Some(OverlayCommand::PreviewCharacterAppearance(self.creator_appearance))
             }
             HitAction::CreatorAdjust(field, delta) => {
                 self.step_creator_field(field, delta);
@@ -4996,7 +5063,9 @@ impl StandaloneOverlayUi {
                         return None;
                     }
                     let key = list[((s >> 20) as usize) % list.len()].key;
-                    return self.set_creator_model(key);
+                    let preview = self.set_creator_model(key);
+                    self.record_look_change(before);
+                    return preview;
                 }
                 self.creator_preset_idx = ((s >> 32) as usize) % RP_PED_PRESETS.len();
                 let model = RP_PED_PRESETS[self.creator_preset_idx].1;
@@ -5051,7 +5120,9 @@ impl StandaloneOverlayUi {
                 self.handle_streamer_hit_action(act);
                 None
             }
-        }
+        };
+        self.record_look_change(before);
+        command
     }
 
     fn sync_creator_wardrobe_hashes(&mut self) {
@@ -5390,7 +5461,11 @@ impl StandaloneOverlayUi {
         if model != self.creator_appearance.ped_model || is_creator_body(model) || outfit == 0 {
             return;
         }
+        let before = self.creator_appearance;
         self.creator_appearance.outfit = outfit;
+        if before.outfit != 0 {
+            self.record_look_change(before);
+        }
         if ped_model_info(model).is_some_and(|i| i.outfits == 0) {
             match self.creator_looks.iter().position(|&h| h == outfit) {
                 Some(p) => self.creator_look_pos = p,
@@ -5434,6 +5509,10 @@ impl StandaloneOverlayUi {
                 break;
             }
         }
+    }
+
+    fn creator_name_active(&self) -> bool {
+        self.screen == OverlayScreen::InWorld && self.creator_open && !self.look_book.open
     }
 
     fn submit_character_creator(&mut self) -> Option<OverlayCommand> {
@@ -5545,7 +5624,7 @@ impl StandaloneOverlayUi {
                 self.creator_browse_query.push(ch);
                 self.creator_browse_scroll = 0;
             }
-        } else if self.screen == OverlayScreen::InWorld && self.creator_open {
+        } else if self.creator_name_active() {
             if self.creator_name_select_all {
                 self.creator_name.clear();
                 self.creator_name_select_all = false;
@@ -5608,7 +5687,7 @@ impl StandaloneOverlayUi {
                 self.creator_browse_query.push(ch);
             }
             self.creator_browse_scroll = 0;
-        } else if self.screen == OverlayScreen::InWorld && self.creator_open {
+        } else if self.creator_name_active() {
             if self.creator_name_select_all {
                 self.creator_name.clear();
                 self.creator_name_select_all = false;
@@ -5635,7 +5714,7 @@ impl StandaloneOverlayUi {
         {
             self.creator_browse_query.clear();
             self.creator_browse_scroll = 0;
-        } else if self.screen == OverlayScreen::InWorld && self.creator_open {
+        } else if self.creator_name_active() {
             self.creator_name_select_all = true;
         } else if self.screen == OverlayScreen::InWorld && self.chat_open {
             self.chat_select_all = true;
@@ -5674,7 +5753,7 @@ impl StandaloneOverlayUi {
         {
             self.creator_browse_query.pop();
             self.creator_browse_scroll = 0;
-        } else if self.screen == OverlayScreen::InWorld && self.creator_open {
+        } else if self.creator_name_active() {
             if self.creator_name_select_all {
                 self.creator_name.clear();
                 self.creator_name_select_all = false;
@@ -5713,7 +5792,7 @@ impl StandaloneOverlayUi {
             }
             return self.submit_connect();
         }
-        if self.screen == OverlayScreen::InWorld && self.creator_open {
+        if self.creator_name_active() {
             return self.submit_character_creator();
         }
         if self.screen == OverlayScreen::InWorld && self.chat_open {
@@ -5737,6 +5816,8 @@ impl StandaloneOverlayUi {
             }
             self.console_open = false;
             self.console_select_all = false;
+            self.console_sel = None;
+            self.console_sel_drag = false;
             return None;
         }
         if self.streamer_ui.panel_open {
@@ -5762,6 +5843,9 @@ impl StandaloneOverlayUi {
                 self.chat_input.clear();
                 self.chat_select_all = false;
                 None
+            }
+            OverlayScreen::InWorld if self.creator_open && self.look_book.open => {
+                self.handle_look(LookAction::Toggle)
             }
             OverlayScreen::InWorld if self.creator_open && self.creator_browse_open => {
                 self.creator_browse_open = false;
@@ -5923,6 +6007,14 @@ impl StandaloneOverlayUi {
         if self.console_open {
             h.str(&self.console_input);
             h.bool(self.console_select_all);
+            if let Some((a, b)) = self.console_sel {
+                h.usize(a);
+                h.usize(b);
+            }
+            h.bool(
+                self.console_copied_until
+                    .is_some_and(|until| Instant::now() < until),
+            );
             h.usize(self.console_scroll);
             h.u8(self.console_menu.unwrap_or(255));
             h.usize(self.console_logs.len());
@@ -6158,6 +6250,13 @@ impl StandaloneOverlayUi {
                     h.str(&self.creator_name);
                     h.bool(self.creator_name_select_all);
                     h.usize(self.creator_preset_idx);
+                    h.u8(self.creator_tab);
+                    h.u8(self.creator_body_page);
+                    for part in self.creator_appearance.body_controls {
+                        h.u16(part.unwrap_or(i16::MIN) as u16);
+                    }
+                    h.bool(self.look_book.open);
+                    h.str(self.look_book.status);
                     h.u64(self.creator_appearance.ped_model);
                     h.bool(self.creator_face_zoom);
                     h.u32(u32::from(self.creator_appearance.hair_style));
@@ -7566,6 +7665,10 @@ impl StandaloneOverlayUi {
             );
 
             // Header: title, one line of help, Randomize.
+            if self.look_book.open {
+                self.draw_look_book(canvas, mx + pad, my + pad, inner);
+                return;
+            }
             canvas.draw_text_styled(
                 mx + pad,
                 my + 20,
@@ -7592,6 +7695,12 @@ impl StandaloneOverlayUi {
             let (rw, _) = OverlayCanvas::measure_text("Randomize", font, 13, 500);
             let rand_btn = HitRect::new(mx + mw - pad - rw - 24, my + 18, rw + 24, 28);
             self.ghost_button(canvas, rand_btn, "Randomize", HitAction::CreatorRandomize);
+            self.ghost_button(
+                canvas,
+                HitRect::new(rand_btn.x - 72, rand_btn.y, 64, 28),
+                "Looks",
+                HitAction::CreatorLook(LookAction::Toggle),
+            );
             let mut cy = my + if compact { 60 } else { 84 };
 
             // Name.
@@ -7709,6 +7818,15 @@ impl StandaloneOverlayUi {
                     HitAction::CreatorAdjust(field, 1),
                 )
             };
+            if self.creator_tab == 3 {
+                rows.push((
+                    "Area",
+                    ["Build", "Upper body", "Lower body"][usize::from(self.creator_body_page)]
+                        .to_owned(),
+                    HitAction::CreatorBodyPage(-1),
+                    HitAction::CreatorBodyPage(1),
+                ));
+            }
             match self.creator_tab {
                 0 => {
                     let model_name = cur_info.map_or_else(
@@ -7814,6 +7932,21 @@ impl StandaloneOverlayUi {
                     ] {
                         let (l, r) = adjust(field);
                         rows.push((title, value, l, r));
+                    }
+                }
+                3 if self.creator_body_page != 0 => {
+                    let start = usize::from(self.creator_body_page - 1) * 5;
+                    for key in start..start + 5 {
+                        let label = crate::metaped_wardrobe::PARTS[key].0;
+                        let value = app.body_controls[key]
+                            .or_else(|| app.inherited_body_value(key))
+                            .map(|v| f32::from(v) / 1000.0);
+                        rows.push((
+                            label,
+                            morph_label(value),
+                            HitAction::CreatorBodyPart(key, -1),
+                            HitAction::CreatorBodyPart(key, 1),
+                        ));
                     }
                 }
                 _ => {
@@ -8769,6 +8902,8 @@ impl FnvHasher64 {
                 self.str(s.label());
             }
             Some(HitAction::ResmonBackdrop) => self.u8(120),
+            Some(HitAction::ConsoleLog) => self.u8(121),
+            Some(HitAction::ConsoleCopyAll) => self.u8(122),
             Some(HitAction::CreatorPrevModel) => self.u8(15),
             Some(HitAction::CreatorNextModel) => self.u8(16),
             Some(HitAction::CreatorSubmit) => self.u8(17),
@@ -8785,12 +8920,25 @@ impl FnvHasher64 {
                 self.u8(f as u8);
                 self.u8(d as u8);
             }
+            Some(HitAction::CreatorBodyPage(delta)) => {
+                self.u8(103);
+                self.u8(delta as u8);
+            }
+            Some(HitAction::CreatorBodyPart(key, delta)) => {
+                self.u8(104);
+                self.usize(key);
+                self.u8(delta as u8);
+            }
             Some(HitAction::CreatorRotate(d)) => {
                 self.u8(24);
                 self.u8(d as u8);
             }
             Some(HitAction::CreatorToggleZoom) => self.u8(25),
             Some(HitAction::CreatorRandomize) => self.u8(26),
+            Some(HitAction::CreatorLook(action)) => {
+                self.u8(100);
+                self.u8(action as u8);
+            }
             Some(HitAction::CreatorTab(t)) => {
                 self.u8(35);
                 self.u8(t);
@@ -11946,6 +12094,47 @@ mod ground_ring_tests {
 #[cfg(test)]
 mod u18_creator_tests {
     use super::*;
+
+    #[test]
+    fn creator_body_settings_have_two_independent_pages_and_undo() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.enter_world();
+        ui.open_character_creator("Robin");
+        ui.creator_tab = 3;
+        let mut canvas = OverlayCanvas::new(1280, 720);
+        let hud = InWorldHudSnapshot::default();
+        let mut click = |ui: &mut StandaloneOverlayUi, action| {
+            ui.render(&mut canvas, &hud);
+            let &(r, _) = ui.hit_rects.iter().find(|(_, a)| *a == action).unwrap();
+            ui.on_left_click(r.x + r.w / 2, r.y + r.h / 2, Instant::now())
+        };
+        let before = ui.creator_appearance;
+        assert!(click(&mut ui, HitAction::CreatorBodyPage(1)).is_none());
+        assert_eq!(ui.creator_appearance, before);
+        assert!(matches!(
+            click(&mut ui, HitAction::CreatorBodyPart(2, 1)),
+            Some(OverlayCommand::PreviewCharacterAppearance(d)) if d.body_controls[2] == Some(100)
+        ));
+        let upper = ui.creator_appearance;
+        click(&mut ui, HitAction::CreatorBodyPage(1));
+        click(&mut ui, HitAction::CreatorBodyPart(8, -1));
+        assert_eq!(ui.creator_appearance.body_controls[8], Some(-100));
+        assert_eq!(ui.creator_appearance.body_controls[2], Some(100));
+        click(&mut ui, HitAction::CreatorLook(LookAction::Toggle));
+        click(&mut ui, HitAction::CreatorLook(LookAction::Undo));
+        assert_eq!(ui.creator_appearance, upper);
+    }
+
+    #[test]
+    fn creator_body_settings_change_the_cached_tab_even_when_the_look_is_unchanged() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.enter_world();
+        ui.open_character_creator("Robin");
+        let hud = InWorldHudSnapshot::default();
+        let look = ui.compute_ui_fingerprint(1280, 720, &hud);
+        ui.creator_tab = 3;
+        assert_ne!(look, ui.compute_ui_fingerprint(1280, 720, &hud));
+    }
 
     #[test]
     fn creator_fingerprint_invalidates_on_equal_size_lock_swap_and_nonpreset_model_change() {

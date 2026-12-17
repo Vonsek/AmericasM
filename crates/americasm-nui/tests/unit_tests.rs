@@ -579,8 +579,8 @@ fn v2_1_split_csp_host_shell_css_gradient_rejection_and_flat_industrial_resource
 }
 
 #[test]
-fn v2_1_multiframe_z_order_cap_16_focus_lease_and_inbound_parsing() {
-    use americasm_nui::{MAX_ACTIVE_NUI_FRAMES, NuiLayer, parse_inbound_web_message};
+fn v2_1_multiframe_z_order_no_frame_cap_focus_lease_and_inbound_parsing() {
+    use americasm_nui::{NuiLayer, parse_inbound_web_message};
 
     let mut nui = NuiManager::new_headless();
     assert_eq!(nui.backend_mode(), NuiBackendMode::HeadlessFallback);
@@ -672,21 +672,24 @@ fn v2_1_multiframe_z_order_cap_16_focus_lease_and_inbound_parsing() {
         Err(NuiError::UnknownCallback(_))
     ));
 
-    // Hard cap: MAX_ACTIVE_NUI_FRAMES = 16 (already have 2 mounted: chat-ui, loading-ui).
-    for i in 0..(MAX_ACTIVE_NUI_FRAMES - nui.mounted_frame_count()) {
+    // No frame cap: the 17th page (once 16 limited a server) and the 100th mount like the first
+    // (already have 2 mounted: chat-ui, loading-ui).
+    for i in 0..98 {
         let name = format!("extra-ui-{i}");
         let url = format!("https://americasm-nui.local/{name}/ui/index.html");
         nui.mount_frame(&name, &url, NuiLayer::Hud).unwrap();
+        if nui.mounted_frame_count() == 16 {
+            nui.mount_frame(
+                "overflow-ui",
+                "https://americasm-nui.local/overflow-ui/ui/index.html",
+                NuiLayer::Modal,
+            )
+            .expect("a 17th page mounts");
+            assert_eq!(nui.mounted_frame_count(), 17);
+        }
     }
-    assert_eq!(nui.mounted_frame_count(), MAX_ACTIVE_NUI_FRAMES);
-    assert!(matches!(
-        nui.mount_frame(
-            "overflow-ui",
-            "https://americasm-nui.local/overflow-ui/ui/index.html",
-            NuiLayer::Modal
-        ),
-        Err(NuiError::FrameLimitExceeded { max: 16 })
-    ));
+    assert_eq!(nui.mounted_frame_count(), 101);
+    assert!(nui.is_frame_activated("extra-ui-97"));
 
     // Inbound WebMessageReceived parsing enforces exact origin + XSS screening.
     let parsed = parse_inbound_web_message(
@@ -729,6 +732,22 @@ fn v2_1_multiframe_z_order_cap_16_focus_lease_and_inbound_parsing() {
         },
         "fallback should expose exact attach failure reason, got '{}'",
         fallback.last_attach_detail()
+    );
+
+    // No limit unless the server sets `nui_max_frames`, which takes 1..=256.
+    assert_eq!(NuiManager::new_headless().max_frames(), None);
+    assert_eq!(nui.set_max_frames(1000), 256);
+    assert_eq!(nui.set_max_frames(0), 1);
+    assert_eq!(nui.max_frames(), Some(1));
+    assert!(matches!(
+        nui.mount_frame("extra-over", "https://americasm-nui.local/extra-over/ui/index.html", NuiLayer::Hud),
+        Err(NuiError::FrameLimitExceeded { max: 1 })
+    ));
+    nui.set_max_frames(nui.mounted_frame_count() + 1);
+    assert!(
+        nui.mount_frame("extra-over", "https://americasm-nui.local/extra-over/ui/index.html", NuiLayer::Hud)
+            .is_ok(),
+        "a higher limit lets one more frame in"
     );
 }
 
@@ -1161,31 +1180,91 @@ fn raw_input_snapshot_and_restore_preserves_game_devices_and_handles_growth() {
 }
 
 #[test]
-fn nui_01_resource_frames_are_sandboxed_with_an_opaque_origin() {
-    use americasm_nui::{HOST_SHELL_JS, STRICT_NUI_FRAME_CSP};
+fn nui_01_resource_frames_never_share_the_shell_origin() {
+    use americasm_nui::{
+        FRAME_DOCUMENT_INIT_SCRIPT, HOST_SHELL_JS, STRICT_NUI_FRAME_CSP, STRICT_NUI_HOST_CSP,
+        STRICT_NUI_ORIGIN_FRAME_CSP, canonical_url_from_frame_origin, frame_origin,
+        frame_origin_label, frame_origin_url,
+    };
 
-    // Every resource iframe gets an opaque origin: never allow-same-origin.
+    // Shared-host pages (and DUIs) keep an opaque origin.
+    assert!(STRICT_NUI_FRAME_CSP.contains("sandbox allow-scripts allow-forms;"));
+    assert!(!STRICT_NUI_FRAME_CSP.contains("allow-same-origin"));
     assert!(
         HOST_SHELL_JS.contains(r#"iframe.setAttribute("sandbox", "allow-scripts allow-forms");"#)
     );
-    assert!(!HOST_SHELL_JS.contains("allow-same-origin"));
-    assert!(STRICT_NUI_FRAME_CSP.contains("sandbox allow-scripts allow-forms;"));
-    assert!(!STRICT_NUI_FRAME_CSP.contains("allow-same-origin"));
+    assert!(HOST_SHELL_JS.contains(r#"iframe.setAttribute("sandbox", "allow-scripts");"#));
+
+    // allow-same-origin appears exactly once, only for a page on its own origin, which is
+    // never the shell's origin: the page keeps its storage but still cannot reach the shell.
+    assert_eq!(HOST_SHELL_JS.matches("allow-same-origin").count(), 1);
+    let own = HOST_SHELL_JS
+        .find("if (entry.ownOrigin) {\n      // The page keeps its own origin")
+        .expect("same-origin sandbox is guarded by ownOrigin");
+    let same = HOST_SHELL_JS.find("allow-same-origin").unwrap();
+    assert!(own < same && same - own < 400);
+    assert!(HOST_SHELL_JS.contains("ownOrigin: origin !== ORIGIN,"));
+    assert!(STRICT_NUI_ORIGIN_FRAME_CSP.contains("sandbox allow-scripts allow-forms allow-same-origin;"));
+    assert!(STRICT_NUI_ORIGIN_FRAME_CSP.contains("frame-ancestors https://americasm-nui.local;"));
+    assert!(STRICT_NUI_HOST_CSP.contains("frame-src https://americasm-nui.local https://*.americasm-nui.local;"));
+    assert!(!STRICT_NUI_HOST_CSP.contains("allow-same-origin"));
+
+    // Each resource has its own origin, distinct from the shell and from every other resource,
+    // even for names that differ only in case.
+    let a = frame_origin("bank-ui");
+    assert!(a.starts_with("https://bank-ui-") && a.ends_with(".americasm-nui.local"));
+    assert_ne!(a, "https://americasm-nui.local");
+    assert_ne!(frame_origin("Bank-UI"), a);
+    assert_ne!(frame_origin("bank_ui"), a);
+    assert!(frame_origin_label(&"x".repeat(64)).len() <= 63);
+    let url = frame_origin_url("https://americasm-nui.local/bank-ui/html/index.html").unwrap();
+    assert_eq!(url, format!("{a}/bank-ui/html/index.html"));
+    assert_eq!(
+        canonical_url_from_frame_origin(&url),
+        Some((
+            "bank-ui".to_owned(),
+            "https://americasm-nui.local/bank-ui/html/index.html".to_owned()
+        ))
+    );
+    // One resource's origin never serves another resource's files, nor shell files.
+    assert_eq!(
+        canonical_url_from_frame_origin(&format!("{a}/other-ui/index.html")),
+        None
+    );
+    assert_eq!(canonical_url_from_frame_origin(&format!("{a}/__host__.html")), None);
+    assert_eq!(
+        canonical_url_from_frame_origin("https://evil.example/bank-ui/index.html"),
+        None
+    );
+    assert_eq!(
+        canonical_url_from_frame_origin(&format!(
+            "https://x.{}.americasm-nui.local/bank-ui/index.html",
+            frame_origin_label("bank-ui")
+        )),
+        None
+    );
 
     // The sandbox is set before the frame's first navigation.
     let sandbox_at = HOST_SHELL_JS
         .find(r#"setAttribute("sandbox""#)
         .expect("sandbox attribute");
     let first_src_at = HOST_SHELL_JS
-        .find("\n    iframe.src = url;")
-        .expect("new-frame src assignment");
+        .find("iframe.src = frameSrc(entry);")
+        .expect("frame src assignment");
     assert!(sandbox_at < first_src_at);
 
-    // Opaque frames are only reachable with "*" and only ever post from "null".
+    // A page on its own origin is only ever addressed with exactly that origin; an opaque one
+    // only with "*". Senders are pinned by window AND by the expected origin.
+    assert!(HOST_SHELL_JS.contains("entry.iframe.contentWindow.postMessage(data, entry.origin);"));
     assert!(HOST_SHELL_JS.contains(r#"entry.iframe.contentWindow.postMessage(data, "*");"#));
     assert!(!HOST_SHELL_JS.contains("postMessage(data, ORIGIN)"));
-    assert!(HOST_SHELL_JS.contains(r#"if (event.origin !== "null") {"#));
     assert!(HOST_SHELL_JS.contains("entry.iframe.contentWindow === event.source"));
+    assert!(HOST_SHELL_JS.contains(r#"const expected = entry.ownOrigin ? entry.origin : "null";"#));
+    assert!(HOST_SHELL_JS.contains("if (event.origin === expected) {"));
+
+    // Cookies could cross between resource origins through the parent domain: they are off.
+    assert!(FRAME_DOCUMENT_INIT_SCRIPT.contains(r#"Object.defineProperty(Document.prototype, "cookie""#));
+    assert!(FRAME_DOCUMENT_INIT_SCRIPT.contains("event.source !== window.parent || event.origin !== SHELL"));
 
     audit_nui_asset_csp("__host__.js", HOST_SHELL_JS).expect("host js still passes the CSP audit");
 }
@@ -1501,4 +1580,49 @@ fn svg_namespace_names_pass_the_csp_audit_but_real_urls_do_not() {
     ] {
         assert!(americasm_nui::security::audit_nui_asset_csp("ui/assets/logo.svg", bad).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn closing_one_frame_hands_nui_focus_back_to_the_frame_that_still_wants_it() {
+    let mut nui = NuiManager::new_headless();
+    nui.set_nui_focus_for("selector", true, true);
+    nui.set_nui_focus_keep_input(false);
+    nui.set_nui_focus_for("welcome", true, true);
+    assert_eq!(nui.focus_owner(), Some("welcome"));
+
+    // The welcome card closes (Esc): the selector gets focus and cursor back.
+    nui.set_nui_focus_for("welcome", false, false);
+    assert_eq!(nui.focus_owner(), Some("selector"));
+    assert!(nui.focus().has_focus && nui.focus().has_cursor);
+    assert!(!nui.focus().should_pass_input_to_game());
+
+    // A waiting frame releasing its grant leaves the owner alone.
+    nui.set_nui_focus_for("welcome", true, true);
+    nui.set_nui_focus_for("selector", false, false);
+    assert_eq!(nui.focus_owner(), Some("welcome"));
+    assert!(nui.focus().has_focus);
+    nui.set_nui_focus_for("welcome", false, false);
+    assert_eq!(nui.focus_owner(), None);
+    assert!(!nui.focus().has_focus && !nui.focus().has_cursor);
+
+    // A stopping owner hands focus on too.
+    nui.set_nui_focus_for("selector", true, true);
+    nui.set_nui_focus_for("welcome", true, true);
+    assert!(nui.unregister_resource("welcome"));
+    assert_eq!(nui.focus_owner(), Some("selector"));
+
+    // Shift+Esc still clears everything: nothing waits to take focus back.
+    nui.set_nui_focus_for("welcome", true, true);
+    nui.emergency_release_focus();
+    assert_eq!(nui.focus_owner(), None);
+    nui.set_nui_focus_for("welcome", false, false);
+    assert_eq!(nui.focus_owner(), None);
+    assert!(!nui.focus().has_focus);
+}
+
+#[test]
+fn host_page_frame_cap_is_the_hard_maximum() {
+    // The Rust manager enforces `nui_max_frames`; the page must never drop a frame it mounts,
+    // so it has no frame cap of its own.
+    assert!(!americasm_nui::HOST_SHELL_JS.contains("MAX_FRAMES"));
 }

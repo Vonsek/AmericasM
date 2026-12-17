@@ -235,14 +235,14 @@ impl StandaloneOverlayUi {
         let matches = |name: &str| filter.is_empty() || name.to_ascii_lowercase().contains(&filter);
         let dev = self.dev.dev_mode();
         let mut out = Vec::new();
-        let cmds: Vec<_> = COMMANDS.iter().filter(|c| matches(c.name)).collect();
+        // Developer commands and variables are left out without developer mode.
+        let cmds: Vec<_> = COMMANDS
+            .iter()
+            .filter(|c| (dev || !c.dev_only) && matches(c.name))
+            .collect();
         out.push(format!("COMMANDS ({}):", cmds.len()));
         for c in cmds {
-            let tag = match (c.dev_only, dev) {
-                (true, true) => " [dev]",
-                (true, false) => " [dev, locked]",
-                _ => "",
-            };
+            let tag = if c.dev_only { " [dev]" } else { "" };
             out.push(format!("  {:<44} {}{tag}", c.usage, c.help));
         }
         let res: Vec<_> = self
@@ -267,7 +267,9 @@ impl StandaloneOverlayUi {
             .vars
             .list()
             .into_iter()
-            .filter(|v| matches(&v.name))
+            .filter(|v| {
+                (dev || !builtin_var(&v.name).is_some_and(|s| s.dev_only)) && matches(&v.name)
+            })
             .collect();
         out.push(format!("VARIABLES ({}):", list.len()));
         for v in list {
@@ -297,8 +299,10 @@ impl StandaloneOverlayUi {
     fn print_help(&mut self, topic: &str) {
         let topic = topic.trim();
         if topic.is_empty() {
+            let dev = self.dev.dev_mode();
             let usages: Vec<String> = COMMANDS
                 .iter()
+                .filter(|c| dev || !c.dev_only)
                 .map(|c| c.usage.to_ascii_uppercase())
                 .collect();
             self.push_console_log(format!("COMMANDS: {}", usages.join(" | ")));
@@ -558,8 +562,33 @@ impl StandaloneOverlayUi {
                 filter: rest.to_owned(),
             }),
             "nui_devtools" => {
-                self.push_console_log("opening the page browser's dev tools...");
-                Some(OverlayCommand::NuiDevTools)
+                let arg = rest.trim();
+                let open = if arg.is_empty() { Some(true) } else { parse_bool(arg) };
+                match open {
+                    Some(true) => {
+                        self.push_console_log("opening the page browser's dev tools...");
+                        Some(OverlayCommand::NuiDevTools(true))
+                    }
+                    Some(false) => {
+                        self.push_console_log("closing the page browser's dev tools...");
+                        Some(OverlayCommand::NuiDevTools(false))
+                    }
+                    None => {
+                        self.push_console_log("USAGE: nui_devtools [1|0|true|false]");
+                        None
+                    }
+                }
+            }
+            "nui_list" => Some(OverlayCommand::NuiList),
+            "nui_stats" => Some(OverlayCommand::NuiStats),
+            "nui_reload" => {
+                let res = rest.trim();
+                if res.is_empty() || res.contains(char::is_whitespace) {
+                    self.push_console_log("USAGE: nui_reload <resource>");
+                    None
+                } else {
+                    Some(OverlayCommand::NuiReload(res.to_owned()))
+                }
             }
             "resmon" => {
                 self.run_resmon(rest);
@@ -646,7 +675,9 @@ mod tests {
         ui.execute_console_command("cmdlist");
         assert!(has_line(&ui, "COMMANDS ("));
         assert!(has_line(&ui, "connect <host>"));
-        assert!(has_line(&ui, "strmem") && has_line(&ui, "[dev, locked]"));
+        // Without developer mode its commands and variables are left out.
+        assert!(!has_line(&ui, "strmem") && !has_line(&ui, "[dev"));
+        assert!(!has_line(&ui, "resmon") && !has_line(&ui, "netEventLog"));
         assert!(has_line(&ui, "RESOURCE COMMANDS (1):"));
         assert!(
             ui.console_logs
@@ -673,12 +704,41 @@ mod tests {
     }
 
     #[test]
+    fn cmdlist_and_help_show_developer_entries_only_in_developer_mode() {
+        let mut ui = ui();
+        ui.execute_console_command("help");
+        assert!(!has_line(&ui, "STRMEM") && !has_line(&ui, "NUI_DEVTOOLS"));
+        assert!(has_line(&ui, "DEVMODE"));
+        ui.apply_dev_stats(DevStats {
+            replicated: vec![("sv_devMode".to_owned(), "true".to_owned())],
+            ..DevStats::default()
+        });
+        ui.console_logs.clear();
+        ui.execute_console_command("help");
+        assert!(has_line(&ui, "STRMEM") && has_line(&ui, "NUI_DEVTOOLS"));
+        ui.execute_console_command("cmdlist");
+        assert!(
+            ui.console_logs
+                .iter()
+                .any(|l| l.contains("strmem") && l.contains("[dev]"))
+        );
+        assert!(
+            ui.console_logs
+                .iter()
+                .any(|l| l.contains("resmon") && l.contains("[dev]"))
+        );
+        assert!(has_line(&ui, "Developer mode: ON"));
+    }
+
+    #[test]
     fn developer_commands_say_access_denied_until_developer_mode() {
         let mut ui = ui();
         for (cmd, name) in [
             ("strmem", "strmem"),
             ("strlist", "strlist"),
             ("nui_devtools", "nui_devtools"),
+            ("nui_devtools 0", "nui_devtools"),
+            ("nui_reload bank-ui", "nui_reload"),
             ("netobjviewer true", "netobjviewer"),
             ("netEventLog true", "netEventLog"),
             ("strdbg true", "strdbg"),
@@ -710,8 +770,21 @@ mod tests {
         );
         assert_eq!(
             ui.execute_console_command("nui_devtools"),
-            Some(OverlayCommand::NuiDevTools)
+            Some(OverlayCommand::NuiDevTools(true))
         );
+        for (arg, open) in [("1", true), ("true", true), ("0", false), ("false", false)] {
+            assert_eq!(
+                ui.execute_console_command(&format!("nui_devtools {arg}")),
+                Some(OverlayCommand::NuiDevTools(open)),
+                "nui_devtools {arg}"
+            );
+        }
+        assert_eq!(ui.execute_console_command("nui_devtools maybe"), None);
+        assert_eq!(
+            ui.execute_console_command("nui_reload bank-ui"),
+            Some(OverlayCommand::NuiReload("bank-ui".to_owned()))
+        );
+        assert_eq!(ui.execute_console_command("nui_reload"), None);
         ui.execute_console_command("netEventLog true");
         assert_ne!(flags() & FLAG_NET_EVENT_LOG, 0);
         ui.execute_console_command("resmon true");

@@ -279,6 +279,10 @@ lib = {}
 ---@field pickSpawnPoint fun(requestedId?: string): table Selects a requested or round-robin spawn point.
 ---@field requestRespawn fun(playerId: integer, requestedSpawnId?: string): table? Authoritatively respawns a player at the chosen spawn point.
 
+---@class AmericasmExports_americasm_tuning
+---@field PlanTune fun(model: string, fitted: string, choices: table, previous?: string): table Validates choices and returns removals and additions for a packed hex item list.
+---@field RegisterTuningPart fun(model: string, category: string, hash: string, label: string): boolean Registers a tested model-specific item using hexadecimal model and item hashes.
+
 ---@class AmericasmExports_americasm_vehicles
 ---@field enterSeat fun(playerId: integer, netId: integer, seatIdx: integer): table Requests a nearby seat for up to five seconds. ok means accepted. status is pending, occupied (server confirmed), or denied. Enter normally in game.
 ---@field getActiveVehicleCount fun(): integer Returns total active personal vehicles tracked by this resource.
@@ -424,6 +428,10 @@ lib = {}
 ---@field JailedUntil fun(src: integer): integer Unix time the player's jail time ends, or 0.
 ---@field RecentCalls fun(): table The last ten dispatch calls, newest last: id, kind, text, x, y, z, at.
 
+---@class AmericasmExports_asx_radiostation
+---@field GetStation fun(): table The station: { name, url }.
+---@field IsVehiclePlayingStation fun(netId: integer): boolean Whether a car's radio plays the station.
+
 ---@class AmericasmExports_asx_shops
 ---@field GetShops fun(): table Shop locations and their catalogs.
 
@@ -463,6 +471,7 @@ lib = {}
 ---@field ["americasm-resmon"] AmericasmExports_americasm_resmon
 ---@field ["americasm-shops"] AmericasmExports_americasm_shops
 ---@field ["americasm-spawnmanager"] AmericasmExports_americasm_spawnmanager
+---@field ["americasm-tuning"] AmericasmExports_americasm_tuning
 ---@field ["americasm-vehicles"] AmericasmExports_americasm_vehicles
 ---@field ["americasm-voice-ui"] AmericasmExports_americasm_voice_ui
 ---@field ["americasm-weaponwheel"] AmericasmExports_americasm_weaponwheel
@@ -478,6 +487,7 @@ lib = {}
 ---@field ["asx-mechanic"] AmericasmExports_asx_mechanic
 ---@field ["asx-multichar"] AmericasmExports_asx_multichar
 ---@field ["asx-police"] AmericasmExports_asx_police
+---@field ["asx-radiostation"] AmericasmExports_asx_radiostation
 ---@field ["asx-shops"] AmericasmExports_asx_shops
 ---@field ["asx-society"] AmericasmExports_asx_society
 ---@field ["asx-vehicles"] AmericasmExports_asx_vehicles
@@ -506,6 +516,7 @@ function SetNetEventRateLimit(eventName, count, windowMs) end
 ---@overload fun(eventName: "playerConnecting", handler: fun(name: string, setKickReason: fun(reason: string), deferrals: table))
 ---@overload fun(eventName: "playerJoining", handler: fun(source: integer, name: string))
 ---@overload fun(eventName: "playerDropped", handler: fun(source: integer, reason: string))
+---@overload fun(eventName: "onNetEventRateLimited", handler: fun(player: integer, eventName: string))
 ---@overload fun(eventName: "playerDied", handler: fun(victimId: integer, killerId: integer, weaponHash: integer, x: number, y: number, z: number))
 ---@overload fun(eventName: "OnWeaponDamage", handler: fun(attacker: integer, victim: integer, weaponHash: integer, damage: number, hitBone: integer))
 ---@overload fun(eventName: "weaponDamageEvent", handler: fun(sender: integer, data: table))
@@ -593,6 +604,10 @@ function GetLocalPlayerServerId() end
 ---@return number?
 function GetGroundZAt(x, y) end
 
+--- [client] Returns the player's language as a BCP 47 tag from their Windows settings, such as `pl-PL` or `pt-BR`, or `en-US` (English) when it cannot be read. Use it to pick a translation; it is the player's own setting, not the server's.
+---@return string
+function GetPlayerLanguage() end
+
 --- [client] Lists the game's running full-screen effects (story filters, the red death look) as tables with `hash`, `group` (the part of the game that plays it), `strength` (0 to 1) and `stopping`, or nil where the list cannot be read.
 ---@return table[]?
 function GetScreenEffects() end
@@ -654,6 +669,15 @@ function GetPlayerHeading(playerId) end
 ---@return number?
 function GetPlayerHealth(playerId) end
 
+--- [client] Returns the local player's armor from 0 to 100: the armor pieces they wear, as a share of their full value. Returns 0 when they wear no armor. Another player's armor is the `ped:armor` value of their `player:<id>` state bag.
+---@return number
+function GetPlayerArmour() end
+
+--- [client] Fills the armor pieces the local player wears to a value from 0 to 100 (clamped). Returns false when they wear no armor: the game cannot give armor to a player without an armor piece. Other players see the new value within a second.
+---@param armour number Armor from 0 (empty) to 100 (full).
+---@return boolean
+function SetPlayerArmour(armour) end
+
 --- [shared] Returns true if the specified player (or local player when omitted on client) is seated in a vehicle.
 ---@param playerId? integer Optional PlayerId (defaults to the local player on client).
 ---@return boolean
@@ -667,13 +691,15 @@ function GetShopZones() end
 ---@return table?
 function GetCurrentShopZone() end
 
---- [client] Creates a resource-owned map blip for a place (shown on the pause map and minimap, max 64 per resource) and returns its id. Optional 5th and 6th arguments set the sprite and colour as SetBlipSprite and SetBlipColour do.
+--- [client] Creates a resource-owned map blip for a place (shown on the pause map and minimap, max 64 per resource) and returns its id. The optional sprite and colour work as SetBlipSprite and SetBlipColour.
 ---@param x number World X coordinate.
 ---@param y number World Y coordinate.
 ---@param z number World Z coordinate.
 ---@param label? string Name on the map (<= 64 bytes). `BeginTextCommandSetBlipName` sets it too.
+---@param sprite? integer|string Blip sprite, as for SetBlipSprite.
+---@param colour? integer|string Blip colour, as for SetBlipColour.
 ---@return integer
-function AddBlipForCoord(x, y, z, label) end
+function AddBlipForCoord(x, y, z, label, sprite, colour) end
 
 --- [client] Removes a blip this resource made. Pass the id itself.
 ---@param blipId integer Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
@@ -789,10 +815,6 @@ function GetBlipCoords(blip) end
 --- [client] Starts a blip name. Pass 'STRING' and add the text with `AddTextComponentString`; other entries (GTA V labels) are kept as text.
 ---@param entry string Usually 'STRING'.
 function BeginTextCommandSetBlipName(entry) end
-
---- [client] Adds text to the text command being built. `AddTextComponentSubstringPlayerName` and `AddTextComponentSubstringPlainText` are the same.
----@param text string Text to add (a name is at most 64 bytes in all).
-function AddTextComponentString(text) end
 
 --- [client] Gives the built text to a blip as its name on the map.
 ---@param blip integer Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
@@ -988,6 +1010,60 @@ function SetDiscordRichPresenceAssetSmallText(text) end
 ---@param url string Where the button leads.
 ---@return boolean
 function SetDiscordRichPresenceAction(index, label, url) end
+
+--- [client] Plays an internet stream (http or https, MP3 or AAC, such as an internet radio station) or an audio file the resource sends to players (.mp3, .m4a, .aac, .ogg, .wav; list it under files) for this player, decoded while it plays. Local and private network addresses are refused. Returns the stream id, or nil when the source or options are not valid. The resource hears how it goes through the local event audioStreamState(id, state, detail) with state playing, ended or error. Streams end with their resource.
+---@param source string An http:// or https:// address, or a file path inside the resource (music/song.mp3).
+---@param opts table? volume (0.0-1.0, default 1), fadeIn (seconds), coords (vector3) or entity (a vehicle or player ped) to place it in the world, range (metres heard, default 30, at most 500).
+---@return integer?
+function PlayAudioStream(source, opts) end
+
+--- [client] Fades out and ends an audio stream.
+---@param id integer The id PlayAudioStream returned.
+---@return boolean
+function StopAudioStream(id) end
+
+--- [client] Changes an audio stream's volume.
+---@param id integer The id PlayAudioStream returned.
+---@param volume number 0.0 to 1.0.
+---@return boolean
+function SetAudioStreamVolume(id, volume) end
+
+--- [client] Places an audio stream at a point: it fades with distance and comes from that side. Takes x, y, z or a vector3.
+---@param id integer The id PlayAudioStream returned.
+---@param x number X, or a vector3.
+---@param y number Y (or the range after a vector3).
+---@param z number Z.
+---@param range number? Metres it is heard, default 30.
+---@return boolean
+function SetAudioStreamCoords(id, x, y, z, range) end
+
+--- [client] Makes an audio stream follow a vehicle or a player's ped. In the vehicle it plays at full volume, like the car's radio; outside it fades with distance.
+---@param id integer The id PlayAudioStream returned.
+---@param entity integer A vehicle handle or a player ped.
+---@param range number? Metres it is heard, default 30.
+---@return boolean
+function AttachAudioStreamToEntity(id, entity, range) end
+
+--- [client] Takes an audio stream out of the world: it plays at the same level in both ears.
+---@param id integer The id PlayAudioStream returned.
+---@return boolean
+function DetachAudioStream(id) end
+
+--- [client] Reads the game's own radio for this player: { known, inVehicle, on, station, custom }. station is the playing station's name hash (0 when off); custom is true while it is the server's own station (SetCustomRadioStation). known is false when this game build's radio cannot be read. The station is known for the driver; a passenger reads 0.
+---@return table
+function GetPlayerRadioState() end
+
+--- [client] Puts the server's own 24/7 station on the game's radio wheel: name is shown on the wheel, url is a live MP3 or AAC stream (public http or https address). The stream plays through the game's own car radio (car speakers, doors, distance, the player's radio volume) and every player tunes in to the same live stream. picture is a PNG the resource ships under [stream] assets, shown on the wheel (cropped to a square, scaled to 256 x 256; 4 MB at most). Calling it again changes the name, address, volume or picture. Returns false for a bad name, address or picture path.
+---@param name string Name on the radio wheel (48 bytes at most).
+---@param url string Live stream address: http:// or https:// with a public host.
+---@param volume number? 0.0 to 1.0 (default 1.0), on top of the player's radio volume.
+---@param picture string? The resource's PNG for the wheel, such as "media/station.png" (listed under [stream] assets).
+---@return boolean
+function SetCustomRadioStation(name, url, volume, picture) end
+
+--- [client] Takes the server's station off the air. It stays on the wheel as "Off air" until a station is set again; it also goes quiet when the resource that set it stops.
+---@return boolean
+function ClearCustomRadioStation() end
 
 --- [server] Assigns a player to an instanced routing bucket (dimension ID; default 0). Players only sync snapshots, vehicles, proximity voice, and entity ownership with peers in the same bucket.
 ---@param playerId integer Target PlayerId.
@@ -1215,7 +1291,7 @@ function SetNuiFocusKeepInput(keepInput) end
 
 --- [client] Registers a client Lua handler invoked when this resource's sandboxed NUI page posts a callback (drained <= 8/tick inside the client tick watchdog budget; auto-disposed on stop/restart).
 ---@param name string Callback identifier (`[a-zA-Z0-9_:-]`, 1..=64 bytes).
----@param handler fun(data: table, cb: fun(reply: any)) Lua handler receiving parsed JSON payload and reply callback `cb(table)`.
+---@param handler fun(data: table, cb: fun(reply: any)) Lua handler receiving the parsed JSON payload and the reply callback `cb(table)`. Call `cb` once, now or later (for example after a server reply); the page's `fetch` waits for it. If `cb` is never called, the page gets `{}` once `cb` is collected. With callback strict mode on (the default, `[nui] callback_strict_mode`), only this resource's own page can call it; other pages get HTTP 403 with an empty body.
 ---@return boolean
 function RegisterNUICallback(name, handler) end
 
@@ -1285,6 +1361,82 @@ function DeleteServerVehicle(netId) end
 ---@param level number Dirt level, clamped to [0.0, 15.0].
 ---@return boolean
 function SetVehicleDirt(netId, level) end
+
+--- [shared] The car a player sits in and the seat: (netId, seat), or (0, -1) when the player is on foot. Seat 0 is the driver.
+---@param playerId integer? The player; the local player when left out.
+---@return integer, integer
+function GetPlayerVehicle(playerId) end
+
+--- [shared] The network ids of every car the script side knows about: on a client the cars in its snapshot, on the server every world car.
+---@return integer[]
+function GetKnownVehicles() end
+
+--- [shared] A car's tracked state by network id, or nil for an unknown car. Fields: model, x, y, z, heading, speed, occupants (seat to player id). From the flags the driver's client sends: lights (0 off or game-controlled normal, 1 low beam, 2 high beam: the game's real light state cannot be read, so the H key and script light calls are what is tracked), indicators ({left, right}, set by script calls and the three indicator keys) and engine_on (true unless a script called SetVehicleEngineOn(false)). A car known only from a player's report has no lights, indicators or engine_on (nil). gear (0 is reverse, 1 first, same as GetVehicleGear) is set on a client only, and only while the game has the car's gearbox awake. No rpm, no exact light state and no true neutral yet.
+---@param netId integer The car's network id.
+---@return table?
+function GetVehicleState(netId) end
+
+--- [client] Sets the local player's seatbelt flag, shared with everyone through the player state bag (player:custom:seatbelt). Only a flag for dashboards and scripts: the game has no seatbelt physics. false when there is no local player.
+---@param on boolean Belted or not.
+---@return boolean
+function SetPlayerSeatbelt(on) end
+
+--- [shared] The seatbelt flag set with SetPlayerSeatbelt; false when never set.
+---@param playerId integer? The player; the local player when left out.
+---@return boolean
+function GetPlayerSeatbelt(playerId) end
+
+--- [client] The street at a position. Gives two integers, the street name hash and the crossing street hash (0 for none). This build has no native that turns a hash into text, so match the hashes against a table of your own street names; zone names are not available yet.
+---@param x number World x.
+---@param y number World y.
+---@param z number World z.
+---@return integer, integer
+function GetStreetNameAtCoord(x, y, z) end
+
+--- [client] A ped's current stamina in the game's own units; divide by GetPedMaxStamina for a 0..1 bar.
+---@param ped integer|table A ped handle, for example PlayerPedId().
+---@return number
+function GetPedStamina(ped) end
+
+--- [client] A ped's maximum stamina in the game's own units.
+---@param ped integer|table A ped handle, for example PlayerPedId().
+---@return number
+function GetPedMaxStamina(ped) end
+
+--- [client] The gear a car is in: 0 is reverse, 1 the first forward gear. nil for anything that is not a car with a gearbox, and for a parked car whose gearbox the game has not woken yet (one nobody has driven); every gearbox function answers nil or false for such a car until it moves.
+---@param vehicle integer|table Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+---@return integer?
+function GetVehicleGear(vehicle) end
+
+--- [client] Puts a car in a gear it has (0 is reverse). The game's own gearbox keeps shifting afterwards; set the highest gear too to hold a gear. false for a gear the car does not have. Works on the client's own copy of the car: other players do not see the change.
+---@param vehicle integer|table Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+---@param gear integer Gear number: 0 is reverse, 1 the first forward gear.
+---@return boolean
+function SetVehicleGear(vehicle, gear) end
+
+--- [client] The highest gear a car shifts up to, or nil.
+---@param vehicle integer|table Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+---@return integer?
+function GetVehicleHighGear(vehicle) end
+
+--- [client] Sets the highest gear a car shifts up to, with the game's own setter: a forward gear the car has, not below its lowest. A car in a higher gear shifts down to it. false otherwise. Works on the client's own copy of the car: other players do not see the change.
+---@param vehicle integer|table Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+---@param gear integer Gear number: 0 is reverse, 1 the first forward gear.
+---@return boolean
+function SetVehicleHighGear(vehicle, gear) end
+
+--- [client] A gear's ratio (gear 0 is reverse), or nil for a gear the car does not have.
+---@param vehicle integer|table Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+---@param gear integer Gear number: 0 is reverse, 1 the first forward gear.
+---@return number?
+function GetVehicleGearRatio(vehicle, gear) end
+
+--- [client] Sets a gear's ratio: finite, not 0, at most 100 either way, and with the sign the gear has now. false otherwise. Works on the client's own copy of the car: other players do not see the change.
+---@param vehicle integer|table Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+---@param gear integer Gear number: 0 is reverse, 1 the first forward gear.
+---@param ratio number The new ratio.
+---@return boolean
+function SetVehicleGearRatio(vehicle, gear, ratio) end
 
 --- [server] Sets a world door's authoritative lock state and open ratio (0..=1) and broadcasts it to all clients.
 ---@param doorHash integer|string World door hash.
@@ -1677,6 +1829,55 @@ function SetDuiWorldQuad(dui, x1, y1, z1, x2, y2, z2, x3, y3, z3, x4, y4, z4) en
 ---@param dui integer DUI id from CreateDui.
 function ClearDuiWorldQuad(dui) end
 
+--- [client] Moves the mouse over a DUI page of this resource, in the page's own pixels (pointer and mouse move events in the page). The DUI id or its GetDuiHandle string.
+---@param dui integer DUI id from CreateDui.
+---@param x integer Page x in CSS pixels.
+---@param y integer Page y in CSS pixels.
+function SendDuiMouseMove(dui, x, y) end
+
+--- [client] Presses a mouse button over a DUI page of this resource at the last SendDuiMouseMove position.
+---@param dui integer DUI id from CreateDui.
+---@param button? string 'left' (default), 'middle' or 'right'.
+function SendDuiMouseDown(dui, button) end
+
+--- [client] Releases a mouse button over a DUI page of this resource (a down then up makes a click).
+---@param dui integer DUI id from CreateDui.
+---@param button? string 'left' (default), 'middle' or 'right'.
+function SendDuiMouseUp(dui, button) end
+
+--- [client] Scrolls the mouse wheel over a DUI page of this resource, in pixels.
+---@param dui integer DUI id from CreateDui.
+---@param deltaY integer Vertical scroll in pixels (positive scrolls down).
+---@param deltaX? integer Horizontal scroll in pixels.
+function SendDuiMouseWheel(dui, deltaY, deltaX) end
+
+--- [client] Draws one textured world triangle this tick. Only DUI textures for now: two triangles of the same texture whose texture coordinates together reach the four page corners show the page on that quad, projected with the live camera (the page follows the texture coordinates, so a mirrored mesh still reads the right way). Call both triangles every tick (Wait(0) loop). Drawn over the world (no depth test yet).
+---@param x1 number Vertex 1 world X.
+---@param y1 number Vertex 1 world Y.
+---@param z1 number Vertex 1 world Z.
+---@param x2 number Vertex 2 world X.
+---@param y2 number Vertex 2 world Y.
+---@param z2 number Vertex 2 world Z.
+---@param x3 number Vertex 3 world X.
+---@param y3 number Vertex 3 world Y.
+---@param z3 number Vertex 3 world Z.
+---@param r integer Red (ignored).
+---@param g integer Green (ignored).
+---@param b integer Blue (ignored).
+---@param a integer Alpha (ignored).
+---@param txd string Texture dictionary.
+---@param name string Texture name.
+---@param u1 number Vertex 1 texture U (0..1).
+---@param v1 number Vertex 1 texture V (0..1).
+---@param w1 number Vertex 1 texture W (ignored).
+---@param u2 number Vertex 2 texture U (0..1).
+---@param v2 number Vertex 2 texture V (0..1).
+---@param w2 number Vertex 2 texture W (ignored).
+---@param u3 number Vertex 3 texture U (0..1).
+---@param v3 number Vertex 3 texture V (0..1).
+---@param w3 number Vertex 3 texture W (ignored).
+function DrawSpritePoly(x1, y1, z1, x2, y2, z2, x3, y3, z3, r, g, b, a, txd, name, u1, v1, w1, u2, v2, w2, u3, v3, w3) end
+
 --- [client] Font of the next drawn text. Font ids map to the overlay's fonts: 0 Chalet London -> Segoe UI, 1 House Script -> Outfit, 2 monospace -> Consolas, 4 Chalet Comprime -> Segoe UI semibold, 7 Pricedown -> Outfit extra bold, others -> Segoe UI. Text state applies to the next `EndTextCommandDisplayText` and then goes back to the defaults (font 0, scale 0.35, white, left, no outline or shadow).
 ---@param font integer Font id.
 function SetTextFont(font) end
@@ -1716,7 +1917,7 @@ function SetTextDropShadow() end
 ---@param entry string Text entry name, usually `"STRING"`.
 function BeginTextCommandDisplayText(entry) end
 
---- [client] Adds text to the current text command (also `AddTextComponentSubstringPlayerName`; `AddTextComponentSubstringTextLabel(label)` adds a label's text). At most 32 components, 1024 bytes of text.
+--- [client] Adds text to the current text command: drawn text, or a blip name after `BeginTextCommandSetBlipName` (a name is at most 64 bytes in all). `AddTextComponentSubstringPlayerName`, `AddTextComponentSubstringPlainText`, `AddTextComponentSubstringWebsite` and `AddTextComponentSubstringKeyboardDisplay` are the same; `AddTextComponentSubstringTextLabel(label)` adds a label's text. At most 32 components, 1024 bytes of text.
 ---@param text string Text; may hold colour codes.
 function AddTextComponentString(text) end
 
@@ -1787,27 +1988,45 @@ function InvokeNative(hash, ...) end
 
 --- [client] InvokeNative, with the result read as a float.
 ---@param hash integer|string Native hash.
+---@param ... any The native's arguments, as for InvokeNative (at most 24).
 ---@return number, ...
-function InvokeNativeFloat(hash) end
+function InvokeNativeFloat(hash, ...) end
 
 --- [client] InvokeNative, with the result read as a boolean.
 ---@param hash integer|string Native hash.
+---@param ... any The native's arguments, as for InvokeNative (at most 24).
 ---@return boolean, ...
-function InvokeNativeBool(hash) end
+function InvokeNativeBool(hash, ...) end
 
 --- [client] InvokeNative, with the result read as a vector (two slots: x, y then z).
 ---@param hash integer|string Native hash.
+---@param ... any The native's arguments, as for InvokeNative (at most 24).
 ---@return table, ...
-function InvokeNativeVector(hash) end
+function InvokeNativeVector(hash, ...) end
 
 --- [client] InvokeNative, with the result read as a pointer to text (nil when unreadable).
 ---@param hash integer|string Native hash.
+---@param ... any The native's arguments, as for InvokeNative (at most 24).
 ---@return string?, ...
-function InvokeNativeString(hash) end
+function InvokeNativeString(hash, ...) end
 
---- [client] An out-argument for InvokeNative*: the native writes an integer there, returned after the result. PointerValueFloat and PointerValueVector work the same way.
+--- [client] Sets the label of one of the game's own interaction prompts (made with UiPromptRegisterBegin; set its button, mode and type with the UiPrompt natives, then UiPromptRegisterEnd). Up to 120 bytes, control characters dropped. True when set. Prompts a resource made are deleted when it stops.
+---@param prompt integer Prompt handle from UiPromptRegisterBegin.
+---@param text string The label shown next to the button.
+---@return boolean
+function UiPromptSetText(prompt, text) end
+
+--- [client] An out-argument for InvokeNative*: the native writes an integer there, returned after the result. See also PointerValueFloat and PointerValueVector.
 ---@return table
 function PointerValueInt() end
+
+--- [client] An out-argument for InvokeNative*: the native writes a float there, returned after the result.
+---@return table
+function PointerValueFloat() end
+
+--- [client] An out-argument for InvokeNative*: the native writes a vector there (x, y, z), returned after the result.
+---@return table
+function PointerValueVector() end
 
 --- [client] True when the game has a native with this hash.
 ---@param hash integer|string Native hash.
@@ -1827,6 +2046,7 @@ function GetNativeCount() end
 ---| "playerConnecting" # [server] A player is connecting. Use deferrals (defer, update, done) to hold or refuse them; `source` is their id. Cancellable.
 ---| "playerJoining" # [server] A player has fully joined.
 ---| "playerDropped" # [server] A player left or was kicked.
+---| "onNetEventRateLimited" # [server] A player went over a SetNetEventRateLimit limit; the extra events were dropped. Raised at most once per window (and once a second) for each player and event.
 ---| "playerDied" # [server] The server confirmed a player death.
 ---| "OnWeaponDamage" # [server] A player hit another player. Cancel to block the damage. Cancellable.
 ---| "weaponDamageEvent" # [server] `OnWeaponDamage` with its details in a table. Cancellable.

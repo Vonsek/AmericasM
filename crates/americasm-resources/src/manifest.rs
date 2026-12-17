@@ -455,6 +455,7 @@ pub struct ResourceMeta {
     pub author: String,
     pub description: String,
     pub dependencies: Vec<DependencySpec>,
+    pub provides: Vec<String>,
 }
 
 impl Default for ResourceMeta {
@@ -466,6 +467,7 @@ impl Default for ResourceMeta {
             author: String::new(),
             description: String::new(),
             dependencies: Vec::new(),
+            provides: Vec::new(),
         }
     }
 }
@@ -640,6 +642,19 @@ pub struct NuiManifest {
     pub cursor_allowed: bool,
     pub privacy: NuiPrivacyClass,
     pub files: Vec<String>,
+    /// `lazy = true`: the page is registered when the resource starts and loads on first use
+    /// (a message to it, a focus request, a reload). Default `false`: it loads at start.
+    pub lazy: bool,
+    /// `callback_strict_mode`: whether only this resource's own pages may call its NUI
+    /// callbacks. `None` (unset) means on.
+    pub callback_strict_mode: Option<bool>,
+}
+
+impl NuiManifest {
+    /// NUI callback strict mode: on unless the manifest turned it off.
+    pub fn strict_callbacks(&self) -> bool {
+        self.callback_strict_mode.unwrap_or(true)
+    }
 }
 
 /// `[stream]` custom asset files delivered to clients.
@@ -688,6 +703,9 @@ impl ResourceManifest {
             let _ = Semver::parse(&self.resource.version)?;
         }
 
+        for alias in &self.resource.provides {
+            validate_resource_name(alias)?;
+        }
         let mut seen_deps = std::collections::HashSet::new();
         for dep in &self.resource.dependencies {
             validate_resource_name(&dep.name)?;
@@ -1050,6 +1068,7 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
             ("resource", "description") => {
                 manifest.resource.description = parse_toml_string(val)?;
             }
+            ("resource", "provides") => manifest.resource.provides = parse_toml_string_array(val)?,
             ("resource", "dependencies") => {
                 let raw_deps = parse_toml_string_array(val)?;
                 let mut specs = Vec::with_capacity(raw_deps.len());
@@ -1104,6 +1123,10 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
                 manifest.nui.privacy = NuiPrivacyClass::parse(&s)?;
             }
             ("nui", "files") => manifest.nui.files = parse_toml_string_array(val)?,
+            ("nui", "lazy") => manifest.nui.lazy = parse_toml_bool(val)?,
+            ("nui" | "resource" | "", "callback_strict_mode" | "nui_callback_strict_mode") => {
+                manifest.nui.callback_strict_mode = Some(parse_toml_bool(val)?);
+            }
             ("hud", "widgets") => {
                 manifest.hud.widgets = parse_toml_hud_widget_array(val)?;
             }
@@ -1589,6 +1612,28 @@ files = ["ui/style.css", "ui/app.js"]
         assert!(m.nui.loadscreen_manual_shutdown);
         assert_eq!(m.nui.layer, NuiLayer::Loading);
         assert!(m.nui.files.contains(&"ui/loading.html".to_owned()));
+    }
+
+    #[test]
+    fn nui_lazy_and_callback_strict_mode() {
+        let base = "[resource]\napi_version = 2\nname = \"lazy-ui\"\nversion = \"1.0.0\"\n";
+        let m = parse_resource_toml(base).expect("valid manifest");
+        assert!(!m.nui.lazy);
+        assert_eq!(m.nui.callback_strict_mode, None);
+        assert!(m.nui.strict_callbacks(), "strict mode is on by default");
+
+        let toml = format!(
+            "{base}\n[nui]\npage = \"html/index.html\"\nlazy = true\ncallback_strict_mode = false\n"
+        );
+        let m = parse_resource_toml(&toml).expect("valid lazy manifest");
+        assert!(m.nui.lazy);
+        assert_eq!(m.nui.callback_strict_mode, Some(false));
+        assert!(!m.nui.strict_callbacks());
+
+        let toml = format!("{base}nui_callback_strict_mode = true\n");
+        let m = parse_resource_toml(&toml).expect("strict mode under [resource]");
+        assert_eq!(m.nui.callback_strict_mode, Some(true));
+        assert!(parse_resource_toml(&format!("{base}\n[nui]\nlazy = 3\n")).is_err());
     }
 
     #[test]

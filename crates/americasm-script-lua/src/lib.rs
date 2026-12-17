@@ -12,19 +12,23 @@
 
 #![forbid(unsafe_code)]
 
+mod audio_lua;
 mod blip_lua;
 mod hash_literals;
 mod natives_lua;
 mod discord_lua;
+mod gearbox_lua;
 mod ped_audio_lua;
+pub use gearbox_lua::{GearboxState, MAX_GEAR_RATIO, VehicleGearboxHost};
 pub use natives_lua::{
-    EntityHandles, NativeArg, NativeHost, NativeLookup, NativeResult, pack_args, slot_f32,
-    slots_vector,
+    EntityHandles, NativeArg, NativeHost, NativeLookup, NativeResult, PromptTextHost,
+    calling_resource, pack_args, slot_f32, slots_vector,
 };
 pub mod controls;
 mod controls_lua;
 pub mod convert;
 mod draw_lua;
+pub mod language_tag;
 pub mod sandbox;
 mod dui_lua;
 mod settings_tab_lua;
@@ -72,7 +76,8 @@ use americasm_scripting::{
     validate_convar_key, validate_economy_account_name, validate_resource_sql,
     validate_typed_event_args,
 };
-use mlua::{Function, Lua, MultiValue, RegistryKey, Table, Thread, ThreadStatus, Value};
+use mlua::{Function, Lua, MultiValue, RegistryKey, Table, Thread, Value};
+use mlua::thread::ThreadStatus;
 
 use crate::convert::{
     bag_to_lua_value, format_bag_target, lua_to_bag_value, lua_to_script_value, parse_bag_target,
@@ -328,6 +333,9 @@ pub trait ScreenEffectHost: Send + Sync {
     fn set_death_look_wanted(&self, wanted: bool);
 }
 
+/// The player state bag key `SetPlayerSeatbelt` writes (a client may write its own `player:custom:*`).
+const SEATBELT_BAG_KEY: &str = "player:custom:seatbelt";
+
 /// A resource may inspect only its own accepted spawns. Motion ownership
 /// can migrate independently and never implies seat occupancy.
 struct ScriptVehicle {
@@ -362,6 +370,9 @@ struct BridgeState {
     player_federated_identities: HashMap<PlayerId, Vec<String>>,
     player_headings: HashMap<PlayerId, f32>,
     player_healths: HashMap<PlayerId, f32>,
+    /// Client side: the local player's armor `0..=100`, `None` without worn armor
+    /// (`GetPlayerArmour`).
+    local_armour: Option<f32>,
     player_in_vehicle: HashSet<PlayerId>,
     /// Server side: the cars the server knows, with the players' seats (`GetVehicleState`,
     /// `GetPlayerVehicle`, `GetKnownVehicles`). Clients read their snapshot's list instead.
@@ -415,8 +426,12 @@ struct BridgeState {
     instance_vars_cache: BTreeMap<(u32, String), BagValue>,
     kvp_bridge: Arc<dyn KvpBridge>,
     ground_probe: Option<GroundProbe>,
+    /// The player's normalized language tag for client `GetPlayerLanguage()`, once the host read it.
+    player_language: Option<String>,
     screen_effects: Option<Arc<dyn ScreenEffectHost>>,
+    gearbox: Option<Arc<dyn VehicleGearboxHost>>,
     native_host: Option<NativeHost>,
+    prompt_text_host: Option<PromptTextHost>,
     native_lookup: Option<NativeLookup>,
     native_count: usize,
     entity_handles: EntityHandles,
@@ -459,6 +474,7 @@ struct BridgeState {
     nui_callback_regs: Vec<(Arc<str>, String)>,
     nui_messages: Vec<(Arc<str>, String)>,
     loading_screen_ops: Vec<(Arc<str>, americasm_scripting::LoadingScreenOp)>,
+    nui_focus_holders: Vec<Arc<str>>,
     nui_focus_ops: Vec<(Arc<str>, bool, bool)>,
     nui_keep_input_ops: Vec<(Arc<str>, bool)>,
     bag_watcher_ops: Vec<BagWatcherOp>,
@@ -474,6 +490,7 @@ impl Default for BridgeState {
             player_federated_identities: HashMap::new(),
             player_headings: HashMap::new(),
             player_healths: HashMap::new(),
+            local_armour: None,
             player_in_vehicle: HashSet::new(),
             world_vehicles: Vec::new(),
             player_buckets: HashMap::new(),
@@ -515,8 +532,11 @@ impl Default for BridgeState {
             instance_vars_cache: BTreeMap::new(),
             kvp_bridge: Arc::new(InMemoryKvpStore::default()),
             ground_probe: None,
+            player_language: None,
             screen_effects: None,
+            gearbox: None,
             native_host: None,
+            prompt_text_host: None,
             native_lookup: None,
             native_count: 0,
             entity_handles: EntityHandles::default(),
@@ -552,6 +572,7 @@ impl Default for BridgeState {
             nui_callback_regs: Vec::new(),
             nui_messages: Vec::new(),
             loading_screen_ops: Vec::new(),
+            nui_focus_holders: Vec::new(),
             nui_focus_ops: Vec::new(),
             nui_keep_input_ops: Vec::new(),
             bag_watcher_ops: Vec::new(),
@@ -608,6 +629,7 @@ impl BridgeState {
     }
 
     fn sync_from_host(&mut self, host: &dyn ScriptHostApi) {
+        self.nui_focus_holders = host.nui_focus_holders();
         self.player_count = host.player_count();
         self.capability_policy = host.capability_policy();
         if let Some(ace) = host.ace_engine() {
@@ -955,6 +977,9 @@ impl BridgeState {
         }
         for (res, op) in self.client_world_ops.drain(..) {
             match op {
+                ClientWorldOp::PlayTaskAnim(anim) => {
+                    let _ = host.play_task_anim(&res, anim)?;
+                }
                 ClientWorldOp::PlayEmote {
                     dict_hash,
                     clip_hash,
@@ -972,8 +997,14 @@ impl BridgeState {
                 ClientWorldOp::SelectWeapon { item } => {
                     let _ = host.select_weapon(&res, item)?;
                 }
+                ClientWorldOp::SetArmour { value } => {
+                    let _ = host.set_armour(&res, value)?;
+                }
                 ClientWorldOp::DiscordPresence(op) => {
                     host.set_discord_presence(&res, op)?;
+                }
+                ClientWorldOp::AudioStream { op, .. } => {
+                    host.audio_stream(&res, op)?;
                 }
             }
         }
@@ -1498,6 +1529,68 @@ pub struct LuaScriptRuntime {
     draw: Arc<Mutex<draw_lua::DrawShared>>,
     /// Monotonic clock source for the rolling single-call watchdog strike window (injectable in tests).
     watchdog_clock: Arc<dyn Fn() -> Instant + Send + Sync>,
+    /// NUI callback requests whose handler has not called `cb` yet (it may call it later, e.g.
+    /// after a server reply).
+    pending_nui: Vec<PendingNuiReply>,
+}
+
+/// What a NUI callback request came to ([`LuaScriptRuntime::dispatch_nui_callback_deferred`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NuiCallbackOutcome {
+    /// Answer now: `json` is the reply body.
+    Reply { ok: bool, json: String },
+    /// The handler will call `cb` later; the reply comes from
+    /// [`LuaScriptRuntime::take_ready_nui_replies`].
+    Pending,
+    /// No resource registered a callback of that name.
+    Unknown,
+}
+
+/// A NUI callback still waiting for its handler to call `cb`.
+struct PendingNuiReply {
+    slot: Arc<Mutex<NuiReplySlot>>,
+    reply_to: (String, u64),
+    deadline: Instant,
+}
+
+#[derive(Default)]
+struct NuiReplySlot {
+    reply: Option<ScriptValue>,
+    /// `cb` was garbage-collected without being called.
+    abandoned: bool,
+}
+
+/// Owned by a NUI callback's `cb` function: when Lua collects `cb` unused, the request is
+/// answered with an empty object instead of waiting for nothing.
+struct NuiCbGuard(Arc<Mutex<NuiReplySlot>>);
+
+impl Drop for NuiCbGuard {
+    fn drop(&mut self) {
+        self.0.lock_recover().abandoned = true;
+    }
+}
+
+/// A deferred NUI callback reply is dropped after this long (the page gave up long before).
+const NUI_DEFERRED_REPLY_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// At most this many NUI callbacks wait for `cb` at once; past it the oldest is forgotten.
+const MAX_PENDING_NUI_REPLIES: usize = 1024;
+
+/// The JSON body of a NUI callback reply value (`cb(value)` or `return value`).
+fn nui_reply_json(value: ScriptValue) -> String {
+    match value {
+        ScriptValue::Map(_) | ScriptValue::Array(_) => {
+            value.to_json().unwrap_or_else(|_| "{}".to_owned())
+        }
+        ScriptValue::Null => "{}".to_owned(),
+        other => {
+            let mut map = BTreeMap::new();
+            map.insert("result".to_owned(), other);
+            ScriptValue::Map(map)
+                .to_json()
+                .unwrap_or_else(|_| "{}".to_owned())
+        }
+    }
 }
 
 impl LuaScriptRuntime {
@@ -1517,6 +1610,7 @@ impl LuaScriptRuntime {
             controls: Default::default(),
             draw: Arc::default(),
             watchdog_clock: Arc::new(Instant::now),
+            pending_nui: Vec::new(),
         }
     }
 
@@ -1594,6 +1688,14 @@ impl LuaScriptRuntime {
     /// Attaches (or clears) the host's ground probe behind client `GetGroundZAt`.
     pub fn set_ground_probe(&self, probe: Option<GroundProbe>) {
         self.bridge.lock_recover().ground_probe = probe;
+    }
+
+    /// Sets the player's language behind client `GetPlayerLanguage()` from the host's raw tag
+    /// (such as the system's `pl-PL`). A tag that does not normalize, or `None`, leaves scripts
+    /// the `en-US` default.
+    pub fn set_player_language(&self, raw: Option<&str>) {
+        self.bridge.lock_recover().player_language =
+            raw.and_then(language_tag::normalize_language_tag);
     }
 
     /// Attaches (or clears) the host's screen effects behind client `GetScreenEffects`,
@@ -2078,6 +2180,12 @@ impl LuaScriptRuntime {
     /// Number of distinct [`BagTarget`] entries currently held in `BridgeState::bag_cache`.
     pub fn bag_cache_target_count(&self) -> usize {
         self.bridge.lock_recover().bag_cache.len()
+    }
+
+    /// Updates the local player's armor read by client `GetPlayerArmour()`: `0..=100`, `None`
+    /// when no armor is worn.
+    pub fn sync_local_armour(&self, armour: Option<f32>) {
+        self.bridge.lock_recover().local_armour = armour.filter(|a| a.is_finite());
     }
 
     /// Updates the cached server-authoritative player health read by `GetPlayerHealth(id)`.
@@ -3675,9 +3783,13 @@ impl LuaScriptRuntime {
             //     texture, and the world quad extension.
             self.install_dui(&globals, lua, &res_arc)?;
             // 8d. Every game native by hash: `InvokeNative` and friends.
-            self.install_natives(&globals, lua)?;
+            self.install_natives(&globals, lua, &res_arc)?;
             // 8e. Discord Rich Presence: `SetDiscordAppId`, `SetRichPresence` and friends.
             self.install_discord_presence(&globals, lua, &res_arc)?;
+            // 8f. Audio streams and the game's radio: `PlayAudioStream`, `GetPlayerRadioState`.
+            self.install_audio_streams(&globals, lua, &res_arc)?;
+            // 8f. A car's gearbox: `GetVehicleGear`, `SetVehicleGearRatio` and friends.
+            self.install_gearbox(&globals, lua)?;
         }
         // 8c. The world clock and weather: `SetWorldTime`, `SetWorldWeather`, `FreezeWorldTime`
         //     (server only), `GetWorldTime`, `GetWorldWeather` (both sides).
@@ -3721,7 +3833,7 @@ impl LuaScriptRuntime {
             let wait_fn: Function = lua
                 .load(WAIT_SHIM_LUA)
                 .set_name("=@cta_wait_shim")
-                .set_mode(mlua::ChunkMode::Text)
+                .set_mode(mlua::chunk::ChunkMode::Text)
                 .eval()?;
             globals.set("Wait", wait_fn.clone())?;
 
@@ -3774,7 +3886,10 @@ impl LuaScriptRuntime {
             };
             globals.set("SetTimeout", set_timeout_fn.clone())?;
 
-            let citizen_tbl = lua.create_table_with_capacity(0, 3)?;
+            let citizen_tbl = lua.create_table_with_capacity(0, 4)?;
+            if self.side == ScriptSide::Client {
+                citizen_tbl.set("InvokeNative", globals.get::<Function>("InvokeNative")?)?;
+            }
             citizen_tbl.set("CreateThread", create_thread_fn)?;
             citizen_tbl.set("Wait", wait_fn)?;
             citizen_tbl.set("SetTimeout", set_timeout_fn)?;
@@ -4072,12 +4187,12 @@ impl LuaScriptRuntime {
         }
 
         // 10. `GetStateBag(bagName, key)` & `SetStateBag(bagName, key, val, [replicated])` + `GlobalState` proxy
-        //     Uses borrowed `mlua::String` so reads and unchanged writes allocate ZERO Rust `String`s!
+        //     Uses borrowed `mlua::LuaString` so reads and unchanged writes allocate ZERO Rust `String`s!
         {
             let bridge = self.bridge.clone();
             globals.set(
                 "GetStateBag",
-                lua.create_function(move |lua, (bag_spec, key): (mlua::String, mlua::String)| {
+                lua.create_function(move |lua, (bag_spec, key): (mlua::LuaString, mlua::LuaString)| {
                     let bag_s = bag_spec.to_str()?;
                     let key_s = key.to_str()?;
                     let target = parse_bag_target(&bag_s)
@@ -4105,8 +4220,8 @@ impl LuaScriptRuntime {
                 lua.create_function(
                     move |_,
                           (bag_spec, key, val, replicated): (
-                        mlua::String,
-                        mlua::String,
+                        mlua::LuaString,
+                        mlua::LuaString,
                         Value,
                         Option<bool>,
                     )| {
@@ -4167,7 +4282,7 @@ impl LuaScriptRuntime {
             let gs_mt = lua.create_table()?;
             gs_mt.set(
                 "__index",
-                lua.create_function(move |lua, (_t, key): (Table, mlua::String)| {
+                lua.create_function(move |lua, (_t, key): (Table, mlua::LuaString)| {
                     let key_s = key.to_str()?;
                     let br = bridge_r.lock_recover();
                     match br.get_bag(BagTarget::Global, &key_s) {
@@ -4185,7 +4300,7 @@ impl LuaScriptRuntime {
             )?;
             gs_mt.set(
                 "__newindex",
-                lua.create_function(move |_, (_t, key, val): (Table, mlua::String, Value)| {
+                lua.create_function(move |_, (_t, key, val): (Table, mlua::LuaString, Value)| {
                     let key_s = key.to_str()?;
                     let bv = lua_to_bag_value(val)?;
                     bridge_w
@@ -4195,7 +4310,7 @@ impl LuaScriptRuntime {
                 })?,
             )?;
             gs_mt.set("__metatable", "protected")?;
-            gs.set_metatable(Some(gs_mt));
+            gs.set_metatable(Some(gs_mt))?;
             globals.set("GlobalState", gs)?;
         }
 
@@ -4205,7 +4320,7 @@ impl LuaScriptRuntime {
             let bridge = self.bridge.clone();
             globals.set(
                 "GetStorySwitch",
-                lua.create_function(move |_, name: mlua::String| {
+                lua.create_function(move |_, name: mlua::LuaString| {
                     let name = name.to_str()?;
                     let mut switches = americasm_proto::SpDisableSwitches::default();
                     let br = bridge.lock_recover();
@@ -4535,6 +4650,45 @@ impl LuaScriptRuntime {
                 })?,
             )?;
         }
+        // Armor of the local player's worn armor pieces, `0..=100` (0 without armor). Other
+        // players' armor is their `player:<id>` state bag `ped:armor`. Client only.
+        if self.side == ScriptSide::Client {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetPlayerArmour",
+                lua.create_function(move |_, ()| {
+                    let br = bridge.lock_recover();
+                    Ok(f64::from(br.local_armour.unwrap_or(0.0)))
+                })?,
+            )?;
+        }
+        if self.side == ScriptSide::Client {
+            let res = Arc::clone(&res_arc);
+            let bridge = self.bridge.clone();
+            globals.set(
+                "SetPlayerArmour",
+                lua.create_function(move |_, raw: Value| {
+                    let value = match raw {
+                        Value::Integer(i) => i as f64,
+                        Value::Number(n) => n,
+                        _ => return Ok(false),
+                    };
+                    if !value.is_finite() {
+                        return Ok(false);
+                    }
+                    let mut br = bridge.lock_recover();
+                    // Only worn armor holds a value: without it there is nothing to fill.
+                    if br.local_armour.is_none() || br.client_world_ops.len() >= MAX_PENDING_OPS {
+                        return Ok(false);
+                    }
+                    let value = value.clamp(0.0, 100.0) as f32;
+                    br.local_armour = Some(value);
+                    br.client_world_ops
+                        .push((Arc::clone(&res), ClientWorldOp::SetArmour { value }));
+                    Ok(true)
+                })?,
+            )?;
+        }
         {
             let bridge = self.bridge.clone();
             globals.set(
@@ -4599,7 +4753,7 @@ impl LuaScriptRuntime {
                     else {
                         return Ok(Value::Nil);
                     };
-                    let t = lua.create_table_with_capacity(0, 7)?;
+                    let t = lua.create_table_with_capacity(0, 12)?;
                     // Model keys are 64-bit; the bits pass through as one integer.
                     t.set("model", v.model as i64)?;
                     t.set("x", f64::from(v.pos[0]))?;
@@ -4612,7 +4766,84 @@ impl LuaScriptRuntime {
                         seats.set(i64::from(*seat), i64::from(p.0))?;
                     }
                     t.set("occupants", seats)?;
+                    // Lights, indicators and engine, from the flags the driver's client sends. A
+                    // car known only from a player's report has none, so the keys stay nil.
+                    if let Some(flags) = v.flags {
+                        use americasm_proto::vehicle_flags as f;
+                        let lights = if flags & f::HIGHBEAMS != 0 {
+                            2
+                        } else {
+                            i64::from(flags & f::HEADLIGHTS != 0)
+                        };
+                        t.set("lights", lights)?;
+                        let indicators = lua.create_table_with_capacity(0, 2)?;
+                        indicators.set("left", flags & f::INDICATOR_LEFT != 0)?;
+                        indicators.set("right", flags & f::INDICATOR_RIGHT != 0)?;
+                        t.set("indicators", indicators)?;
+                        t.set("engine_on", flags & f::ENGINE_ON != 0)?;
+                    }
+                    // The gear, as `GetVehicleGear` reads it (client only, and only for a car the
+                    // game shows with a woken gearbox).
+                    let gearbox = br
+                        .gearbox
+                        .clone()
+                        .zip(br.entity_handles.vehicles.get(&v.net_id).copied());
+                    drop(br);
+                    if let Some((host, handle)) = gearbox
+                        && let Some(state) = host.read(handle)
+                    {
+                        t.set("gear", i64::from(state.gear))?;
+                    }
                     Ok(Value::Table(t))
+                })?,
+            )?;
+        }
+        // `SetPlayerSeatbelt(on)` (client) and `GetPlayerSeatbelt([playerId])`: a flag on the
+        // player's own state bag, for dashboards and scripts. The game has no seatbelt physics.
+        {
+            let res = Arc::clone(&res_arc);
+            let bridge = self.bridge.clone();
+            if self.side == ScriptSide::Client {
+                globals.set(
+                    "SetPlayerSeatbelt",
+                    lua.create_function(move |_, on: bool| {
+                        let mut br = bridge.lock_recover();
+                        let Some(id) = br.local_player.as_ref().map(|l| l.player_id) else {
+                            return Ok(false);
+                        };
+                        br.write_bag(
+                            &res,
+                            BagTarget::Player(id),
+                            SEATBELT_BAG_KEY,
+                            BagValue::Bool(on),
+                            true,
+                        );
+                        Ok(true)
+                    })?,
+                )?;
+            }
+        }
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetPlayerSeatbelt",
+                lua.create_function(move |_, pid: Option<i64>| {
+                    let br = bridge.lock_recover();
+                    let id = match pid {
+                        Some(raw) => match u16::try_from(raw) {
+                            Ok(id) => PlayerId(id),
+                            Err(_) => return Ok(false),
+                        },
+                        None => match br.local_player.as_ref() {
+                            Some(local) => local.player_id,
+                            None => return Ok(false),
+                        },
+                    };
+                    Ok(match br.get_bag(BagTarget::Player(id), SEATBELT_BAG_KEY) {
+                        Some(BagValue::Bool(b)) => *b,
+                        Some(BagValue::Int(i)) => *i != 0,
+                        _ => false,
+                    })
                 })?,
             )?;
         }
@@ -4758,6 +4989,19 @@ impl LuaScriptRuntime {
         // components also feed a blip name command that is open.
         if self.side == ScriptSide::Client {
             draw_lua::install(&globals, lua, &res_arc, &self.draw)?;
+            // `GetPlayerLanguage()` -> the player's language tag (`pl-PL`, `pt-BR`), or `en-US`
+            // when the host could not read it. Client only: servers have no player language.
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetPlayerLanguage",
+                lua.create_function(move |_, ()| {
+                    let br = bridge.lock_recover();
+                    Ok(br
+                        .player_language
+                        .clone()
+                        .unwrap_or_else(|| language_tag::DEFAULT_PLAYER_LANGUAGE.to_owned()))
+                })?,
+            )?;
         }
         {
             let res = Arc::clone(&res_arc);
@@ -5353,7 +5597,7 @@ impl LuaScriptRuntime {
                 let wd = Arc::clone(watchdog);
                 globals.set(
                     "MySqlPrepareDump",
-                    lua.create_function(move |lua, text: mlua::String| {
+                    lua.create_function(move |lua, text: mlua::LuaString| {
                         wd.check_budget()?;
                         let bytes = text.as_bytes();
                         let dump =
@@ -5569,7 +5813,7 @@ impl LuaScriptRuntime {
                 globals.set(
                     "WebSocketSend",
                     lua.create_function(
-                        move |_, (id, data, binary): (i64, mlua::String, Option<bool>)| {
+                        move |_, (id, data, binary): (i64, mlua::LuaString, Option<bool>)| {
                             let ws = bridge.lock_recover().websocket_bridge.clone();
                             let Some(ws) = ws else {
                                 return Ok((
@@ -6909,12 +7153,42 @@ impl LuaScriptRuntime {
                     "PlayEmote",
                     lua.create_function(
                         move |_,
-                              (raw_dict, raw_clip, flags, prop_spec): (
+                              (raw_dict, raw_clip, flags, prop_spec, duration, blend_in): (
                             Value,
                             Value,
                             Option<i64>,
                             Option<Value>,
+                            Option<i32>,
+                            Option<f32>,
                         )| {
+                            if let Some(duration_ms) = duration {
+                                let (Some(dict), Some(clip)) =
+                                    (task_anim_name(&raw_dict), task_anim_name(&raw_clip))
+                                else {
+                                    return Ok(false);
+                                };
+                                let blend_in = blend_in.unwrap_or(4.0);
+                                if duration_ms < -1 || !blend_in.is_finite() {
+                                    return Ok(false);
+                                }
+                                let Ok(flags) = u32::try_from(flags.unwrap_or(1)) else {
+                                    return Ok(false);
+                                };
+                                let anim = americasm_proto::facet::PedAnim {
+                                    dict,
+                                    clip,
+                                    flags,
+                                    duration_ms,
+                                    blend_in,
+                                };
+                                let mut br = bridge.lock_recover();
+                                if br.client_world_ops.len() >= MAX_PENDING_OPS {
+                                    return Ok(false);
+                                }
+                                br.client_world_ops
+                                    .push((Arc::clone(&res), ClientWorldOp::PlayTaskAnim(anim)));
+                                return Ok(true);
+                            }
                             let Some(dict_hash) = parse_lua_hash_u32(raw_dict) else {
                                 return Ok(false);
                             };
@@ -7135,7 +7409,7 @@ impl LuaScriptRuntime {
                 let await_fn: Function = lua
                     .load(RPC_AWAIT_SHIM_LUA)
                     .set_name("=@am_rpc_await_shim")
-                    .set_mode(mlua::ChunkMode::Text)
+                    .set_mode(mlua::chunk::ChunkMode::Text)
                     .call(starter)?;
                 globals.set("AwaitServerCallback", await_fn)?;
             }
@@ -7238,6 +7512,28 @@ impl LuaScriptRuntime {
                     Ok(())
                 })?;
                 globals.set("ShutdownLoadingScreenNui", shutdown)?;
+            }
+            {
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "IsNuiFocused",
+                    lua.create_function(move |_, ()| {
+                        let br = bridge.lock_recover();
+                        // SetNuiFocus is flushed after the callback. Apply queued changes in
+                        // order so releasing one UI still reports any waiting UI as focused.
+                        if br.nui_focus_ops.is_empty() {
+                            return Ok(!br.nui_focus_holders.is_empty());
+                        }
+                        let mut holders = br.nui_focus_holders.clone();
+                        for (res, focus, cursor) in &br.nui_focus_ops {
+                            holders.retain(|owner| owner != res);
+                            if *focus || *cursor {
+                                holders.push(Arc::clone(res));
+                            }
+                        }
+                        Ok(!holders.is_empty())
+                    })?,
+                )?;
             }
             {
                 let res = Arc::clone(&res_arc);
@@ -7447,12 +7743,12 @@ impl LuaScriptRuntime {
                         })?,
                     )?;
                     proxy_mt.set("__metatable", "protected")?;
-                    proxy.set_metatable(Some(proxy_mt));
+                    proxy.set_metatable(Some(proxy_mt))?;
                     Ok(proxy)
                 })?,
             )?;
             exports_mt.set("__metatable", "protected")?;
-            exports_tbl.set_metatable(Some(exports_mt));
+            exports_tbl.set_metatable(Some(exports_mt))?;
             globals.set("exports", exports_tbl)?;
         }
 
@@ -7672,6 +7968,69 @@ impl LuaScriptRuntime {
         payload_json: &str,
         host: &dyn ScriptHostApi,
     ) -> Result<(bool, String), ScriptError> {
+        Ok(
+            match self.dispatch_nui_callback_inner(resource, name, payload_json, host, None)? {
+                NuiCallbackOutcome::Reply { ok, json } => (ok, json),
+                NuiCallbackOutcome::Pending => (true, "{}".to_owned()),
+                NuiCallbackOutcome::Unknown => (
+                    false,
+                    r#"{"ok":false,"error":"unknown_nui_callback"}"#.to_owned(),
+                ),
+            },
+        )
+    }
+
+    /// Like [`Self::dispatch_nui_callback`], the way pages expect it: a handler that neither
+    /// calls `cb` nor returns a value answers later, when it calls `cb` (after a server reply,
+    /// a timer, ...). Such requests come back from [`Self::take_ready_nui_replies`] tagged with
+    /// `reply_to`.
+    pub fn dispatch_nui_callback_deferred(
+        &mut self,
+        resource: Option<&str>,
+        name: &str,
+        payload_json: &str,
+        host: &dyn ScriptHostApi,
+        reply_to: (String, u64),
+    ) -> Result<NuiCallbackOutcome, ScriptError> {
+        self.dispatch_nui_callback_inner(resource, name, payload_json, host, Some(reply_to))
+    }
+
+    /// Replies of deferred NUI callbacks that are ready: `(reply_to, ok, json)`. A handler's
+    /// `cb` collected unused answers `{}`; one never called is dropped after a minute.
+    pub fn take_ready_nui_replies(&mut self) -> Vec<((String, u64), bool, String)> {
+        if self.pending_nui.is_empty() {
+            return Vec::new();
+        }
+        let now = self.watchdog_now();
+        let mut ready = Vec::new();
+        self.pending_nui.retain(|p| {
+            let mut slot = p.slot.lock_recover();
+            if let Some(reply) = slot.reply.take() {
+                ready.push((p.reply_to.clone(), true, nui_reply_json(reply)));
+                return false;
+            }
+            if slot.abandoned {
+                ready.push((p.reply_to.clone(), true, "{}".to_owned()));
+                return false;
+            }
+            now < p.deadline
+        });
+        ready
+    }
+
+    /// NUI callbacks still waiting for their handler to call `cb`.
+    pub fn pending_nui_replies(&self) -> usize {
+        self.pending_nui.len()
+    }
+
+    fn dispatch_nui_callback_inner(
+        &mut self,
+        resource: Option<&str>,
+        name: &str,
+        payload_json: &str,
+        host: &dyn ScriptHostApi,
+        reply_to: Option<(String, u64)>,
+    ) -> Result<NuiCallbackOutcome, ScriptError> {
         let payload_val = ScriptValue::from_json(payload_json)?;
         self.bridge.lock_recover().sync_from_host(host);
         self.collect_vms_into_scratch();
@@ -7697,13 +8056,11 @@ impl LuaScriptRuntime {
         self.scratch_vms.clear();
 
         let Some(vm_arc) = target_vm else {
-            return Ok((
-                false,
-                r#"{"ok":false,"error":"unknown_nui_callback"}"#.to_owned(),
-            ));
+            return Ok(NuiCallbackOutcome::Unknown);
         };
 
         let mut to_quarantine: Option<(String, String)> = None;
+        let mut deferred: Option<Arc<Mutex<NuiReplySlot>>> = None;
         let now = self.watchdog_now();
         let outcome: (bool, String) = {
             let mut vm = vm_arc.lock().expect("vm lock");
@@ -7714,38 +8071,39 @@ impl LuaScriptRuntime {
                     .and_then(|k| vm.lua.registry_value::<Function>(k).ok())
             };
             let Some(func) = func_opt else {
-                return Ok((
-                    false,
-                    r#"{"ok":false,"error":"unknown_nui_callback"}"#.to_owned(),
-                ));
+                return Ok(NuiCallbackOutcome::Unknown);
             };
 
             let data_lua = match script_to_lua_value(&vm.lua, &payload_val) {
                 Ok(v) => v,
                 Err(_) => {
-                    return Ok((
-                        false,
-                        r#"{"ok":false,"error":"invalid_payload"}"#.to_owned(),
-                    ));
+                    return Ok(NuiCallbackOutcome::Reply {
+                        ok: false,
+                        json: r#"{"ok":false,"error":"invalid_payload"}"#.to_owned(),
+                    });
                 }
             };
 
-            let reply_slot: Arc<Mutex<Option<ScriptValue>>> = Arc::new(Mutex::new(None));
-            let reply_slot_cb = Arc::clone(&reply_slot);
+            let reply_slot: Arc<Mutex<NuiReplySlot>> = Arc::default();
+            let guard = NuiCbGuard(Arc::clone(&reply_slot));
             let cb_fn = match vm.lua.create_function(move |_, reply: Option<Value>| {
                 let sv = match reply {
                     Some(v) => lua_to_script_value(v, 0)?,
                     None => ScriptValue::Null,
                 };
-                *reply_slot_cb.lock_recover() = Some(sv);
+                // The first call answers; later calls are ignored.
+                let mut slot = guard.0.lock_recover();
+                if slot.reply.is_none() {
+                    slot.reply = Some(sv);
+                }
                 Ok(())
             }) {
                 Ok(f) => f,
                 Err(_) => {
-                    return Ok((
-                        false,
-                        r#"{"ok":false,"error":"callback_setup_failed"}"#.to_owned(),
-                    ));
+                    return Ok(NuiCallbackOutcome::Reply {
+                        ok: false,
+                        json: r#"{"ok":false,"error":"callback_setup_failed"}"#.to_owned(),
+                    });
                 }
             };
 
@@ -7760,28 +8118,23 @@ impl LuaScriptRuntime {
 
             match res {
                 Ok(ret_val) => {
-                    let captured = reply_slot.lock_recover().take();
-                    let final_sv = if let Some(sv) = captured {
-                        sv
+                    let captured = reply_slot.lock_recover().reply.take();
+                    if let Some(sv) = captured {
+                        (true, nui_reply_json(sv))
                     } else if !matches!(ret_val, Value::Nil) {
-                        lua_to_script_value(ret_val, 0).unwrap_or(ScriptValue::Null)
+                        (
+                            true,
+                            nui_reply_json(
+                                lua_to_script_value(ret_val, 0).unwrap_or(ScriptValue::Null),
+                            ),
+                        )
+                    } else if reply_to.is_some() {
+                        // No answer yet: the handler may call `cb` later.
+                        deferred = Some(Arc::clone(&reply_slot));
+                        (true, String::new())
                     } else {
-                        ScriptValue::Map(BTreeMap::new())
-                    };
-                    let json = match final_sv {
-                        ScriptValue::Map(_) | ScriptValue::Array(_) => {
-                            final_sv.to_json().unwrap_or_else(|_| "{}".to_owned())
-                        }
-                        ScriptValue::Null => "{}".to_owned(),
-                        other => {
-                            let mut map = BTreeMap::new();
-                            map.insert("result".to_owned(), other);
-                            ScriptValue::Map(map)
-                                .to_json()
-                                .unwrap_or_else(|_| "{}".to_owned())
-                        }
-                    };
-                    (true, json)
+                        (true, "{}".to_owned())
+                    }
                 }
                 Err(_) if tripped => {
                     let budget = vm.watchdog.hard_us();
@@ -7809,7 +8162,22 @@ impl LuaScriptRuntime {
             self.quarantine_resource_with_history(&q, Some(host), Some(&history));
         }
         self.bridge.lock_recover().flush_to_host(host)?;
-        Ok(outcome)
+        if let (Some(slot), Some(reply_to)) = (deferred, reply_to) {
+            if self.pending_nui.len() >= MAX_PENDING_NUI_REPLIES {
+                // A full backlog: the oldest request's page gave up long ago; forget it.
+                self.pending_nui.remove(0);
+            }
+            self.pending_nui.push(PendingNuiReply {
+                slot,
+                reply_to,
+                deadline: now + NUI_DEFERRED_REPLY_TTL,
+            });
+            return Ok(NuiCallbackOutcome::Pending);
+        }
+        Ok(NuiCallbackOutcome::Reply {
+            ok: outcome.0,
+            json: outcome.1,
+        })
     }
 
     /// Delivers a server `__am:rpc:res` reply `(req_id, ok, payload)` to the waiting client
@@ -8533,8 +8901,6 @@ const WATCHDOG_QUARANTINE_STRIKES: u32 = 3;
 /// Score added per overrun; one clean tick removes 1 (audit lua-03). A resource that overruns on
 /// more than one tick in `WATCHDOG_STRIKE_WEIGHT + 1` keeps climbing until it is quarantined.
 const WATCHDOG_STRIKE_WEIGHT: u32 = 4;
-/// One step (OnTick or coroutine resume) this long is a runaway whatever its strikes.
-const WATCHDOG_HARD_RUNAWAY_US: u64 = 15_000;
 
 fn next_watchdog_strike_score(score: u32, overran: bool) -> u32 {
     if overran {
@@ -8632,7 +8998,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                 // bytecode can NEVER bypass source inspection or exploit the Lua VM!
                 lua.load(&*src)
                     .set_name(format!("@{name}/{rel_path}"))
-                    .set_mode(mlua::ChunkMode::Text)
+                    .set_mode(mlua::chunk::ChunkMode::Text)
                     .exec()
             };
             let tripped = watchdog.tripped();
@@ -8878,13 +9244,6 @@ impl ScriptRuntime for LuaScriptRuntime {
 
             let run_one =
                 |vm: &mut ResourceVm, func: Function, spent: &mut u64| -> Option<ScriptError> {
-                    if *spent >= hard_budget_us {
-                        return Some(ScriptError::WatchdogTimeout {
-                            resource: vm.name.clone(),
-                            elapsed_us: *spent,
-                            budget_us: hard_budget_us,
-                        });
-                    }
                     let remaining = hard_budget_us.saturating_sub(*spent).max(1);
                     let res = {
                         let _guard = vm.watchdog.arm(Some(remaining));
@@ -8925,7 +9284,6 @@ impl ScriptRuntime for LuaScriptRuntime {
                         vm.consecutive_watchdog_strikes =
                             next_watchdog_strike_score(vm.consecutive_watchdog_strikes, true);
                         let should_quarantine = hook_tripped
-                            || *spent >= WATCHDOG_HARD_RUNAWAY_US
                             || watchdog_strikes_exhausted(vm.consecutive_watchdog_strikes);
                         if should_quarantine {
                             let err = ScriptError::WatchdogTimeout {
@@ -8969,6 +9327,9 @@ impl ScriptRuntime for LuaScriptRuntime {
                 }
                 TickFuncs::Many(list) => {
                     for f in list {
+                        if spent_us >= hard_budget_us {
+                            break;
+                        }
                         if let Some(err) = run_one(&mut vm, f, &mut spent_us) {
                             if matches!(err, ScriptError::WatchdogTimeout { .. }) {
                                 to_quarantine.push((vm.name.clone(), None));
@@ -9221,11 +9582,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                             );
                         }
 
-                        // As for `OnTick` handlers: a thread the watchdog had to interrupt, or one
-                        // step of 15 ms, is a runaway. A step that finished but took the tick over
-                        // budget (a busy game frame, the OS taking the CPU away) is a strike, once
-                        // per tick.
-                        let mut stop = hook_tripped || spent_us >= WATCHDOG_HARD_RUNAWAY_US;
+                        let mut stop = hook_tripped;
                         if tripped && !stop && !struck_this_tick {
                             struck_this_tick = true;
                             vm.consecutive_watchdog_strikes =
@@ -9321,7 +9678,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                 {
                     let gc_budget = hard_budget_us.saturating_sub(spent_us).max(250);
                     let _guard = vm.watchdog.arm(Some(gc_budget));
-                    let _ = vm.lua.gc_step_kbytes(self.config.gc_step_kb);
+                    let _ = vm.lua.gc_step();
                     drop(_guard);
                     if vm.watchdog.tripped() {
                         let elapsed = vm.watchdog.last_elapsed_us();
@@ -9941,6 +10298,13 @@ fn joaat_hash_u32(name: &str) -> u32 {
     hash
 }
 
+fn task_anim_name(value: &Value) -> Option<String> {
+    let name = value.as_string()?.to_str().ok()?;
+    ((1..=americasm_proto::facet::ANIM_NAME_MAX).contains(&name.len())
+        && name.bytes().all(|byte| byte.is_ascii_graphic()))
+    .then(|| name.to_string())
+}
+
 fn parse_lua_hash_u32(v: Value) -> Option<u32> {
     match v {
         Value::Integer(i) => Some(i as u32),
@@ -10383,6 +10747,50 @@ fn parse_lua_shop_appearance_patch(
 #[cfg(test)]
 mod watchdog_strike_tests {
     use super::*;
+
+    #[test]
+    fn watchdog_counts_completed_slow_steps_once_per_tick() {
+        let host = americasm_scripting::InMemoryHostApi::new();
+        let dir = std::env::temp_dir().join(format!("watchdog-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("resource.toml"),
+            "[resource]\nname = 'slow-step'\nversion = '1.0.0'\n[scripts]\nserver = ['main.lua']\n",
+        )
+        .unwrap();
+        for script in [
+            "OnTick(function() delay() end)",
+            "OnTick(function() delay() end) OnTick(function() error('budget spent') end)",
+            "CreateThread(function() while true do delay() Wait(0) end end)",
+        ] {
+            std::fs::write(dir.join("main.lua"), script).unwrap();
+            let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+            let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+            rt.load_resource(&bundle, &host).unwrap();
+            {
+                let vm = rt.vms.lock_recover()["slow-step"].clone();
+                let vm = vm.lock_recover();
+                let delay = vm
+                    .lua
+                    .create_function(|_, ()| {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        Ok(())
+                    })
+                    .unwrap();
+                vm.lua.globals().set("delay", delay).unwrap();
+            }
+            for _ in 0..2 {
+                rt.tick(40, &host).unwrap();
+                assert!(!rt.is_quarantined("slow-step"), "{script}");
+            }
+            assert!(matches!(
+                rt.tick(40, &host),
+                Err(ScriptError::WatchdogTimeout { .. })
+            ));
+            assert!(rt.is_quarantined("slow-step"), "{script}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn overrun_every_other_tick_reaches_quarantine() {
