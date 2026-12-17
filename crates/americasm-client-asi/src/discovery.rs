@@ -2474,10 +2474,27 @@ pub unsafe fn validate_mapped_candidate(
     let text_slice =
         unsafe { std::slice::from_raw_parts(text_addr as *const u8, pe.text_virtual_size) };
     let dll_dir = current_asi_dll_dir();
-    let toml_text = load_external_signatures_toml(dll_dir.as_deref())?;
+    let Some(toml_text) = load_external_signatures_toml(dll_dir.as_deref()) else {
+        // Discovery retries every 250 ms: tell the launcher once.
+        static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::crash_context::record_last_error(
+                &crate::isolation::resolve_data_dir(dll_dir.as_deref()),
+                "signatures_missing",
+                "AmericasM couldn't find its file americasm-signatures.toml, so multiplayer \
+                 could not start. Open AmericasM Setup and choose Repair.",
+            );
+        }
+        return None;
+    };
     report_missing_signatures(&toml_text);
     let pe_identity = americasm_aob::read_pe_identity(header).ok();
     let cache_data_mp = crate::isolation::resolve_data_dir(dll_dir.as_deref());
+    if let Some(id) = pe_identity {
+        let build = crate::crash_context::title_build_id(id.time_date_stamp, id.size_of_image);
+        crate::crash_context::set_title_build(&build);
+        crate::crash_context::persist_title_build(&cache_data_mp, &build);
+    }
     let (mut toml_map, _sig_cache_hit) = resolve_symbol_map_with_cache(
         &toml_text,
         text_slice,

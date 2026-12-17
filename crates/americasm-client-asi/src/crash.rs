@@ -789,6 +789,8 @@ fn record_panic(info: &std::panic::PanicHookInfo<'_>) {
             // The first frames are the std panic machinery, so capture more than are useful.
             // SAFETY: only queries module and stack information of the current thread.
             unsafe { write_backtrace_frames(&mut w, b"  stack:\n", 1, 24, base, size) };
+            let at = w.pos;
+            w.pos = at + crate::crash_context::write_context_line(&mut w.buf[at..]);
             w.pos
         };
         let mut path_scratch = [0u16; MAX_CRASH_PATH_U16];
@@ -1307,6 +1309,8 @@ unsafe fn build_report(
     }
     w.push_bytes(b" title_base=0x");
     w.push_hex(base as u64, 16);
+    let at = w.pos;
+    w.pos = at + crate::crash_context::write_title_build_field(&mut w.buf[at..]);
     w.push_bytes(b"\n");
 
     if let Some(c) = ctx {
@@ -1353,6 +1357,9 @@ unsafe fn build_report(
     } else {
         w.pos = spare_start + n;
     }
+    // Last line: build, last resource and last native (read by the launcher's crash ID).
+    let at = w.pos;
+    w.pos = at + crate::crash_context::write_context_line(&mut w.buf[at..]);
 }
 
 /// Takes the shared report buffer. Waits up to `wait_ms` for another thread, never for its own.
