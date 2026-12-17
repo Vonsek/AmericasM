@@ -1,4 +1,29 @@
-# Offline resource inventory
+# AmericasM asset converter
+
+`americasm-assetconv` is an offline creator tool. It converts models, textures, placements, lights and collision that you made yourself, or that you have a licence to use, into AmericasM's own streaming formats. It reads loose GTA V / FiveM-style resource files (YDR, YDD, YFT, YTD, YBN, YMAP, YTYP) because that is what most modding tools export. Every command reads its output back and checks it before it writes anything.
+
+It covers everything from one building up to tiled scenery with shared texture pools, static lights and collision.
+
+## Content rules
+
+* Convert only your own work, or work whose licence allows conversion and redistribution. Keep credits and licence files with your output.
+* Do not convert or publish game assets extracted from Rockstar titles, and do not use the tool on ripped map projects such as Liberty City conversions. AmericasM does not ship, host or support such content.
+* The tool never downloads anything and never reads archives inside a game install. Point it at loose files you exported yourself.
+* Keep inputs and outputs outside this repository. Nothing the tool produces belongs in version control.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `building` | One drawable plus its texture dictionary to a standalone model, archetype and texture pool |
+| `pack` | Many placed instances baked into tiles with a shared texture pool, optional lights |
+| `repack-scene`, `repack-pools` | Build or shrink texture pools for the drawables you load together |
+| `bounds` | Static collision from YBN children |
+| `inventory` | Report what a folder of resources contains and what it is missing |
+
+Vehicles are next. The planned `vehicle` command extends this same tool: donor-based fragments, glTF and OBJ input first, then CodeWalker XML. See the converter design in the asset format spec.
+
+## Offline resource inventory
 
 Run from the workspace with a read-only source tree and a fresh output directory outside the tree and repository.
 
