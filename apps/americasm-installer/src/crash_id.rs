@@ -290,6 +290,15 @@ pub fn parse_crash_log(log: &str, fallback_version: &str) -> Option<CrashInfo> {
             None => format!("unknown+{}", info.kind.to_ascii_lowercase()),
         };
     }
+    // The game's own hang watchdog writes to address 0 on purpose when its main loop has not
+    // ticked for 30 s; the client marks that report. Still fatal, but a freeze, not a bad pointer.
+    if b.body
+        .iter()
+        .any(|l| l.trim_start().starts_with("verdict: hang_kill"))
+    {
+        info.kind = "HANG_KILL".to_owned();
+        info.fatal = true;
+    }
     info.crash_id = crash_id_for(&info.signature);
     Some(info)
 }
@@ -400,5 +409,14 @@ mod tests {
     fn nothing_to_read_is_none() {
         assert!(parse_crash_log("", "1").is_none());
         assert!(parse_crash_log("random text\nmore\n", "1").is_none());
+    }
+
+    #[test]
+    fn game_hang_watchdog_kill_is_its_own_kind() {
+        let log = "[americasm-veh] first-chance exception=0xc0000005 (ACCESS_VIOLATION) sha=1 rip=0x1 (title+0x02215c35) rsp=0x1 fault_addr=0x0000000000000000 access=write title_base=0x0\n  verdict: hang_kill (the game's own watchdog: its main loop did not tick for 30 s)\n";
+        let c = parse_crash_log(log, "3.5.0").unwrap();
+        assert_eq!(c.kind, "HANG_KILL");
+        assert!(c.fatal);
+        assert_eq!(c.signature, "title-unknown+0x02215c35");
     }
 }

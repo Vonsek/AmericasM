@@ -171,9 +171,36 @@ pub fn record_last_error(mp_dir: &std::path::Path, code: &str, text: &str) {
     write_mp_file(mp_dir, LAST_ERROR_FILENAME, &last_error_text(code, text));
 }
 
+/// The game's own hang watchdog (`title+0x2215C35` on Series X 1.0.2.1, see `ENGINE_ATLAS.md`
+/// "CRASH40") kills the process on purpose when its main loop heartbeat is 30 s old:
+/// `mov dword ptr [0], 0` followed by `int3`. Recognised by the instruction bytes, so it holds on
+/// any build.
+pub const HANG_KILL_BYTES: [u8; 11] = [0xC7, 0x04, 0x25, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// The line a crash report gets when the faulting instruction is the game's hang kill.
+pub const HANG_KILL_VERDICT: &[u8] =
+    b"  verdict: hang_kill (the game's own watchdog: its main loop did not tick for 30 s)\n";
+
+/// True when `code` (the bytes at the faulting rip) is the hang kill and the fault was a write
+/// to address 0.
+pub fn is_hang_kill(code: &[u8], write_to_zero: bool) -> bool {
+    write_to_zero && code.starts_with(&HANG_KILL_BYTES)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hang_kill_is_recognised_by_its_bytes() {
+        let mut code = HANG_KILL_BYTES.to_vec();
+        code.push(0xCC);
+        assert!(is_hang_kill(&code, true));
+        assert!(!is_hang_kill(&code, false));
+        code[3] = 8;
+        assert!(!is_hang_kill(&code, true));
+        assert!(!is_hang_kill(&HANG_KILL_BYTES[..5], true));
+    }
 
     // One test touches the global slots, so parallel tests can't race on them.
     #[test]

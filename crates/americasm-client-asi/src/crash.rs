@@ -1006,6 +1006,19 @@ const fn in_span(addr: usize, base: usize, size: usize) -> bool {
     base != 0 && addr >= base && addr < base.saturating_add(size)
 }
 
+/// True when the 11 bytes at `addr` are inside the title image and in one readable region.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn is_title_code_readable(addr: usize, base: usize, size: usize) -> bool {
+    let len = crate::crash_context::HANG_KILL_BYTES.len();
+    in_span(addr, base, size)
+        && in_span(addr + len - 1, base, size)
+        && query_region(addr).is_some_and(|r| {
+            r.committed
+                && crate::discovery::is_readable_protect(r.protect)
+                && addr + len <= r.end
+        })
+}
+
 /// One `VirtualQuery` answer.
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[derive(Clone, Copy)]
@@ -1313,6 +1326,18 @@ unsafe fn build_report(
     let at = w.pos;
     w.pos = at + crate::crash_context::write_title_build_field(&mut w.buf[at..]);
     w.push_bytes(b"\n");
+    if matches!(fault, Some((1, 0))) && is_title_code_readable(rip as usize, base, size) {
+        // SAFETY: the 11 bytes at rip lie inside a committed, readable region of the title.
+        let code = unsafe {
+            core::slice::from_raw_parts(
+                rip as usize as *const u8,
+                crate::crash_context::HANG_KILL_BYTES.len(),
+            )
+        };
+        if crate::crash_context::is_hang_kill(code, true) {
+            w.push_bytes(crate::crash_context::HANG_KILL_VERDICT);
+        }
+    }
 
     if let Some(c) = ctx {
         let regs: [(&[u8], u64); 16] = [
