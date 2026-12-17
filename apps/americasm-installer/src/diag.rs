@@ -353,7 +353,9 @@ pub fn update_diag_build(
 ) -> Result<DiagUpdate, InstallerError> {
     let latest = latest_diag_release_version()?;
     let installed = read_installed_version(target_dir);
+    let module_present = target_dir.join(crate::MODS_SUBDIR).join(ASI_FILENAME).is_file();
     if !force
+        && module_present
         && is_diag_version(&installed)
         && crate::compare_semver(&latest, &installed) != std::cmp::Ordering::Greater
     {
