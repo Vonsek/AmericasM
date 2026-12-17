@@ -1779,6 +1779,8 @@ pub fn start_discovery_thread() -> bool {
     if DISCOVERY_STARTED.swap(true, Ordering::AcqRel) {
         return true;
     }
+    // Steam shows the player in game; its own thread, off with `AMERICASM_STEAM_PRESENCE=0`.
+    crate::steam_presence::start();
     let spawned = std::thread::Builder::new()
         .name("cta-mp-discovery".to_owned())
         .spawn(|| {
@@ -5546,6 +5548,7 @@ pub fn detach() {
     crate::boot_guard::mark(crate::boot_guard::Stage::CleanExit);
     crate::process_audio::shutdown_and_restore_sync(Duration::from_millis(500));
     crate::game_volume::shutdown_and_restore_sync(Duration::from_millis(500));
+    crate::steam_presence::stop();
     mark_detaching();
     crate::splitscreen_pads::uninstall_pad_isolation();
     crate::discovery::bump_page_cache_epoch();

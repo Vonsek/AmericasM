@@ -100,6 +100,7 @@ pub mod sprint_assist;
 pub mod staff_modes;
 pub mod stability_hooks;
 pub mod stall_watch;
+pub mod steam_presence;
 pub mod story_abilities;
 pub mod story_guard;
 pub mod story_moves;
