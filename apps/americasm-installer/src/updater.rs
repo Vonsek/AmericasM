@@ -128,6 +128,11 @@ pub enum UpdateChannel {
     /// Full releases plus the experimental builds that every push to the development branch
     /// publishes as GitHub pre-releases. The newest of the two is installed.
     Experimental,
+    /// The developer diagnostics build (`X.Y.Z-diag.N`), installed by hand with
+    /// `AmericasM-Setup.exe diag install` from a private download. The updater never replaces
+    /// an installed diagnostics build; `diag off` (or the launcher's Developer row) goes back
+    /// to the stable release.
+    Diagnostics,
 }
 
 impl UpdateChannel {
@@ -136,13 +141,17 @@ impl UpdateChannel {
         match self {
             Self::Stable => "stable",
             Self::Experimental => "experimental",
+            Self::Diagnostics => "diagnostics",
         }
     }
 
     /// Reads a stored value; anything unknown is the stable channel.
     pub fn parse(raw: &str) -> Self {
-        if raw.trim().eq_ignore_ascii_case("experimental") {
+        let raw = raw.trim();
+        if raw.eq_ignore_ascii_case("experimental") {
             Self::Experimental
+        } else if raw.eq_ignore_ascii_case("diagnostics") || raw.eq_ignore_ascii_case("diag") {
+            Self::Diagnostics
         } else {
             Self::Stable
         }
@@ -151,7 +160,7 @@ impl UpdateChannel {
 
 /// Holds the chosen update channel, in `%LOCALAPPDATA%\AmericasM\AmericasM.app\`.
 pub const UPDATE_CHANNEL_FILENAME: &str = "update-channel.txt";
-/// Overrides the stored update channel (`stable` or `experimental`).
+/// Overrides the stored update channel (`stable`, `experimental` or `diagnostics`).
 pub const UPDATE_CHANNEL_ENV: &str = "AMERICASM_UPDATE_CHANNEL";
 
 /// Where the chosen update channel is kept.
@@ -196,29 +205,55 @@ pub fn save_update_channel(channel: UpdateChannel) -> Result<PathBuf, InstallerE
     Ok(path)
 }
 
-/// `true` for the version of an experimental build (`3.1.3-exp.42`).
-pub fn is_experimental_version(version: &str) -> bool {
+/// The first pre-release identifier of `version` (`exp` in `3.1.3-exp.42+abc`).
+fn prerelease_kind(version: &str) -> Option<&str> {
     let v = version.trim();
     let v = v.split_once('+').map_or(v, |(core, _)| core);
-    v.split_once('-')
-        .is_some_and(|(_, pre)| pre.split('.').next() == Some("exp"))
+    v.split_once('-').and_then(|(_, pre)| pre.split('.').next())
+}
+
+/// `true` for the version of an experimental build (`3.1.3-exp.42`).
+pub fn is_experimental_version(version: &str) -> bool {
+    prerelease_kind(version) == Some("exp")
+}
+
+/// `true` for the version of a developer diagnostics build (`3.1.3-diag.7`).
+pub fn is_diag_version(version: &str) -> bool {
+    prerelease_kind(version) == Some("diag")
+}
+
+/// `true` for any build that is not a full release a player gets on the stable channel: an
+/// experimental build or a diagnostics build.
+pub fn is_channel_build_version(version: &str) -> bool {
+    is_experimental_version(version) || is_diag_version(version)
 }
 
 /// Whether `release_version` should replace `installed_version` on `channel`: a newer version,
 /// or, on the stable channel, any full release when an experimental build is installed (the way
 /// back from the experimental channel, even though the build's number is higher).
+///
+/// On the diagnostics channel an installed diagnostics build is never replaced (they only come
+/// from `diag install`); without one the channel behaves like the stable channel, so a broken
+/// install is still repaired. Leaving a diagnostics build for the experimental channel takes
+/// the newest experimental build or release whatever its number.
 pub fn channel_wants_release(
     channel: UpdateChannel,
     release_version: &str,
     installed_version: &str,
 ) -> bool {
+    if channel == UpdateChannel::Diagnostics && is_diag_version(installed_version) {
+        return false;
+    }
+    if is_diag_version(installed_version) && !is_diag_version(release_version) {
+        return compare_semver(release_version, installed_version) != Ordering::Equal;
+    }
     match compare_semver(release_version, installed_version) {
         Ordering::Greater => true,
         Ordering::Equal => false,
         Ordering::Less => {
-            channel == UpdateChannel::Stable
-                && is_experimental_version(installed_version)
-                && !is_experimental_version(release_version)
+            matches!(channel, UpdateChannel::Stable | UpdateChannel::Diagnostics)
+                && is_channel_build_version(installed_version)
+                && !is_channel_build_version(release_version)
         }
     }
 }
@@ -1429,22 +1464,27 @@ pub fn verified_stable_floor(target_dir: &Path, pubkey: &[u8; 32]) -> Option<Str
     let sig =
         AsiReleaseSignature::load_json(&target_dir.join(DATA_MP_SUBDIR).join(STABLE_FLOOR_FILENAME))
             .ok()?;
-    (sidecar_is_authentic(&sig, ASI_FILENAME, pubkey) && !is_experimental_version(&sig.version))
+    (sidecar_is_authentic(&sig, ASI_FILENAME, pubkey) && !is_channel_build_version(&sig.version))
         .then_some(sig.version)
 }
 
-/// The one signed downgrade the updater makes by itself: on the stable channel, from an
-/// experimental build to a full release no older than the last full release installed here.
+/// The signed downgrades the updater makes by itself, all no older than the last full release
+/// installed here: on the stable channel from an experimental or diagnostics build to a full
+/// release, and on the experimental channel from a diagnostics build to an experimental build
+/// or release.
 pub fn stable_return_allowed(
     channel: UpdateChannel,
     floor: &str,
     target_version: &str,
     stable_floor: Option<&str>,
 ) -> bool {
-    channel == UpdateChannel::Stable
-        && is_experimental_version(floor)
-        && !is_experimental_version(target_version)
-        && stable_floor.is_none_or(|f| compare_semver(target_version, f) != Ordering::Less)
+    let leaving = match channel {
+        UpdateChannel::Stable | UpdateChannel::Diagnostics => {
+            is_channel_build_version(floor) && !is_channel_build_version(target_version)
+        }
+        UpdateChannel::Experimental => is_diag_version(floor) && !is_diag_version(target_version),
+    };
+    leaving && stable_floor.is_none_or(|f| compare_semver(target_version, f) != Ordering::Less)
 }
 
 /// `true` when `sig` is a signature by `pubkey` over its own version, file name and hash: proof
@@ -1632,7 +1672,7 @@ pub(crate) fn commit_verified_release_with(
     plan.push((marker_path, marker_content.into_bytes(), false));
     plan.push((receipt_path, receipt_json.into_bytes(), false));
     plan.push((floor_path, asi_sig.to_json().into_bytes(), false));
-    if !is_experimental_version(&asi_sig.version) {
+    if !is_channel_build_version(&asi_sig.version) {
         plan.push((stable_floor_path, asi_sig.to_json().into_bytes(), false));
     }
     let clean_version = asi_sig
@@ -3381,6 +3421,24 @@ mod tests {
         // ... but the experimental channel keeps it, and stable never goes back otherwise.
         assert!(!channel_wants_release(Experimental, "3.1.2", "3.1.3-exp.9"));
         assert!(!channel_wants_release(Stable, "3.1.1", "3.1.2"));
+    }
+
+    #[test]
+    fn diagnostics_builds_stay_until_the_developer_leaves() {
+        use UpdateChannel::{Diagnostics, Experimental, Stable};
+        assert!(is_diag_version("3.5.1-diag.2"));
+        assert!(!is_experimental_version("3.5.1-diag.2"));
+        assert!(is_channel_build_version("3.5.1-diag.2"));
+        assert_eq!(UpdateChannel::parse("diagnostics\n"), Diagnostics);
+        // Never replaced on its own channel, not even by a newer full release.
+        assert!(!channel_wants_release(Diagnostics, "3.6.0", "3.5.1-diag.2"));
+        // Leaving: any full release (stable) or experimental build replaces it.
+        assert!(channel_wants_release(Stable, "3.5.0", "3.5.1-diag.2"));
+        assert!(channel_wants_release(Experimental, "3.5.1-exp.9", "3.5.1-diag.2"));
+        assert!(stable_return_allowed(Stable, "3.5.1-diag.2", "3.5.0", Some("3.5.0")));
+        assert!(!stable_return_allowed(Stable, "3.5.1-diag.2", "3.4.0", Some("3.5.0")));
+        assert!(stable_return_allowed(Experimental, "3.5.1-diag.2", "3.5.1-exp.1", Some("3.5.0")));
+        assert!(!stable_return_allowed(Experimental, "3.5.1-diag.2", "3.5.1-diag.1", Some("3.5.0")));
     }
 
     #[test]

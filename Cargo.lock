@@ -34,6 +34,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
+name = "am-diag"
+version = "3.5.0"
+dependencies = [
+ "americasm-diagrun",
+ "americasm-diagschema",
+ "americasm-proto",
+ "anyhow",
+ "clap",
+ "flate2",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "americasm-aob"
 version = "3.5.0"
 dependencies = [
@@ -100,6 +114,7 @@ version = "3.5.0"
 dependencies = [
  "americasm-aob",
  "americasm-browser",
+ "americasm-diagrun",
  "americasm-hook",
  "americasm-nui",
  "americasm-proto",
@@ -120,10 +135,19 @@ dependencies = [
 name = "americasm-diag"
 version = "3.5.0"
 dependencies = [
+ "americasm-diagrun",
  "blake3",
  "clap",
  "thiserror",
 ]
+
+[[package]]
+name = "americasm-diagrun"
+version = "3.5.0"
+
+[[package]]
+name = "americasm-diagschema"
+version = "3.5.0"
 
 [[package]]
 name = "americasm-hook"
@@ -155,6 +179,7 @@ dependencies = [
 name = "americasm-nui"
 version = "3.5.0"
 dependencies = [
+ "americasm-diagrun",
  "americasm-proto",
  "americasm-resources",
  "blake3",
@@ -265,6 +290,7 @@ name = "americasm-server"
 version = "3.5.0"
 dependencies = [
  "americasm-browser",
+ "americasm-diagrun",
  "americasm-proto",
  "americasm-resources",
  "americasm-script-cs",

@@ -2,6 +2,7 @@
 //! with Ed25519 identity authentication, admin authorization, rate limiting,
 //! persistent bans, anticheat sanity checks, vehicle entity registry, and simulated ghost bots.
 
+mod diag;
 pub(crate) mod history;
 pub mod maintenance;
 mod moderation;
@@ -7994,6 +7995,7 @@ impl Server {
         reason: &str,
         now: Instant,
     ) -> bool {
+        diag::force_teleport(player_id, pos, reason);
         let Some(client) = self.clients.get_mut(&player_id) else {
             return false;
         };
@@ -9565,6 +9567,7 @@ impl Server {
     }
 
     fn kick_by(&mut self, id: PlayerId, reason: &str, actor: &str) -> bool {
+        diag::kick(id, reason, actor);
         let now = Instant::now();
         if let Some(bot) = self.bots.remove(&id) {
             self.remove_bot_vehicles(id);
@@ -10841,6 +10844,7 @@ impl Server {
             let elapsed_us = duration_us(step_started.elapsed());
             self.record_tick_sample_us(elapsed_us);
             self.report_slow_tick(now, elapsed_us, &phases);
+            self.diag_after_tick(now, elapsed_us, &phases);
         } else {
             // The final lap already sampled the end of this receive-only step.
             self.publication.observe_non_tick(
@@ -12719,6 +12723,7 @@ impl Server {
         pkt_seq: u32,
         now: Instant,
     ) {
+        diag::receive(client_id, &state, pkt_seq);
         if self.is_blocked_by_rules_gate(
             client_id,
             crate::server_rules::GameplayAction::MovementUpdate,
@@ -13359,6 +13364,7 @@ impl Server {
                     state.weapon_hash,
                 ));
             }
+            diag::accept(client_id, &state, client.routing_bucket);
             client.latest_state = state;
         }
         if let Some((vid, client_ms)) = exact_vehicle_stamp
@@ -15539,6 +15545,7 @@ impl Server {
         payload: Vec<u8>,
         now: Instant,
     ) {
+        diag::event_in(sender_id, &name, payload.len());
         // Encrypted post-handshake LMP3 capability negotiation (100% V2 <-> V3 cross-compatible).
         if target == EventTarget::Server && name == EVENT_LMP3_HELLO {
             // M2-LMP3-01: strictly single-shot per session (prevents rate-limiter resets & snapshot floods).
@@ -18908,6 +18915,15 @@ impl Server {
                 client.last_broadcast_state = Some(relayed.clone());
                 client.last_changed_tick = server_tick.max(1);
             }
+            diag::publish(
+                client.player_id,
+                relayed,
+                dirty,
+                resampled.is_some(),
+                client.routing_bucket,
+                server_tick,
+                server_time_ms,
+            );
             compact_actors_mut.push_actor(
                 relayed,
                 dirty,
@@ -19543,6 +19559,7 @@ impl Server {
     /// order and never overflow the window. A message over the wire limit, or one that finds the
     /// queue full, is dropped with a warning.
     fn queue_script_event(&mut self, dest_id: PlayerId, msg: ReliableMsg, now: Instant) {
+        diag::event_out(dest_id, &msg);
         if !self.clients.contains_key(&dest_id) || !self.reliable_msg_encodes(dest_id, &msg) {
             return;
         }
@@ -20106,6 +20123,7 @@ impl Server {
         now: Instant,
         client_quit: bool,
     ) {
+        diag::session_end(client_id, reason, client_quit);
         let Some(mut client) = self.clients.remove(&client_id) else {
             return;
         };

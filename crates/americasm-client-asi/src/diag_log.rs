@@ -524,6 +524,18 @@ pub fn init_session(dll_dir: Option<&Path>, host_ui_active: bool, masterlist_url
         return;
     }
 
+    // Diagnostics run bundle (`AMERICASM_DIAG`), beside the first log folder.
+    if americasm_diagrun::COMPILED
+        && americasm_diagrun::Settings::from_env().level != americasm_diagrun::Level::Off
+    {
+        let log_dir = state_lock()
+            .lock()
+            .ok()
+            .and_then(|st| st.sinks.first().and_then(|p| p.parent().map(Path::to_path_buf)));
+        let data_mp = crate::isolation::resolve_data_dir(dll_dir);
+        crate::diag_probes::init(log_dir.as_deref(), Some(&data_mp));
+    }
+
     let header = format_log_line(
         "session_start",
         &format!(
@@ -665,6 +677,9 @@ pub fn flush(timeout: Duration) -> bool {
 /// The files are written by the writer thread, a moment later; the breadcrumb ring and the
 /// recent lines are updated at once, so a crash report still has the last lines.
 pub fn log(category: &str, detail: &str) {
+    if americasm_diagrun::enabled() {
+        crate::diag_probes::mirror_log(category, detail);
+    }
     let line = format_log_line(category, detail);
     let paths: Vec<PathBuf> = {
         let Ok(mut st) = state_lock().lock() else {

@@ -18,6 +18,8 @@ members = [
     "crates/americasm-voice",
     "crates/americasm-nui",
     "crates/americasm-browser",
+    "crates/americasm-diagrun",
+    "crates/americasm-diagschema",
     "apps/americasm-server",
     "apps/americasm-webpanel",
     "apps/americasm-installer",
@@ -27,6 +29,7 @@ members = [
     "tools/americasm-cli",
     "tools/americasm-pcap",
     "tools/americasm-bench",
+    "tools/am-diag",
 ]
 
 [workspace.package]
@@ -42,6 +45,8 @@ americasm-proto = { path = "crates/americasm-proto" }
 americasm-aob = { path = "crates/americasm-aob" }
 americasm-api-docgen = { path = "tools/americasm-api-docgen" }
 americasm-browser = { path = "crates/americasm-browser" }
+americasm-diagrun = { path = "crates/americasm-diagrun" }
+americasm-diagschema = { path = "crates/americasm-diagschema" }
 americasm-hook = { path = "crates/americasm-hook" }
 americasm-nui = { path = "crates/americasm-nui" }
 americasm-resources = { path = "crates/americasm-resources" }
@@ -107,3 +112,11 @@ lto = "thin"
 # One codegen unit: the client DLL is 9% smaller and its hot paths about 8% faster, for about a
 # minute more per release build (debug builds and CI checks are unaffected).
 codegen-units = 1
+
+# The developer diagnostics build: the release build with full debug info, so crash dumps and
+# profilers show every function and line. Build with `--profile diag --features diag`
+# (output in target/<triple>/diag/). Never shipped to players.
+[profile.diag]
+inherits = "release"
+debug = "full"
+split-debuginfo = "packed"

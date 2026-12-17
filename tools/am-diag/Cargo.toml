@@ -1,0 +1,30 @@
+[package]
+name = "am-diag"
+description = "Offline analysis for AmericasM diagnostics run bundles: HTML report, A/B diff, deterministic interpolation replay and agent summaries."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "am-diag"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+americasm-diagschema.workspace = true
+americasm-proto.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# The real recorder, compiled in, drives the recorder/analyser compatibility test.
+americasm-diagrun = { workspace = true, features = ["enabled"] }
+flate2.workspace = true
+serde_json.workspace = true

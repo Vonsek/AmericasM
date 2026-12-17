@@ -262,7 +262,7 @@ pub fn evaluate_preflight(
             kind: PreflightKind::HostRuntime,
             label: "Host Runtime".to_owned(),
             value: display.clone(),
-            detail: format!("{display} detected and ready to launch."),
+            detail: format!("{display} found and ready to start."),
             tone: PreflightTone::Ready,
         },
         (Some(_), Some(display)) => PreflightCheck {
@@ -372,7 +372,7 @@ pub fn evaluate_preflight(
             kind: PreflightKind::PipelineCache,
             label: "Pipeline Cache".to_owned(),
             value: "Cache ready".to_owned(),
-            detail: "Local shader and world cache is warmed for faster loading.".to_owned(),
+            detail: "Shader cache is ready, so loading is faster.".to_owned(),
             tone: PreflightTone::Ready,
         }
     } else {
@@ -402,7 +402,7 @@ pub fn evaluate_preflight(
             kind: PreflightKind::Updates,
             label: "Updates".to_owned(),
             value: format!("v{ver} · Auto"),
-            detail: "Automatic updates check cleanly each time you launch.".to_owned(),
+            detail: "Checks for updates every time you start.".to_owned(),
             tone: PreflightTone::Ready,
         },
         (Some(ver), false) => PreflightCheck {

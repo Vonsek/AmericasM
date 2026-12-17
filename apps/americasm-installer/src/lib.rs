@@ -12,6 +12,7 @@ pub mod appdata;
 pub mod bug_report;
 pub mod crash_bundle;
 pub mod deeplink;
+pub mod diag;
 pub mod delta_patch;
 pub mod game_dir;
 pub mod host;
@@ -98,7 +99,8 @@ pub use updater::{
     UPDATE_CHANNEL_ENV, UPDATE_CHANNEL_FILENAME, UPDATE_JOURNAL_FILENAME, UPDATE_LOCK_FILENAME,
     UpdateApplyReport, UpdateChannel, UpdatePlanAction, UpdateRecovery, VERSION_FILENAME,
     apply_verified_staged_update, channel_wants_release, check_github_latest_release,
-    check_github_release_for_channel, is_experimental_version, read_update_channel,
+    check_github_release_for_channel, is_channel_build_version, is_diag_version,
+    is_experimental_version, read_update_channel,
     release_replaces_running_setup_on, resolve_experimental_release_check, save_update_channel,
     cleanup_stale_old_files,
     cleanup_stale_old_files_with, delta_patch_asset_name, ensure_update_recovered_for,

@@ -1,0 +1,18 @@
+[package]
+name = "americasm-diagrun"
+description = "Opt-in diagnostics run recorder: structured JSONL streams, manifest and summary per process, correlated by run id. Off (one atomic load) unless AMERICASM_DIAG is set."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Compiles recording in. Without it every probe is a constant `false` branch the compiler removes:
+# standard player builds carry no diagnostics code paths or argument evaluation.
+enabled = []
+
+[dependencies]
+
+[lints]
+workspace = true

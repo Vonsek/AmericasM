@@ -1,0 +1,4 @@
+{"action":"jump","client_id":"A","entity":"player:1","entity_type":"player","event":"action.completed","frame_id":20,"mono_us":1797513978126000,"net_id":1,"pos":[-5288.6,3464.1,65.57],"rec":15,"utc_us":1797513978126000,"vz":-1.04}
+{"action":"jump","action_id":1,"client_id":"A","entity":"player:1","entity_type":"player","event":"action.started","frame_id":40,"mono_us":1797513978661000,"net_id":1,"pos":[-5287.6,3464.7,65.53],"rec":32,"utc_us":1797513978661000,"vz":-0.04}
+{"action":"jump","action_id":1,"client_id":"A","entity":"player:1","entity_type":"player","event":"action.completed","frame_id":72,"mono_us":1797513979733000,"net_id":1,"pos":[-5286.3,3467.6,65.51],"rec":58,"utc_us":1797513979733000,"vz":-1.17}
+{"action":"vault","action_id":2,"client_id":"A","entity":"player:1","entity_type":"player","event":"action.started","frame_id":94,"mono_us":1797513980549000,"net_id":1,"pos":[-5285.5,3469.3,65.54],"rec":76,"utc_us":1797513980549000,"vz":-0.01}

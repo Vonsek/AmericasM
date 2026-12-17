@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod diag_sample;
 mod state_send;
 
 use americasm_hook::{CallSiteHook, EntryDetour, HookRegs, ffi_guard};
@@ -5773,6 +5774,7 @@ extern "C" fn on_script_tick_after(_regs: *mut HookRegs, _user: usize) {
         if !paused {
             crate::perf_stats::record_tick(spent);
         }
+        crate::diag_probes::note_tick(entered, spent);
         tick_marks_end(spent, paused);
     });
 }
@@ -7857,6 +7859,9 @@ pub(crate) fn attach_nui_on_ui_thread() {
 pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
     crate::boot_guard::apply_deferred_marks();
     let (poll_out, life_events) = rt.transport.poll_with_life_events();
+    crate::diag_probes::net_events(&poll_out.events);
+    crate::diag_probes::life_events(&life_events);
+    diag_sample::tick_net(rt, Instant::now());
     handle_client_events(rt, poll_out.events);
     // Advance graceful server-restart holding screen OUTSIDE the `Connected`-only gate so the
     // countdown runs after server disconnect and triggers priority-token auto-reconnect (`R2-P1-2`).
@@ -7906,6 +7911,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
         rt.queue_life_event(rt.transport.local_player_id(), event);
     }
     for ev in rt.transport.drain_world_events() {
+        crate::diag_probes::world_event(&ev);
         match ev {
             WorldSyncEvent::CharacterResult(res) => {
                 rt.character_locked = res.locked;
@@ -10696,6 +10702,8 @@ fn run_script_tick_inner(paused: bool) {
         tick_capture_key(&mut rt, title, local_state.as_ref());
         flush_cam_trace();
 
+        diag_sample::body_tick(&rt, local_state.as_ref(), now);
+        diag_sample::tick(&mut rt, local_state.as_ref(), now);
         if now.saturating_duration_since(rt.last_health_log) >= Duration::from_secs(30) {
             rt.last_health_log = now;
             let clock = rt.transport.render_clock();
@@ -11336,6 +11344,7 @@ fn run_script_tick_inner(paused: bool) {
                     seat_occupants,
                     inputs,
                 };
+                crate::diag_probes::local_vehicle_sent(&veh_state, state.tick_ms);
                 let _ = rt.transport.send_vehicle_state_at(&veh_state, state.tick_ms);
             }
             LocalVehicleReport::Park => {
@@ -11351,6 +11360,7 @@ fn run_script_tick_inner(paused: bool) {
         if loading {
             state.flags |= player_flags::LOADING;
         }
+        crate::diag_probes::local_state_sent(state);
         let _ = rt.transport.send_local_state(state);
         state.flags &= !player_flags::LOADING;
     }

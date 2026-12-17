@@ -12,13 +12,13 @@
 - **Dying and respawning.** A player revived by an admin or another resource is no longer sent to the hospital later by the old timer, and their next death shows the downed screen again.
 - **Crashes.** Fixed a crash when a car you were sitting in was deleted (for example with `/dv`).
 - **Quitting.** Fixed a case where closing the server browser or using `quit` or `storymode` in F8 could leave the game running in the background.
-- **Scripts that sometimes failed.** Client scripts now call game functions reliably. Before, many direct game calls from scripts failed without an error after the first few seconds, which made some features work only some of the time.
+- **Scripts that sometimes failed.** Client scripts now call game functions every time. Before, many direct game calls from scripts failed silently after the first few seconds, so some features only worked some of the time.
 - **Anonymous bug reports.** The launcher asks once whether to send anonymous reports when the game or a script breaks. A report holds the error, the last two minutes of the log, the resources in use and basic PC facts, with no name, IP address or server address. Errors inside in-game menus and other NUI pages are included. Turn it on or off any time in Settings under Help.
 
 ## Server owners
 
 - Public and public-whitelisted servers show a join link by default. Existing configurations with `sv_privacy = false` still publish the IP address and now log a reminder at startup. Set `sv_privacy = true` to hide the address from the public list.
-- **Car radio.** People in and around a car now hear the same station. This is on by default; use `setr vehicle_radio false` to turn it off. Configure a stream you have permission to play in `asx-radiostation` to add your own station to the radio wheel. The station stays off the wheel until you replace the example address.
+- **Car radio.** People in and around a car now hear the same station. It is on by default. Use `setr vehicle_radio false` to turn it off. Configure a stream you have permission to play in `asx-radiostation` to add your own station to the radio wheel. The station stays off the wheel until you replace the example address.
 - **Server language.** Set one language with `sets locale "pt-BR"` (or `locale` under `[server_info_convars]` in `server.toml`). The list shows its flag. Anything that is not a single language tag lists the server as International and logs a warning.
 - **Network.** A script event too large to send now gives an F8 message instead of a kick, and one broken message no longer holds up the ones after it. Webhook addresses with non-English characters are hidden correctly in logs. The admin guide explains how to size UDP buffers on Linux.
 - **Tuning shop.** The new `americasm-tuning` resource lets the driver buy and save car builds. It is not in the default configuration; add it to your server to use it.
@@ -46,6 +46,6 @@
 ## Known issues
 
 
-- **Startup crashes.** This release includes an attempted fix for a crash while loading the world. Please report it if it happens again.
+- **Startup crashes.** This release includes an attempted fix for a crash while loading the world. Tell us if it still happens.
 - **Armor.** Scripts cannot yet give armor to a player who wears no armor pieces.
 - **Broken map objects.** We still need to confirm in a two-player session that a broken object stays broken when another player returns to the area.

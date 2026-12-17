@@ -15,6 +15,7 @@ pub mod crash;
 pub mod crash_bundle;
 pub mod dev_console;
 pub mod diag_log;
+pub mod diag_probes;
 pub mod discord_ipc;
 pub mod discovery;
 pub mod dui_place;

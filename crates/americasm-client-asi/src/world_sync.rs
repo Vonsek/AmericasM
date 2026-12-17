@@ -3674,6 +3674,32 @@ impl VehicleTimeline {
     }
 }
 
+/// One remote avatar as diagnostics see it ([`StandaloneWorldSync::diag_avatars`]).
+pub(crate) struct DiagAvatarView<'a> {
+    pub player: PlayerId,
+    pub ped_ptr: usize,
+    /// Network position the sync drew towards last frame.
+    pub net_pos: [f32; 3],
+    /// Position and heading the sync last wrote.
+    pub written_pos: [f32; 3],
+    pub written_heading: f32,
+    pub loco: &'a crate::locomotion::RemotePedLocoState,
+    pub action_flags: u32,
+    pub model: u64,
+}
+
+/// One remote vehicle as diagnostics see it ([`StandaloneWorldSync::diag_vehicles`]).
+pub(crate) struct DiagVehicleView {
+    pub net_id: NetEntityId,
+    pub veh_ptr: usize,
+    pub written_pos: [f32; 3],
+    pub written_rot: [f32; 4],
+    pub flags: u16,
+    pub body_hp: Option<f32>,
+    pub engine_hp: Option<f32>,
+    pub model: u64,
+}
+
 /// Smoothness and cost counters for remote entities, accumulated until
 /// [`StandaloneWorldSync::take_feel_stats`] reads them.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -3806,6 +3832,40 @@ impl StandaloneWorldSync {
                 },
             );
         }
+    }
+
+    /// Smoothness / cost counters gathered since the last [`Self::take_feel_stats`], without
+    /// resetting them (read-only, for diagnostics samplers).
+    pub fn feel_stats(&self) -> &WorldSyncFeelStats {
+        &self.feel
+    }
+
+    /// Read-only view of every remote avatar, for diagnostics samplers (`runtime::diag_sample`).
+    pub(crate) fn diag_avatars(&self) -> impl Iterator<Item = DiagAvatarView<'_>> + '_ {
+        self.avatars.iter().map(|(id, a)| DiagAvatarView {
+            player: *id,
+            ped_ptr: a.ped_ptr,
+            net_pos: a.last_net_pos,
+            written_pos: a.last_pos,
+            written_heading: a.last_heading,
+            loco: &a.loco,
+            action_flags: a.last_action_flags,
+            model: a.ped_model,
+        })
+    }
+
+    /// Read-only view of every remote vehicle, for diagnostics samplers.
+    pub(crate) fn diag_vehicles(&self) -> impl Iterator<Item = DiagVehicleView> + '_ {
+        self.vehicles.iter().map(|(id, v)| DiagVehicleView {
+            net_id: *id,
+            veh_ptr: v.veh_ptr,
+            written_pos: v.last_pos,
+            written_rot: v.last_rot_quat,
+            flags: v.last_flags,
+            body_hp: v.last_body_hp,
+            engine_hp: v.last_engine_hp,
+            model: v.model_hash,
+        })
     }
 
     /// Smoothness / cost counters since the last call.

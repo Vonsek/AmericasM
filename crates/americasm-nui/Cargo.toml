@@ -11,6 +11,7 @@ description = "Zero-lag WebView2 transparent overlay manager with strict https:/
 workspace = true
 
 [dependencies]
+americasm-diagrun.workspace = true
 blake3.workspace = true
 americasm-resources.workspace = true
 americasm-proto.workspace = true

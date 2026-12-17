@@ -4232,6 +4232,13 @@ impl ClientTransport {
         self.render_clock.render_ms(local_ms)
     }
 
+    /// What [`Self::render_server_time_ms`] would return now, without advancing the clock
+    /// (diagnostics: runs the step on a copy).
+    pub fn peek_render_server_time_ms(&self) -> Option<u64> {
+        let local_ms = self.elapsed_ms_u64(Instant::now());
+        self.render_clock.clone().render_ms(local_ms)
+    }
+
     /// The render clock (delay, jitter and snap counters).
     pub fn render_clock(&self) -> &RenderClock {
         &self.render_clock
@@ -4255,6 +4262,12 @@ impl ClientTransport {
     }
 
     /// Interpolation statistics since the last call (extrapolation share, buffer depth).
+    /// Peer interpolation counters gathered since the last [`Self::take_interp_stats`], without
+    /// resetting them (read-only, for diagnostics samplers).
+    pub fn interp_stats(&self) -> InterpStats {
+        self.interp_stats
+    }
+
     pub fn take_interp_stats(&mut self) -> InterpStats {
         std::mem::take(&mut self.interp_stats)
     }

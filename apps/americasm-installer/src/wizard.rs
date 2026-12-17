@@ -1255,6 +1255,7 @@ pub fn build_game_launch_spec_with_appdata(
         americasm_proto::CONSOLE_ENV.to_owned(),
         if series_s_mode { "series-s" } else { "series-x" }.to_owned(),
     );
+    crate::diag::add_diag_launch_env(target_dir, &mut spec.env);
     // Last, so the host's extra variables can only add to the final environment.
     host.apply_extra_env(&mut spec.env);
     Ok(spec)

@@ -205,6 +205,13 @@ enum Commands {
         force: bool,
     },
 
+    /// Developer diagnostics build: install it from an unzipped diag kit, go back to the player
+    /// build, or show which is installed. See docs/DIAGNOSTICS.md.
+    Diag {
+        #[command(subcommand)]
+        action: DiagAction,
+    },
+
     /// Inspect installation health and optionally re-verify installed americasm.asi.
     Status {
         /// Host runtime installation directory.
@@ -213,6 +220,61 @@ enum Commands {
         /// Optional 64-hex Ed25519 public key to verify the installed binary.
         #[arg(long)]
         pubkey: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DiagAction {
+    /// Verify and install the diag build in `--kit` (the unzipped diag kit folder).
+    Install {
+        /// Game folder AmericasM is installed in.
+        #[arg(long)]
+        target: PathBuf,
+        /// Unzipped diag kit folder (holds americasm.asi and its .sig.json).
+        #[arg(long)]
+        kit: PathBuf,
+        /// Release public key (defaults to the pinned official key).
+        #[arg(long)]
+        pubkey: Option<String>,
+        /// Print one JSON object instead of text.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Go back to the player build (stable channel) and remove the diag tools.
+    Off {
+        #[arg(long)]
+        target: PathBuf,
+        #[arg(long)]
+        pubkey: Option<String>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Download (with your `gh` login) and install the newest diag build from the private
+    /// diag repository when it is newer than the installed one.
+    Update {
+        #[arg(long)]
+        target: PathBuf,
+        #[arg(long)]
+        pubkey: Option<String>,
+        /// Reinstall even when the newest diag build is already installed.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Print (or with --open, open) the newest run's report, building it with am-diag if needed.
+    Report {
+        #[arg(long, default_value_t = false)]
+        open: bool,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Show which build is installed and where the diag tools are.
+    Status {
+        #[arg(long)]
+        target: PathBuf,
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -251,6 +313,7 @@ fn is_explicit_cli_invocation(args: &[String]) -> bool {
                 | "status"
                 | "interactive"
                 | "make-delta-patch"
+                | "diag"
                 | "help"
         ) || a.starts_with("--target=")
             || a.starts_with("--install-proxy=")
@@ -375,7 +438,7 @@ fn main() -> Result<()> {
             true,
         )
         .context("bootstrap single-EXE AppData layout")?;
-        println!("AmericasM single-EXE AppData bootstrap complete!");
+        println!("AmericasM is set up in AppData.");
         println!("  AppData root:       {}", report.layout.root.display());
         println!(
             "  Executable:         {}",
@@ -571,7 +634,7 @@ fn main() -> Result<()> {
             // Shortcuts of an earlier version start the AmericasM-Setup.exe just removed.
             #[cfg(windows)]
             let _ = gui::refresh_own_shortcuts(&target);
-            println!("AmericasM {} installed and verified!", receipt.version);
+            println!("AmericasM {} is installed and checked.", receipt.version);
             println!("  Module:  {}", receipt.installed_asi_path.display());
             println!("  Sidecar: {}", receipt.installed_sig_path.display());
             println!("  Marker:  {}", receipt.marker_path.display());
@@ -697,6 +760,7 @@ fn main() -> Result<()> {
                 .context("invalid Ed25519 release public key")?;
             run_signed_update(&target, &resolved, force)
         }
+        Some(Commands::Diag { action }) => run_diag(action),
         Some(Commands::Status { target, pubkey }) => {
             let _ = cleanup_stale_old_files(&target);
             let st = inspect_install(&target, pubkey.as_deref()).context("status check failed")?;
@@ -769,6 +833,133 @@ fn run_github_check_update(target: Option<&Path>, current_override: Option<&str>
     Ok(())
 }
 
+fn run_diag(action: DiagAction) -> Result<()> {
+    use americasm_installer::diag;
+    match action {
+        DiagAction::Install {
+            target,
+            kit,
+            pubkey,
+            json,
+        } => {
+            let key = resolve_release_pubkey(pubkey.as_deref())
+                .context("invalid Ed25519 release public key")?;
+            let _ = cleanup_stale_old_files(&target);
+            let report = diag::install_diag_build(&target, &kit, &key)
+                .context("diag build install failed")?;
+            let tidy = program::tidy_install(&target, true);
+            if let Some(exe) = &tidy.program_exe {
+                program::register_program(&target, exe);
+            }
+            if json {
+                println!("{}", report.to_json());
+            } else {
+                println!(
+                    "AmericasM diag build {} installed and verified (was {}).",
+                    report.version, report.previous_version
+                );
+                if let Some(dir) = &report.tools_dir {
+                    println!("  Tools:   {} ({})", dir.display(), report.tools.join(", "));
+                }
+                println!("  Channel: diagnostics (Play will not replace it; `diag off` goes back)");
+            }
+            Ok(())
+        }
+        DiagAction::Off {
+            target,
+            pubkey,
+            json,
+        } => {
+            let key = resolve_release_pubkey(pubkey.as_deref())
+                .context("invalid Ed25519 release public key")?;
+            let before = read_installed_version(&target);
+            diag::leave_diag_channel().context("could not leave the diagnostics channel")?;
+            let outcome = perform_signed_github_update(&target, &key, None, false)
+                .context("going back to the player build failed")?;
+            let _ = program::tidy_install(&target, true);
+            let after = outcome.map_or_else(|| read_installed_version(&target), |r| r.installed_version);
+            if json {
+                println!(
+                    "{{\"ok\":true,\"action\":\"off\",\"previous_version\":\"{}\",\"version\":\"{}\",\"channel\":\"stable\"}}",
+                    before.replace('"', ""),
+                    after.replace('"', "")
+                );
+            } else {
+                println!("Back on the player build: {before} -> {after}");
+            }
+            Ok(())
+        }
+        DiagAction::Update {
+            target,
+            pubkey,
+            force,
+            json,
+        } => {
+            let key = resolve_release_pubkey(pubkey.as_deref())
+                .context("invalid Ed25519 release public key")?;
+            match diag::update_diag_build(&target, &key, force).context("diag update failed")? {
+                diag::DiagUpdate::AlreadyCurrent(v) => {
+                    if json {
+                        println!(
+                            "{{\"ok\":true,\"action\":\"update\",\"updated\":false,\"version\":\"{}\"}}",
+                            v.replace('"', "")
+                        );
+                    } else {
+                        println!("The newest diag build ({v}) is already installed.");
+                    }
+                }
+                diag::DiagUpdate::Installed(report) => {
+                    let _ = program::tidy_install(&target, true);
+                    if json {
+                        println!("{}", report.to_json());
+                    } else {
+                        println!(
+                            "Diag build updated: {} -> {}",
+                            report.previous_version, report.version
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        DiagAction::Report { open, json } => {
+            let path = diag::latest_report_path();
+            if json {
+                println!(
+                    "{{\"ok\":{},\"action\":\"report\",\"path\":{}}}",
+                    path.is_some(),
+                    path.as_deref().map_or_else(
+                        || "null".to_owned(),
+                        |p| format!("{:?}", p.to_string_lossy())
+                    )
+                );
+            } else if let Some(p) = &path {
+                println!("{}", p.display());
+            } else {
+                println!("No diag runs yet. Play once with the diag build installed.");
+            }
+            if open && let Some(p) = &path {
+                let _ = std::process::Command::new("explorer").arg(p).spawn();
+            }
+            Ok(())
+        }
+        DiagAction::Status { target, json } => {
+            let st = diag::diag_status(&target);
+            if json {
+                println!("{}", st.to_json());
+            } else {
+                println!("Channel:           {}", st.channel.as_str());
+                println!("Installed version: {}", st.installed_version);
+                println!("Diag build:        {}", st.diag_installed);
+                if let Some(dir) = &st.tools_dir {
+                    println!("Tools:             {} ({})", dir.display(), st.tools.join(", "));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 fn run_signed_update(target: &Path, pubkey: &str, force: bool) -> Result<()> {
     let outcome = perform_signed_github_update(target, pubkey, None, force)
         .context("mandatory signed auto-update failed")?;
@@ -818,7 +1009,7 @@ fn run_zero_cli_setup_fallback(pubkey_override: Option<&str>, force: bool) -> Re
         let detected = auto_detect_install_dirs();
         let initial_hint = detected.first().map(PathBuf::as_path);
         let Some(picked) = pick_folder_dialog(initial_hint) else {
-            println!("Setup cancelled — no files were modified.");
+            println!("Setup cancelled. No files were changed.");
             return Ok(());
         };
         if let Some(ref sf) = state_file {
@@ -911,7 +1102,7 @@ fn run_interactive_wizard() -> Result<()> {
                 expected_pubkey_hex: pubkey,
                 expected_version,
             })
-            .context("installation aborted — target directory was not modified")?;
+            .context("installation stopped; the folder was not changed")?;
 
             writeln!(stdout, "\nSUCCESS: Installed AmericasM {}", receipt.version)?;
             writeln!(

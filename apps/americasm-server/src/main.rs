@@ -149,13 +149,15 @@ fn main() -> ExitCode {
     init_logging();
     install_ctrlc_handler();
 
-    match run_server() {
+    let code = match run_server() {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             let _ = writeln!(io::stderr(), "{msg}");
             ExitCode::FAILURE
         }
-    }
+    };
+    americasm_diagrun::finish(std::time::Duration::from_secs(3));
+    code
 }
 
 /// The config file without `--config`: `server.toml` when there is one (installs from before
@@ -186,6 +188,30 @@ fn run_server() -> std::result::Result<(), String> {
 
     if cli.init {
         return run_init_setup(&cli, &config_path).map_err(|e| format!("Setup error: {e}"));
+    }
+
+    // Diagnostics run bundle (`--features diag` builds; docs/DIAG_SCHEMA.md).
+    if let Some(dir) = americasm_diagrun::init("server", std::env::current_dir().ok().as_deref(), |m| {
+        m.str("server_version", env!("CARGO_PKG_VERSION"))
+            .str("config", &config_path.display().to_string())
+            .bool("supervised_worker", cli.worker_crash_count.is_some());
+        if let Ok(text) = std::fs::read_to_string(&config_path) {
+            // Effective settings, minus anything secret-looking.
+            let clean: Vec<String> = text
+                .lines()
+                .map(|l| {
+                    let lower = l.to_ascii_lowercase();
+                    if ["password", "token", "secret", "key", "license"].iter().any(|k| lower.contains(k)) {
+                        format!("{} <redacted>", l.split(['=', ' ']).next().unwrap_or(""))
+                    } else {
+                        l.to_owned()
+                    }
+                })
+                .collect();
+            m.strs("config_lines", clean.iter().map(String::as_str));
+        }
+    }) {
+        tracing::info!(dir = %dir.display(), "diagnostics run recording");
     }
 
     let is_cfg_file = is_cfg_path(&config_path);
@@ -999,7 +1025,53 @@ fn init_logging() {
         .with(filter)
         .with(tracing_subscriber::fmt::layer().with_target(false))
         .with(LogRingLayer::new(global_log_buffer()))
+        .with(DiagLogLayer)
         .try_init();
+}
+
+/// Mirrors every log event into the diagnostics run (`log` stream) when recording.
+struct DiagLogLayer;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DiagLogLayer {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+        if !americasm_diagrun::enabled() {
+            return;
+        }
+        struct V(String, Vec<(String, String)>);
+        impl tracing::field::Visit for V {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                } else {
+                    self.1.push((field.name().to_owned(), format!("{value:?}")));
+                }
+            }
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "message" {
+                    self.0 = value.to_owned();
+                } else {
+                    self.1.push((field.name().to_owned(), value.to_owned()));
+                }
+            }
+        }
+        let mut v = V(String::new(), Vec::new());
+        event.record(&mut v);
+        let meta = event.metadata();
+        let level = meta.level().as_str().to_ascii_lowercase();
+        let fill = |r: &mut americasm_diagrun::Rec| {
+            r.str("level", &level).str("target", meta.target()).str("msg", &v.0);
+            r.obj("fields", |o| {
+                for (k, val) in &v.1 {
+                    o.str(k, val);
+                }
+            });
+        };
+        if *meta.level() <= tracing::Level::WARN {
+            americasm_diagrun::emit_error("log", &format!("log.{level}"), fill);
+        } else {
+            americasm_diagrun::emit("log", &format!("log.{level}"), fill);
+        }
+    }
 }
 
 #[cfg(windows)]

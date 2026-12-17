@@ -1596,13 +1596,16 @@ mod io_credit_tests {
         let _guard = wd.arm(None);
         {
             let _export = wd.pause_for_export();
-            // Simulate a 150 ms DB commit inside a cross-resource export (> old 100 ms cap).
+            // Simulate a 700 ms DB commit inside a cross-resource export. It is longer than the
+            // export credit cap (500 ms), so a cap on the I/O credit (like the old 100 ms one)
+            // cannot hide behind the export credit and leaves time against the budget.
             {
                 let _io = pause_watchdog_for_io();
-                std::thread::sleep(std::time::Duration::from_millis(150));
+                std::thread::sleep(std::time::Duration::from_millis(700));
             }
-            // Plus 4 ms of callee work inside the export.
-            std::thread::sleep(std::time::Duration::from_millis(4));
+            // Plus 60 ms of callee work inside the export: over the 50 ms budget, so the check
+            // below only passes if the export's non-I/O wait is credited (cap: 500 ms).
+            std::thread::sleep(std::time::Duration::from_millis(60));
         }
         assert!(
             wd.check_budget().is_ok(),
@@ -1610,7 +1613,7 @@ mod io_credit_tests {
             wd.elapsed_us()
         );
         // After the export returns, uncredited CPU time must still trip the 50 ms budget
-        // (proving the 150 ms DB I/O was not double-subtracted).
+        // (proving the 700 ms DB I/O was not double-subtracted).
         std::thread::sleep(std::time::Duration::from_millis(60));
         assert!(
             wd.check_budget().is_err(),

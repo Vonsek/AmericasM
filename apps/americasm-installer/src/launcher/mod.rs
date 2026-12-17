@@ -444,6 +444,11 @@ pub struct State {
     pub series_s: bool,
     /// The player follows the experimental update channel.
     pub experimental: bool,
+    /// The developer diagnostics build is chosen (`diag install`). Only then does Settings show
+    /// its row, which turns it off.
+    pub diag: bool,
+    /// Installed version shown in the Developer row (`3.5.1-diag.4`).
+    pub diag_version: String,
     /// The player's answer to "send anonymous bug reports?" (Ask shows the popup).
     pub bug_consent: americasm_installer::bug_report::Consent,
     bug_rx: Option<Receiver<americasm_installer::bug_report::RunOutcome>>,
@@ -602,6 +607,10 @@ impl State {
             .or(appdata_from_env.as_ref())
             .and_then(|layout| read_appdata_launcher_config(layout).ok())
             .is_some_and(|c| c.onboarding_dismissed);
+        let diag_version = target_dir
+            .as_deref()
+            .map(americasm_installer::read_installed_version)
+            .unwrap_or_default();
         let direct_initial = entries
             .iter()
             .filter(|e| e.last_connected_unix != 0)
@@ -640,10 +649,17 @@ impl State {
             cache_scan_gen: 0,
             series_s,
             experimental: read_update_channel() == UpdateChannel::Experimental,
-            bug_consent: AppDataLayout::resolve().map_or(
-                americasm_installer::bug_report::Consent::No,
-                |l| americasm_installer::bug_report::BugReportSettings::load(&l.app_dir).consent,
-            ),
+            diag: read_update_channel() == UpdateChannel::Diagnostics,
+            diag_version,
+            // Tests must not read this machine's answer: the one-time popup would cover the page.
+            bug_consent: if cfg!(test) {
+                americasm_installer::bug_report::Consent::No
+            } else {
+                AppDataLayout::resolve().map_or(
+                    americasm_installer::bug_report::Consent::No,
+                    |l| americasm_installer::bug_report::BugReportSettings::load(&l.app_dir).consent,
+                )
+            },
             bug_rx: None,
             onboarding_dismissed,
             onboarding_active: false,
@@ -1335,7 +1351,7 @@ impl State {
         }
         let Some((host_port, specs)) = self.prefetch_specs.get(&key).cloned() else {
             self.toast(
-                "Pre-download isn't published by this server yet — assets will download on join.",
+                "This server doesn't offer pre-download yet. Its files download when you join.",
                 ToastKind::Info,
             );
             self.invalidate();
@@ -1454,11 +1470,11 @@ impl State {
                             },
                         );
                         let msg = if report.bytes_downloaded == 0 {
-                            "Server assets verified in local cache — ready for instant join."
+                            "This server's files are already downloaded. You can join right away."
                                 .to_owned()
                         } else {
                             let mb = (report.bytes_downloaded as f64 / (1024.0 * 1024.0)).max(0.1);
-                            format!("Pre-downloaded {mb:.1} MB — ready for instant join.")
+                            format!("Downloaded {mb:.1} MB. You can join right away.")
                         };
                         self.toast(msg, ToastKind::Success);
                     }
@@ -2016,7 +2032,7 @@ impl State {
                     if let Some((st, note)) = notif {
                         let (msg, kind) = match st {
                             ApplicationStatus::Accepted => (
-                                "Your whitelist application was approved — you can join now!"
+                                "Your whitelist application was approved. You can join now."
                                     .to_owned(),
                                 ToastKind::Success,
                             ),
@@ -2358,6 +2374,7 @@ impl State {
         match save_update_channel(channel) {
             Ok(_) => {
                 self.experimental = on;
+                self.diag = false;
                 self.toast(
                     if on {
                         "Experimental builds on. The next Play downloads the newest test build."
@@ -2370,6 +2387,71 @@ impl State {
             Err(_) => self.toast("Couldn't save the update setting.", ToastKind::Error),
         }
         self.invalidate();
+    }
+
+    /// The Developer row's switch only turns the diagnostics build off (it is turned on with
+    /// `AmericasM-Setup.exe diag install`).
+    fn leave_diag(&mut self) {
+        match americasm_installer::diag::leave_diag_channel() {
+            Ok(()) => {
+                self.diag = false;
+                self.experimental = false;
+                self.toast(
+                    "Diagnostics build off. The next Play goes back to the player build.",
+                    ToastKind::Success,
+                );
+            }
+            Err(_) => self.toast("Couldn't save the update setting.", ToastKind::Error),
+        }
+        self.invalidate();
+    }
+
+    /// Runs `AmericasM-Setup.exe diag update` in its own console window, so the developer sees
+    /// the download (through their `gh` login) and the verification.
+    fn diag_update(&mut self) {
+        let Some(target) = self.target_dir.clone() else {
+            self.toast("Pick the game folder first.", ToastKind::Error);
+            return;
+        };
+        let Ok(exe) = std::env::current_exe() else {
+            self.toast("Couldn't start the diag update.", ToastKind::Error);
+            return;
+        };
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        let started = std::process::Command::new("cmd")
+            .arg("/c")
+            .arg(exe)
+            .args(["diag", "update", "--target"])
+            .arg(&target)
+            .args(["&", "pause"])
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()
+            .is_ok();
+        if started {
+            self.toast(
+                "Checking the private diag repository in a new window.",
+                ToastKind::Info,
+            );
+        } else {
+            self.toast("Couldn't start the diag update.", ToastKind::Error);
+        }
+    }
+
+    /// Opens the newest run's report (or its folder).
+    fn diag_report(&mut self) {
+        match americasm_installer::diag::latest_report_path() {
+            Some(p) => {
+                let verb = if p.is_dir() { "explore" } else { "open" };
+                if !self.shell_open(verb, &p.to_string_lossy()) {
+                    self.toast("Couldn't open the report.", ToastKind::Error);
+                }
+            }
+            None => self.toast(
+                "No recordings yet. Press Play once with the diag build installed.",
+                ToastKind::Info,
+            ),
+        }
     }
 
     fn copy(&mut self, text: &str, what: &str) {
@@ -2841,6 +2923,13 @@ impl State {
             }
             Id::SeriesToggle => self.set_series_s(!self.series_s),
             Id::ExperimentalToggle => self.set_experimental(!self.experimental),
+            Id::DiagUpdate => self.diag_update(),
+            Id::DiagReport => self.diag_report(),
+            Id::DiagToggle => {
+                if self.diag {
+                    self.leave_diag();
+                }
+            }
             Id::BugReportsToggle => self.set_bug_consent(
                 self.bug_consent != americasm_installer::bug_report::Consent::Yes,
             ),

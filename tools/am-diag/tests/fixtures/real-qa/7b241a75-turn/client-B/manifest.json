@@ -1,0 +1,20 @@
+{
+  "actor": "A",
+  "archive": "turns-7b241a75-repeat",
+  "clock": "same_host",
+  "git_sha": "7b241a75",
+  "is_actor": false,
+  "note": "Imported from QA logs: ankles are positions only (no contact), no scenario state.",
+  "role": "client",
+  "route": {
+    "actor": "A",
+    "network": null,
+    "probe": null,
+    "route": "turns",
+    "utc": "2026-12-17T13:14:06.0548566Z",
+    "walk": null
+  },
+  "server_sha": "2afcec30",
+  "source": "qa-log-import",
+  "tag": "B"
+}
