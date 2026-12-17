@@ -8894,8 +8894,10 @@ fn run_script_tick_inner(paused: bool) {
         // the verified door map signature.
         unsafe { crate::open_interiors::tick(title.base + rva, want_open, now) };
         // Streamed-in doors for FiveM's door system (idle unless a script looked one up).
-        // SAFETY: as above.
-        unsafe { crate::door_index::tick(title.base + rva, now) };
+        if let Some(pool_rva) = title.world_3d_sync.object_pool {
+            // SAFETY: as above; the pool global comes from the verified `object_pool` signature.
+            unsafe { crate::door_index::tick(title.base + rva, title.base + pool_rva, now) };
+        }
     }
     tick_mark(line!());
     // Test only: off unless AMERICASM_ABILITY_PROBE is set.

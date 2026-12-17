@@ -137,8 +137,8 @@ impl Opener {
     }
 }
 
-/// The keys of every door in the map at `map`, at most `limit` of them.
-pub fn door_keys(mem: &impl DoorMem, map: usize, limit: usize) -> Vec<u64> {
+/// Every door in the map at `map` as `(door hash, record address)`, at most `limit` of them.
+pub fn door_records(mem: &impl DoorMem, map: usize, limit: usize) -> Vec<(u64, usize)> {
     let mut keys = Vec::new();
     let Some(groups) = mem.read_u32(map) else {
         return keys;
@@ -168,7 +168,7 @@ pub fn door_keys(mem: &impl DoorMem, map: usize, limit: usize) -> Vec<u64> {
             if rec == 0 || mem.read_u64(rec as usize + REC_HASH) != Some(key) {
                 continue;
             }
-            keys.push(key);
+            keys.push((key, rec as usize));
             if keys.len() >= limit {
                 return keys;
             }
@@ -298,17 +298,20 @@ mod tests {
     }
 
     #[test]
-    fn door_keys_lists_every_door_up_to_the_limit() {
+    fn door_records_lists_every_door_up_to_the_limit() {
         let m = world(&[
             (0, 3, 0x69E8_EEC0_24F6_B258, 0x9000, 1),
             (1, 15, 0xF2E2_66B2_0EA2_A426, 0x9100, 0),
         ]);
         assert_eq!(
-            door_keys(&m, MAP, 10),
-            vec![0x69E8_EEC0_24F6_B258, 0xF2E2_66B2_0EA2_A426]
+            door_records(&m, MAP, 10),
+            vec![
+                (0x69E8_EEC0_24F6_B258, 0x9000),
+                (0xF2E2_66B2_0EA2_A426, 0x9100)
+            ]
         );
-        assert_eq!(door_keys(&m, MAP, 1).len(), 1);
-        assert!(door_keys(&m, MAP + 0x100, 10).is_empty());
+        assert_eq!(door_records(&m, MAP, 1).len(), 1);
+        assert!(door_records(&m, MAP + 0x100, 10).is_empty());
     }
 
     #[test]
