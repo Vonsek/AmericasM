@@ -64,7 +64,8 @@ stdout (exit code 0 = ok).
 | `off --target <game>` | back to the normal player build (stable channel); diag tools removed |
 
 Analysis: `%LOCALAPPDATA%\AmericasM\diag\bin\am-diag.exe` (`summary`, `report`, `diff`,
-`replay`, `synth`; run it with `--help`).
+`replay`, `synth`, `detectors`; run it with `--help`). Full manual:
+[tools/am-diag/README.md](../tools/am-diag/README.md) (in the kit: `docs\AM_DIAG.md`).
 
 ## While it is installed
 

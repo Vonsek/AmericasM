@@ -89,6 +89,10 @@ foreach ($d in "DIAGNOSTICS.md", "DIAGNOSTICS_AGENTS.md", "DIAG_SCHEMA.md", "DIA
   if (Test-Path "docs\$d") { Copy-Item "docs\$d" "$kit\docs\$d" }
 }
 Copy-Item "tools\diag-dist\KIT_README.txt" "$kit\README.txt"
+if ($hasAmDiag) {
+  Copy-Item "tools\am-diag\README.md" "$kit\docs\AM_DIAG.md" -ErrorAction SilentlyContinue
+  Copy-Item "tools\am-diag\AGENTS.md" "$kit\docs\AM_DIAG_AGENTS.md" -ErrorAction SilentlyContinue
+}
 
 # 4. Sign and verify.
 $pubkey = (Select-String -Path apps\americasm-installer\src\locator.rs -Pattern 'None => "([0-9a-f]{64})"').Matches[0].Groups[1].Value

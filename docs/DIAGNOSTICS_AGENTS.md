@@ -36,7 +36,8 @@ the newest kit with the gh login and installs it). If the launcher is not instal
 4. After the test, the run is in `%LOCALAPPDATA%\AmericasM\diag\runs\<run id>\` with one folder
    per process (`manifest.json`, `summary.json`, `<stream>.jsonl`, `files\`).
 
-Code changes that add records: DIAG_CODE_INTEGRATION.md.
+Code changes that add records: DIAG_CODE_INTEGRATION.md. am-diag's own agent notes:
+`tools/am-diag/AGENTS.md` (in the kit: `docs\AM_DIAG_AGENTS.md`).
 
 ## Reading a run
 
