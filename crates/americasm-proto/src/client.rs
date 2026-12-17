@@ -15,7 +15,7 @@ use thiserror::Error;
 
 use crate::codec::{
     CodecError, DecodedPacket, SkippedPacket, decode_packet_compat, encode_packet_into,
-    encode_reliable_msg_into,
+    encode_reliable_msg_into, undecodable_reliable_header,
 };
 use crate::compat::{BuildInfo, CompatReport, EVENT_COMPAT_BUILD};
 use crate::crypto::{
@@ -2774,7 +2774,14 @@ impl ClientTransport {
                         self.handle_skipped_packet(skipped, now, now_ms, events);
                     }
                     Err(err) => {
-                        tracing::debug!(%err, "dropping malformed inner server packet");
+                        // A known message that does not decode must still be consumed on its
+                        // lane, as an unknown tag is, or the lane stalls behind it for good.
+                        if let Some(skipped) = undecodable_reliable_header(&self.plain_rx_buf) {
+                            tracing::warn!(%err, tag = skipped.tag, "skipping a reliable server message that does not decode");
+                            self.handle_skipped_packet(skipped, now, now_ms, events);
+                        } else {
+                            tracing::debug!(%err, "dropping malformed inner server packet");
+                        }
                     }
                 }
             }

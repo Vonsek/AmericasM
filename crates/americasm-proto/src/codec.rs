@@ -988,6 +988,24 @@ pub fn decode_packet_compat(bytes: &[u8]) -> Result<DecodedPacket, CodecError> {
     })
 }
 
+/// For a reliable packet whose message fails to decode although its tag is known (a bug or a
+/// version mismatch on the sending side), returns the valid header so the receiver can still
+/// consume the sequence number like it does for an unknown tag. Left unconsumed, the sender
+/// retransmits the same bytes forever and every later message on the lane waits behind them.
+/// Only for use on authenticated packets; [`decode_packet_compat`] itself is unchanged.
+pub fn undecodable_reliable_header(bytes: &[u8]) -> Option<SkippedPacket> {
+    let (header, r) = decode_header(bytes).ok()?;
+    if header.flags & header_flags::KIND_MASK != header_flags::RELIABLE {
+        return None;
+    }
+    let tag = r.peek_u8().ok()?;
+    Some(SkippedPacket {
+        header,
+        reliable: true,
+        tag,
+    })
+}
+
 fn decode_header(bytes: &[u8]) -> Result<(PacketHeader, Reader<'_>), CodecError> {
     if bytes.len() > MAX_PACKET_SIZE {
         return Err(CodecError::PacketTooLarge {

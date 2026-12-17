@@ -79,8 +79,8 @@ pub use codec::{
     encode_state_snapshot_preencoded_into, encode_vehicle_snapshot_indexed_into,
     encode_vehicle_snapshot_into, encode_voice_frame_into, estimate_state_bag_delta_wire_len,
     finish_compact_snapshot_packet, pack_pos_compact_7b, pack_pos_submm_10b, pack_quat35_5b,
-    patch_packet_header_in_place, reliable_tag_known, unpack_pos_compact_7b, unpack_pos_submm_10b,
-    unpack_quat35_5b, unreliable_tag_known,
+    patch_packet_header_in_place, reliable_tag_known, undecodable_reliable_header,
+    unpack_pos_compact_7b, unpack_pos_submm_10b, unpack_quat35_5b, unreliable_tag_known,
 };
 pub use codec::{append_vehicle_inputs_ext, vehicle_inputs_ext_len};
 pub use compat::{
