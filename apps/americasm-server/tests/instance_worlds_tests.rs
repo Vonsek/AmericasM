@@ -430,6 +430,39 @@ fn f09_script_api_queue_and_server_execution() {
     assert_eq!(mgr.bucket_generation(90), 0);
 }
 
+/// P10: `SetInstancePopulation` / FiveM `SetRoutingBucketPopulationEnabled` empties one bucket's
+/// streets, leaves the others alone, and hands the bucket back to the server's values.
+#[test]
+fn p10_bucket_population_off_and_back_on() {
+    use americasm_script_lua::population_override;
+    let mut mgr = InstanceEnvManager::new();
+    let op = |bucket, enabled, density| {
+        let (controls, density) = population_override(enabled, density);
+        InstanceEnvOp::SetPopulation {
+            bucket,
+            server_controls_population: controls,
+            population_density: density,
+        }
+    };
+
+    mgr.apply_script_op(&op(7, false, None)).unwrap();
+    let env = mgr.resolve_env(7);
+    assert!(env.server_controls_population);
+    assert_eq!(env.population_density, 0.0);
+    // Another bucket keeps the server's own population.
+    assert!(!mgr.resolve_env(0).server_controls_population);
+
+    mgr.apply_script_op(&op(7, true, Some(0.4))).unwrap();
+    let env = mgr.resolve_env(7);
+    assert!(env.server_controls_population);
+    assert!((env.population_density - 0.4).abs() < 1e-6);
+
+    // On with no density: the override goes, and the bucket inherits the server again.
+    mgr.apply_script_op(&op(7, true, None)).unwrap();
+    assert!(!mgr.resolve_env(7).server_controls_population);
+    assert!(!mgr.has_override(7));
+}
+
 /// F09 Bounds, Legacy Peer Compatibility, and Zero Steady-State Allocations.
 #[test]
 fn f09_capacity_bounds_legacy_compat_and_steady_state_zero_realloc() {

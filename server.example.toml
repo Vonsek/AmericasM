@@ -107,6 +107,8 @@ vehicle_radio = true
 enable_npc_encounters = true
 
 # Ambient vehicle traffic density (0.0 = empty streets, 1.0 = full traffic).
+# Scripts can empty or thin one routing bucket with SetInstancePopulation(bucket, enabled, density)
+# (FiveM: SetRoutingBucketPopulationEnabled).
 traffic_density = 1.0
 
 # Ambient pedestrian population density (0.0 = empty sidewalks, 1.0 = full crowd).
