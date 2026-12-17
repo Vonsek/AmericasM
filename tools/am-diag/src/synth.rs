@@ -82,7 +82,7 @@ impl Writer {
         }
         let mut manifest = json!({
             "run_id": "synthetic", "tag": self.tag, "role": role, "level": "full",
-            "diagrun_version": 1, "os": "synthetic", "env": {"AMERICASM_DIAG_LEVEL": "full"},
+            "diagrun_version": 1, "os": "synthetic", "env": {"AMERICASM_DIAG": "full"},
         });
         if let (Value::Object(m), Value::Object(e)) = (&mut manifest, extra) {
             m.extend(e);

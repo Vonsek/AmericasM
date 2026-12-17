@@ -170,7 +170,7 @@ pub fn run(
     let files = input_files(run)?;
     if files.is_empty() {
         bail!(
-            "no replay inputs in {} (record at AMERICASM_DIAG_LEVEL=full; files <client>/replay.jsonl)",
+            "no replay inputs in {} (record with AMERICASM_DIAG=full; files <client>/replay.jsonl)",
             run.display()
         );
     }
