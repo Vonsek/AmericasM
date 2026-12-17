@@ -41,7 +41,7 @@ local function sortedPlayers(lobby)
     return list
 end
 
-local function nameOf(pid)
+local function fullName(pid)
     if type(GetPlayerCharacterName) == "function" then
         local ok, name = pcall(GetPlayerCharacterName, pid)
         if ok and type(name) == "string" and name ~= "" then
@@ -55,6 +55,14 @@ local function nameOf(pid)
         end
     end
     return "Player " .. tostring(pid)
+end
+
+local function nameOf(pid)
+    local n = fullName(pid)
+    if #n > 24 then
+        n = n:sub(1, 23) .. "."
+    end
+    return n
 end
 
 local function tell(pid, text, kind)
@@ -334,10 +342,56 @@ function Kit.publicLobby(lobby)
     }
 end
 
--- Sends every lobby member their HUD (state, timer, scoreboard).
+-- One client event carries at most 900 bytes and a bigger one is dropped without a word, so
+-- lists go in small parts (`Kit.sendRows`) and the client puts them back together.
+local ROWS_PER_EVENT = 3
+local BOARD_ROWS = 8
+
+function Kit.sendRows(pid, event, rows, extra, per)
+    per = per or ROWS_PER_EVENT
+    local total = #rows
+    local from = 1
+    repeat
+        local part = {}
+        for i = from, math.min(from + per - 1, total) do
+            part[#part + 1] = rows[i]
+        end
+        local msg = { from = from, total = total, rows = part }
+        if from == 1 and extra then
+            for k, v in pairs(extra) do
+                msg[k] = v
+            end
+        end
+        TriggerClientEvent(event, pid, msg)
+        from = from + per
+    until from > total
+end
+
+-- Sends every lobby member their HUD (state, timer, scoreboard, vote, results).
 function Kit.push(lobby)
+    lobby.resultsSent = lobby.resultsSent or {}
     for pid in pairs(lobby.players) do
-        TriggerClientEvent("gamemodes:hud", pid, Kit.snapshot(lobby, pid))
+        local snap = Kit.snapshot(lobby, pid)
+        local board, vote, results = snap.board, snap.vote, snap.results
+        snap.board, snap.vote, snap.results = nil, nil, nil
+        TriggerClientEvent("gamemodes:hud", pid, snap)
+        local top = {}
+        for i = 1, math.min(BOARD_ROWS, #board) do
+            local r = board[i]
+            top[i] = { id = r.id, name = r.name, score = r.score, team = r.team, note = r.note }
+        end
+        Kit.sendRows(pid, "gamemodes:board", top)
+        if vote then
+            TriggerClientEvent("gamemodes:vote", pid, { options = vote, myVote = snap.myVote })
+        end
+        if results and lobby.resultsSent[pid] ~= lobby.round then
+            lobby.resultsSent[pid] = lobby.round
+            Kit.sendRows(pid, "gamemodes:results", results.players, {
+                mode = results.mode,
+                label = results.label,
+                winnerTeam = results.winnerTeam,
+            })
+        end
     end
 end
 

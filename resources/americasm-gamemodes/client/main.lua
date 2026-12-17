@@ -75,27 +75,99 @@ end)
 RegisterCommand("-gamemodes", function() end)
 RegisterKeyMapping("+gamemodes", "Game modes menu", "keyboard", GameModesConfig.menuKey)
 
+-- Lists arrive in parts (one event carries at most 900 bytes): `from` 1 starts a new list.
+local function collect(list, data)
+    if data.from == 1 or list == nil then
+        list = {}
+    end
+    for i, row in ipairs(type(data.rows) == "table" and data.rows or {}) do
+        list[data.from + i - 1] = row
+    end
+    return list
+end
+
+local menuModes = {}
+local menuInLobby = false
+local results = nil
+
 RegisterNetEvent("gamemodes:menu", function(data)
-    if type(data) ~= "table" then
+    if type(data) ~= "table" or type(data.from) ~= "number" then
         return
     end
-    nui({ action = "modes", modes = data.modes or {}, inLobby = data.inLobby == true })
+    if data.from == 1 then
+        menuInLobby = data.inLobby == true
+    end
+    menuModes = collect(menuModes, data)
+    nui({ action = "modes", modes = menuModes, inLobby = menuInLobby })
 end)
+
+local function showHud()
+    if lastHud == nil then
+        nui({ action = "hud", hud = false })
+        return
+    end
+    local st = lastHud.state
+    lastHud.results = (st == "results" or st == "voting") and results or nil
+    nui({ action = "hud", hud = lastHud })
+end
 
 RegisterNetEvent("gamemodes:hud", function(snap)
     if type(snap) ~= "table" then
         lastHud = nil
+        results = nil
         clearCheckpoint()
-        nui({ action = "hud", hud = false })
+        showHud()
         syncFocus()
         return
+    end
+    -- The board and the vote follow in their own events; keep the last ones until then.
+    snap.board = lastHud and lastHud.board or {}
+    if snap.state == "voting" and lastHud and lastHud.state == "voting" then
+        snap.vote = lastHud.vote
+        snap.myVote = lastHud.myVote
+    end
+    if snap.state ~= "results" and snap.state ~= "voting" then
+        results = nil
     end
     lastHud = snap
     if snap.state ~= "running" then
         clearCheckpoint()
     end
-    nui({ action = "hud", hud = snap })
+    showHud()
     syncFocus()
+end)
+
+RegisterNetEvent("gamemodes:board", function(data)
+    if lastHud == nil or type(data) ~= "table" or type(data.from) ~= "number" then
+        return
+    end
+    lastHud.board = collect(data.from == 1 and nil or lastHud.board, data)
+    showHud()
+end)
+
+RegisterNetEvent("gamemodes:vote", function(data)
+    if lastHud == nil or type(data) ~= "table" then
+        return
+    end
+    lastHud.vote = data.options
+    if data.myVote ~= nil or lastHud.myVote == nil then
+        lastHud.myVote = data.myVote
+    end
+    showHud()
+    syncFocus()
+end)
+
+RegisterNetEvent("gamemodes:results", function(data)
+    if type(data) ~= "table" or type(data.from) ~= "number" then
+        return
+    end
+    if data.from == 1 then
+        results = { mode = data.mode, label = data.label, winnerTeam = data.winnerTeam, players = {} }
+    end
+    if results then
+        results.players = collect(results.players, data)
+        showHud()
+    end
 end)
 
 RegisterNetEvent("gamemodes:checkpoint", function(cp)

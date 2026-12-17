@@ -27,7 +27,8 @@ local function sendMenu(pid)
         m.waiting = waiting
         list[#list + 1] = m
     end
-    TriggerClientEvent("gamemodes:menu", pid, { modes = list, inLobby = Kit.lobbyOf(pid) ~= nil })
+    -- One mode per event: descriptions are long and an event carries at most 900 bytes.
+    Kit.sendRows(pid, "gamemodes:menu", list, { inLobby = Kit.lobbyOf(pid) ~= nil }, 1)
 end
 
 RegisterNetEvent("gamemodes:requestMenu", function()
