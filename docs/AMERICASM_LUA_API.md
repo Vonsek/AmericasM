@@ -2184,6 +2184,18 @@ An out-argument for InvokeNative*: the native writes a vector there (x, y, z), r
 local ok, pos = InvokeNativeBool(hash, entity, PointerValueVector())
 ```
 
+### `PointerValueHandle(handle: table?) -> table` (`client`)
+
+An entity handle passed by pointer to InvokeNative*, for natives that take an entity and may change it (DELETE_ENTITY clears it). The new handle is returned after the result. Deleting or releasing an entity the multiplayer sync shows is refused.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `handle` | `table?` | An entity handle from InvokeNativeHandle, or nil for an empty one. |
+
+```lua
+local _, cleared = InvokeNative(0x42E65B68B32C7387, PointerValueHandle(prop))
+```
+
 ### `DoesNativeExist(hash: integer|string) -> boolean` (`client`)
 
 True when the game has a native with this hash.

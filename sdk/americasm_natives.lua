@@ -2028,6 +2028,11 @@ function PointerValueFloat() end
 ---@return table
 function PointerValueVector() end
 
+--- [client] An entity handle passed by pointer to InvokeNative*, for natives that take an entity and may change it (DELETE_ENTITY clears it). The new handle is returned after the result. Deleting or releasing an entity the multiplayer sync shows is refused.
+---@param handle table? An entity handle from InvokeNativeHandle, or nil for an empty one.
+---@return table
+function PointerValueHandle(handle) end
+
 --- [client] True when the game has a native with this hash.
 ---@param hash integer|string Native hash.
 ---@return boolean

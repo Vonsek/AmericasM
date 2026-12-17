@@ -1197,6 +1197,12 @@ declare function GetAspectRatio(this: void, physical: boolean): number;
 declare function UiPromptSetText(this: void, prompt: number, text: string): boolean;
 
 /**
+ * An entity handle passed by pointer to InvokeNative*, for natives that take an entity and may change it (DELETE_ENTITY clears it). The new handle is returned after the result. Deleting or releasing an entity the multiplayer sync shows is refused.
+ * @param handle - An entity handle from InvokeNativeHandle, or nil for an empty one.
+ */
+declare function PointerValueHandle(this: void, handle?: Record<string, any>): Record<string, any>;
+
+/**
  * True when the game has a native with this hash.
  * @param hash - Native hash.
  */

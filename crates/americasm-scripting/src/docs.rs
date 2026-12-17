@@ -4860,6 +4860,19 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "local ok, pos = InvokeNativeBool(hash, entity, PointerValueVector())",
     },
     ApiDocEntry {
+        name: "PointerValueHandle",
+        category: "Natives",
+        side: "client",
+        summary: "An entity handle passed by pointer to InvokeNative*, for natives that take an entity and may change it (DELETE_ENTITY clears it). The new handle is returned after the result. Deleting or releasing an entity the multiplayer sync shows is refused.",
+        params: &[ApiParamDoc {
+            name: "handle",
+            lua_type: "table?",
+            description: "An entity handle from InvokeNativeHandle, or nil for an empty one.",
+        }],
+        returns: "table",
+        example: "local _, cleared = InvokeNative(0x42E65B68B32C7387, PointerValueHandle(prop))",
+    },
+    ApiDocEntry {
         name: "DoesNativeExist",
         category: "Natives",
         side: "client",

@@ -1,8 +1,8 @@
 {
   "counts": {
     "events": 27,
-    "functions": 268,
-    "natives": 2116,
+    "functions": 269,
+    "natives": 2124,
     "resources": 41,
     "types": 21
   },
@@ -8821,6 +8821,33 @@
     {
       "aliases": [],
       "category": "Natives",
+      "example": "local _, cleared = InvokeNative(0x42E65B68B32C7387, PointerValueHandle(prop))",
+      "name": "PointerValueHandle",
+      "overloads": [],
+      "params": [
+        {
+          "description": "An entity handle from InvokeNativeHandle, or nil for an empty one.",
+          "name": "handle",
+          "optional": true,
+          "type": "table?"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "table",
+          "variadic": false
+        }
+      ],
+      "returns": "table",
+      "side": "client",
+      "summary": "An entity handle passed by pointer to InvokeNative*, for natives that take an entity and may change it (DELETE_ENTITY clears it). The new handle is returned after the result. Deleting or releasing an entity the multiplayer sync shows is refused."
+    },
+    {
+      "aliases": [],
+      "category": "Natives",
       "example": "if DoesNativeExist('0x47dc2440b1e9ddce') then ... end",
       "name": "DoesNativeExist",
       "overloads": [],
@@ -14733,6 +14760,29 @@
       "side": "client"
     },
     {
+      "hash": "0x42E65B68B32C7387",
+      "name": "DeleteEntity",
+      "outReturns": [
+        "AmericasmEntity"
+      ],
+      "params": [
+        {
+          "name": "entity",
+          "type": "AmericasmEntity"
+        }
+      ],
+      "placeholderParams": [],
+      "returnValues": [
+        {
+          "name": "out1",
+          "type": "AmericasmEntity"
+        }
+      ],
+      "returns": null,
+      "shadowedByFunction": false,
+      "side": "client"
+    },
+    {
       "hash": "0x9551F511A302F0F2",
       "name": "DeleteIncident",
       "outReturns": [],
@@ -14746,6 +14796,52 @@
         "p0"
       ],
       "returnValues": [],
+      "returns": null,
+      "shadowedByFunction": false,
+      "side": "client"
+    },
+    {
+      "hash": "0x78DD3D9C6CE6EBD9",
+      "name": "DeleteObject",
+      "outReturns": [
+        "AmericasmEntity"
+      ],
+      "params": [
+        {
+          "name": "entity",
+          "type": "AmericasmEntity"
+        }
+      ],
+      "placeholderParams": [],
+      "returnValues": [
+        {
+          "name": "out1",
+          "type": "AmericasmEntity"
+        }
+      ],
+      "returns": null,
+      "shadowedByFunction": false,
+      "side": "client"
+    },
+    {
+      "hash": "0x066C9A3A33F10EBF",
+      "name": "DeletePed",
+      "outReturns": [
+        "AmericasmEntity"
+      ],
+      "params": [
+        {
+          "name": "entity",
+          "type": "AmericasmEntity"
+        }
+      ],
+      "placeholderParams": [],
+      "returnValues": [
+        {
+          "name": "out1",
+          "type": "AmericasmEntity"
+        }
+      ],
       "returns": null,
       "shadowedByFunction": false,
       "side": "client"
@@ -14789,6 +14885,29 @@
         "p2"
       ],
       "returnValues": [],
+      "returns": null,
+      "shadowedByFunction": false,
+      "side": "client"
+    },
+    {
+      "hash": "0x73B58F071DF56F62",
+      "name": "DeleteVehicle",
+      "outReturns": [
+        "AmericasmEntity"
+      ],
+      "params": [
+        {
+          "name": "entity",
+          "type": "AmericasmEntity"
+        }
+      ],
+      "placeholderParams": [],
+      "returnValues": [
+        {
+          "name": "out1",
+          "type": "AmericasmEntity"
+        }
+      ],
       "returns": null,
       "shadowedByFunction": false,
       "side": "client"
@@ -42765,6 +42884,29 @@
       "side": "client"
     },
     {
+      "hash": "0xE9D4698BB68E2D07",
+      "name": "SetEntityAsNoLongerNeeded",
+      "outReturns": [
+        "AmericasmEntity"
+      ],
+      "params": [
+        {
+          "name": "entity",
+          "type": "AmericasmEntity"
+        }
+      ],
+      "placeholderParams": [],
+      "returnValues": [
+        {
+          "name": "out1",
+          "type": "AmericasmEntity"
+        }
+      ],
+      "returns": null,
+      "shadowedByFunction": false,
+      "side": "client"
+    },
+    {
       "hash": "0x46F179E0F2F92ADD",
       "name": "SetEntityCanBeDamaged",
       "outReturns": [],
@@ -45174,6 +45316,29 @@
       "side": "client"
     },
     {
+      "hash": "0xA45A5C19C51DD214",
+      "name": "SetObjectAsNoLongerNeeded",
+      "outReturns": [
+        "AmericasmEntity"
+      ],
+      "params": [
+        {
+          "name": "entity",
+          "type": "AmericasmEntity"
+        }
+      ],
+      "placeholderParams": [],
+      "returnValues": [
+        {
+          "name": "out1",
+          "type": "AmericasmEntity"
+        }
+      ],
+      "returns": null,
+      "shadowedByFunction": false,
+      "side": "client"
+    },
+    {
       "hash": "0xE809A77600466002",
       "name": "SetObjectBreakScale",
       "outReturns": [],
@@ -45932,6 +46097,29 @@
       ],
       "placeholderParams": [],
       "returnValues": [],
+      "returns": null,
+      "shadowedByFunction": false,
+      "side": "client"
+    },
+    {
+      "hash": "0xC9AB631CDA6A22BD",
+      "name": "SetPedAsNoLongerNeeded",
+      "outReturns": [
+        "AmericasmEntity"
+      ],
+      "params": [
+        {
+          "name": "entity",
+          "type": "AmericasmEntity"
+        }
+      ],
+      "placeholderParams": [],
+      "returnValues": [
+        {
+          "name": "out1",
+          "type": "AmericasmEntity"
+        }
+      ],
       "returns": null,
       "shadowedByFunction": false,
       "side": "client"
@@ -50318,6 +50506,29 @@
         "p1"
       ],
       "returnValues": [],
+      "returns": null,
+      "shadowedByFunction": false,
+      "side": "client"
+    },
+    {
+      "hash": "0xBE729DC69D64058B",
+      "name": "SetVehicleAsNoLongerNeeded",
+      "outReturns": [
+        "AmericasmEntity"
+      ],
+      "params": [
+        {
+          "name": "entity",
+          "type": "AmericasmEntity"
+        }
+      ],
+      "placeholderParams": [],
+      "returnValues": [
+        {
+          "name": "out1",
+          "type": "AmericasmEntity"
+        }
+      ],
       "returns": null,
       "shadowedByFunction": false,
       "side": "client"
