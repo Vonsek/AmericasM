@@ -1779,6 +1779,8 @@ pub fn start_discovery_thread() -> bool {
     if DISCOVERY_STARTED.swap(true, Ordering::AcqRel) {
         return true;
     }
+    // Steam shows the player in game; its own thread, off with `AMERICASM_STEAM_PRESENCE=0`.
+    crate::steam_presence::start();
     let spawned = std::thread::Builder::new()
         .name("cta-mp-discovery".to_owned())
         .spawn(|| {
@@ -3620,6 +3622,8 @@ impl AsiRuntime {
         // Script sounds end and a script's game volume or mute is undone with the session.
         crate::script_audio::reset();
         crate::custom_radio::reset();
+        // Identifier flows end with the session; a Steam ticket is cancelled.
+        crate::player_identity::reset();
         // V04 / SND-03: mute session audio on disconnect only if a live world session had started.
         if should_mute_audio_on_session_end(self.entered_world_notified) {
             crate::process_audio::set_muted(true);
@@ -5546,6 +5550,7 @@ pub fn detach() {
     crate::boot_guard::mark(crate::boot_guard::Stage::CleanExit);
     crate::process_audio::shutdown_and_restore_sync(Duration::from_millis(500));
     crate::game_volume::shutdown_and_restore_sync(Duration::from_millis(500));
+    crate::steam_presence::stop();
     mark_detaching();
     crate::splitscreen_pads::uninstall_pad_isolation();
     crate::discovery::bump_page_cache_epoch();
@@ -7423,6 +7428,13 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                             notice.duration_ms,
                         );
                         crate::native_notify::show_notice(n);
+                    }
+                    continue;
+                }
+                // The server's answer about a Steam ticket or Discord account: never for scripts.
+                if sender_id == PlayerId::SERVER && name == crate::player_identity::EVENT_RESULT {
+                    if let Ok(args) = decode_script_args(&payload) {
+                        crate::player_identity::handle_result(&args);
                     }
                     continue;
                 }
@@ -12223,6 +12235,8 @@ fn run_script_tick_inner(paused: bool) {
                     _ => true,
                 };
                 crate::vehicle_radio::set_enabled(radio_on);
+                // Steam and Discord identifiers, when the server asks (once per session).
+                crate::player_identity::tick(&mut rt_ref.transport);
                 // Streamer Mode keeps the car radio quiet on purpose: neither share nor follow.
                 if !rt_ref.car_radio_suppressor.is_suppressed() {
                     rt_ref.world_sync.sync_vehicle_radio(

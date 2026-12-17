@@ -5299,31 +5299,9 @@ impl LuaScriptRuntime {
                         let (Some(pid), Some(kind)) = (identifier_player(raw_pid), kind) else {
                             return Ok(Value::Nil);
                         };
-                        let kind = kind.trim().trim_end_matches(':').to_ascii_lowercase();
-                        if kind.is_empty() {
-                            return Ok(Value::Nil);
-                        }
                         let ids = identifiers_of(&bridge.lock_recover(), pid);
-                        let of = |t: &str| {
-                            ids.iter()
-                                .find(|id| {
-                                    id.split_once(':')
-                                        .is_some_and(|(k, _)| k.eq_ignore_ascii_case(t))
-                                })
-                                .cloned()
-                        };
-                        // FiveM's `license`/`license2` (Rockstar licence) is, here, the player's
-                        // stable `cta:` identity under that name, as the compat resource gives it.
-                        let id = of(&kind).or_else(|| {
-                            matches!(kind.as_str(), "license" | "license2").then(|| {
-                                of("cta").map(|c| {
-                                    let rest = c
-                                        .split_once(':')
-                                        .map_or(c.as_str(), |(_, v)| v);
-                                    format!("{kind}:{rest}")
-                                })
-                            })?
-                        });
+                        // `license`/`license2` name the player's stable `cta:` identity.
+                        let id = americasm_scripting::identifiers::identifier_by_type(&ids, &kind);
                         match id {
                             Some(id) => Ok(Value::String(lua.create_string(id)?)),
                             None => Ok(Value::Nil),
@@ -10314,20 +10292,14 @@ fn truncate_str_bytes(s: &str, max_bytes: usize) -> &str {
 /// `cta:<hex>` identity first, then the server's others (verified `discord:`/`steam:`/...
 /// tokens, `ip:`), each once.
 fn identifiers_of(br: &BridgeState, pid: PlayerId) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    if let Some(primary) = br.player_identifiers.get(&pid)
-        && !primary.is_empty()
-    {
-        out.push(primary.clone());
-    }
-    if let Some(extra) = br.player_federated_identities.get(&pid) {
-        for tok in extra {
-            if !tok.is_empty() && !out.contains(tok) {
-                out.push(tok.clone());
-            }
-        }
-    }
-    out
+    americasm_scripting::identifiers::identifier_list(
+        br.player_identifiers.get(&pid).map(String::as_str),
+        br.player_federated_identities
+            .get(&pid)
+            .into_iter()
+            .flatten()
+            .map(String::as_str),
+    )
 }
 
 /// A whole number from Lua: an integer, an integral float, or a string of one.

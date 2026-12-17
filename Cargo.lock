@@ -278,6 +278,7 @@ dependencies = [
  "mlua",
  "rusqlite",
  "rustls",
+ "serde_json",
  "sha2",
  "tracing",
  "tracing-subscriber",

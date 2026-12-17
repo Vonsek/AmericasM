@@ -16,6 +16,7 @@ pub mod docs;
 pub mod draw;
 pub mod error_hint;
 pub mod host;
+pub mod identifiers;
 pub mod instance_world_api;
 pub mod kvp;
 pub mod mysql_compat;
@@ -1162,6 +1163,12 @@ pub trait ScriptHostApi: Send + Sync {
 
     /// Returns a snapshot of connected `(PlayerId, cta_id)` mappings for synchronous server Lua reads.
     fn player_identifiers_snapshot(&self) -> Vec<(PlayerId, String)> {
+        Vec::new()
+    }
+
+    /// Every identifier of a connected player in [`identifiers::identifier_list`] order
+    /// (`GetPlayerIdentifiers`); empty when the player is not connected.
+    fn player_identifier_list(&self, _player_id: PlayerId) -> Vec<String> {
         Vec::new()
     }
 

@@ -446,7 +446,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "GetPlayerIdentifiers",
         category: "Players",
         side: "server",
-        summary: "Returns an array of every identifier of a connected player, each `type:value`: the primary `cta:<hex>` Ed25519 identity, then any verified federated tokens (`discord:...`, `steam:...`, `github:...`, `sso:...`), then `ip:<address>` when the server sets `script_player_ips = true`. Players have identifiers from `playerJoining` on; in `playerConnecting` the `cta:` identity is the handler's second argument.",
+        summary: "Returns an array of every identifier of a connected player, each `type:value`, always in this order: the `cta:<hex>` Ed25519 identity, `steam:<hex SteamID64>` (when the server has a `steam_webApiKey` and checked the player's Steam login), `discord:<user id>` (the account logged in to the player's Discord app, when it is running), other verified types (`github:`, `sso:`), and `ip:<address>` last when the server sets `script_player_ips = true`. Missing ones are left out, none twice. `cta:` (and `ip:`) are there from `playerJoining` on; `steam:` and `discord:` come a few seconds later, once checked, and are gone with the session. In `playerConnecting` the `cta:` identity is the handler's second argument. The same list in Lua and JavaScript.",
         params: &[ApiParamDoc {
             name: "playerId",
             lua_type: "integer",
@@ -472,7 +472,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "GetPlayerIdentifierByType",
         category: "Players",
         side: "server",
-        summary: "Returns a connected player's first identifier of one type, whole (`discord:123...`), or nil. Types: `cta`, `discord`, `steam`, `github`, `sso`, `ip`; `license`/`license2` give the `cta:` identity under that name.",
+        summary: "Returns a connected player's first identifier of one type, whole (`steam:1100001...`), or nil when the player has none of that type. Types: `cta`, `steam`, `discord`, `github`, `sso`, `ip`, with or without the colon; `license`/`license2` give the `cta:` identity under that name, so `GetPlayerIdentifierByType(source, 'license')` works in `playerJoining`.",
         params: &[
             ApiParamDoc {
                 name: "playerId",

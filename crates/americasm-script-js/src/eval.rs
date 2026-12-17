@@ -1438,6 +1438,12 @@ impl JsResourceVm {
                     return self.builtin_trigger_typed_server_event(args, host);
                 }
                 "exports" => return self.builtin_register_export(args),
+                "GetPlayerIdentifiers"
+                | "GetNumPlayerIdentifiers"
+                | "GetPlayerIdentifier"
+                | "GetPlayerIdentifierByType" => {
+                    return self.builtin_player_identifiers(name, &args, host);
+                }
                 // ConVars API
                 "GetConvar" => return self.builtin_get_convar(args, host),
                 "GetConvarInt" => return self.builtin_get_convar_int(args, host),
@@ -2023,6 +2029,58 @@ impl JsResourceVm {
         }
         self.exports.insert(name.to_string(), func.clone());
         Ok(JsValue::Null)
+    }
+
+    /// `GetPlayerIdentifiers(src)`, `GetNumPlayerIdentifiers(src)`, `GetPlayerIdentifier(src, i)`
+    /// (from 0) and `GetPlayerIdentifierByType(src, type)`, all from the one list the Lua
+    /// runtime uses too. `src` may be a number or a string of one.
+    fn builtin_player_identifiers(
+        &mut self,
+        name: &str,
+        args: &[JsValue],
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        let whole = |v: Option<&JsValue>| -> Option<i64> {
+            match v? {
+                JsValue::Int(n) => Some(*n),
+                JsValue::Float(f) if f.is_finite() && f.fract() == 0.0 && f.abs() < 9.0e15 => {
+                    Some(*f as i64)
+                }
+                JsValue::Str(s) => s.trim().parse().ok(),
+                _ => None,
+            }
+        };
+        let player = whole(args.first())
+            .and_then(|n| u16::try_from(n).ok())
+            .map(PlayerId);
+        let ids = player.map_or_else(Vec::new, |p| host.player_identifier_list(p));
+        let out = match name {
+            "GetNumPlayerIdentifiers" => JsValue::Int(ids.len() as i64),
+            "GetPlayerIdentifier" => {
+                let index = match args.get(1) {
+                    None | Some(JsValue::Null) => Some(0),
+                    v => whole(v),
+                };
+                index
+                    .and_then(|i| usize::try_from(i).ok())
+                    .and_then(|i| ids.get(i))
+                    .map_or(JsValue::Null, |id| JsValue::Str(id.as_str().into()))
+            }
+            "GetPlayerIdentifierByType" => match args.get(1) {
+                Some(JsValue::Str(kind)) => {
+                    americasm_scripting::identifiers::identifier_by_type(&ids, kind)
+                        .map_or(JsValue::Null, |id| JsValue::Str(id.into()))
+                }
+                _ => JsValue::Null,
+            },
+            _ => {
+                self.charge_alloc(ids.iter().map(String::len).sum())?;
+                JsValue::Array(Arc::new(
+                    ids.into_iter().map(|id| JsValue::Str(id.into())).collect(),
+                ))
+            }
+        };
+        Ok(out)
     }
 
     fn builtin_get_convar(
