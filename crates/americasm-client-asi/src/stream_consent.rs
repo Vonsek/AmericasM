@@ -62,7 +62,9 @@ pub fn summarize<'a>(files: impl Iterator<Item = (&'a str, u64)>) -> Prompt {
     let mut prompt = Prompt::default();
     for (path, size) in files {
         let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
-        if crate::engine_stream::is_engine_stream_file(base) {
+        if crate::engine_stream::is_engine_stream_file(base)
+            || crate::engine_stream::is_texture_pool_file(base)
+        {
             prompt.files += 1;
             prompt.bytes = prompt.bytes.saturating_add(size);
         }

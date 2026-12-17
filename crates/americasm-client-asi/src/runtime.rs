@@ -829,6 +829,21 @@ fn process_engine_stream(rt: &mut AsiRuntime, title: &DiscoveredTitle) {
             );
         }
     }
+    if let Some(model) = rt.custom_spawn_requested.take() {
+        // SAFETY: main script thread, live discovered title.
+        let line = unsafe {
+            crate::custom_stream_bridge::queue_p1_spawn(&mut rt.custom_stream, title, &model)
+        };
+        crate::diag_log::log("custom_spawn", &line);
+        crate::overlay_d3d12::push_console_log(format!("P1SPAWN {line}"));
+    }
+    if rt.custom_stream.has_pending() {
+        // SAFETY: main script thread, live discovered title.
+        for line in unsafe { crate::custom_stream_bridge::poll_pending(&mut rt.custom_stream, title) } {
+            crate::diag_log::log("custom_stream", &line);
+            crate::overlay_d3d12::push_console_log(format!("[custom] {line}"));
+        }
+    }
     let proof = rt.stream_proof_requested.take();
     if proof.is_none() && !rt.engine_stream.has_pending() {
         return;
@@ -885,6 +900,25 @@ fn process_engine_stream(rt: &mut AsiRuntime, title: &DiscoveredTitle) {
         // SAFETY: main script thread, live discovered title.
         let report = unsafe { rt.engine_stream.apply(title, &staged) };
         crate::diag_log::log("stream_registered", &report.summary());
+        if report.failed.iter().all(|(name, _)| name != "<mount>") {
+            // SAFETY: main script thread, live discovered title; the folder is mounted.
+            let custom = unsafe {
+                crate::custom_stream_bridge::apply_resource_v4_assets(
+                    &mut rt.custom_stream,
+                    title,
+                    &report.prefix,
+                    &staged.files,
+                    false,
+                )
+            };
+            crate::diag_log::log("stream_custom", &custom.summary());
+            for (name, err) in &custom.failed {
+                crate::diag_log::log(
+                    "stream_custom_failed",
+                    &format!("resource={} file={name} err={err}", report.resource),
+                );
+            }
+        }
         if crate::dev_console::flags() & crate::dev_console::FLAG_STREAM_DEBUG != 0 {
             crate::overlay_d3d12::push_console_log(format!("[stream] {}", report.summary()));
             for (name, err) in &report.failed {
@@ -2810,6 +2844,10 @@ pub struct AsiRuntime {
     /// Network rates, CPU sampler and `net_statsFile` CSV for the F8 console.
     dev_feed: crate::dev_console::netstats::RuntimeFeed,
     stream_proof_requested: Option<Option<String>>,
+    /// Texture pools, archetypes and spawns for converted custom content.
+    custom_stream: crate::custom_stream_ext::V4CustomStreamExt,
+    /// F8 `p1spawn <model>`: spawn a streamed custom prop ahead of the player on the next tick.
+    custom_spawn_requested: Option<String>,
     stream_signatures_warned: bool,
     /// Photo mode session (free camera, frozen ped, HUD hidden) while active.
     photo: Option<PhotoSession>,
@@ -3822,6 +3860,8 @@ impl AsiRuntime {
             engine_stream: crate::engine_stream::EngineStreamState::new(),
             dev_feed: crate::dev_console::netstats::RuntimeFeed::default(),
             stream_proof_requested: None,
+            custom_stream: crate::custom_stream_ext::V4CustomStreamExt::new(),
+            custom_spawn_requested: None,
             stream_signatures_warned: false,
             photo: None,
             staff: StaffSession::default(),
@@ -6013,6 +6053,16 @@ fn drain_overlay_commands(in_script_tick: bool) {
                     rt.pending_local_weapon = Some(item);
                 } else {
                     requeue_overlay_command(OverlayCommand::Gadget(item));
+                }
+            }
+            OverlayCommand::CustomSpawn(model) => {
+                if let Ok(mut rt) = runtime_lock().try_lock() {
+                    rt.custom_spawn_requested = Some(model);
+                    crate::overlay_d3d12::push_console_log(
+                        "P1SPAWN QUEUED (runs on the next in-world tick)".to_owned(),
+                    );
+                } else {
+                    requeue_overlay_command(OverlayCommand::CustomSpawn(model));
                 }
             }
             OverlayCommand::StreamProof(engine_path) => {

@@ -104,6 +104,15 @@ pub fn is_engine_stream_file(name: &str) -> bool {
     file_extension(name).is_some_and(|e| ENGINE_STREAM_EXTENSIONS.contains(&e.as_str()))
 }
 
+/// Texture pool files (`.ttpf`, data-file type 491). They are staged and mounted with the other
+/// stream files, but registered as pools by [`crate::custom_stream_ext`], not by the streamer.
+pub const TEXTURE_POOL_EXTENSIONS: &[&str] = &["ttpf"];
+
+/// `true` when `name` is a texture pool file.
+pub fn is_texture_pool_file(name: &str) -> bool {
+    file_extension(name).is_some_and(|e| TEXTURE_POOL_EXTENSIONS.contains(&e.as_str()))
+}
+
 /// `true` when `name` is a GTA V resource format.
 pub fn is_gta5_stream_file(name: &str) -> bool {
     file_extension(name).is_some_and(|e| GTA5_STREAM_EXTENSIONS.contains(&e.as_str()))
@@ -237,7 +246,7 @@ pub fn stage_plan(data_mp: &Path, plan: &StreamPlan) -> Result<StagedFolder, Str
             ));
             continue;
         }
-        if !is_engine_stream_file(name) {
+        if !is_engine_stream_file(name) && !is_texture_pool_file(name) {
             staged.skipped.push((
                 file.rel_path.clone(),
                 "not a streamable RAGE9 file type".to_owned(),
@@ -394,6 +403,9 @@ impl EngineStreamState {
             }
         }
         for name in &staged.files {
+            if is_texture_pool_file(name) {
+                continue;
+            }
             let full = format!("{prefix}{name}");
             if self.registered.contains_key(&full) {
                 report.already_registered += 1;
@@ -736,7 +748,7 @@ unsafe fn mount_relative_folder(
 ///
 /// # Safety
 /// Main script thread only.
-unsafe fn register_individual_file(
+pub(crate) unsafe fn register_individual_file(
     title: &DiscoveredTitle,
     full_path: &str,
 ) -> Result<u32, String> {

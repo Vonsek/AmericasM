@@ -3574,3 +3574,209 @@ pattern = "89 C8 25 00 00 3E 00 3D 00 00 04 00 75 3A 81 E1 FF FF 01 00 0F AF 0D 
 resolve = "direct"
 offset = 0
 tier = "cosmetic"
+
+# ---------------------------------------------------------------------------
+# Custom content: TILED_TEXTURE_FILE (.ttpf) + Archetype / DLC / CObject (PE-verified 1/1)
+# ---------------------------------------------------------------------------
+[[signatures]]
+name = "ttpf_dispatch_datafile"
+pattern = "48 83 EC 28 8B 82 90 00 00 00 48 89 D1 3D EB 01 00 00"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "ttpf_register_pool"
+pattern = "56 53 48 83 EC 28 48 89 CE 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 89 F1 E8 ?? ?? ?? ?? 89 C3"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "ttpf_load_pool_file"
+pattern = "56 57 48 81 EC 38 01 00 00 31 D2 48 89 CE"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "ttpf_index_etpf"
+pattern = "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 88 02 00 00 48 89 CE"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "data_file_load"
+pattern = "8B 81 90 00 00 00 48 89 CA 3D AA 02 00 00 7D 1D"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "archetype_queue_register"
+pattern = "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 28 4C 8B 72 08 44 89 C7"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "archetype_from_index"
+pattern = "81 E1 FF FF 3F 00 81 F9 FF FF 3F 00 74 3B"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "g_archetype_registry"
+pattern = "4C 8D 15 ?? ?? ?? ?? 48 6B D2 58 42 8B 44 12 0C"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+tier = "optional"
+
+[[signatures]]
+name = "extra_content_add_content"
+pattern = "41 57 41 56 56 57 55 53 48 83 EC 38 0F B6 6A 0F"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "extra_content_mount_all"
+pattern = "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 58 44 8B 69 0C 89 D3 48 89 CE 45 31 F6 44 88 44 24 3F"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "g_extra_content_manager"
+pattern = "48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 90 48 83 C4 28 E9 ?? ?? ?? ?? CC CC CC CC CC CC 48 8B 0D ?? ?? ?? ??"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+tier = "optional"
+
+[[signatures]]
+name = "object_creation_params_ctor"
+# sub_14068DE80 (CObjectCreationParams::ctor(params, fw_model_id, owned_by), PE-verified 1/1)
+pattern = "56 57 53 48 83 EC 20 C5 FA 10 05 ?? ?? ?? ?? 48 89 CB 44 89 C6 89 D7 C5 F8 29 01 C5 FB 10 05 ?? ?? ?? ?? C5 F8 29 41 10 C5 F8 28 05 ?? ?? ?? ?? C5 F8 29 41 20 C5 F8 57 C0 C5 F8 29 41 30"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "object_factory_create"
+# sub_140343680 (CObjectFactory::CreateAndAdd(params) -> CObject* ENTITY_TYPE_OBJECT=4, PE-verified 1/1)
+pattern = "56 57 53 48 83 EC 20 48 89 CE 48 83 C1 40 E8 ?? ?? ?? ?? 48 89 F1 31 D2 31 FF E8 ?? ?? ?? ?? 48 85 C0 74 11 48 89 C1 48 89 F2 48 89 C3 E8 ?? ?? ?? ?? 48 89 DF 48 89 F8 48 83 C4 20 5B 5F 5E C3"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "model_request_generic"
+pattern = "56 57 55 53 48 83 EC 28 8B 79 10 48 89 CE 89 D3 89 F9 E8 ?? ?? ?? ?? 48 85 C0 74 10 8A 80 99 00 00 00 66 BD 1F 00 24 07 3C 06 74 0C 31 C0 80 FB"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "g_map_types_store"
+pattern = "3D FF FF 3F 00 74 47 48 8D 0D ?? ?? ?? ?? 89 F2 E8 ?? ?? ?? ?? 80 48 0C 01"
+resolve = "rip_rel32"
+disp_offset = 10
+instr_end_offset = 14
+tier = "optional"
+
+[[signatures]]
+name = "vehicle_model_info_factory_create"
+pattern = "41 56 56 57 53 48 81 EC 68 03 00 00 48 89 CE"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "g_ttpf_pool_count"
+pattern = "8B 15 ?? ?? ?? ?? 48 85 D2 74 20 48 C1 E2 03 4C 8D 05 ?? ?? ?? ?? 45 31 C9 4B 8B 04 01 39 48 24"
+resolve = "rip_rel32"
+disp_offset = 2
+instr_end_offset = 6
+tier = "optional"
+
+[[signatures]]
+name = "g_ttpf_pools"
+pattern = "4C 8D 05 ?? ?? ?? ?? 45 31 C9 4B 8B 04 01 39 48 24 74 0B 49 83 C1 08 4C 39 CA"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+tier = "optional"
+
+[[signatures]]
+name = "g_ttpf_hash_valid"
+pattern = "C6 05 ?? ?? ?? ?? 00 48 C1 E1 04 48 83 C7 10 48 89 7C 24"
+resolve = "rip_rel32"
+disp_offset = 2
+instr_end_offset = 7
+tier = "optional"
+
+[[signatures]]
+name = "str_request_pin"
+pattern = "41 56 56 57 55 53 48 83 EC 30 89 D6 BA 00 00 00 80 F0 0F C1 11 85 D2 0F"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "g_veh_meta_table"
+pattern = "4C 8B 05 ?? ?? ?? ?? 48 89 CE 4D 85 C0 0F 94 C1 48 85"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+tier = "optional"
+
+[[signatures]]
+name = "g_veh_meta_base"
+pattern = "4C 8B 0D ?? ?? ?? ?? 48 C1 E1 02 45 31 D2 43 8B 3C 10 4D 8D 1C 39 48 85 FF 49 0F 45 FB 48 39 57 20"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+tier = "optional"
+[[signatures]]
+name = "object_init_phys"
+# sub_142BF7630 (CObject::vt[+0x298] CObject::InitPhys(obj) -> u32, PE-verified 1/1)
+pattern = "48 83 EC 28 8B 89 9C 00 00 00 E8 ?? ?? ?? ?? 48 85 C0 74 0F 48 89 C1 E8 ?? ?? ?? ?? B8 01 00 00 00 EB 05 B8 02 00 00 00 48 83 C4 28 C3"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "object_create_drawable"
+# sub_140F5EEC0 (CObject::vt[+0x1F8] CObject::CreateDrawable(obj, mask=3) -> u8, PE-verified 1/1)
+pattern = "41 57 41 56 56 57 55 53 48 83 EC 58 4C 8B 79 20 4D 85 FF 74 0A 41 F6 87 84 00 00 00 08 75 11 31 F6"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "game_world_add_exterior"
+# sub_14128AC60 (CGameWorld::Add exterior + CWorldRep + phLevelNew AddPhysics + scene tracker, PE-verified 1/1)
+pattern = "56 53 48 83 EC 58 44 89 C3 41 89 D0 8B 15 ?? ?? ?? ?? 31 C0 45 31 C9 48 89 CE 66 C7 44 24 30 FF FF C7 44 24 20 00 00 00 00"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "entity_portal_rescan"
+# sub_14509CE30 (Request exterior/interior portal scan after CGameWorld::Add, PE-verified 1/1)
+pattern = "41 57 41 56 56 57 55 53 48 81 EC F8 00 00 00 44 89 CB 44 89 C5 48 89 CE 84 D2 75 10 48 89 F1 E8"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "g_loose_file_collection"    # resolves 0x147BC7FC0 (pointer)
+pattern = "48 8B 0D ?? ?? ?? ?? 48 89 EA 41 B0 01"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+tier = "optional"

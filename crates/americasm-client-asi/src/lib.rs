@@ -18,6 +18,8 @@ pub mod discord_ipc;
 pub mod discovery;
 pub mod dui_place;
 pub mod emote_clip;
+pub mod custom_stream_bridge;
+pub mod custom_stream_ext;
 pub mod engine_stream;
 pub mod host_abi;
 pub mod host_pipelines;

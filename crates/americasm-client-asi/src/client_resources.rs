@@ -1888,6 +1888,7 @@ impl ClientResourceManager {
                 .filter(|f| {
                     let base = f.rel_path.rsplit('/').next().unwrap_or(&f.rel_path);
                     crate::engine_stream::is_engine_stream_file(base)
+                        || crate::engine_stream::is_texture_pool_file(base)
                         || crate::engine_stream::is_gta5_stream_file(base)
                 })
                 .map(|f| crate::engine_stream::StreamFile {
