@@ -1844,6 +1844,12 @@ function InvokeNativeVector(hash) end
 ---@return string?, ...
 function InvokeNativeString(hash) end
 
+--- [client] Sets the label of one of the game's own interaction prompts (made with UiPromptRegisterBegin; set its button, mode and type with the UiPrompt natives, then UiPromptRegisterEnd). Up to 120 bytes, control characters dropped. True when set. Prompts a resource made are deleted when it stops.
+---@param prompt integer Prompt handle from UiPromptRegisterBegin.
+---@param text string The label shown next to the button.
+---@return boolean
+function UiPromptSetText(prompt, text) end
+
 --- [client] An out-argument for InvokeNative*: the native writes an integer there, returned after the result. PointerValueFloat and PointerValueVector work the same way.
 ---@return table
 function PointerValueInt() end

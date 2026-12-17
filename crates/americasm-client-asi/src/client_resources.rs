@@ -948,6 +948,7 @@ impl ClientResourceManager {
         }
         crate::settings_tabs::server_tabs::resource_stopped(name);
         crate::script_audio::resource_stopped(name);
+        crate::native_prompts::resource_stopped(name);
         crate::overlay_d3d12::on_palette_resource_stopped(name);
         crate::overlay_d3d12::unregister_resource_hud_widgets(name);
         if self.loadscreen.as_ref().is_some_and(|ls| ls.resource == name) {
@@ -1099,6 +1100,8 @@ impl ClientResourceManager {
             })),
             count,
         );
+        self.runtime
+            .set_prompt_text_host(Some(Arc::new(crate::native_prompts::set_text)));
     }
 
     pub fn ensure_ground_probe(
@@ -1498,6 +1501,8 @@ impl ClientResourceManager {
         // P1-4: Reset per-resource `InvokeNative*` per-tick call & watchdog-credit budgets once
         // at the start of every client script tick.
         self.runtime.reset_native_tick_budget();
+        // Script prompts: those of stopped resources go, the rest are shown this frame.
+        crate::native_prompts::tick();
         self.receive_sync_batch();
         if let Some(batch) = self.ready_batch.take() {
             self.syncing = false;

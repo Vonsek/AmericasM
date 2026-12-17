@@ -4260,6 +4260,26 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "local name = InvokeNativeString(hash, ...)",
     },
     ApiDocEntry {
+        name: "UiPromptSetText",
+        category: "Natives",
+        side: "client",
+        summary: "Sets the label of one of the game's own interaction prompts (made with UiPromptRegisterBegin; set its button, mode and type with the UiPrompt natives, then UiPromptRegisterEnd). Up to 120 bytes, control characters dropped. True when set. Prompts a resource made are deleted when it stops.",
+        params: &[
+            ApiParamDoc {
+                name: "prompt",
+                lua_type: "integer",
+                description: "Prompt handle from UiPromptRegisterBegin.",
+            },
+            ApiParamDoc {
+                name: "text",
+                lua_type: "string",
+                description: "The label shown next to the button.",
+            },
+        ],
+        returns: "boolean",
+        example: "local p = InvokeNative(0xA5AE6BE6FB06821B) -- UiPromptRegisterBegin\nUiPromptSetText(p, 'Pick the lock')",
+    },
+    ApiDocEntry {
         name: "PointerValueInt",
         category: "Natives",
         side: "client",

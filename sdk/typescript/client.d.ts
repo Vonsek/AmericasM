@@ -1031,6 +1031,13 @@ declare function GetActiveScreenResolution(this: void): LuaMultiReturn<[number, 
 declare function GetAspectRatio(this: void, physical: boolean): number;
 
 /**
+ * Sets the label of one of the game's own interaction prompts (made with UiPromptRegisterBegin; set its button, mode and type with the UiPrompt natives, then UiPromptRegisterEnd). Up to 120 bytes, control characters dropped. True when set. Prompts a resource made are deleted when it stops.
+ * @param prompt - Prompt handle from UiPromptRegisterBegin.
+ * @param text - The label shown next to the button.
+ */
+declare function UiPromptSetText(this: void, prompt: number, text: string): boolean;
+
+/**
  * True when the game has a native with this hash.
  * @param hash - Native hash.
  */

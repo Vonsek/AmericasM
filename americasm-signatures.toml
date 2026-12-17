@@ -3614,3 +3614,94 @@ pattern = "89 C8 25 00 00 3E 00 3D 00 00 04 00 75 3A 81 E1 FF FF 01 00 0F AF 0D 
 resolve = "direct"
 offset = 0
 tier = "cosmetic"
+
+# ---------------------------------------------------------------------------
+# Game interaction prompts for client scripts (native_prompts) and the game script that owns
+# what client scripts make (script_thread_host). All or nothing per feature.
+# ---------------------------------------------------------------------------
+
+[[signatures]]
+name = "prompt_lookup"
+pattern = "56 48 83 EC 20 E8 ?? ?? ?? ?? 48 85 C0 74 1B 4C 8B 00 48 89 C1 BA 17 F0 8A 65"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "prompt_group_desc"
+pattern = "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 38 C5 F8 29 74 24 20 48 89 D7 8B 05 ?? ?? ?? ??"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "prompt_add_group"
+pattern = "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 38 48 89 CB 48 81 C1 E0 01 00 00"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "game_string_make"
+pattern = "41 57 41 56 41 54 56 57 53 48 83 EC 28 C5 F8 57 C0 C5 F8 11 01 48 85 D2"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "game_string_free"
+pattern = "56 48 83 EC 20 80 79 0F 00 48 89 CE 78 0D"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "prompt_set_text_body"
+pattern = "56 48 83 EC 20 48 89 CE 48 81 C1 50 0B 00 00 E8 ?? ?? ?? ?? 84 C0 74 07 80 8E 24 01 00 00 02 48 89 F1 31 D2 48 83 C4 20 5E E9 ?? ?? ?? ?? CC CC B8 04 00 00 00"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "prompt_rebuild"
+pattern = "56 57 53 48 83 EC 20 48 8D 99 B0 0B 00 00"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "prompt_set_group"
+pattern = "89 91 48 0C 00 00 C3 CC"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "prompt_manager"
+pattern = "48 8B 0D ?? ?? ?? ?? 48 8D 94 24 90 00 00 00 E8 ?? ?? ?? ?? 48 8D 9C 24 78 01 00 00"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+tier = "optional"
+
+[[signatures]]
+name = "prompt_local_player"
+pattern = "48 8B 05 ?? ?? ?? ?? C3 CC CC CC CC CC CC CC CC 41 56 56 57 53 48 83 EC 28 8B 81 48 01 00 00"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+tier = "optional"
+
+[[signatures]]
+name = "script_handles_of_running"
+pattern = "56 48 83 EC 30 48 8D 74 24 2C 48 89 F1 E8 ?? ?? ?? ?? 8B 0E E8 ?? ?? ?? ?? 48 85 C0"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "script_thread_by_id"
+pattern = "56 48 83 EC 20 85 C9 75 08 31 C0 48 83 C4 20 5E C3 89 CE 48 8D 0D ?? ?? ?? ??"
+resolve = "direct"
+offset = 0
+tier = "optional"

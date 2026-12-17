@@ -2493,6 +2493,13 @@ declare function InvokeNativeVector(hash: number | string): [Record<string, any>
 declare function InvokeNativeString(hash: number | string): [string | null, any];
 
 /**
+ * [client] Sets the label of one of the game's own interaction prompts (made with UiPromptRegisterBegin; set its button, mode and type with the UiPrompt natives, then UiPromptRegisterEnd). Up to 120 bytes, control characters dropped. True when set. Prompts a resource made are deleted when it stops.
+ * @param prompt Prompt handle from UiPromptRegisterBegin.
+ * @param text The label shown next to the button.
+ */
+declare function UiPromptSetText(prompt: number, text: string): boolean;
+
+/**
  * [client] An out-argument for InvokeNative*: the native writes an integer there, returned after the result. PointerValueFloat and PointerValueVector work the same way.
  */
 declare function PointerValueInt(): Record<string, any>;

@@ -1951,6 +1951,20 @@ InvokeNative, with the result read as a pointer to text (nil when unreadable).
 local name = InvokeNativeString(hash, ...)
 ```
 
+### `UiPromptSetText(prompt: integer, text: string) -> boolean` (`client`)
+
+Sets the label of one of the game's own interaction prompts (made with UiPromptRegisterBegin; set its button, mode and type with the UiPrompt natives, then UiPromptRegisterEnd). Up to 120 bytes, control characters dropped. True when set. Prompts a resource made are deleted when it stops.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `prompt` | `integer` | Prompt handle from UiPromptRegisterBegin. |
+| `text` | `string` | The label shown next to the button. |
+
+```lua
+local p = InvokeNative(0xA5AE6BE6FB06821B) -- UiPromptRegisterBegin
+UiPromptSetText(p, 'Pick the lock')
+```
+
 ### `PointerValueInt() -> table` (`client`)
 
 An out-argument for InvokeNative*: the native writes an integer there, returned after the result. PointerValueFloat and PointerValueVector work the same way.

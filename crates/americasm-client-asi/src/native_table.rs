@@ -126,8 +126,13 @@ pub fn invoke(
         let arena = cell
             .as_mut()
             .ok_or_else(|| "native argument buffers are unavailable".to_owned())?;
-        call_with_arena(handler, args, &packed, &ptr_slots, want_string, return_count, arena)
+        // A native that files what it makes under the running game script gets one to own it.
+        crate::script_thread_host::with_owner(hash, || {
+            call_with_arena(handler, args, &packed, &ptr_slots, want_string, return_count, arena)
+        })?
     });
+    // A script's prompts are shown, worded and removed with its resource.
+    crate::native_prompts::after_call(hash, args, &result);
     if result.is_ok() {
         // A script turning a car's lights on or off: the driver's light state follows it.
         crate::vehicle_lights::note_script_call(hash, &packed);
