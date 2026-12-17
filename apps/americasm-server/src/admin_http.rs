@@ -5353,6 +5353,17 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
           <ul id="health-lines" class="health-list"><li class="muted">Checking...</li></ul>
         </section>
 
+        <section class="card" id="restart-card">
+          <div class="card-h"><h2>Automatic restart</h2></div>
+          <p class="muted">A daily restart keeps a busy server fresh. Players get a chat warning 15, 5 and 1 minute before, and everything is saved first.</p>
+          <div class="restart-row">
+            <label class="check"><input id="rs-on" type="checkbox"> Restart every day at</label>
+            <input id="rs-time" type="time" class="input rs-time" value="05:00" aria-label="Restart time (your local time)">
+            <button id="rs-save" type="button" class="btn btn-primary btn-sm">Save</button>
+          </div>
+          <p id="rs-note" class="muted">Loading...</p>
+        </section>
+
         <section class="card">
           <div class="card-h"><h2>Performance (resmon) &amp; Hot-Reload</h2><label class="check" title="Restart a resource by itself when one of its files is saved"><input id="hr-toggle" type="checkbox" disabled> Reload on save</label></div>
           <div class="table-wrap">
@@ -5742,6 +5753,8 @@ details.card .adv { margin-top: 12px; }
 .switch-row .muted { display: block; }
 .res-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .res-title { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.restart-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+.rs-time { width: 130px; }
 .health-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .health-list li { display: flex; gap: 10px; align-items: flex-start; }
 .health-list .dot { flex: 0 0 10px; height: 10px; margin-top: 5px; background-color: #5B6B80; }
@@ -6125,6 +6138,49 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     el("health-lines").replaceChildren.apply(el("health-lines"), items);
     return r.data;
   }
+  // Daily restart: the browser shows local time, the server keeps minutes after midnight UTC.
+  function localToUtcMins(hhmm) {
+    const [h, m] = String(hhmm).split(":").map(Number);
+    const d = new Date(); d.setHours(h || 0, m || 0, 0, 0);
+    return d.getUTCHours() * 60 + d.getUTCMinutes();
+  }
+  function utcMinsToLocal(mins) {
+    const d = new Date(); d.setUTCHours(Math.floor(mins / 60), mins % 60, 0, 0);
+    return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+  }
+  async function loadRestart() {
+    const r = await api("GET", "/v1/schedule");
+    const unsupervised = r.data && /supervise/.test(String(r.data.error || ""));
+    el("rs-on").disabled = el("rs-time").disabled = el("rs-save").disabled = Boolean(unsupervised);
+    if (unsupervised) {
+      el("rs-note").textContent = "Needs the server started from the launcher or with americasm-server --supervise, so it can come back by itself.";
+      return;
+    }
+    if (!r.ok || !r.data) { el("rs-note").textContent = describe(r); return; }
+    const s = r.data;
+    const daily = typeof s.daily_utc_mins === "number";
+    el("rs-on").checked = Boolean(s.enabled && daily);
+    if (daily) { el("rs-time").value = utcMinsToLocal(s.daily_utc_mins); }
+    let note = "Off. The server restarts only when you restart it.";
+    if (s.enabled && s.next_restart_unix_secs) {
+      const at = new Date(Number(s.next_restart_unix_secs) * 1000);
+      note = "Next restart: " + at.toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }) + ".";
+      if (!daily && s.interval_mins) { note += " (Every " + s.interval_mins + " minutes, set in the config.)"; }
+    }
+    el("rs-note").textContent = note;
+  }
+  el("rs-save").addEventListener("click", async function () {
+    const b = el("rs-save");
+    b.disabled = true;
+    const body = el("rs-on").checked
+      ? { enabled: true, daily_utc_mins: localToUtcMins(el("rs-time").value), countdown_secs: [900, 300, 60, 30], reason: "Daily restart" }
+      : { enabled: false };
+    const r = await api("POST", "/v1/schedule", body);
+    b.disabled = false;
+    if (!r.ok) { el("rs-note").textContent = describe(r); return; }
+    await loadRestart();
+  });
+
   el("reach-test").addEventListener("click", async function () {
     const b = el("reach-test");
     b.disabled = true;
@@ -6169,7 +6225,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     el("k-addr").textContent = st.data.public_address ? String(st.data.public_address) : "Not tested yet";
     el("k-code").textContent = st.data.join_code ? String(st.data.join_code)
       : (st.data.server_list === false ? "Off (no server list)" : "Waiting for the server list");
-    if (healthTick++ % 8 === 0) { loadHealth(); }
+    if (healthTick++ % 8 === 0) { loadHealth(); loadRestart(); }
     if (rm.ok && rm.data) {
       el("k-tick").textContent = String(rm.data.tick_rate_hz || 25) + " Hz · " + Number(rm.data.tick_ema_us || 0).toFixed(1) + " us";
       const ent = Number(rm.data.active_vehicles || 0) + Number(rm.data.active_world_props || 0) + Number(rm.data.active_server_peds || 0);
