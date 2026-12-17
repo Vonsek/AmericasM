@@ -98,6 +98,15 @@ fn is_live_address(v: u64, probe: &impl Fn(usize) -> Option<PageState>) -> bool 
     }
 }
 
+/// Argument slots (native hash, 0-based slot) that engine research shows are plain 64-bit
+/// numbers, never pointers, so a value that happens to look like a live address is still passed.
+/// Door action flags are single bits up to `1 << 36` (P10 world RE, 2026-12-17).
+pub const PLAIN_INT_SLOTS: &[(u64, usize)] = &[
+    (0xE7B4_FE10_ADC1_E3B8, 1), // door: set action flag (key, flag, value)
+    (0x5823_04C3_9FD4_0485, 1), // door: is action flag set (key, flag)
+    (0xCFF9_3701_80BA_74AB, 1), // door: set action flag mask (key, mask)
+];
+
 /// Checks a call's packed `slots` (string and out-value slots still 0) of kinds `kinds` before
 /// the client fills in its own addresses. `probe` reports a page's state.
 pub fn check_call(
@@ -131,6 +140,7 @@ pub fn check_call(
     for (i, (&v, &kind)) in slots.iter().zip(kinds).enumerate() {
         let checked = match (kind, named) {
             (SlotKind::Str | SlotKind::Out, _) => false,
+            (SlotKind::Int, _) if PLAIN_INT_SLOTS.contains(&(hash, i)) => false,
             // Only this prompt's button name can overlap a writable page. Hash metadata
             // alone does not establish how another native uses its argument.
             (SlotKind::Int, Some((_, _, _, hashes))) => {
@@ -419,6 +429,15 @@ mod tests {
         // A value wider than a hash is still checked there, and the prompt slot is checked too.
         assert!(call(SET_CONTROL, &[NativeArg::Int(1), NativeArg::Int(GAME)]).is_err());
         assert!(call(SET_CONTROL, &[NativeArg::Int(0x0040_0010), NativeArg::Int(1)]).is_err());
+    }
+
+    #[test]
+    fn door_action_flags_are_numbers_not_addresses() {
+        const SET_DOOR_FLAG: u64 = 0xE7B4_FE10_ADC1_E3B8;
+        // Flag 1 << 32 sits on a writable page in the probe; it is still only a flag.
+        call(SET_DOOR_FLAG, &[NativeArg::Int(7), NativeArg::Int(GAME), NativeArg::Int(1)]).unwrap();
+        // The door key slot is still checked.
+        assert!(call(SET_DOOR_FLAG, &[NativeArg::Int(GAME), NativeArg::Int(0x10), NativeArg::Int(1)]).is_err());
     }
 
     #[test]
