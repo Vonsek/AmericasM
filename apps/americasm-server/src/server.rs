@@ -3466,6 +3466,8 @@ pub struct Server {
     clip_written_tx: mpsc::Sender<String>,
     clip_written_rx: mpsc::Receiver<String>,
     last_backup_path: Option<String>,
+    /// The last "can players reach me?" test (panel Health card).
+    reach_check: Arc<Mutex<ReachCheck>>,
 
     // AmericasM 2.0 integrated feature managers (F02, F06, F08, F09, F10, F11, F13, F16, F18, F20).
     whitelist_apps: Arc<Mutex<crate::whitelist_apps::WhitelistAppStore>>,
@@ -4557,6 +4559,7 @@ impl Server {
             clip_written_tx,
             clip_written_rx,
             last_backup_path: None,
+            reach_check: Arc::default(),
             whitelist_apps,
             server_rules,
             resource_configs,
@@ -7150,6 +7153,8 @@ impl Server {
                 );
                 out
             }
+            AdminApiRequest::Health => (200, self.health_json()),
+            AdminApiRequest::HealthReach => self.start_reach_test(),
             AdminApiRequest::Problems => (
                 200,
                 crate::friendly_errors::problems_json(
@@ -9086,6 +9091,131 @@ impl Server {
         };
         self.last_heartbeat_v2 = Some(hb.clone());
         Ok(hb)
+    }
+
+    /// The panel's Health card (see `health.rs`).
+    fn health_json(&self) -> String {
+        use crate::health::{HealthInputs, Listing, Reach};
+        let s = self.stats();
+        let catalog = self.resource_mgr.catalog();
+        let wanted = if crate::server_cfg::is_cfg_path(
+            self.config.config_path.as_deref().unwrap_or(std::path::Path::new("server.cfg")),
+        ) {
+            &self.config.ensured_resources
+        } else {
+            &self.config.enabled_resources
+        };
+        let not_running: Vec<(String, bool)> = wanted
+            .iter()
+            .filter(|r| !catalog.running().contains_key(r.as_str()))
+            .map(|r| (r.clone(), catalog.discovered().contains_key(r.as_str())))
+            .collect();
+        let port_of = |bind: &str| bind.rsplit(':').next().and_then(|p| p.parse::<u16>().ok());
+        let listing = if self.config.masterlist_url.is_none() {
+            Listing::Private
+        } else if let Some(at) = self.masterlist_last_accepted {
+            Listing::Accepted {
+                secs_ago: at.elapsed().as_secs(),
+            }
+        } else if let Some(err) = &self.masterlist_last_error {
+            Listing::Refused(err.clone())
+        } else {
+            Listing::Waiting
+        };
+        let reach = match self.reach_check.lock() {
+            Ok(r) if r.testing => Reach::Testing,
+            Ok(r) => match (&r.result, r.at) {
+                (Some(Ok((ip, game, assets))), Some(at)) => Reach::Done {
+                    ip: ip.clone(),
+                    game: *game,
+                    assets: *assets,
+                    secs_ago: at.elapsed().as_secs(),
+                },
+                (Some(Err(e)), _) => Reach::Failed(e.clone()),
+                _ => Reach::NotTested,
+            },
+            Err(_) => Reach::NotTested,
+        };
+        let newest_backup = std::fs::read_dir(&self.config.backup_dir).ok().and_then(|dir| {
+            dir.filter_map(Result::ok)
+                .filter_map(|e| {
+                    let age = e.metadata().ok()?.modified().ok()?.elapsed().ok()?.as_secs();
+                    Some((e.file_name().to_string_lossy().into_owned(), age))
+                })
+                .min_by_key(|(_, age)| *age)
+        });
+        let inputs = HealthInputs {
+            uptime_secs: s.uptime_secs,
+            players: u32::try_from(s.real_players).unwrap_or(u32::MAX),
+            max_players: u32::from(s.max_players),
+            not_running,
+            running: catalog.running().len(),
+            game_port: port_of(&self.config.bind).unwrap_or(30120),
+            assets_port: self.config.asset_http_bind.as_deref().and_then(port_of),
+            listing,
+            reach,
+            database: self.db.is_some(),
+            newest_backup,
+        };
+        crate::health::to_json(&crate::health::lines(&inputs))
+    }
+
+    /// Asks the server list to test this server's own public address (on a worker thread).
+    fn start_reach_test(&mut self) -> (u16, String) {
+        let url = self
+            .config
+            .masterlist_url
+            .clone()
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| crate::config::DEFAULT_PUBLIC_MASTERLIST_URL.to_owned());
+        let port_of = |bind: &str| bind.rsplit(':').next().and_then(|p| p.parse::<u16>().ok());
+        let game = port_of(&self.config.bind).unwrap_or(30120);
+        let assets = self.config.asset_http_bind.as_deref().and_then(port_of);
+        {
+            let Ok(mut r) = self.reach_check.lock() else {
+                return (500, r#"{"ok":false,"error":"busy"}"#.to_owned());
+            };
+            if r.testing {
+                return (202, r#"{"ok":true,"testing":true}"#.to_owned());
+            }
+            r.testing = true;
+        }
+        let check = Arc::clone(&self.reach_check);
+        let path = match assets {
+            Some(a) => format!("/v1/reach?game={game}&assets={a}"),
+            None => format!("/v1/reach?game={game}"),
+        };
+        let endpoint = self.config.bind.clone();
+        let spawned = thread::Builder::new()
+            .name("americasm-reach-test".to_owned())
+            .spawn(move || {
+                let result = match post_masterlist_json(&url, &path, "", &endpoint) {
+                    Ok(resp) if resp.status == 200 => crate::health::parse_reach_answer(&resp.body)
+                        .ok_or_else(|| "unexpected answer".to_owned()),
+                    Ok(resp) if resp.status == 429 => {
+                        Err("tested a moment ago; wait 15 seconds".to_owned())
+                    }
+                    Ok(resp) if resp.status == 404 => {
+                        Err("this server list can't test yet".to_owned())
+                    }
+                    Ok(resp) => Err(resp
+                        .error_code()
+                        .unwrap_or_else(|| format!("HTTP {}", resp.status))),
+                    Err(e) => Err(e.to_string()),
+                };
+                if let Ok(mut r) = check.lock() {
+                    r.testing = false;
+                    r.at = Some(Instant::now());
+                    r.result = Some(result);
+                }
+            });
+        if spawned.is_err() {
+            if let Ok(mut r) = self.reach_check.lock() {
+                r.testing = false;
+            }
+            return (500, r#"{"ok":false,"error":"could not start the test"}"#.to_owned());
+        }
+        (202, r#"{"ok":true,"testing":true}"#.to_owned())
     }
 
     /// When the masterlist last accepted a heartbeat (2xx answer), if ever.
@@ -22514,6 +22644,15 @@ enum MasterlistOutcome {
 /// Spawns a single bounded background worker that delivers signed heartbeats and server-info
 /// reports to `masterlist_url` without ever blocking the UDP server tick loop. Exits
 /// automatically when `Server` drops.
+/// The last "can players reach me?" test: running now, when it finished and what it found
+/// (public address, game port reachable, downloads port reachable).
+#[derive(Default)]
+struct ReachCheck {
+    testing: bool,
+    at: Option<Instant>,
+    result: Option<Result<(String, bool, Option<bool>), String>>,
+}
+
 fn spawn_heartbeat_worker(
     base_url: String,
 ) -> (SyncSender<MasterlistJob>, mpsc::Receiver<MasterlistOutcome>) {

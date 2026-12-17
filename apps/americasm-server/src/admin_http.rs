@@ -324,6 +324,10 @@ pub enum AdminApiRequest {
     GetSetup,
     /// `GET /v1/problems`: known problems (AM-xxx codes) among recent warnings and errors.
     Problems,
+    /// `GET /v1/health`: the Health card lines.
+    Health,
+    /// `POST /v1/health/reach`: ask the server list whether players can reach this server.
+    HealthReach,
     /// `GET /v1/config/raw`: the config file text (Advanced setup).
     GetRawConfig,
     /// `POST /v1/config/raw` with the whole file as the body: check, then save.
@@ -1472,6 +1476,8 @@ impl AdminHttpServer {
             }
             ("GET", "/v1/setup") => AdminApiRequest::GetSetup,
             ("GET", "/v1/problems") => AdminApiRequest::Problems,
+            ("GET", "/v1/health") => AdminApiRequest::Health,
+            ("POST", "/v1/health/reach") => AdminApiRequest::HealthReach,
             ("GET", "/v1/config/raw") => AdminApiRequest::GetRawConfig,
             ("POST", "/v1/config/raw") => {
                 if body_bytes.len() > MAX_FEATURE_JSON_BODY_BYTES {
@@ -5340,6 +5346,11 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
           <div class="kpi"><div class="kpi-l">Entities</div><div id="k-ent" class="kpi-v">0</div></div>
         </div>
 
+        <section class="card" id="health-card">
+          <div class="card-h"><h2>Health</h2><button type="button" id="reach-test" class="btn btn-sm" title="The server list tries to reach your game and downloads ports">Can players reach me? Test now</button></div>
+          <ul id="health-lines" class="health-list"><li class="muted">Checking...</li></ul>
+        </section>
+
         <section class="card">
           <div class="card-h"><h2>Performance (resmon) &amp; Hot-Reload</h2><label class="check" title="Restart a resource by itself when one of its files is saved"><input id="hr-toggle" type="checkbox" disabled> Reload on save</label></div>
           <div class="table-wrap">
@@ -5728,6 +5739,13 @@ details.card .adv { margin-top: 12px; }
 .switch-row .muted { display: block; }
 .res-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .res-title { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.health-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.health-list li { display: flex; gap: 10px; align-items: flex-start; }
+.health-list .dot { flex: 0 0 10px; height: 10px; margin-top: 5px; background-color: #5B6B80; }
+.health-list .dot.ok { background-color: #38B261; }
+.health-list .dot.warn { background-color: #D9A441; }
+.health-list .dot.bad { background-color: #D94444; }
+.health-list .fix { color: #9AA8BA; font-size: 13px; }
 .badge { display: inline-block; padding: 1px 6px; border: 1px solid #2E3A4B; color: #C9D4E3; font-size: 11px; font-weight: 600; }
 .badge-ok { border-color: #38B261; color: #38B261; }
 .badge-warn { border-color: #D9A441; color: #D9A441; }
@@ -6087,6 +6105,38 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     box.replaceChildren.apply(box, nodes);
   }
 
+  // Health card: green, amber or red lines with what to do.
+  async function loadHealth() {
+    const r = await api("GET", "/v1/health");
+    if (!r.ok || !r.data || !Array.isArray(r.data.lines)) { return; }
+    const items = r.data.lines.map(function (l) {
+      const li = document.createElement("li");
+      const dot = document.createElement("span"); dot.className = "dot " + String(l.level);
+      const box = document.createElement("div");
+      const t = document.createElement("div"); t.textContent = String(l.title);
+      box.appendChild(t);
+      if (l.fix) { const f = document.createElement("div"); f.className = "fix"; f.textContent = String(l.fix); box.appendChild(f); }
+      li.appendChild(dot); li.appendChild(box);
+      return li;
+    });
+    el("health-lines").replaceChildren.apply(el("health-lines"), items);
+    return r.data;
+  }
+  el("reach-test").addEventListener("click", async function () {
+    const b = el("reach-test");
+    b.disabled = true;
+    const r = await api("POST", "/v1/health/reach", {});
+    if (!r.ok) { appendLog("Couldn't start the test: " + describe(r)); b.disabled = false; return; }
+    for (let i = 0; i < 12; i++) {
+      await new Promise(function (ok) { setTimeout(ok, 1000); });
+      const h = await loadHealth();
+      const line = h && h.lines.find(function (l) { return l.key === "reach"; });
+      if (line && !/^Testing/.test(String(line.title))) { break; }
+    }
+    b.disabled = false;
+  });
+  let healthTick = 0;
+
   async function refresh() {
     // One request first: a wrong token must cost one failed attempt, not three (the server
     // locks the address out after five), and must not stay saved for the next poll.
@@ -6113,6 +6163,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     el("srv-sub").textContent = String(st.data.name || "AmericasM Server") + " · " + String(st.data.profile || "high");
     el("k-players").textContent = String(st.data.players || 0) + " / " + String(st.data.max_players || 64);
     el("k-res").textContent = String(st.data.running_resources || 0);
+    if (healthTick++ % 8 === 0) { loadHealth(); }
     if (rm.ok && rm.data) {
       el("k-tick").textContent = String(rm.data.tick_rate_hz || 25) + " Hz · " + Number(rm.data.tick_ema_us || 0).toFixed(1) + " us";
       const ent = Number(rm.data.active_vehicles || 0) + Number(rm.data.active_world_props || 0) + Number(rm.data.active_server_peds || 0);
