@@ -27,6 +27,19 @@ lib = {
 -- ============================================================================
 lib.math = {}
 
+local uiCoroutines = setmetatable({}, { __mode = "k" })
+
+-- Inside a UI handler that has not yielded yet, a server callback first waits one frame, so a
+-- scheduler thread drives the handler before the request leaves: a reply that came back before
+-- the thread took over would find no waiter and be lost.
+local function handOffUiCoroutine()
+    local co = coroutine.running()
+    if co ~= nil and uiCoroutines[co] then
+        uiCoroutines[co] = nil
+        Wait(0)
+    end
+end
+
 -- UI handlers (menu, dialog, radial and target callbacks) start at once, as on FiveM, and may
 -- Wait or await a server callback: the first yield hands the rest of the handler to a scheduler
 -- thread, which passes each yield on and resumes the handler with the answer.
@@ -34,14 +47,8 @@ local function runUiHandler(fn, ...)
     if type(fn) ~= "function" then
         return
     end
-    -- Already inside a scheduler thread: run here, so an await registers its waiter before the
-    -- request leaves (a new thread would only start on the next tick and could miss a fast reply).
-    -- No pcall: the sandbox cannot yield across it; the thread reports the error.
-    if type(Wait) == "function" and coroutine.isyieldable() then
-        fn(...)
-        return
-    end
     local co = coroutine.create(fn)
+    uiCoroutines[co] = true
     local step = table.pack(coroutine.resume(co, ...))
     local function finished()
         if not step[1] then
@@ -342,6 +349,7 @@ function lib.callback.awaitWithTimeout(name, timeoutMs, ...)
         error("lib.callback.await can only be called on the client", 2)
     end
     local timeout = timeoutMs or 10000
+    handOffUiCoroutine()
     local ok, res = AwaitServerCallback(name, timeout, ...)
     if not ok and res == "busy" then
         if type(Wait) == "function" then
@@ -3069,7 +3077,9 @@ end
 -- hit, entityHit, endCoords, surfaceNormal, materialHash (false when the game can't cast).
 lib.raycast = {}
 function lib.raycast.fromCoords(from, to, flags, ignore)
-    local probe = rawget(_G, "StartShapeTestLosProbe") or rawget(_G, "StartShapeTestRay")
+    -- The synchronous probe first: the game drops an async probe's result after one frame.
+    local probe = rawget(_G, "StartExpensiveSynchronousShapeTestLosProbe") or rawget(_G, "StartShapeTestLosProbe")
+        or rawget(_G, "StartShapeTestRay")
     local result = rawget(_G, "GetShapeTestResultIncludingMaterial") or rawget(_G, "GetShapeTestResult")
     if type(probe) ~= "function" or type(result) ~= "function" then
         return false, 0, to, mkVec(0, 0, 0), 0
