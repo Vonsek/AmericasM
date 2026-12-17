@@ -1,0 +1,723 @@
+//! Offline desync detectors. They re-run Codex's proposed detectors over a recorded bundle so
+//! thresholds can be calibrated after the fact without a new game launch. Incidents from the
+//! in-game recorder (incidents.jsonl) are kept as they are; these are added with source
+//! `offline`.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+
+use crate::bundle::{Bundle, Incident, Record};
+use crate::metrics::{
+    action_kind, action_vertical_mismatch, heading_error, is_body_event, is_hard_correction,
+    is_vehicle_body, position_error,
+};
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Thresholds {
+    pub ped_position_error_m: f64,
+    pub ped_heading_error_deg: f64,
+    pub sustain_ms: i64,
+    pub frozen_target_mps: f64,
+    pub frozen_body_mps: f64,
+    pub frozen_ms: i64,
+    pub vehicle_position_error_m: f64,
+    pub foot_slide_m: f64,
+    pub vault_mismatch_m: f64,
+    pub seat_mismatch_ms: i64,
+    pub storm_count: usize,
+    pub storm_window_ms: i64,
+    pub recovery_mismatch_ms: i64,
+    /// Samples further apart than this break a sustained condition (ms).
+    pub max_gap_ms: i64,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Self {
+            ped_position_error_m: 0.50,
+            ped_heading_error_deg: 35.0,
+            sustain_ms: 300,
+            frozen_target_mps: 2.0,
+            frozen_body_mps: 0.2,
+            frozen_ms: 500,
+            vehicle_position_error_m: 1.5,
+            foot_slide_m: 0.10,
+            vault_mismatch_m: 0.4,
+            seat_mismatch_ms: 500,
+            storm_count: 3,
+            storm_window_ms: 2000,
+            recovery_mismatch_ms: 500,
+            max_gap_ms: 250,
+        }
+    }
+}
+
+/// Records flagged as intentional discontinuities are excluded from detectors.
+fn excluded(r: &Record) -> bool {
+    r.bool("teleport").unwrap_or(false)
+        || r.bool("loading").unwrap_or(false)
+        || r.bool("knockdown").unwrap_or(false)
+        || r.bool("ownership_change").unwrap_or(false)
+        || r.str("exclude_reason").is_some()
+}
+
+/// Scenario-level exclusion windows from `scenario.json` → `exclusions: [{start_us,end_us}]`
+/// and markers named `teleport`/`loading` (±1 s).
+fn exclusion_windows(b: &Bundle) -> Vec<(i64, i64)> {
+    let mut w = Vec::new();
+    if let Some(arr) = b.scenario.get("exclusions").and_then(|v| v.as_array()) {
+        for e in arr {
+            if let (Some(s), Some(t)) = (
+                e.get("start_us").and_then(|v| v.as_i64()),
+                e.get("end_us").and_then(|v| v.as_i64()),
+            ) {
+                w.push((s, t));
+            }
+        }
+    }
+    for r in b
+        .records
+        .iter()
+        .filter(|r| r.event == "scenario.marker" || (r.stream == "scenario" && r.event == "marker"))
+    {
+        if r.str("marker")
+            .or_else(|| r.str("name"))
+            .is_some_and(|m| m.contains("teleport") || m.contains("loading"))
+        {
+            w.push((r.t_us - 1_000_000, r.t_us + 1_000_000));
+        }
+    }
+    w
+}
+
+/// Finds spans where `cond` holds for at least `min_ms`, per (participant, entity).
+fn sustained<'a>(
+    recs: impl Iterator<Item = &'a Record>,
+    min_ms: i64,
+    max_gap_ms: i64,
+    cond: impl Fn(&Record) -> Option<(bool, f64)>,
+) -> Vec<(String, String, i64, i64, f64)> {
+    let mut out = Vec::new();
+    // key -> (start, last, peak)
+    let mut open: BTreeMap<(String, String), (i64, i64, f64)> = BTreeMap::new();
+    let flush = |key: (String, String), span: (i64, i64, f64), out: &mut Vec<_>| {
+        if (span.1 - span.0) / 1000 >= min_ms {
+            out.push((key.0, key.1, span.0, span.1, span.2));
+        }
+    };
+    for r in recs {
+        let Some(ent) = r.entity() else { continue };
+        let key = (r.participant.clone(), ent);
+        let hit = if excluded(r) { None } else { cond(r) };
+        let gap_break = open
+            .get(&key)
+            .is_some_and(|s| (r.t_us - s.1) / 1000 > max_gap_ms);
+        if gap_break {
+            let s = open.remove(&key).unwrap();
+            flush(key.clone(), s, &mut out);
+        }
+        match hit {
+            Some((true, v)) => {
+                let e = open.entry(key).or_insert((r.t_us, r.t_us, v));
+                e.1 = r.t_us;
+                e.2 = e.2.max(v);
+            }
+            _ => {
+                if let Some(s) = open.remove(&key) {
+                    flush(key, s, &mut out);
+                }
+            }
+        }
+    }
+    for (k, s) in open {
+        flush(k, s, &mut out);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mk(det: &str, p: String, e: String, s: i64, t: i64, v: f64, th: f64, d: String) -> Incident {
+    Incident {
+        detector: det.into(),
+        participant: p,
+        entity: Some(e),
+        start_us: s,
+        end_us: t,
+        value: Some(v),
+        threshold: Some(th),
+        details: d,
+        source: "offline",
+    }
+}
+
+pub fn detect(b: &Bundle, th: &Thresholds) -> Vec<Incident> {
+    let mut out = Vec::new();
+    let peds = || b.records.iter().filter(|r| r.event == "sync.remote.body");
+    let vehs = || b.records.iter().filter(|r| is_vehicle_body(&r.event));
+
+    for (p, e, s, t, v) in sustained(peds(), th.sustain_ms, th.max_gap_ms, |r| {
+        let err = position_error(r)?;
+        Some((err > th.ped_position_error_m, err))
+    }) {
+        out.push(mk(
+            "ped_position_error",
+            p,
+            e,
+            s,
+            t,
+            v,
+            th.ped_position_error_m,
+            format!("peak {v:.2} m"),
+        ));
+    }
+    for (p, e, s, t, v) in sustained(peds(), th.sustain_ms, th.max_gap_ms, |r| {
+        let err = heading_error(r)?;
+        Some((err > th.ped_heading_error_deg, err))
+    }) {
+        out.push(mk(
+            "ped_heading_error",
+            p,
+            e,
+            s,
+            t,
+            v,
+            th.ped_heading_error_deg,
+            format!("peak {v:.1}°"),
+        ));
+    }
+    for (p, e, s, t, v) in sustained(peds(), th.frozen_ms, th.max_gap_ms, |r| {
+        let net = r.f64_any(&["network_speed_mps", "network_speed"])?;
+        let eng = r.f64_any(&["engine_speed_mps", "engine_speed"])?;
+        Some((net >= th.frozen_target_mps && eng < th.frozen_body_mps, net))
+    }) {
+        out.push(mk(
+            "ped_frozen",
+            p,
+            e,
+            s,
+            t,
+            v,
+            th.frozen_target_mps,
+            format!("target moving {v:.1} m/s, body stopped"),
+        ));
+    }
+    for (p, e, s, t, v) in sustained(peds(), 150, th.max_gap_ms, |r| {
+        // Backstep: body velocity points against the target direction.
+        let tv = r.vec3("target_vel")?;
+        let bv = r.vec3("body_vel")?;
+        let ts = (tv[0] * tv[0] + tv[1] * tv[1]).sqrt();
+        let bs = (bv[0] * bv[0] + bv[1] * bv[1]).sqrt();
+        if ts < 0.5 || bs < 0.3 {
+            return Some((false, 0.0));
+        }
+        let cos = (tv[0] * bv[0] + tv[1] * bv[1]) / (ts * bs);
+        Some((cos < -0.2, cos))
+    }) {
+        out.push(mk(
+            "ped_backstep",
+            p,
+            e,
+            s,
+            t,
+            v,
+            -0.2,
+            "body moved against target direction".into(),
+        ));
+    }
+    for (p, e, s, t, v) in sustained(vehs(), th.sustain_ms, th.max_gap_ms, |r| {
+        let err = position_error(r)?;
+        Some((err > th.vehicle_position_error_m, err))
+    }) {
+        out.push(mk(
+            "vehicle_position_error",
+            p,
+            e,
+            s,
+            t,
+            v,
+            th.vehicle_position_error_m,
+            format!("peak {v:.2} m"),
+        ));
+    }
+    for (p, e, s, t, v) in sustained(
+        b.records.iter().filter(|r| {
+            r.event.starts_with("seat.")
+                || r.event == "sync.vehicle.seat"
+                || r.event == "sync.remote.seat"
+        }),
+        th.seat_mismatch_ms,
+        th.max_gap_ms.max(1000),
+        |r| {
+            let a = r
+                .i64("protocol_seat")
+                .or_else(|| r.i64("authoritative_seat"))?;
+            let ph = r.i64("physical_seat")?;
+            Some((a != ph, ph as f64))
+        },
+    ) {
+        out.push(mk(
+            "seat_mismatch",
+            p,
+            e,
+            s,
+            t,
+            v,
+            0.0,
+            "authoritative and physical seat disagree".into(),
+        ));
+    }
+    for (p, e, s, t, v) in sustained(
+        b.records
+            .iter()
+            .filter(|r| r.event == "sync.remote.body" || r.event == "gameplay.health"),
+        th.recovery_mismatch_ms,
+        th.max_gap_ms.max(1000),
+        |r| {
+            let alive = r
+                .bool("alive")
+                .or_else(|| r.f64("health").map(|h| h > 0.0))?;
+            let downed = r.bool("downed")?;
+            Some((alive && downed, 1.0))
+        },
+    ) {
+        out.push(mk(
+            "recovery_mismatch",
+            p,
+            e,
+            s,
+            t,
+            v,
+            0.0,
+            "alive but still downed".into(),
+        ));
+    }
+
+    // Foot sliding: reported per-step drift.
+    for r in b.records.iter().filter(|r| {
+        is_body_event(&r.event) || r.event == "sync.remote.foot" || r.event == "sync.remote.feet"
+    }) {
+        if excluded(r) {
+            continue;
+        }
+        if let (Some(v), Some(e)) = (r.f64("foot_slide_m"), r.entity())
+            && v > th.foot_slide_m
+        {
+            out.push(mk(
+                "foot_sliding",
+                r.participant.clone(),
+                e,
+                r.t_us,
+                r.t_us,
+                v,
+                th.foot_slide_m,
+                format!("planted foot drifted {:.0} cm", v * 100.0),
+            ));
+        }
+    }
+
+    // Foot sliding measured from foot positions while the foot is planted.
+    for side in ["left", "right"] {
+        let pk = format!("{side}_foot_position");
+        let ck = format!("{side}_foot_contact");
+        let ek = format!("{side}_foot_contact_estimate");
+        let mut open: BTreeMap<(String, String), ([f64; 3], i64, f64)> = BTreeMap::new();
+        for r in b
+            .records
+            .iter()
+            .filter(|r| r.event == "sync.remote.body" || r.event == "sync.remote.feet")
+        {
+            let (Some(p), Some(e)) = (r.vec3(&pk), r.entity()) else {
+                continue;
+            };
+            let contact = r.bool(&ck).or_else(|| r.f64(&ek).map(|c| c >= 0.5));
+            let key = (r.participant.clone(), e.clone());
+            if contact == Some(true) && !excluded(r) {
+                let s = open.entry(key).or_insert((p, r.t_us, 0.0));
+                let d = ((p[0] - s.0[0]).powi(2) + (p[1] - s.0[1]).powi(2)).sqrt();
+                s.2 = s.2.max(d);
+            } else if let Some((_, start, drift)) = open.remove(&key)
+                && drift > th.foot_slide_m
+            {
+                let how = if r.bool(&ck).is_some() {
+                    "native contact"
+                } else {
+                    "estimated contact"
+                };
+                out.push(mk(
+                    "foot_sliding",
+                    r.participant.clone(),
+                    e,
+                    start,
+                    r.t_us,
+                    drift,
+                    th.foot_slide_m,
+                    format!(
+                        "{side} foot drifted {:.0} cm while planted ({how})",
+                        drift * 100.0
+                    ),
+                ));
+            }
+        }
+    }
+
+    // Actions: failed vaults and requested clips that never started.
+    let mut started: BTreeMap<(String, String), bool> = BTreeMap::new();
+    for r in b
+        .records
+        .iter()
+        .filter(|r| r.event.starts_with("action.") || r.event.starts_with("anim."))
+    {
+        let Some(e) = r.entity() else { continue };
+        if r.event == "action.completed"
+            && let Some(d) = action_vertical_mismatch(r)
+            && d > th.vault_mismatch_m
+        {
+            out.push(mk(
+                "vault_failed",
+                r.participant.clone(),
+                e.clone(),
+                r.t_us,
+                r.t_us,
+                d,
+                th.vault_mismatch_m,
+                format!("{} ended {:.2} m off vertically", action_kind(r), d),
+            ));
+        }
+        if let Some(clip) = r.str("clip") {
+            let k = (r.participant.clone(), format!("{e}|{clip}"));
+            match r.event.as_str() {
+                "anim.requested" => {
+                    started.entry(k).or_insert(false);
+                }
+                "anim.active" | "anim.started" => {
+                    started.insert(k, true);
+                }
+                _ => {}
+            }
+        }
+    }
+    for ((p, k), ok) in started {
+        if !ok {
+            let (e, clip) = k.split_once('|').unwrap();
+            let t = b
+                .records
+                .iter()
+                .find(|r| {
+                    r.event == "anim.requested" && r.str("clip") == Some(clip) && r.participant == p
+                })
+                .map(|r| r.t_us)
+                .unwrap_or(0);
+            out.push(mk(
+                "animation_missing",
+                p,
+                e.to_string(),
+                t,
+                t,
+                0.0,
+                0.0,
+                format!("clip {clip} never became active"),
+            ));
+        }
+    }
+
+    // Correction storms.
+    let mut corr: BTreeMap<(String, String), Vec<i64>> = BTreeMap::new();
+    for r in b
+        .records
+        .iter()
+        .filter(|r| is_hard_correction(r) && !excluded(r))
+    {
+        if let Some(e) = r.entity() {
+            corr.entry((r.participant.clone(), e))
+                .or_default()
+                .push(r.t_us);
+        }
+    }
+    for ((p, e), ts) in corr {
+        let mut i = 0;
+        while i + th.storm_count <= ts.len() {
+            let j = i + th.storm_count - 1;
+            if (ts[j] - ts[i]) / 1000 <= th.storm_window_ms {
+                out.push(mk(
+                    "correction_storm",
+                    p.clone(),
+                    e.clone(),
+                    ts[i],
+                    ts[j],
+                    th.storm_count as f64,
+                    th.storm_count as f64,
+                    format!(
+                        "{} hard corrections in {} ms",
+                        th.storm_count,
+                        (ts[j] - ts[i]) / 1000
+                    ),
+                ));
+                i = j + 1;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    // Duplicate and ghost entities from lifecycle events.
+    let mut alive: BTreeMap<(String, String, i64), Vec<i64>> = BTreeMap::new();
+    for r in b.records.iter().filter(|r| r.event.starts_with("entity.")) {
+        let Some(e) = r.entity() else { continue };
+        let generation = r.i64("generation").unwrap_or(0);
+        let k = (r.participant.clone(), e.clone(), generation);
+        let inst = r.i64("instance").unwrap_or(0);
+        match r.event.as_str() {
+            "entity.spawned" | "entity.adopted" | "entity.recreated" => {
+                let v = alive.entry(k).or_default();
+                v.push(inst);
+                if v.len() > 1 {
+                    out.push(mk(
+                        "duplicate_entity",
+                        r.participant.clone(),
+                        e,
+                        r.t_us,
+                        r.t_us,
+                        v.len() as f64,
+                        1.0,
+                        format!("{} physical bodies for generation {generation}", v.len()),
+                    ));
+                }
+            }
+            "entity.destroyed" => {
+                if let Some(v) = alive.get_mut(&k) {
+                    v.retain(|i| *i != inst);
+                    if r.i64("instance").is_none() {
+                        v.pop();
+                    }
+                }
+            }
+            "entity.ghost" => {
+                out.push(mk(
+                    "ghost_entity",
+                    r.participant.clone(),
+                    e,
+                    r.t_us,
+                    r.t_us,
+                    1.0,
+                    0.0,
+                    "body remained after retirement fence".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    // Stale state: an applied revision older than one already applied.
+    let mut last_rev: BTreeMap<(String, String, String), i64> = BTreeMap::new();
+    for r in b.records.iter().filter(|r| r.i64("revision").is_some()) {
+        let Some(e) = r.entity() else { continue };
+        let key_name = r.str("key").unwrap_or(&r.event).to_string();
+        let rev = r.i64("revision").unwrap();
+        let k = (r.participant.clone(), e.clone(), key_name.clone());
+        if let Some(prev) = last_rev.get(&k)
+            && rev < *prev
+        {
+            out.push(mk(
+                "stale_state",
+                r.participant.clone(),
+                e,
+                r.t_us,
+                r.t_us,
+                rev as f64,
+                *prev as f64,
+                format!("{key_name}: revision {rev} replaced {prev}"),
+            ));
+            continue;
+        }
+        last_rev.insert(k, rev);
+    }
+
+    // Authority conflict: two owners accepted for the same entity+epoch.
+    let mut owners: BTreeMap<(String, i64), (String, i64)> = BTreeMap::new();
+    for r in b.records.iter().filter(|r| {
+        r.event == "entity.owner_changed"
+            || r.event == "vehicle.handoff.completed"
+            || r.event == "ownership.completed"
+            || r.event == "ownership.accepted"
+    }) {
+        let (Some(e), Some(epoch)) = (r.entity(), r.i64("ownership_epoch")) else {
+            continue;
+        };
+        let owner = r
+            .fields
+            .get("owner_id")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        match owners.get(&(e.clone(), epoch)) {
+            Some((o, _)) if *o != owner => {
+                out.push(mk(
+                    "authority_conflict",
+                    r.participant.clone(),
+                    e,
+                    r.t_us,
+                    r.t_us,
+                    epoch as f64,
+                    0.0,
+                    format!("epoch {epoch}: owners {o} and {owner}"),
+                ));
+            }
+            _ => {
+                owners.insert((e, epoch), (owner, r.t_us));
+            }
+        }
+    }
+
+    // Scope leak: an entity visible to a participant in a different routing bucket.
+    let mut bucket_of: BTreeMap<String, i64> = BTreeMap::new();
+    for r in &b.records {
+        if r.event == "routing.bucket" || (r.stream == "scenario" && r.event == "state") {
+            if let Some(bk) = r.i64("routing_bucket").or_else(|| r.i64("bucket")) {
+                bucket_of.insert(r.participant.clone(), bk);
+            }
+            continue;
+        }
+        if r.event == "entity.scope_enter"
+            && let (Some(mine), Some(theirs), Some(e)) = (
+                bucket_of.get(&r.participant),
+                r.i64("routing_bucket"),
+                r.entity(),
+            )
+            && *mine != theirs
+        {
+            out.push(mk(
+                "scope_leak",
+                r.participant.clone(),
+                e,
+                r.t_us,
+                r.t_us,
+                theirs as f64,
+                *mine as f64,
+                format!("entity in bucket {theirs} visible from bucket {mine}"),
+            ));
+        }
+    }
+
+    let ex = exclusion_windows(b);
+    out.retain(|i| !ex.iter().any(|(s, t)| i.start_us <= *t && i.end_us >= *s));
+    out.sort_by_key(|i| i.start_us);
+    out
+}
+
+/// Recorder incidents plus offline ones, without obvious duplicates (same detector+entity+overlap).
+pub fn merged_incidents(b: &Bundle, th: &Thresholds) -> Vec<Incident> {
+    let mut all = b.incidents.clone();
+    for i in detect(b, th) {
+        let dup = all.iter().any(|j| {
+            j.detector == i.detector
+                && j.entity == i.entity
+                && j.start_us <= i.end_us + 100_000
+                && i.start_us <= j.end_us + 100_000
+        });
+        if !dup {
+            all.push(i);
+        }
+    }
+    all.sort_by_key(|i| i.start_us);
+    all
+}
+
+/// Human description of every detector (for `am-diag detectors` and the report).
+pub fn describe(th: &Thresholds) -> String {
+    let rows = [
+        (
+            "ped_position_error",
+            format!(
+                "remote player body > {} m from its target for {} ms",
+                th.ped_position_error_m, th.sustain_ms
+            ),
+        ),
+        (
+            "ped_heading_error",
+            format!(
+                "body heading > {}° from target for {} ms",
+                th.ped_heading_error_deg, th.sustain_ms
+            ),
+        ),
+        (
+            "ped_frozen",
+            format!(
+                "target moving > {} m/s but body < {} m/s for {} ms",
+                th.frozen_target_mps, th.frozen_body_mps, th.frozen_ms
+            ),
+        ),
+        (
+            "ped_backstep",
+            "body moves against the target direction for 150 ms".to_string(),
+        ),
+        (
+            "foot_sliding",
+            format!("planted foot drifts > {} cm", th.foot_slide_m * 100.0),
+        ),
+        (
+            "vault_failed",
+            format!(
+                "action ends with > {} m vertical mismatch",
+                th.vault_mismatch_m
+            ),
+        ),
+        (
+            "animation_missing",
+            "requested clip never becomes active".to_string(),
+        ),
+        (
+            "vehicle_position_error",
+            format!(
+                "vehicle body > {} m from target for {} ms",
+                th.vehicle_position_error_m, th.sustain_ms
+            ),
+        ),
+        (
+            "seat_mismatch",
+            format!(
+                "authoritative and physical seat disagree for {} ms",
+                th.seat_mismatch_ms
+            ),
+        ),
+        (
+            "duplicate_entity",
+            "several physical bodies for one identity+generation".to_string(),
+        ),
+        (
+            "ghost_entity",
+            "body remains after its retirement fence".to_string(),
+        ),
+        (
+            "authority_conflict",
+            "two owners accepted for one ownership epoch".to_string(),
+        ),
+        (
+            "stale_state",
+            "an older revision replaced a newer one".to_string(),
+        ),
+        (
+            "scope_leak",
+            "entity visible across different routing buckets".to_string(),
+        ),
+        (
+            "recovery_mismatch",
+            format!(
+                "alive player still downed for {} ms",
+                th.recovery_mismatch_ms
+            ),
+        ),
+        (
+            "correction_storm",
+            format!(
+                "{} hard corrections within {} ms",
+                th.storm_count, th.storm_window_ms
+            ),
+        ),
+    ];
+    let mut s = String::new();
+    for (n, d) in rows {
+        s.push_str(&format!("{n:<24} {d}\n"));
+    }
+    s.push_str("\nExcluded: records flagged teleport/loading/knockdown/ownership_change/exclude_reason,\nscenario.json exclusions, and ±1 s around teleport/loading markers.\n");
+    s
+}
