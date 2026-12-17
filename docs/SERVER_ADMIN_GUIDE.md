@@ -292,6 +292,7 @@ A listed server sends a signed heartbeat every 30 seconds. After the first accep
 | `sv_privacy` | `false` | Keeps the server's IP address and port off the public website and API. The console prints a join link (`https://americasm.tech/join/...`) to share instead. |
 | `sv_privacy_player` | not set (names stay private) | `false` publishes the real player names on the website and API. Not set or `true`, the server only sends `Player` once per connected player, so names never leave it. The player count stays accurate. |
 | `sv_privacy_join_epoch` | `0` | Raise it to get a new join link. The old link stops working. |
+| `sets locale` (`locale` under `[server_info_convars]` in `server.toml`) | not set (International) | The server's one language, as a BCP 47 tag such as `pt-BR`, `en` or `pl-PL`. The server list shows its flag and lets players filter by language. A list such as `pt-BR,en-US`, or anything else that is not one tag, makes the server International, and the console warns at startup. |
 
 Links must be public `https://` addresses: no IP addresses in private ranges, no `localhost`, no spaces or quotes. Icon and banner links can be at most 256 characters. The server logs a warning and leaves out any link that breaks these rules. Host the pictures where anyone can load them without signing in.
 
@@ -301,6 +302,7 @@ sv_banner_url "https://cdn.example.com/myserver/banner.jpg"
 sv_description "Serious RP, custom jobs and cars."
 sv_discord "https://discord.gg/example"
 sv_privacy true
+sets locale "pt-BR"
 ```
 
 `sv_privacy` hides the address from the server list only. A player who joins still connects to the server directly and can see the address their game connected to.

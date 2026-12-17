@@ -27,6 +27,7 @@ use americasm_installer::hub::alerts::{
     availability_alerts_path_for_target, load_alert_config, save_alert_config,
 };
 use americasm_installer::hub::catalog::canonical_endpoint_key;
+use americasm_installer::hub::language::{LANGUAGE_FILTERS, LanguageFilter};
 use americasm_installer::hub::media::{
     MEDIA_FETCH_TIMEOUT, default_media_cache_dir, fetch_server_media_bytes,
     validate_discord_invite_url, validate_media_url, validate_website_url,
@@ -486,6 +487,15 @@ pub struct State {
     pub page_t: f32,
     pub detail: Option<String>,
     pub filter: usize,
+    /// The language pill picked (`LANGUAGE_FILTERS`).
+    pub lang_filter: usize,
+    /// The language name to show over the row's language chip under the mouse, drawn after
+    /// the rows so no later row covers it.
+    pub lang_tip: Option<(String, R)>,
+    /// Where the rows' language chips were drawn last frame, and which one (if any) the
+    /// mouse is over: moving onto or off one repaints, to show or hide its label.
+    pub lang_chips: Vec<R>,
+    pub over_lang_chip: Option<usize>,
     pub hide_empty: bool,
     pub hide_full: bool,
     pub sort: ServerSort,
@@ -664,6 +674,10 @@ impl State {
             page_t: 0.0,
             detail: None,
             filter: 0,
+            lang_filter: 0,
+            lang_tip: None,
+            lang_chips: Vec::new(),
+            over_lang_chip: None,
             hide_empty: false,
             hide_full: false,
             sort: ServerSort::Players,
@@ -831,7 +845,7 @@ impl State {
                     };
                 }
                 Update::Finished => finished = true,
-                Update::Trust(_) | Update::Status(_) => {}
+                Update::Trust(_) | Update::Locales(_) | Update::Status(_) => {}
             }
             let fired = self.alert_tracker.ingest_refresh_update(&update, now);
             if !fired.is_empty() {
@@ -979,6 +993,20 @@ impl State {
         }
     }
 
+    /// The language filter picked on the Servers page.
+    pub fn language_filter(&self) -> LanguageFilter {
+        LANGUAGE_FILTERS[self.lang_filter.min(LANGUAGE_FILTERS.len() - 1)].2
+    }
+
+    /// Servers in the picked category that the language pill `lang` keeps.
+    pub fn language_count(&self, lang: LanguageFilter) -> usize {
+        let kind = FILTERS[self.filter.min(FILTERS.len() - 1)].1;
+        self.entries
+            .iter()
+            .filter(|e| Self::matches_filter_kind(e, kind) && lang.matches(e.locale.as_deref()))
+            .count()
+    }
+
     pub fn filter_count(&self, kind: ServerFilterKind) -> usize {
         self.entries
             .iter()
@@ -988,6 +1016,7 @@ impl State {
 
     pub fn filtered(&self) -> Vec<HubServerEntry> {
         let kind = FILTERS[self.filter.min(FILTERS.len() - 1)].1;
+        let language = self.language_filter();
         let base_tab = match kind {
             ServerFilterKind::Favorites => HubTab::Favorites,
             ServerFilterKind::Lan => HubTab::Lan,
@@ -997,6 +1026,7 @@ impl State {
             filter_hub_servers(&self.entries, &self.search.text, base_tab)
                 .into_iter()
                 .filter(|e| Self::matches_filter_kind(e, kind))
+                .filter(|e| language.matches(e.locale.as_deref()))
                 .filter(|e| {
                     if self.hide_empty {
                         let online_players = e.players.map_or(0, |p| p.0);
@@ -2539,6 +2569,11 @@ impl State {
                 self.scroll.insert(Page::Servers, (0.0, 0.0));
                 self.anim.forget_rows();
             }
+            Id::LangFilter(i) => {
+                self.lang_filter = usize::from(i).min(LANGUAGE_FILTERS.len() - 1);
+                self.scroll.insert(Page::Servers, (0.0, 0.0));
+                self.anim.forget_rows();
+            }
             Id::ToggleHideEmpty => {
                 self.hide_empty = !self.hide_empty;
                 self.scroll.insert(Page::Servers, (0.0, 0.0));
@@ -3256,6 +3291,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     st.hover = hover;
                     st.invalidate();
                 }
+                let (mx, my) = st.mouse;
+                let over_chip = st.lang_chips.iter().position(|r| r.contains(mx, my));
+                if over_chip != st.over_lang_chip {
+                    st.over_lang_chip = over_chip;
+                    st.invalidate();
+                }
                 0
             }
             WM_MOUSELEAVE => {
@@ -3518,6 +3559,7 @@ mod render_tests {
             ],
         );
         a.server_id = "harbor-city-rp-ed25519".to_owned();
+        a.locale = Some("pt-BR".to_owned());
         a.favorite = true;
         a.last_connected_unix = 1_765_600_000;
         let mut b = entry(
@@ -3528,6 +3570,7 @@ mod render_tests {
             &["freeroam", "drift"],
         );
         b.last_connected_unix = 1_765_500_000;
+        b.locale = Some("pl-PL".to_owned());
         let c = entry(
             "Starfish Island Racing",
             "race.example.net:30120",
@@ -3535,13 +3578,14 @@ mod render_tests {
             48,
             &["racing"],
         );
-        let d = entry(
+        let mut d = entry(
             "Vice Metro Sandbox",
             "sandbox.example.net:30120",
             (14, 48),
             92,
             &["sandbox", "stunts"],
         );
+        d.locale = Some("en".to_owned());
         let mut e = entry("Local Dev Lobby", "192.168.1.20:30120", (3, 16), 4, &[]);
         e.lan = true;
         e.listed = false;

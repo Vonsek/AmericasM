@@ -4,6 +4,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use americasm_browser::{ApplicationStatus, FormFieldType};
 use americasm_installer::hub::HubServerEntry;
+use americasm_installer::hub::language::{
+    LANGUAGE_FILTERS, language_chip, language_country, language_detail,
+};
 use americasm_installer::hub::alerts::{
     AlertBannerViewModel, AvailabilityAlertKind, JoinConfirmationViewModel,
 };
@@ -1723,6 +1726,8 @@ fn servers(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     let mut y = y0 + 28.0;
 
     let rows = st.filtered();
+    st.lang_tip = None;
+    st.lang_chips.clear();
     let (online_servers, online_players) = st.online_counts();
     let sub = if st.refreshing && !st.refreshed_once && st.entries.is_empty() {
         "Looking for servers…".to_owned()
@@ -1937,6 +1942,7 @@ fn servers(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         sx += *bw + 2.0;
     }
     y += fh + 18.0;
+    y = language_pills(st, g, x, y, w);
 
     if let Some(issue) = st.discovery_issue {
         let ir = R::new(x, y, w, 36.0);
@@ -1980,7 +1986,67 @@ fn servers(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         g.pop_layer();
     }
     g.round_stroke(panel, 12.0, BORDER, 1.0);
+    if let Some((tip, chip)) = st.lang_tip.take() {
+        let t = T::new(12.5, Weight::Medium);
+        let tw = g.measure(&tip, t, 300.0).0 + 18.0;
+        let tr = R::new(chip.x, chip.y - 30.0, tw, 26.0);
+        g.shadow(tr, 7.0, 0.5, 8.0);
+        g.round(tr, 7.0, BG_SURFACE_HI);
+        g.round_stroke(tr, 7.0, BORDER, 1.0);
+        g.text(&tip, tr, t.center(), TEXT);
+    }
     y + 40.0 - y0
+}
+
+/// The language pills under the toolbar: every server, one pill per common language, other
+/// languages, and servers that set none (international). Short labels on narrow windows.
+fn language_pills(st: &mut State, g: &mut Gfx, x: f32, y: f32, w: f32) -> f32 {
+    let fh = 30.0;
+    let t = ts::SMALL_M;
+    let pill_texts = |g: &mut Gfx, st: &State, short: bool| -> Vec<(String, f32)> {
+        LANGUAGE_FILTERS
+            .iter()
+            .map(|(label, abbr, kind)| {
+                let name = if short { *abbr } else { *label };
+                let text = format!("{name}  {}", st.language_count(*kind));
+                let pw = g.measure(&text, t, 240.0).0 + 22.0;
+                (text, pw)
+            })
+            .collect()
+    };
+    let mut texts = pill_texts(g, st, false);
+    if texts.iter().map(|(_, pw)| pw + 3.0).sum::<f32>() + 8.0 > w {
+        texts = pill_texts(g, st, true);
+    }
+    let track_w = (texts.iter().map(|(_, pw)| pw + 3.0).sum::<f32>() + 5.0).min(w);
+    let track = R::new(x, y - 3.0, track_w, fh + 6.0);
+    g.round(track, 10.0, BG_INSET);
+    g.round_stroke(track, 10.0, BORDER, 1.0);
+    let sel = st.lang_filter.min(LANGUAGE_FILTERS.len() - 1);
+    let mut px = x + 4.0;
+    for (i, (text, pw)) in texts.iter().enumerate() {
+        let rr = R::new(px, y, *pw, fh);
+        px += pw + 3.0;
+        if rr.right() > x + w {
+            break;
+        }
+        let id = Id::LangFilter(i as u8);
+        hit(st, id.clone(), rr);
+        let hv = hover(st, &id);
+        let active = i == sel;
+        if active {
+            g.round(rr, 7.5, BG_SURFACE_HI);
+            g.round_stroke(rr, 7.5, GREEN_HI.a(0.45), 1.0);
+        } else if hv > 0.01 {
+            g.round(rr, 7.5, BG_SURFACE.a(hv * 0.7));
+        }
+        let c = if active { WHITE } else { TEXT_3.mix(TEXT, hv) };
+        g.text(text, rr, t.center(), c);
+        if focused(st, &id) {
+            g.round_stroke(rr, 7.5, ui::BLUE, 2.0);
+        }
+    }
+    y + fh + 18.0
 }
 
 fn search_box(st: &mut State, g: &mut Gfx, r: R) {
@@ -2275,9 +2341,17 @@ fn server_row(st: &mut State, g: &mut Gfx, i: usize, e: &HubServerEntry, rr: R) 
     let name = e.display_name().to_owned();
     let trust = ServerTrustBadges::from_entry(e);
     let whitelisted = is_whitelisted(e);
+    // The server's language, for servers from the internet list (`sets locale`).
+    let lang = e.listed.then(|| {
+        let (flag, label, tip) = language_chip(e.locale.as_deref());
+        let text = format!("{flag}  {label}");
+        let cw = g.measure(&text, T::new(12.0, Weight::Semi), 300.0).0 + 18.0;
+        (text, cw, tip)
+    });
     let marks_w = if trust.verified_identity { 22.0 } else { 0.0 }
         + if whitelisted { 20.0 } else { 0.0 }
-        + if e.lan { 46.0 } else { 0.0 };
+        + if e.lan { 46.0 } else { 0.0 }
+        + lang.as_ref().map_or(0.0, |(_, cw, _)| cw + 6.0);
     let (nw, _) = g.measure(&name, name_t, tw);
     let nw = nw.min((tw - marks_w).max(tw * 0.6));
     g.text(&name, R::new(tx, ty, nw + 2.0, 22.0), left(name_t), WHITE);
@@ -2291,7 +2365,18 @@ fn server_row(st: &mut State, g: &mut Gfx, i: usize, e: &HubServerEntry, rr: R) 
         bx += 20.0;
     }
     if e.lan && bx + 40.0 <= tx + tw {
-        ui::chip(g, "LAN", bx, ty, SILVER, SILVER.a(0.12));
+        bx += ui::chip(g, "LAN", bx, ty, SILVER, SILVER.a(0.12)) + 6.0;
+    }
+    if let Some((text, cw, tip)) = lang
+        && bx + cw <= tx + tw
+    {
+        ui::chip(g, &text, bx, ty, TEXT_2, BG_SURFACE_HI);
+        let chip = R::new(bx, ty, cw, 22.0);
+        st.lang_chips.push(chip);
+        let visible = st.clip.is_none_or(|c| c.contains(st.mouse.0, st.mouse.1));
+        if visible && chip.contains(st.mouse.0, st.mouse.1) {
+            st.lang_tip = Some((tip, chip));
+        }
     }
     ty += 22.0;
     g.text(&desc, R::new(tx, ty + 1.0, tw, 18.0), desc_t, desc_c);
@@ -2588,24 +2673,23 @@ fn resources_section(info: Option<&ServerInfoState>, now_unix: u64) -> Resources
             "Not received from this server yet. The list appears after the server's next update.",
         );
     }
+    // Only the resources the server runs: a stopped one is not part of the server.
     let started = d.started_resources();
-    let stopped = d.resources.len() - started;
     let synced = ago_text(now_unix, d.synced_unix.unwrap_or(0));
     let note = if d.resource_status == ResourceListStatus::Stale {
-        format!("Last synced {synced}. {started} started.")
-    } else if stopped > 0 {
-        format!("{started} started, {stopped} stopped · synced {synced}")
+        format!("Last synced {synced}. {started} running.")
     } else {
-        format!("{started} started · synced {synced}")
+        format!("{started} running · synced {synced}")
     };
     ResourcesSection {
         note: Some(note),
         items: d
             .resources
             .iter()
+            .filter(|r| r.started)
             .map(|r| (r.name.clone(), r.started))
             .collect(),
-        count: Some(d.resources.len().to_string()),
+        count: Some(started.to_string()),
     }
 }
 
@@ -2821,6 +2905,12 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         }
         None => {}
     }
+    facts.push(sep.clone());
+    facts.push((
+        language_country(e.locale.as_deref()),
+        TEXT_2,
+        Weight::Regular,
+    ));
     if trust.verified_identity {
         facts.push(sep.clone());
         facts.push(("Verified".to_owned(), OK, Weight::Regular));
@@ -3029,6 +3119,9 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         .or_else(|| (!e.profile.trim().is_empty()).then(|| e.profile.clone()));
     if let Some(p) = profile {
         rows.push(detail_row("Profile", p));
+    }
+    if e.listed {
+        rows.push(detail_row("Language", language_detail(e.locale.as_deref())));
     }
     if let Some(d) = &ready {
         rows.push(detail_row("Last update", ago_text(now, d.last_seen_unix)));
@@ -4520,15 +4613,10 @@ mod server_page_layout_tests {
         );
 
         let r = resources_section(Some(&ready(vec![], false)), 130);
-        assert_eq!(
-            r.items,
-            [("chat".to_owned(), true), ("jobs".to_owned(), false)]
-        );
-        assert_eq!(
-            r.note.as_deref(),
-            Some("1 started, 1 stopped · synced just now")
-        );
-        assert_eq!(r.count.as_deref(), Some("2"));
+        // Only running resources are shown and counted.
+        assert_eq!(r.items, [("chat".to_owned(), true)]);
+        assert_eq!(r.note.as_deref(), Some("1 running · synced just now"));
+        assert_eq!(r.count.as_deref(), Some("1"));
         let loading = resources_section(Some(&ServerInfoState::Loading), 0);
         assert!(loading.items.is_empty() && loading.count.is_none());
         assert_eq!(

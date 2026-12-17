@@ -72,6 +72,10 @@ sv_privacy = false
 # sv_privacy_player = false
 sv_privacy_join_epoch = 0
 
+# The server's language on the server list: ONE BCP 47 tag such as pt-BR, en or pl-PL, set as
+# locale = "pt-BR" under [server_info_convars] (in server.cfg: sets locale "pt-BR"). Left out, or
+# not a single tag (a list such as "pt-BR,en-US"), the server is listed as International.
+
 # Restrict joins to Ed25519 cta: identities listed in whitelist_ids / SQLite whitelist.
 # true: only whitelisted identities may join, and the server is marked "Whitelist" on
 # https://americasm.tech. Change it while the server runs with `sv_whitelist true|false` in the

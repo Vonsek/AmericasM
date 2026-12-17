@@ -3904,6 +3904,9 @@ impl Server {
             let _ =
                 resource_mgr.set_convar_scoped(k, v, americasm_scripting::ConVarScope::ServerInfo);
         }
+        if let (_, Some(warning)) = crate::config::server_locale_from(config.locale_setting()) {
+            tracing::warn!("{warning}");
+        }
         // Resources switch optional roleplay mechanics on the gameplay preset, so it is always
         // readable through GetConvar("world_preset"), even when server.toml leaves it implicit.
         if !config
@@ -8629,7 +8632,14 @@ impl Server {
         {
             tags.push("whitelist-apps".to_owned());
         }
-        SignedHeartbeat::sign_with_privacy(
+        // The live `sets locale` (the console can change it), not only the one from the config.
+        let locale_setting = self
+            .server_info_convars()
+            .into_iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("locale"))
+            .map(|(_, v)| v);
+        let (locale, _) = crate::config::server_locale_from(locale_setting.as_deref());
+        SignedHeartbeat::sign_with_locale(
             &self.server_identity,
             self.config.name.clone(),
             endpoint,
@@ -8640,6 +8650,7 @@ impl Server {
             self.config.whitelist_only,
             self.config.server_metadata(),
             self.config.server_privacy(),
+            locale,
             self.heartbeat_clock.next(BanList::now_unix_secs()),
         )
     }

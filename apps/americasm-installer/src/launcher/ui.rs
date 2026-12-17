@@ -51,6 +51,8 @@ pub enum Id {
     HomeServer(usize),
     NewsTab(usize),
     Filter(u8),
+    /// A language pill (`hub::language::LANGUAGE_FILTERS`).
+    LangFilter(u8),
     ToggleHideEmpty,
     ToggleHideFull,
     Sort(u8),

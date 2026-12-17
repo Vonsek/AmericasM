@@ -33,9 +33,10 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
-    IDWriteFactory5, IDWriteFontCollection, IDWriteTextFormat, IDWriteTextLayout,
-    IDWriteTextLayout1,
+    DWRITE_CONTAINER_TYPE_WOFF2, DWRITE_UNICODE_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteFactory5,
+    IDWriteFontCollection, IDWriteFontFallback, IDWriteTextFormat, IDWriteTextFormat1,
+    IDWriteTextLayout, IDWriteTextLayout1,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
@@ -52,6 +53,14 @@ const FONT_REGULAR: &[u8] = include_bytes!("../../assets/launcher/Outfit-Regular
 const FONT_MEDIUM: &[u8] = include_bytes!("../../assets/launcher/Outfit-Medium.ttf");
 const FONT_SEMIBOLD: &[u8] = include_bytes!("../../assets/launcher/Outfit-SemiBold.ttf");
 const FONT_FAMILY: PCWSTR = w!("Outfit");
+/// Country flags (a color font) for the server list's language flags. The flag emoji's regional
+/// indicator letters fall back to it; every other character keeps the system's fallback.
+const FONT_FLAGS: &[u8] = include_bytes!("../../assets/launcher/twemoji-country-flags.woff2");
+/// The regional indicator letters a flag emoji is written with.
+const FLAG_LETTERS: DWRITE_UNICODE_RANGE = DWRITE_UNICODE_RANGE {
+    first: 0x1F1E6,
+    last: 0x1F1FF,
+};
 
 /// Straight-alpha sRGB color.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -289,6 +298,8 @@ pub struct Gfx {
     dwrite: IDWriteFactory,
     wic: IWICImagingFactory,
     fonts: Option<IDWriteFontCollection>,
+    /// Draws flag emoji with [`FONT_FLAGS`]; `None` leaves them to the system.
+    flag_fallback: Option<IDWriteFontFallback>,
     mono_family: HSTRING,
     hwnd_rt: Option<ID2D1HwndRenderTarget>,
     rt: Option<ID2D1RenderTarget>,
@@ -326,6 +337,7 @@ impl Gfx {
                 None,
             )?;
             let fonts = load_ui_font(&dwrite).ok();
+            let flag_fallback = load_flag_fallback(&dwrite).ok();
             let mono_family = if system_has_family(&dwrite, "Cascadia Mono") {
                 HSTRING::from("Cascadia Mono")
             } else {
@@ -336,6 +348,7 @@ impl Gfx {
                 dwrite,
                 wic,
                 fonts,
+                flag_fallback,
                 mono_family,
                 hwnd_rt: None,
                 rt: None,
@@ -816,6 +829,11 @@ impl Gfx {
                 )
             }
             .ok()?;
+            if let Some(fallback) = &self.flag_fallback
+                && let Ok(fmt1) = fmt.cast::<IDWriteTextFormat1>()
+            {
+                let _ = fmt1.SetFontFallback(fallback);
+            }
             self.formats.insert(key, fmt.clone());
             Some(fmt)
         }
@@ -1205,6 +1223,54 @@ fn load_ui_font(dwrite: &IDWriteFactory) -> Result<IDWriteFontCollection> {
         let set = builder.CreateFontSet()?;
         let coll = f5.CreateFontCollectionFromFontSet(&set)?;
         coll.cast()
+    }
+}
+
+/// The system's font fallback with flag emoji drawn from [`FONT_FLAGS`] first.
+fn load_flag_fallback(dwrite: &IDWriteFactory) -> Result<IDWriteFontFallback> {
+    unsafe {
+        let f5: IDWriteFactory5 = dwrite.cast()?;
+        let stream = f5.UnpackFontFile(
+            DWRITE_CONTAINER_TYPE_WOFF2,
+            FONT_FLAGS.as_ptr().cast(),
+            FONT_FLAGS.len() as u32,
+        )?;
+        let size = stream.GetFileSize()?;
+        let mut start: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut context: *mut std::ffi::c_void = std::ptr::null_mut();
+        stream.ReadFileFragment(&mut start, 0, size, &mut context)?;
+        // SAFETY: the stream gave `size` readable bytes at `start` until the release below.
+        let unpacked = std::slice::from_raw_parts(start.cast::<u8>(), size as usize).to_vec();
+        stream.ReleaseFileFragment(context);
+
+        let loader = f5.CreateInMemoryFontFileLoader()?;
+        f5.RegisterFontFileLoader(&loader)?;
+        // Without an owner the loader keeps its own copy of the bytes.
+        let file = loader.CreateInMemoryFontFileReference(
+            &f5,
+            unpacked.as_ptr().cast(),
+            unpacked.len() as u32,
+            None::<&windows::core::IUnknown>,
+        )?;
+        let builder = f5.CreateFontSetBuilder()?;
+        builder.AddFontFile(&file)?;
+        let coll = f5.CreateFontCollectionFromFontSet(&builder.CreateFontSet()?)?;
+        // The family as the font names itself.
+        let names = coll.GetFontFamily(0)?.GetFamilyNames()?;
+        let mut family = vec![0u16; names.GetStringLength(0)? as usize + 1];
+        names.GetString(0, &mut family)?;
+
+        let fallback = f5.CreateFontFallbackBuilder()?;
+        fallback.AddMapping(
+            &[FLAG_LETTERS],
+            &[family.as_ptr()],
+            &coll,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            1.0,
+        )?;
+        fallback.AddMappings(&f5.GetSystemFontFallback()?)?;
+        fallback.CreateFontFallback()
     }
 }
 
