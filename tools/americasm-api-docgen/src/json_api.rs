@@ -19,8 +19,9 @@ pub const SCHEMA_VERSION: u32 = 1;
 
 /// Fields added without changing existing ones (readers of `schemaVersion` 1 keep working).
 /// `schemaRevision` counts these additions.
-/// Revision 3: `runtimes` on each function and the `nodeGlobals` list.
-pub const SCHEMA_REVISION: u32 = 3;
+/// Revision 3: `runtimes` on each function and the `nodeGlobals` list. Revision 4: the
+/// `pageMessages` and `pageGlobals` lists.
+pub const SCHEMA_REVISION: u32 = 4;
 
 /// `returnValues` entries for a `returns` string, with names and table types where known.
 fn return_values(owner: &str, returns: &str) -> Vec<Value> {
@@ -241,23 +242,43 @@ pub fn render_json(
             })
         })
         .collect();
-    let node_globals: Vec<Value> = crate::node_api::NODE_GLOBALS
+    let globals = |list: &[crate::node_api::NodeGlobal]| -> Vec<Value> {
+        list.iter()
+            .map(|g| {
+                json!({
+                    "name": g.name,
+                    "kind": g.kind,
+                    "aliases": g.aliases,
+                    "summary": g.summary,
+                    "params": g.params.iter().map(|(name, ty, optional, description)| json!({
+                        "name": name,
+                        "type": ty,
+                        "description": description,
+                        "optional": optional,
+                    })).collect::<Vec<_>>(),
+                    "returns": g.returns,
+                    "returnValues": return_values("", g.returns),
+                    "example": g.example,
+                })
+            })
+            .collect()
+    };
+    let node_globals = globals(crate::node_api::NODE_GLOBALS);
+    let page_globals = globals(crate::page_api::PAGE_GLOBALS);
+    let page_messages: Vec<Value> = crate::page_api::PAGE_MESSAGES
         .iter()
-        .map(|g| {
+        .map(|m| {
             json!({
-                "name": g.name,
-                "kind": g.kind,
-                "aliases": g.aliases,
-                "summary": g.summary,
-                "params": g.params.iter().map(|(name, ty, optional, description)| json!({
-                    "name": name,
-                    "type": ty,
-                    "description": description,
-                    "optional": optional,
+                "name": m.name,
+                "direction": m.direction,
+                "pages": m.pages,
+                "description": m.description,
+                "fields": m.fields.iter().map(|f| json!({
+                    "name": f.name,
+                    "type": f.ty,
+                    "optional": f.optional,
+                    "description": f.description,
                 })).collect::<Vec<_>>(),
-                "returns": g.returns,
-                "returnValues": return_values("", g.returns),
-                "example": g.example,
             })
         })
         .collect();
@@ -284,6 +305,8 @@ pub fn render_json(
             "natives": natives.len(),
             "types": shapes::TYPES.len(),
             "nodeGlobals": node_globals.len(),
+            "pageMessages": page_messages.len(),
+            "pageGlobals": page_globals.len(),
         },
         "sdk": sdk,
         "types": types_json(),
@@ -292,6 +315,8 @@ pub fn render_json(
         "resourceExports": resources,
         "natives": natives,
         "nodeGlobals": node_globals,
+        "pageMessages": page_messages,
+        "pageGlobals": page_globals,
     });
     let mut out = serde_json::to_string_pretty(&doc).expect("JSON values always serialize");
     out.push('\n');
@@ -461,6 +486,17 @@ mod tests {
         ] {
             assert_eq!(global(name)["kind"], "function", "{name}");
         }
+        // What pages send and get.
+        let pages = v["pageMessages"].as_array().unwrap();
+        assert_eq!(v["counts"]["pageMessages"], pages.len());
+        let message = |name: &str| pages.iter().find(|m| m["name"] == name).unwrap().clone();
+        assert_eq!(message("callback")["direction"], "pageToHost");
+        assert_eq!(message("callback")["fields"][0]["name"], "callback");
+        assert_eq!(message("refusedReply")["fields"][3]["name"], "status");
+        assert_eq!(message("americasm:loading")["pages"], json!(["loadscreen"]));
+        assert_eq!(message("loadProgress")["fields"][1]["name"], "loadFraction");
+        assert_eq!(v["pageGlobals"][0]["name"], "GetParentResourceName");
+        assert_eq!(v["pageGlobals"][0]["returns"], "string");
 
         let published = publish_files(&text);
         assert_eq!(published.len(), 3);

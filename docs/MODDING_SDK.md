@@ -122,6 +122,8 @@ A page may call another resource's callbacks with `https://<other>/<callback>` o
 
 A page can also post `parent.postMessage({ callback, reqId, payload }, "https://americasm-nui.local")` and check `event.source === window.parent` before handling the reply.
 
+For tools that build types: `pageMessages` in `sdk.json` (`docs/americasm-api.json`) lists every message a page sends or gets (callback, reply, refused reply, script message, and the loading screen's progress), with its fields, direction and pages. `pageGlobals` lists `GetParentResourceName`.
+
 WebView2 renders on a separate DirectComposition surface. Under Proton or Wine, the client can draw some interface elements itself if WebView2 is unavailable. Test custom menus on the platform you plan to use.
 
 ### Loading screen

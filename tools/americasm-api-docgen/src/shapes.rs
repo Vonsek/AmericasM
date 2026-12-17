@@ -24,7 +24,7 @@ pub struct TypeDef {
     pub fields: &'static [Field],
 }
 
-const fn f(name: &'static str, ty: &'static str, description: &'static str) -> Field {
+pub(crate) const fn f(name: &'static str, ty: &'static str, description: &'static str) -> Field {
     Field {
         name,
         ty,
@@ -33,7 +33,7 @@ const fn f(name: &'static str, ty: &'static str, description: &'static str) -> F
     }
 }
 
-const fn o(name: &'static str, ty: &'static str, description: &'static str) -> Field {
+pub(crate) const fn o(name: &'static str, ty: &'static str, description: &'static str) -> Field {
     Field {
         name,
         ty,
@@ -325,8 +325,16 @@ pub const TYPES: &[TypeDef] = &[
         description: "Options of SpawnServerVehicle.",
         fields: &[
             o("plate", "string", "Number plate text."),
-            o("color_primary", "integer", "Primary colour as RGB, 0 to 0xFFFFFF."),
-            o("color_secondary", "integer", "Secondary colour as RGB, 0 to 0xFFFFFF."),
+            o(
+                "color_primary",
+                "integer",
+                "Primary colour as RGB, 0 to 0xFFFFFF.",
+            ),
+            o(
+                "color_secondary",
+                "integer",
+                "Secondary colour as RGB, 0 to 0xFFFFFF.",
+            ),
             o("body_health", "number", "Body health."),
             o("engine_health", "number", "Engine health."),
             o("locked", "boolean", "Doors locked."),
@@ -342,7 +350,11 @@ pub const TYPES: &[TypeDef] = &[
             f("x", "number", "World X."),
             f("y", "number", "World Y."),
             f("z", "number", "World Z."),
-            o("kind", "integer", "Marker kind number, 0 to 255 (`type` works too)."),
+            o(
+                "kind",
+                "integer",
+                "Marker kind number, 0 to 255 (`type` works too).",
+            ),
             o(
                 "scale",
                 "table",

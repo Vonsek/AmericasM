@@ -4,6 +4,8 @@
     "functions": 269,
     "natives": 2124,
     "nodeGlobals": 10,
+    "pageGlobals": 1,
+    "pageMessages": 6,
     "resources": 41,
     "types": 21
   },
@@ -65363,6 +65365,227 @@
       "summary": "An object with trace(text) (prints a line), wait (Wait), setTick and clearTick."
     }
   ],
+  "pageGlobals": [
+    {
+      "aliases": [],
+      "example": "fetch(`https://${GetParentResourceName()}/close`, { method: 'POST', body: '{}' });",
+      "kind": "function",
+      "name": "GetParentResourceName",
+      "params": [],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "string",
+          "variadic": false
+        }
+      ],
+      "returns": "string",
+      "summary": "The name of the resource that owns the page, read from the page's path."
+    }
+  ],
+  "pageMessages": [
+    {
+      "description": "Calls a RegisterNUICallback handler: the page posts it to its parent window (an object or its JSON text). The compatibility page script sends it for fetch and XMLHttpRequest POSTs to https://<resource>/<callback>.",
+      "direction": "pageToHost",
+      "fields": [
+        {
+          "description": "Callback name.",
+          "name": "callback",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "The page's own request id, sent back in the reply; defaults to 0.",
+          "name": "reqId",
+          "optional": true,
+          "type": "integer"
+        },
+        {
+          "description": "Passed to the handler as its data; defaults to {}.",
+          "name": "payload",
+          "optional": true,
+          "type": "any"
+        },
+        {
+          "description": "Another resource whose callback to call, where that resource allows it; this page's own resource when left out.",
+          "name": "target",
+          "optional": true,
+          "type": "string"
+        }
+      ],
+      "name": "callback",
+      "pages": [
+        "nui",
+        "dui",
+        "loadscreen"
+      ]
+    },
+    {
+      "description": "The answer to a callback, as a message event. The compatibility page script takes it before any page listener and resolves the fetch with it.",
+      "direction": "hostToPage",
+      "fields": [
+        {
+          "description": "Always true.",
+          "name": "__nuiReply",
+          "optional": false,
+          "type": "boolean"
+        },
+        {
+          "description": "The callback's reqId.",
+          "name": "reqId",
+          "optional": false,
+          "type": "integer"
+        },
+        {
+          "description": "False when the handler failed or its answer was not JSON.",
+          "name": "ok",
+          "optional": false,
+          "type": "boolean"
+        },
+        {
+          "description": "What the handler passed to cb; null when ok is false.",
+          "name": "data",
+          "optional": false,
+          "type": "any"
+        }
+      ],
+      "name": "reply",
+      "pages": [
+        "nui",
+        "dui",
+        "loadscreen"
+      ]
+    },
+    {
+      "description": "The answer to a callback that never reached a handler. The compatibility page script turns it into a response with that status and an empty body.",
+      "direction": "hostToPage",
+      "fields": [
+        {
+          "description": "Always true.",
+          "name": "__nuiReply",
+          "optional": false,
+          "type": "boolean"
+        },
+        {
+          "description": "The callback's reqId.",
+          "name": "reqId",
+          "optional": false,
+          "type": "integer"
+        },
+        {
+          "description": "Always false.",
+          "name": "ok",
+          "optional": false,
+          "type": "boolean"
+        },
+        {
+          "description": "403: the other resource does not take callbacks from this page; 404: no such resource or callback; 503: too many callbacks waiting.",
+          "name": "status",
+          "optional": false,
+          "type": "integer"
+        },
+        {
+          "description": "Always true.",
+          "name": "empty",
+          "optional": false,
+          "type": "boolean"
+        },
+        {
+          "description": "Always null.",
+          "name": "data",
+          "optional": false,
+          "type": "nil"
+        }
+      ],
+      "name": "refusedReply",
+      "pages": [
+        "nui",
+        "dui",
+        "loadscreen"
+      ]
+    },
+    {
+      "description": "What SendNUIMessage (nui), SendDuiMessage (dui) or SendLoadingScreenMessage (loadscreen) sent, unchanged, as a message event's data.",
+      "direction": "hostToPage",
+      "fields": [],
+      "name": "scriptMessage",
+      "pages": [
+        "nui",
+        "dui",
+        "loadscreen"
+      ]
+    },
+    {
+      "description": "The client's join progress, as a message event, when it changes and once a second.",
+      "direction": "hostToPage",
+      "fields": [
+        {
+          "description": "Always \"americasm:loading\".",
+          "name": "type",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "\"resources\", \"world\", \"spawn\" or \"done\".",
+          "name": "stage",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "What the client is doing, for display.",
+          "name": "text",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "Progress, 0 to 1.",
+          "name": "fraction",
+          "optional": false,
+          "type": "number"
+        },
+        {
+          "description": "Seconds since the page opened.",
+          "name": "elapsed",
+          "optional": false,
+          "type": "number"
+        },
+        {
+          "description": "True once the player is in the world.",
+          "name": "done",
+          "optional": false,
+          "type": "boolean"
+        }
+      ],
+      "name": "americasm:loading",
+      "pages": [
+        "loadscreen"
+      ]
+    },
+    {
+      "description": "The same progress in the shape common loading screens read, sent with americasm:loading.",
+      "direction": "hostToPage",
+      "fields": [
+        {
+          "description": "Always \"loadProgress\".",
+          "name": "eventName",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "Progress, 0 to 1.",
+          "name": "loadFraction",
+          "optional": false,
+          "type": "number"
+        }
+      ],
+      "name": "loadProgress",
+      "pages": [
+        "loadscreen"
+      ]
+    }
+  ],
   "resourceExports": [
     {
       "client": [
@@ -73878,7 +74101,7 @@
       "version": "0.1.0"
     }
   ],
-  "schemaRevision": 3,
+  "schemaRevision": 4,
   "schemaVersion": 1,
   "sdk": {
     "csharp": "https://github.com/Vonsek/AmericasM/tree/v3.6.0/dotnet/AmericasM.Runtime/API.g.cs",
