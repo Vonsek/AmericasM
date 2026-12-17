@@ -85,7 +85,7 @@ $tools = @("americasm-server.exe", "americasm-cli.exe", "americasm-diag.exe")
 if ($hasAmDiag) { $tools += "am-diag.exe" }
 foreach ($f in $tools) { Copy-Item "$t\$f" "$kit\tools\$f" }
 Get-ChildItem "$t\*.pdb" -ErrorAction SilentlyContinue | Copy-Item -Destination "$kit\symbols\"
-foreach ($d in "DIAGNOSTICS.md", "DIAGNOSTICS_AGENTS.md", "DIAG_SCHEMA.md") {
+foreach ($d in "DIAGNOSTICS.md", "DIAGNOSTICS_AGENTS.md", "DIAG_SCHEMA.md", "DIAG_CODE_INTEGRATION.md") {
   if (Test-Path "docs\$d") { Copy-Item "docs\$d" "$kit\docs\$d" }
 }
 Copy-Item "tools\diag-dist\KIT_README.txt" "$kit\README.txt"

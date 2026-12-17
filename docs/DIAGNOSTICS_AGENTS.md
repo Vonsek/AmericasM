@@ -36,6 +36,8 @@ the newest kit with the gh login and installs it). If the launcher is not instal
 4. After the test, the run is in `%LOCALAPPDATA%\AmericasM\diag\runs\<run id>\` with one folder
    per process (`manifest.json`, `summary.json`, `<stream>.jsonl`, `files\`).
 
+Code changes that add records: DIAG_CODE_INTEGRATION.md.
+
 ## Reading a run
 
 - Start with `summary.json` of each process: record counts per stream and event, errors and

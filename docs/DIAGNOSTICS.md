@@ -7,7 +7,12 @@ only in the private repository `Vonsek/AmericasM-Diag`, for developers Lucas inv
 never see it; the launcher shows its settings row only on a PC where it is installed.
 
 Machine format of a run: [DIAG_SCHEMA.md](DIAG_SCHEMA.md). Guide for AI agents:
-[DIAGNOSTICS_AGENTS.md](DIAGNOSTICS_AGENTS.md).
+[DIAGNOSTICS_AGENTS.md](DIAGNOSTICS_AGENTS.md). Adding records to your own code (sync, actions,
+interpolation): [DIAG_CODE_INTEGRATION.md](DIAG_CODE_INTEGRATION.md).
+
+In game: `AMERICASM_DIAG_HUD=1` (or `all`) shows a diag strip, `AMERICASM_DIAG_TRACE=player:2,vehicle:*`
+limits per-tick sync records to those entities, and the `diagmark` console command drops a marker
+into the recording ("it broke here").
 
 ## Get it
 
