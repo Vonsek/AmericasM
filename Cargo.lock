@@ -142,6 +142,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "sha2 0.11.3",
  "thiserror",
  "windows",
  "windows-numerics",
