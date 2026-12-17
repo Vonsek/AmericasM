@@ -2283,6 +2283,19 @@ Returns a character's display name, or nil until the appearance is available.
 local name = GetPlayerCharacterName(source)
 ```
 
+### `GetPlayerAppearance(playerId: integer) -> table?` (`shared`)
+
+Returns a player's saved look in the fields SetPlayerAppearance takes (model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories, hat, glasses, undershirt, outfit, settings) plus firstName and lastName, or nil before the character exists.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `playerId` | `integer` | Connected player ID (`1..=65535`). |
+
+```lua
+local look = GetPlayerAppearance(source)
+SetPlayerAppearance(source, { top = look.top + 1 })
+```
+
 ### `GetPlayerCoords(playerId?: integer) -> number?, number?, number?` (`shared`)
 
 Returns a player's latest world position as (x, y, z), or the local player's coords when playerId is omitted on client.
@@ -2358,7 +2371,7 @@ Changes a player's model and wardrobe slots, saves them to the character and syn
 | Parameter | Type | Description |
 |---|---|---|
 | `src` | `integer` | Player id. |
-| `patch` | `table` | Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories. |
+| `patch` | `table` | Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories, hat, glasses, undershirt, outfit, and settings = { [key] = value | false } (Creator settings: keys 0-255 body controls in thousandths -500..1500, keys 256-511 picks 0..65535; false removes a key; at most 48). A patch with an invalid setting is refused as a whole. |
 
 ```lua
 SetPlayerAppearance(src, { top = 4, pants = 2 })
@@ -3417,6 +3430,59 @@ Flat Industrial NUI Admin Panel & staff actions (/noclip, /spectate, /tpwp, /hea
 |---|---|---|---|
 | `exports["americasm-admin-menu"].GetAdminClientState` | `()` | `table` | Returns local staff UI state (menuOpen, noclip, spectateTarget). |
 
+### `americasm-appearance` (`v1.0.0`)
+
+Appearance API for any server: read and change a player's saved look (model, clothes, hair, body shape), a shop browser with try-on and prices (OpenCreator), and illenium-appearance / fivem-appearance exports.
+
+#### Server Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["americasm-appearance"].GetPlayerAppearance` | `(src: integer)` | `table?` | The saved look: model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories, hat, glasses, undershirt, outfit, settings, firstName, lastName, plus gender and body for the Creator's bodies. |
+| `exports["americasm-appearance"].SetPlayerAppearance` | `(src: integer, look: table)` | `boolean` | Changes and saves the look; takes the GetPlayerAppearance fields or an illenium-appearance appearance. |
+| `exports["americasm-appearance"].OpenCreator` | `(src: integer, opts?: table, cb?: function)` | `boolean, any` | Opens the shop browser. opts: mode (clothing, barber, surgeon, full), categories, prices, allowed, free, title, zone {x, y, z, radius}. cb(result) gets { ok, price, changed, reason, appearance }. |
+| `exports["americasm-appearance"].CloseCreator` | `(src: integer, save?: boolean)` | `boolean` | Closes an open shop browser; without save the old look comes back. |
+| `exports["americasm-appearance"].IsCreatorOpen` | `(src: integer)` | `boolean` | True while the player has the shop browser open. |
+| `exports["americasm-appearance"].ToIllenium` | `(look: table)` | `table?` | A look in the illenium-appearance format (components, props, hair, headOverlays ...). |
+| `exports["americasm-appearance"].FromIllenium` | `(appearance: table)` | `table?` | A SetPlayerAppearance patch from an illenium-appearance appearance. |
+| `exports["americasm-appearance"].CheckChange` | `(change: table, opts: table)` | `table?, string?` | Checks a shop change against mode, gender, categories and allowed values; returns the clean patch or nil and why. |
+| `exports["americasm-appearance"].PriceOf` | `(before: table, after: table, prices: any)` | `integer, string[]` | Price of the changes between two looks, and the changed keys. |
+| `exports["americasm-appearance"].ClientChangesAllowed` | `(src: integer)` | `boolean` | Whether the player may change their look from client scripts (convar appearance_client_changes, ACE americasm.appearance). |
+| `exports["americasm-appearance"].getPlayerAppearance` | `(src: integer)` | `table?` | illenium-appearance name: the look in that format. |
+| `exports["americasm-appearance"].setPlayerAppearance` | `(src: integer, appearance: table)` | `boolean` | illenium-appearance name of SetPlayerAppearance. |
+| `exports["americasm-appearance"].EncodeUndo` | `(patch: table)` | `string` | Internal: the text form of a try-on undo. |
+| `exports["americasm-appearance"].DecodeUndo` | `(text: string)` | `table?` | Internal: reads EncodeUndo text. |
+
+#### Client Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["americasm-appearance"].getPedModel` | `(ped?: integer)` | `string?` | Model key of the local player (or a player by server id). |
+| `exports["americasm-appearance"].getPedComponents` | `(ped?: integer)` | `table` | GTA V style components 0-11 from the saved look. |
+| `exports["americasm-appearance"].getPedProps` | `(ped?: integer)` | `table` | GTA V style props 0, 1, 2, 6, 7 (hat and glasses from the look). |
+| `exports["americasm-appearance"].getPedHair` | `(ped?: integer)` | `table` | { style, color, highlight, texture }. |
+| `exports["americasm-appearance"].getPedHeadOverlays` | `(ped?: integer)` | `table` | Overlays by name; beard and eyebrows from the look. |
+| `exports["americasm-appearance"].getPedHeadBlend` | `(ped?: integer)` | `table` | Neutral head blend (the game's bodies have none). |
+| `exports["americasm-appearance"].getPedFaceFeatures` | `(ped?: integer)` | `table` | All face features 0 (the game's bodies have none). |
+| `exports["americasm-appearance"].getPedTattoos` | `(ped?: integer)` | `table` | Always empty. |
+| `exports["americasm-appearance"].getPedAppearance` | `(ped?: integer)` | `table?` | The whole look in the illenium-appearance format. |
+| `exports["americasm-appearance"].setPlayerModel` | `(model: string)` | `boolean` | Switches to one of the Creator's player bodies. |
+| `exports["americasm-appearance"].setPedComponent` | `(ped: integer, component: table)` | `boolean` | Changes one component (2 hair, 4 pants, 6 shoes, 7 accessory, 8 undershirt, 11 top). |
+| `exports["americasm-appearance"].setPedComponents` | `(ped: integer, components: table)` | `boolean` | Changes several components. |
+| `exports["americasm-appearance"].setPedProp` | `(ped: integer, prop: table)` | `boolean` | Changes one prop (0 hat, 1 glasses). |
+| `exports["americasm-appearance"].setPedProps` | `(ped: integer, props: table)` | `boolean` | Changes several props. |
+| `exports["americasm-appearance"].setPedHair` | `(ped: integer, hair: table)` | `boolean` | Changes hair style and colour. |
+| `exports["americasm-appearance"].setPedHeadOverlays` | `(ped: integer, overlays: table)` | `boolean` | Changes beard and eyebrows; other overlays have no effect. |
+| `exports["americasm-appearance"].setPedHeadBlend` | `(ped: integer, blend: table)` | `boolean` | Not available (returns false). |
+| `exports["americasm-appearance"].setPedFaceFeatures` | `(ped: integer, features: table)` | `boolean` | Not available (returns false). |
+| `exports["americasm-appearance"].setPedEyeColor` | `(ped: integer, color: integer)` | `boolean` | Not available (returns false). |
+| `exports["americasm-appearance"].setPedTattoos` | `(ped: integer, tattoos: table)` | `boolean` | Not available (returns false). |
+| `exports["americasm-appearance"].setPlayerAppearance` | `(appearance: table)` | `boolean` | Changes the local player's look (server setting appearance_client_changes decides). |
+| `exports["americasm-appearance"].setPedAppearance` | `(ped: integer, appearance: table)` | `boolean` | Same as setPlayerAppearance for the local ped. |
+| `exports["americasm-appearance"].startPlayerCustomization` | `(cb: function, config?: table)` | `boolean` | Opens the browser for free changes when the server allows them; cb(appearance) or cb(nil) when cancelled or refused. |
+| `exports["americasm-appearance"].IsCreatorOpen` | `()` | `boolean` | True while the shop browser is open. |
+| `exports["americasm-appearance"].GetPlayerAppearance` | `(playerId?: integer)` | `table?` | The saved look of the local player or another player. |
+
 ### `americasm-character-creator` (`v2.0.0`)
 
 First-join character creator (name, ped, appearance) in a private routing bucket, with one-time starter grants and an appearance lock after creation
@@ -3454,6 +3520,19 @@ Chat with local (proximity) and global messages, optional roleplay commands (/me
 | Export | Signature | Returns | Description |
 |---|---|---|---|
 | `exports["americasm-chat"].getChatHistoryCount` | `()` | `integer` | Returns number of cached client chat/RP messages. |
+
+### `americasm-clothing` (`v1.0.0`)
+
+Clothing stores, barbers and cosmetic surgeons: walk in, try pieces on, pay for what you keep. Uses the server's [shop_zones] plus its own shops; prices in shared/config.lua.
+
+#### Server Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["americasm-clothing"].GetShops` | `()` | `table[]` | Shops: { id, kind, name, x, y, z, radius }. |
+| `exports["americasm-clothing"].AddShop` | `(shop: table)` | `boolean` | Adds a shop { id, kind = clothing\|barber\|surgeon, name, x, y, z, radius } until the resource restarts (players who join later see it). |
+| `exports["americasm-clothing"].EnterShop` | `(src: integer, shopId: string)` | `boolean, string?` | Opens a shop for a player standing in it. |
+| `exports["americasm-clothing"].GetPurchaseCount` | `()` | `integer` | Paid shop visits since the resource started. |
 
 ### `americasm-compat-fivem` (`v3.1.0`)
 

@@ -86,6 +86,44 @@ lib = {}
 ---@field GetSpectateTarget fun(src: integer): integer Returns target player ID being spectated (0 if none).
 ---@field IsNoclipActive fun(src: integer): boolean Returns true if staff player currently has noclip active.
 
+---@class AmericasmExports_americasm_appearance
+---@field CheckChange fun(change: table, opts: table): table?, string? Checks a shop change against mode, gender, categories and allowed values; returns the clean patch or nil and why.
+---@field ClientChangesAllowed fun(src: integer): boolean Whether the player may change their look from client scripts (convar appearance_client_changes, ACE americasm.appearance).
+---@field CloseCreator fun(src: integer, save?: boolean): boolean Closes an open shop browser; without save the old look comes back.
+---@field DecodeUndo fun(text: string): table? Internal: reads EncodeUndo text.
+---@field EncodeUndo fun(patch: table): string Internal: the text form of a try-on undo.
+---@field FromIllenium fun(appearance: table): table? A SetPlayerAppearance patch from an illenium-appearance appearance.
+---@field GetPlayerAppearance fun(src: integer): table? The saved look: model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories, hat, glasses, undershirt, outfit, settings, firstName, lastName, plus gender and body for the Creator's bodies.
+---@field IsCreatorOpen fun(src: integer): boolean True while the player has the shop browser open.
+---@field OpenCreator fun(src: integer, opts?: table, cb?: function): boolean, any Opens the shop browser. opts: mode (clothing, barber, surgeon, full), categories, prices, allowed, free, title, zone {x, y, z, radius}. cb(result) gets { ok, price, changed, reason, appearance }.
+---@field PriceOf fun(before: table, after: table, prices: any): integer, string[] Price of the changes between two looks, and the changed keys.
+---@field SetPlayerAppearance fun(src: integer, look: table): boolean Changes and saves the look; takes the GetPlayerAppearance fields or an illenium-appearance appearance.
+---@field ToIllenium fun(look: table): table? A look in the illenium-appearance format (components, props, hair, headOverlays ...).
+---@field getPedAppearance fun(ped?: integer): table? The whole look in the illenium-appearance format.
+---@field getPedComponents fun(ped?: integer): table GTA V style components 0-11 from the saved look.
+---@field getPedFaceFeatures fun(ped?: integer): table All face features 0 (the game's bodies have none).
+---@field getPedHair fun(ped?: integer): table { style, color, highlight, texture }.
+---@field getPedHeadBlend fun(ped?: integer): table Neutral head blend (the game's bodies have none).
+---@field getPedHeadOverlays fun(ped?: integer): table Overlays by name; beard and eyebrows from the look.
+---@field getPedModel fun(ped?: integer): string? Model key of the local player (or a player by server id).
+---@field getPedProps fun(ped?: integer): table GTA V style props 0, 1, 2, 6, 7 (hat and glasses from the look).
+---@field getPedTattoos fun(ped?: integer): table Always empty.
+---@field getPlayerAppearance fun(src: integer): table? illenium-appearance name: the look in that format.
+---@field setPedAppearance fun(ped: integer, appearance: table): boolean Same as setPlayerAppearance for the local ped.
+---@field setPedComponent fun(ped: integer, component: table): boolean Changes one component (2 hair, 4 pants, 6 shoes, 7 accessory, 8 undershirt, 11 top).
+---@field setPedComponents fun(ped: integer, components: table): boolean Changes several components.
+---@field setPedEyeColor fun(ped: integer, color: integer): boolean Not available (returns false).
+---@field setPedFaceFeatures fun(ped: integer, features: table): boolean Not available (returns false).
+---@field setPedHair fun(ped: integer, hair: table): boolean Changes hair style and colour.
+---@field setPedHeadBlend fun(ped: integer, blend: table): boolean Not available (returns false).
+---@field setPedHeadOverlays fun(ped: integer, overlays: table): boolean Changes beard and eyebrows; other overlays have no effect.
+---@field setPedProp fun(ped: integer, prop: table): boolean Changes one prop (0 hat, 1 glasses).
+---@field setPedProps fun(ped: integer, props: table): boolean Changes several props.
+---@field setPedTattoos fun(ped: integer, tattoos: table): boolean Not available (returns false).
+---@field setPlayerAppearance fun(src: integer, appearance: table): boolean illenium-appearance name of SetPlayerAppearance.
+---@field setPlayerModel fun(model: string): boolean Switches to one of the Creator's player bodies.
+---@field startPlayerCustomization fun(cb: function, config?: table): boolean Opens the browser for free changes when the server allows them; cb(appearance) or cb(nil) when cancelled or refused.
+
 ---@class AmericasmExports_americasm_character_creator
 ---@field BeginCreator fun(src: integer): table Begins a solo-bucket character creation session for an unlocked player.
 ---@field CompleteCreator fun(src: integer, firstName: string, lastName: string, pedModel?: string): table Validates and permanently RP-locks a character with a one-time starter grant.
@@ -98,6 +136,12 @@ lib = {}
 ---@class AmericasmExports_americasm_chat
 ---@field getChatHistoryCount fun(): integer Returns number of cached client chat/RP messages.
 ---@field sendSystemMessage fun(target: integer, message: string): boolean Sends a sanitized system chat message to a player or -1 (broadcast).
+
+---@class AmericasmExports_americasm_clothing
+---@field AddShop fun(shop: table): boolean Adds a shop { id, kind = clothing|barber|surgeon, name, x, y, z, radius } until the resource restarts (players who join later see it).
+---@field EnterShop fun(src: integer, shopId: string): boolean, string? Opens a shop for a player standing in it.
+---@field GetPurchaseCount fun(): integer Paid shop visits since the resource started.
+---@field GetShops fun(): table[] Shops: { id, kind, name, x, y, z, radius }.
 
 ---@class AmericasmExports_americasm_compat_fivem
 ---@field ClientAppearanceAllowed fun(src: integer): boolean Returns true if the player may change their own look from client scripts (convar amcompat_client_appearance, ACE americasm.appearance).
@@ -559,8 +603,10 @@ lib = {}
 ---@class AmericasmExportsTable
 ---@field ["americasm-admin"] AmericasmExports_americasm_admin
 ---@field ["americasm-admin-menu"] AmericasmExports_americasm_admin_menu
+---@field ["americasm-appearance"] AmericasmExports_americasm_appearance
 ---@field ["americasm-character-creator"] AmericasmExports_americasm_character_creator
 ---@field ["americasm-chat"] AmericasmExports_americasm_chat
+---@field ["americasm-clothing"] AmericasmExports_americasm_clothing
 ---@field ["americasm-compat-fivem"] AmericasmExports_americasm_compat_fivem
 ---@field ["americasm-compat-framework"] AmericasmExports_americasm_compat_framework
 ---@field ["americasm-death-respawn"] AmericasmExports_americasm_death_respawn
@@ -783,6 +829,11 @@ function GetPlayerIdentifierByType(playerId, type) end
 ---@param playerId integer Connected player ID (`1..=65535`).
 ---@return string?
 function GetPlayerCharacterName(playerId) end
+
+--- [shared] Returns a player's saved look in the fields SetPlayerAppearance takes (model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories, hat, glasses, undershirt, outfit, settings) plus firstName and lastName, or nil before the character exists.
+---@param playerId integer Connected player ID (`1..=65535`).
+---@return table?
+function GetPlayerAppearance(playerId) end
 
 --- [shared] Returns a player's latest world position as (x, y, z), or the local player's coords when playerId is omitted on client.
 ---@param playerId? integer Optional PlayerId (defaults to the local player on client).
@@ -1253,7 +1304,7 @@ function NetworkGetEntityOwner(entity) end
 
 --- [server] Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item).
 ---@param src integer Player id.
----@param patch table Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories.
+---@param patch table Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories, hat, glasses, undershirt, outfit, and settings = { [key] = value | false } (Creator settings: keys 0-255 body controls in thousandths -500..1500, keys 256-511 picks 0..65535; false removes a key; at most 48). A patch with an invalid setting is refused as a whole.
 ---@return boolean
 function SetPlayerAppearance(src, patch) end
 

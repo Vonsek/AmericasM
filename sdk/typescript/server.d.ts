@@ -290,7 +290,7 @@ declare function MySqlTransaction(
 /**
  * Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item).
  * @param src - Player id.
- * @param patch - Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories.
+ * @param patch - Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories, hat, glasses, undershirt, outfit, and settings = { [key] = value | false } (Creator settings: keys 0-255 body controls in thousandths -500..1500, keys 256-511 picks 0..65535; false removes a key; at most 48). A patch with an invalid setting is refused as a whole.
  */
 declare function SetPlayerAppearance(this: void, src: number, patch: AmericasmAppearance): boolean;
 

@@ -1,9 +1,9 @@
 {
   "counts": {
     "events": 26,
-    "functions": 265,
+    "functions": 266,
     "natives": 2116,
-    "resources": 46
+    "resources": 48
   },
   "events": [
     {
@@ -1016,6 +1016,21 @@
       "returns": "string?",
       "side": "shared",
       "summary": "Returns a character's display name, or nil until the appearance is available."
+    },
+    {
+      "category": "Players",
+      "example": "local look = GetPlayerAppearance(source)\nSetPlayerAppearance(source, { top = look.top + 1 })",
+      "name": "GetPlayerAppearance",
+      "params": [
+        {
+          "description": "Connected player ID (`1..=65535`).",
+          "name": "playerId",
+          "type": "integer"
+        }
+      ],
+      "returns": "table?",
+      "side": "shared",
+      "summary": "Returns a player's saved look in the fields SetPlayerAppearance takes (model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories, hat, glasses, undershirt, outfit, settings) plus firstName and lastName, or nil before the character exists."
     },
     {
       "category": "Players",
@@ -2565,7 +2580,7 @@
           "type": "integer"
         },
         {
-          "description": "Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories.",
+          "description": "Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories, hat, glasses, undershirt, outfit, and settings = { [key] = value | false } (Creator settings: keys 0-255 body controls in thousandths -500..1500, keys 256-511 picks 0..65535; false removes a key; at most 48). A patch with an invalid setting is refused as a whole.",
           "name": "patch",
           "type": "table"
         }
@@ -44920,6 +44935,345 @@
     {
       "client": [
         {
+          "description": "Model key of the local player (or a player by server id).",
+          "name": "getPedModel",
+          "params": [
+            "ped?: integer"
+          ],
+          "returns": "string?"
+        },
+        {
+          "description": "GTA V style components 0-11 from the saved look.",
+          "name": "getPedComponents",
+          "params": [
+            "ped?: integer"
+          ],
+          "returns": "table"
+        },
+        {
+          "description": "GTA V style props 0, 1, 2, 6, 7 (hat and glasses from the look).",
+          "name": "getPedProps",
+          "params": [
+            "ped?: integer"
+          ],
+          "returns": "table"
+        },
+        {
+          "description": "{ style, color, highlight, texture }.",
+          "name": "getPedHair",
+          "params": [
+            "ped?: integer"
+          ],
+          "returns": "table"
+        },
+        {
+          "description": "Overlays by name; beard and eyebrows from the look.",
+          "name": "getPedHeadOverlays",
+          "params": [
+            "ped?: integer"
+          ],
+          "returns": "table"
+        },
+        {
+          "description": "Neutral head blend (the game's bodies have none).",
+          "name": "getPedHeadBlend",
+          "params": [
+            "ped?: integer"
+          ],
+          "returns": "table"
+        },
+        {
+          "description": "All face features 0 (the game's bodies have none).",
+          "name": "getPedFaceFeatures",
+          "params": [
+            "ped?: integer"
+          ],
+          "returns": "table"
+        },
+        {
+          "description": "Always empty.",
+          "name": "getPedTattoos",
+          "params": [
+            "ped?: integer"
+          ],
+          "returns": "table"
+        },
+        {
+          "description": "The whole look in the illenium-appearance format.",
+          "name": "getPedAppearance",
+          "params": [
+            "ped?: integer"
+          ],
+          "returns": "table?"
+        },
+        {
+          "description": "Switches to one of the Creator's player bodies.",
+          "name": "setPlayerModel",
+          "params": [
+            "model: string"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "Changes one component (2 hair, 4 pants, 6 shoes, 7 accessory, 8 undershirt, 11 top).",
+          "name": "setPedComponent",
+          "params": [
+            "ped: integer",
+            "component: table"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "Changes several components.",
+          "name": "setPedComponents",
+          "params": [
+            "ped: integer",
+            "components: table"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "Changes one prop (0 hat, 1 glasses).",
+          "name": "setPedProp",
+          "params": [
+            "ped: integer",
+            "prop: table"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "Changes several props.",
+          "name": "setPedProps",
+          "params": [
+            "ped: integer",
+            "props: table"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "Changes hair style and colour.",
+          "name": "setPedHair",
+          "params": [
+            "ped: integer",
+            "hair: table"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "Changes beard and eyebrows; other overlays have no effect.",
+          "name": "setPedHeadOverlays",
+          "params": [
+            "ped: integer",
+            "overlays: table"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "Not available (returns false).",
+          "name": "setPedHeadBlend",
+          "params": [
+            "ped: integer",
+            "blend: table"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "Not available (returns false).",
+          "name": "setPedFaceFeatures",
+          "params": [
+            "ped: integer",
+            "features: table"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "Not available (returns false).",
+          "name": "setPedEyeColor",
+          "params": [
+            "ped: integer",
+            "color: integer"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "Not available (returns false).",
+          "name": "setPedTattoos",
+          "params": [
+            "ped: integer",
+            "tattoos: table"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "Changes the local player's look (server setting appearance_client_changes decides).",
+          "name": "setPlayerAppearance",
+          "params": [
+            "appearance: table"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "Same as setPlayerAppearance for the local ped.",
+          "name": "setPedAppearance",
+          "params": [
+            "ped: integer",
+            "appearance: table"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "Opens the browser for free changes when the server allows them; cb(appearance) or cb(nil) when cancelled or refused.",
+          "name": "startPlayerCustomization",
+          "params": [
+            "cb: function",
+            "config?: table"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "True while the shop browser is open.",
+          "name": "IsCreatorOpen",
+          "params": [],
+          "returns": "boolean"
+        },
+        {
+          "description": "The saved look of the local player or another player.",
+          "name": "GetPlayerAppearance",
+          "params": [
+            "playerId?: integer"
+          ],
+          "returns": "table?"
+        }
+      ],
+      "description": "Appearance API for any server: read and change a player's saved look (model, clothes, hair, body shape), a shop browser with try-on and prices (OpenCreator), and illenium-appearance / fivem-appearance exports.",
+      "resource": "americasm-appearance",
+      "server": [
+        {
+          "description": "The saved look: model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories, hat, glasses, undershirt, outfit, settings, firstName, lastName, plus gender and body for the Creator's bodies.",
+          "name": "GetPlayerAppearance",
+          "params": [
+            "src: integer"
+          ],
+          "returns": "table?"
+        },
+        {
+          "description": "Changes and saves the look; takes the GetPlayerAppearance fields or an illenium-appearance appearance.",
+          "name": "SetPlayerAppearance",
+          "params": [
+            "src: integer",
+            "look: table"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "Opens the shop browser. opts: mode (clothing, barber, surgeon, full), categories, prices, allowed, free, title, zone {x, y, z, radius}. cb(result) gets { ok, price, changed, reason, appearance }.",
+          "name": "OpenCreator",
+          "params": [
+            "src: integer",
+            "opts?: table",
+            "cb?: function"
+          ],
+          "returns": "boolean, any"
+        },
+        {
+          "description": "Closes an open shop browser; without save the old look comes back.",
+          "name": "CloseCreator",
+          "params": [
+            "src: integer",
+            "save?: boolean"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "True while the player has the shop browser open.",
+          "name": "IsCreatorOpen",
+          "params": [
+            "src: integer"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "A look in the illenium-appearance format (components, props, hair, headOverlays ...).",
+          "name": "ToIllenium",
+          "params": [
+            "look: table"
+          ],
+          "returns": "table?"
+        },
+        {
+          "description": "A SetPlayerAppearance patch from an illenium-appearance appearance.",
+          "name": "FromIllenium",
+          "params": [
+            "appearance: table"
+          ],
+          "returns": "table?"
+        },
+        {
+          "description": "Checks a shop change against mode, gender, categories and allowed values; returns the clean patch or nil and why.",
+          "name": "CheckChange",
+          "params": [
+            "change: table",
+            "opts: table"
+          ],
+          "returns": "table?, string?"
+        },
+        {
+          "description": "Price of the changes between two looks, and the changed keys.",
+          "name": "PriceOf",
+          "params": [
+            "before: table",
+            "after: table",
+            "prices: any"
+          ],
+          "returns": "integer, string[]"
+        },
+        {
+          "description": "Whether the player may change their look from client scripts (convar appearance_client_changes, ACE americasm.appearance).",
+          "name": "ClientChangesAllowed",
+          "params": [
+            "src: integer"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "illenium-appearance name: the look in that format.",
+          "name": "getPlayerAppearance",
+          "params": [
+            "src: integer"
+          ],
+          "returns": "table?"
+        },
+        {
+          "description": "illenium-appearance name of SetPlayerAppearance.",
+          "name": "setPlayerAppearance",
+          "params": [
+            "src: integer",
+            "appearance: table"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "Internal: the text form of a try-on undo.",
+          "name": "EncodeUndo",
+          "params": [
+            "patch: table"
+          ],
+          "returns": "string"
+        },
+        {
+          "description": "Internal: reads EncodeUndo text.",
+          "name": "DecodeUndo",
+          "params": [
+            "text: string"
+          ],
+          "returns": "table?"
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "client": [
+        {
           "description": "Returns true while the client character creator session is open.",
           "name": "IsCreatorOpen",
           "params": [],
@@ -45008,6 +45362,43 @@
         }
       ],
       "version": "2.0.0"
+    },
+    {
+      "client": [],
+      "description": "Clothing stores, barbers and cosmetic surgeons: walk in, try pieces on, pay for what you keep. Uses the server's [shop_zones] plus its own shops; prices in shared/config.lua.",
+      "resource": "americasm-clothing",
+      "server": [
+        {
+          "description": "Shops: { id, kind, name, x, y, z, radius }.",
+          "name": "GetShops",
+          "params": [],
+          "returns": "table[]"
+        },
+        {
+          "description": "Adds a shop { id, kind = clothing|barber|surgeon, name, x, y, z, radius } until the resource restarts (players who join later see it).",
+          "name": "AddShop",
+          "params": [
+            "shop: table"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "Opens a shop for a player standing in it.",
+          "name": "EnterShop",
+          "params": [
+            "src: integer",
+            "shopId: string"
+          ],
+          "returns": "boolean, string?"
+        },
+        {
+          "description": "Paid shop visits since the resource started.",
+          "name": "GetPurchaseCount",
+          "params": [],
+          "returns": "integer"
+        }
+      ],
+      "version": "1.0.0"
     },
     {
       "client": [

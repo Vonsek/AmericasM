@@ -58,11 +58,16 @@ local function registerShopWorldMarkers()
         return
     end
     local zones = {}
+    -- americasm-clothing runs clothing stores and barbers with its own browser; leave those to it.
+    local clothingShops = type(GetResourceState) == "function" and GetResourceState("americasm-clothing") == "started"
     if type(GetShopZones) == "function" then
         local srvZones = GetShopZones()
         if type(srvZones) == "table" then
             for i = 1, #srvZones do
-                zones[#zones + 1] = srvZones[i]
+                local kind = string.lower(tostring(srvZones[i].kind or ""))
+                if not (clothingShops and (kind == "clothing" or kind == "barber")) then
+                    zones[#zones + 1] = srvZones[i]
+                end
             end
         end
     end

@@ -102,6 +102,10 @@ public static class ServerNatives
     /// <param name="netId">ServerPed NetEntityId returned by SpawnServerPed.</param>
     public static double? GetPedMaxHealth(long netId) => Natives.Call<double?>("GetPedMaxHealth", netId);
 
+    /// <summary>Returns a player's saved look in the fields SetPlayerAppearance takes (model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories, hat, glasses, undershirt, outfit, settings) plus firstName and lastName, or nil before the character exists.</summary>
+    /// <param name="playerId">Connected player ID (`1..=65535`).</param>
+    public static object? GetPlayerAppearance(long playerId) => Natives.Call<object>("GetPlayerAppearance", playerId);
+
     /// <summary>Returns a character's display name, or nil until the appearance is available.</summary>
     /// <param name="playerId">Connected player ID (`1..=65535`).</param>
     public static string? GetPlayerCharacterName(long playerId) => Natives.Call<string>("GetPlayerCharacterName", playerId);
@@ -315,7 +319,7 @@ public static class ServerNatives
 
     /// <summary>Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item).</summary>
     /// <param name="src">Player id.</param>
-    /// <param name="patch">Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories.</param>
+    /// <param name="patch">Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories, hat, glasses, undershirt, outfit, and settings = { [key] = value | false } (Creator settings: keys 0-255 body controls in thousandths -500..1500, keys 256-511 picks 0..65535; false removes a key; at most 48). A patch with an invalid setting is refused as a whole.</param>
     public static bool SetPlayerAppearance(long src, object? patch) => Natives.Call<bool>("SetPlayerAppearance", src, patch)!;
 
     /// <summary>Mutes or unmutes one player's game sound (`audio` capability required on `api_version &gt;= 2`). Voice chat and PlayPlayerSound sounds keep playing. The mute is lifted when the resource stops or the player leaves the server.</summary>
