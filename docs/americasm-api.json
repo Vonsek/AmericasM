@@ -72723,12 +72723,12 @@
   "schemaRevision": 2,
   "schemaVersion": 1,
   "sdk": {
-    "csharp": "https://github.com/Vonsek/AmericasM/tree/v3.5.1/dotnet/AmericasM.Runtime/API.g.cs",
-    "lua": "https://github.com/Vonsek/AmericasM/tree/v3.5.1/sdk/americasm_natives.lua",
-    "luaNamedNatives": "https://github.com/Vonsek/AmericasM/tree/v3.5.1/sdk/americasm_named_natives.lua",
-    "markdown": "https://github.com/Vonsek/AmericasM/tree/v3.5.1/docs/AMERICASM_LUA_API.md",
-    "typescript": "https://github.com/Vonsek/AmericasM/tree/v3.5.1/sdk/americasm.d.ts",
-    "typescriptToLua": "https://github.com/Vonsek/AmericasM/tree/v3.5.1/sdk/typescript"
+    "csharp": "https://github.com/Vonsek/AmericasM/tree/v3.6.0/dotnet/AmericasM.Runtime/API.g.cs",
+    "lua": "https://github.com/Vonsek/AmericasM/tree/v3.6.0/sdk/americasm_natives.lua",
+    "luaNamedNatives": "https://github.com/Vonsek/AmericasM/tree/v3.6.0/sdk/americasm_named_natives.lua",
+    "markdown": "https://github.com/Vonsek/AmericasM/tree/v3.6.0/docs/AMERICASM_LUA_API.md",
+    "typescript": "https://github.com/Vonsek/AmericasM/tree/v3.6.0/sdk/americasm.d.ts",
+    "typescriptToLua": "https://github.com/Vonsek/AmericasM/tree/v3.6.0/sdk/typescript"
   },
   "source": "https://github.com/Vonsek/AmericasM",
   "types": [
@@ -73645,5 +73645,5 @@
       "name": "SettingsRow"
     }
   ],
-  "version": "3.5.1"
+  "version": "3.6.0"
 }
