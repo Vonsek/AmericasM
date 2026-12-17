@@ -19,6 +19,13 @@ RegisterNetEvent("big:ask", function(size)
     end
     TriggerClientEvent("big:one", source, size, table.concat(s), { nested = { ok = true } })
 end)
+RegisterServerCallback("big:list", function(source, n)
+    local rows = {}
+    for i = 1, n do
+        rows[i] = { model = "car" .. i, label = "Vehicle number " .. i, seats = 4 }
+    end
+    return rows
+end)
 RegisterNetEvent("big:up", function(body, tag)
     TriggerClientEvent("big:got", source, #body, body:sub(1, 3), tag)
 end)
@@ -168,5 +175,50 @@ fn a_client_event_over_one_network_event_arrives_whole() {
         assert!(body.starts_with("BCD"));
         assert!(matches!(&args[2], ScriptValue::Map(_)));
     }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_callback_answer_over_one_network_event_arrives_whole() {
+    let root = temp_resources();
+    let mut server = bind_server(&root);
+    let mut client = connect(&mut server);
+    let req = americasm_scripting::encode_script_args(&[
+        ScriptValue::Int(7),
+        ScriptValue::Str("big:list".to_owned()),
+        ScriptValue::Array(vec![ScriptValue::Int(120)]),
+    ])
+    .unwrap();
+    client.send_net_event("__am:rpc:req", &req).unwrap();
+    let mut r = Reassembler::default();
+    let mut whole = None;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while whole.is_none() && Instant::now() < deadline {
+        server.step(Instant::now());
+        for ev in client.poll().events {
+            let ClientEvent::NetEvent { name, payload, .. } = ev else {
+                continue;
+            };
+            assert_ne!(
+                name, "__am:rpc:res",
+                "the big answer is not sent as one event"
+            );
+            if name == EVENT_FRAGMENT
+                && let Some(done) = r.push(&payload, Instant::now())
+            {
+                whole = Some(done);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let (name, payload) = whole.expect("the answer arrives");
+    assert_eq!(name, "__am:rpc:res");
+    let args = decode_script_args(&payload).unwrap();
+    assert_eq!(args[0], ScriptValue::Int(7));
+    assert_eq!(args[1], ScriptValue::Bool(true));
+    let ScriptValue::Array(rows) = &args[2] else {
+        panic!("rows {:?}", args[2]);
+    };
+    assert_eq!(rows.len(), 120);
     let _ = std::fs::remove_dir_all(&root);
 }

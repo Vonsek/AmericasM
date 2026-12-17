@@ -15406,14 +15406,41 @@ impl Server {
         payload: ScriptValue,
         now: Instant,
     ) {
+        use americasm_scripting::event_fragments::{EVENT_FRAGMENT, needs_split, split};
         let encoded = match encode_script_args(&[
             ScriptValue::Int(i64::from(req_id)),
             ScriptValue::Bool(ok),
             payload,
         ]) {
-            // Larger than one NetEvent can carry: answer with the error instead of a reply
-            // the reliable channel would have to drop.
             Ok(bytes) if bytes.len() <= americasm_proto::MAX_EVENT_PAYLOAD_LEN => bytes,
+            // Larger than one NetEvent (a vehicle list, a big table): send it in pieces that the
+            // client puts back together, like a large TriggerClientEvent.
+            Ok(bytes) if needs_split(bytes.len()) => {
+                let id = NEXT_SCRIPT_EVENT_FRAGMENT_ID
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(pieces) = split(id, EVENT_RPC_RESPONSE, &bytes) {
+                    for piece in pieces {
+                        self.queue_script_event(
+                            dest_id,
+                            ReliableMsg::NetEvent {
+                                target: EventTarget::Player(dest_id),
+                                sender_id: PlayerId::SERVER,
+                                name: EVENT_FRAGMENT.to_owned(),
+                                payload: piece,
+                            },
+                            now,
+                        );
+                    }
+                    return;
+                }
+                encode_script_args(&[
+                    ScriptValue::Int(i64::from(req_id)),
+                    ScriptValue::Bool(false),
+                    ScriptValue::Str("rpc response payload exceeded wire limit".to_owned()),
+                ])
+                .unwrap_or_default()
+            }
+            // Over 64 KiB: answer with the error instead of a reply nothing can carry.
             _ => encode_script_args(&[
                 ScriptValue::Int(i64::from(req_id)),
                 ScriptValue::Bool(false),
