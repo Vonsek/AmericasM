@@ -1585,7 +1585,9 @@ mod io_credit_tests {
 
     #[test]
     fn slow_db_and_export_wait_do_not_double_credit_or_hide_cpu_spin() {
-        let wd = WatchdogState::new(500, 2_000);
+        // Budgets are large next to the sleeps below: shared CI runners can oversleep by tens of
+        // milliseconds, and the export credit cap (ten times the hard budget) must cover that.
+        let wd = WatchdogState::new(10_000, 50_000);
         let _guard = wd.arm(None);
         {
             let _export = wd.pause_for_export();
@@ -1602,9 +1604,9 @@ mod io_credit_tests {
             "slow DB inside export tripped caller watchdog ({} us)",
             wd.elapsed_us()
         );
-        // After the export returns, uncredited CPU time must still trip within the 2 ms budget
+        // After the export returns, uncredited CPU time must still trip the 50 ms budget
         // (proving the 150 ms DB I/O was not double-subtracted).
-        std::thread::sleep(std::time::Duration::from_millis(3));
+        std::thread::sleep(std::time::Duration::from_millis(60));
         assert!(
             wd.check_budget().is_err(),
             "CPU spin after slow export must still trip the watchdog ({} us)",
