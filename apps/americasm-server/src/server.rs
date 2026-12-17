@@ -3297,6 +3297,10 @@ pub struct Server {
     web_panel: Option<AdminHttpServer>,
     rcon: Option<RconServer>,
     heartbeat_tx: Option<SyncSender<MasterlistJob>>,
+    /// Platform-wide player bans asked from the masterlist (P15), and which identity has which hash.
+    platform_bans: americasm_platform::bans::BanCache,
+    platform_ban_hashes: HashMap<String, String>,
+    platform_bans_epoch: Instant,
     /// Outcomes of masterlist deliveries reported by the heartbeat worker.
     heartbeat_result_rx: Option<mpsc::Receiver<MasterlistOutcome>>,
     /// Heartbeat timestamps, never going backwards (the masterlist refuses older ones).
@@ -4447,6 +4451,9 @@ impl Server {
             web_panel,
             rcon,
             heartbeat_tx,
+            platform_bans: americasm_platform::bans::BanCache::new(),
+            platform_ban_hashes: HashMap::new(),
+            platform_bans_epoch: Instant::now(),
             heartbeat_result_rx,
             masterlist_last_accepted: None,
             masterlist_last_error,
@@ -9015,6 +9022,9 @@ impl Server {
                     }
                 }
                 MasterlistOutcome::Heartbeat(Err(err)) => self.masterlist_last_error = Some(err),
+                MasterlistOutcome::BanCheck(hashes, result) => {
+                    self.apply_platform_ban_answer(&hashes, result, now)
+                }
                 MasterlistOutcome::ServerInfo(result) => {
                     let outcome = ReportOutcome::classify(result.as_ref().map_err(String::as_str));
                     match &outcome {
@@ -9030,6 +9040,88 @@ impl Server {
                         self.last_heartbeat_sent = None;
                     }
                 }
+            }
+        }
+    }
+
+    /// Pure mode (P14): `set sv_pureLevel 0|1|2` in the server config (FiveM's name). 0 = off, 1 =
+    /// graphics-only mods allowed, 2 = nothing extra. A missing or invalid value is off. The check
+    /// itself runs when the client reports its modules (needs the client side, a PC pass).
+    pub fn pure_level(&self) -> americasm_platform::pure::PureLevel {
+        self.get_convar("sv_pureLevel")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .and_then(americasm_platform::pure::PureLevel::from_config)
+            .unwrap_or(americasm_platform::pure::PureLevel::Off)
+    }
+
+    /// Platform bans are on unless the owner sets `sv_platformBans 0` (a private server may).
+    fn platform_bans_enabled(&self) -> bool {
+        self.heartbeat_tx.is_some()
+            && !self
+                .get_convar("sv_platformBans")
+                .is_some_and(|v| matches!(v.trim(), "0" | "false" | "off"))
+    }
+
+    fn platform_clock(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.platform_bans_epoch).as_secs()
+    }
+
+    /// Sends the next batch of unknown player hashes to the masterlist, if one is due.
+    fn send_platform_ban_check_if_due(&mut self, now: Instant) {
+        if !self.platform_bans_enabled() {
+            return;
+        }
+        let clock = self.platform_clock(now);
+        let Some(batch) = self.platform_bans.take_batch(clock) else {
+            return;
+        };
+        let Some(body) = americasm_platform::bans::build_check_body(&batch) else {
+            self.platform_bans.apply(&batch, None, clock);
+            return;
+        };
+        let endpoint = self
+            .config
+            .public_endpoint
+            .clone()
+            .unwrap_or_else(|| self.local_addr.to_string());
+        let sent = self.heartbeat_tx.as_ref().is_some_and(|tx| {
+            tx.try_send(MasterlistJob::BanCheck { hashes: batch.clone(), body, endpoint })
+                .is_ok()
+        });
+        if !sent {
+            self.platform_bans.apply(&batch, None, clock);
+        }
+    }
+
+    /// The masterlist answered: remember it and kick anyone who is connected and banned.
+    fn apply_platform_ban_answer(
+        &mut self,
+        hashes: &[String],
+        result: Result<crate::masterlist::MasterlistResponse, String>,
+        now: Instant,
+    ) {
+        let clock = self.platform_clock(now);
+        let parsed = match result {
+            Ok(resp) if resp.status == 200 => americasm_platform::bans::parse_check_response(&resp.body),
+            Ok(resp) => {
+                tracing::debug!(status = resp.status, "platform ban check refused by the masterlist");
+                None
+            }
+            Err(err) => {
+                tracing::debug!(%err, "platform ban check failed; players stay in");
+                None
+            }
+        };
+        for hit in self.platform_bans.apply(hashes, parsed, clock) {
+            let victims: Vec<PlayerId> = self
+                .clients
+                .values()
+                .filter(|c| self.platform_ban_hashes.get(c.identity_id.as_str()) == Some(&hit.hash))
+                .map(|c| c.player_id)
+                .collect();
+            for id in victims {
+                tracing::warn!(security_event = "platform_ban_kick", %id, reason = %hit.reason, "kicked platform-banned player");
+                self.kick_by(id, &hit.refusal_text(), "platform ban");
             }
         }
     }
@@ -11086,6 +11178,7 @@ impl Server {
             tracing::debug!(%err, "Masterlist v2 heartbeat validation skipped");
         }
         self.send_server_info_if_due(now);
+        self.send_platform_ban_check_if_due(now);
 
         // 7. Periodic telemetry log.
         if !self.clients.is_empty()
@@ -11792,6 +11885,34 @@ impl Server {
                     let reject = encode_handshake_reject(client_random, &reason);
                     self.send_wire_bytes(src, &reject);
                     return;
+                }
+
+                // Platform-wide ban list (P15): the hash of the player key, never an IP. An answer
+                // we do not have yet lets the player in; the answer kicks them if they are banned.
+                if self.platform_bans_enabled() {
+                    let hash = americasm_platform::bans::player_ban_hash(&client_ed_pub);
+                    if self.platform_ban_hashes.len() >= 16_384 {
+                        self.platform_ban_hashes.clear();
+                    }
+                    self.platform_ban_hashes
+                        .insert(res.identity_id.as_str().to_owned(), hash.clone());
+                    let clock = self.platform_clock(now);
+                    if let americasm_platform::bans::BanStatus::Banned(hit) =
+                        self.platform_bans.status(&hash, clock)
+                    {
+                        tracing::warn!(
+                            security_event = "platform_ban_connect_rejected",
+                            %src,
+                            reason = %hit.reason,
+                            "rejected platform-banned player"
+                        );
+                        let reject = encode_handshake_reject(
+                            client_random,
+                            &wire_reason(hit.refusal_text()),
+                        );
+                        self.send_wire_bytes(src, &reject);
+                        return;
+                    }
                 }
 
                 // Enforce whitelist-only access on verified Ed25519 identity.
@@ -22677,6 +22798,12 @@ enum MasterlistJob {
         body: String,
         endpoint: String,
     },
+    /// Which of these hashed player keys are banned platform-wide (`POST /v1/bans/check`).
+    BanCheck {
+        hashes: Vec<String>,
+        body: String,
+        endpoint: String,
+    },
 }
 
 /// What the worker thread got back for one [`MasterlistJob`].
@@ -22685,6 +22812,8 @@ enum MasterlistOutcome {
     Heartbeat(Result<crate::masterlist::MasterlistResponse, String>),
     /// Any answer (the tick classifies it), or the transport error.
     ServerInfo(Result<crate::masterlist::MasterlistResponse, String>),
+    /// The hashes that were asked about and the masterlist's answer.
+    BanCheck(Vec<String>, Result<crate::masterlist::MasterlistResponse, String>),
 }
 
 /// Spawns a single bounded background worker that delivers signed heartbeats and server-info
@@ -22720,6 +22849,10 @@ fn spawn_heartbeat_worker(
                         let path = "/v1/server-info";
                         let result = post_masterlist_json(&base_url, path, &body, &endpoint);
                         MasterlistOutcome::ServerInfo(result.map_err(|err| err.to_string()))
+                    }
+                    MasterlistJob::BanCheck { hashes, body, endpoint } => {
+                        let result = post_masterlist_json(&base_url, "/v1/bans/check", &body, &endpoint);
+                        MasterlistOutcome::BanCheck(hashes, result.map_err(|err| err.to_string()))
                     }
                 };
                 let _ = result_tx.try_send(outcome);
@@ -28711,7 +28844,9 @@ mod tests {
         server.step(Instant::now());
         let heartbeat = |job: MasterlistJob| match job {
             MasterlistJob::Heartbeat(hb) => hb,
-            MasterlistJob::ServerInfo { .. } => panic!("expected a heartbeat"),
+            MasterlistJob::ServerInfo { .. } | MasterlistJob::BanCheck { .. } => {
+                panic!("expected a heartbeat")
+            }
         };
         let hb = heartbeat(rx.try_recv().expect("no heartbeat after sv_whitelist true"));
         assert!(hb.whitelisted);

@@ -3,9 +3,12 @@
 Code: `crates/americasm-platform` (pure Rust, unit tested), `americasm-cli protect/unprotect`, and in the
 masterlist repo `/v1/protect/*`, `/v1/bans/check`, `/v1/admin/protect/*`, `/v1/admin/player-*`.
 
-**Status (4.0 work in progress):** the libraries, the masterlist endpoints and the CLI are built and
-tested. The server and client do not call them yet. Each one is wired into the game only after it is
-tested in a real game run (rule R7). Error codes `AM-401` to `AM-411` are in [ERRORS.md](ERRORS.md).
+**Status (4.0 work in progress):** headless-tested, not yet verified in a real game (rule R7).
+- Built and wired on the server: platform ban check at join (`sv_platformBans`, default on), password
+  natives for scripts, `sv_pureLevel` parsing (`Server::pure_level`).
+- Built, not wired: protected-resource loading (needs an in-memory overlay in the resource loader),
+  the client module report for pure mode, the screenshot capture. These need a PC pass.
+Error codes `AM-401` to `AM-411` are in [ERRORS.md](ERRORS.md).
 
 ## Protected resources (paid scripts)
 
@@ -21,9 +24,9 @@ tested in a real game run (rule R7). Error codes `AM-401` to `AM-411` are in [ER
 This deters copying of server files. Client files must reach players and are only obscured, as in
 FiveM. It does not make copying impossible.
 
-## Pure mode (`[pure] level = 0|1|2`)
+## Pure mode
 
-0 = off (default), 1 = graphics-only mods allowed, 2 = nothing extra. The client reports what it loads
+`set sv_pureLevel 0|1|2` (FiveM's name). 0 = off (default), 1 = graphics-only mods allowed, 2 = nothing extra. The client reports what it loads
 besides the game; AmericasM's own files and the game host are never a mod. A refusal names the file
 (`AM-402`). Not anticheat: a modified client can lie.
 
@@ -32,7 +35,9 @@ besides the game; AmericasM's own files and the game host are never a mod. A ref
 Keyed by `blake3 derive_key("americasm platform player ban v1", player_key)`, 64 hex characters. No
 clear-text identifier and no IP address (hashed IPv4 addresses can be reversed in minutes). Every ban
 has a reason, an evidence reference (kept private) and an expiry, and the refusal shows an appeal link
-(`AM-401`). Servers ask `POST /v1/bans/check` with up to 64 hashes and learn only about those. A
+(`AM-401`). The server never waits for the masterlist: a hash it has no answer for lets the player in
+and the answer kicks them, a failed or nonsensical answer keeps nobody out, and answers are cached for
+10 minutes. Servers ask `POST /v1/bans/check` with up to 64 hashes and learn only about those. A
 server owner can switch the check off. Steam, Discord and IP identifiers are Dom-in's work; this reads
 them when they land and does not build them.
 
@@ -44,8 +49,11 @@ only, never the desktop) needs the client and a PC session.
 
 ## Password hashing
 
-`americasm_platform::password`: Argon2id, random salt, PHC string; for the script natives
-`GetPasswordHash` / `VerifyPasswordHash`.
+`GetPasswordHashAsync(password, cb)` and `VerifyPasswordHashAsync(password, hash, cb)` run Argon2id (random
+salt, PHC string) on their own thread, so a script never stalls. FiveM's blocking `GetPasswordHash` and
+`VerifyPasswordHash` work inside a `CreateThread`: the thread waits for the answer while the server keeps
+running. At most 4 hashes run at once on a server; more wait (blocking forms) or get `nil, message`
+(async forms).
 
 ## Not built
 
