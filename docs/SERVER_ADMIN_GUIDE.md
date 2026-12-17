@@ -115,6 +115,28 @@ setr map "Harbor City"
 setr police_chatter false
 ```
 
+### UDP buffers on Linux
+
+The game socket is created with the kernel's default buffer sizes. On most distributions that
+is 212992 bytes, which holds roughly 220 small datagrams. A busy server receives that many in a few
+tens of milliseconds, so one slow tick drops packets and players see stutter. Raise the
+defaults before a server fills up. These are the values `tools/loadtest/vps/setup.sh` uses,
+and they apply to every UDP socket on the host:
+
+```sh
+sudo tee /etc/sysctl.d/90-americasm.conf >/dev/null <<'SYS'
+net.core.rmem_default = 8388608
+net.core.wmem_default = 8388608
+net.core.rmem_max = 67108864
+net.core.wmem_max = 67108864
+SYS
+sudo sysctl --system
+```
+
+Restart the server afterwards: a socket keeps the size it was created with.
+`ss -lunm | grep -A1 ':30120'` shows the socket's buffers (`rb` receive, `tb` send), and
+`nstat -az UdpRcvbufErrors` counts the datagrams the kernel dropped because a buffer was full.
+
 ---
 
 ## 2. Connections and player identity
