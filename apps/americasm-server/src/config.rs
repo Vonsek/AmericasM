@@ -2186,6 +2186,32 @@ pub const DEFAULT_CLIENT_TIMEOUT_MS: u64 = 15_000;
 /// Maximum entries accepted in `ServerConfig::allowed_client_builds` (DoS cap on `ClientAuth`).
 pub const MAX_ALLOWED_CLIENT_BUILDS: usize = 32;
 
+/// Longest server name in bytes: the v1 heartbeat verifier refuses more than 128 (the Welcome
+/// message could carry 256, but a name between the two would drop the server off the list).
+pub const MAX_SERVER_NAME_BYTES: usize = 128;
+
+/// Control characters and bidi embedding, override and isolate characters, which can make a
+/// name read differently from what it is. Joiners and direction marks that some scripts need
+/// (U+200C, U+200D, U+200E, U+200F) are kept.
+fn is_hidden_name_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Returns `raw` without control and bidi override characters and cut to
+/// [`MAX_SERVER_NAME_BYTES`] at a character boundary. A name that needs no change is returned
+/// as is.
+pub fn clean_server_name(raw: &str) -> String {
+    let mut name: String = raw.chars().filter(|c| !is_hidden_name_char(*c)).collect();
+    if name.len() > MAX_SERVER_NAME_BYTES {
+        let mut end = MAX_SERVER_NAME_BYTES;
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name.truncate(end);
+    }
+    name
+}
+
 /// Deterministically resolves a build identifier string from `allowed_client_builds` into a
 /// 32-byte `game_build_hash` bound into the LMP2 handshake transcript:
 /// - `"default"` -> [`DEFAULT_GAME_BUILD_HASH`] (`[0u8; 32]`)
@@ -3961,6 +3987,14 @@ impl ServerConfig {
         self.max_players = self.max_players.clamp(1, MAX_ALLOWED_PLAYERS);
         self.tick_rate_hz = self.tick_rate_hz.clamp(5, 120);
         self.client_timeout_ms = self.client_timeout_ms.clamp(500, 300_000);
+        let cleaned_name = clean_server_name(&self.name);
+        if cleaned_name != self.name {
+            tracing::warn!(
+                limit = MAX_SERVER_NAME_BYTES,
+                "server name had control characters or was longer than {MAX_SERVER_NAME_BYTES} bytes; using the cleaned and shortened name"
+            );
+            self.name = cleaned_name;
+        }
         if self.name.is_empty() {
             self.name = "LARP Server".to_owned();
         }

@@ -3168,6 +3168,10 @@ struct EndedSession {
 
 /// How long an ended session answers its client's packets with the `Disconnect` notice.
 const ENDED_SESSION_HOLD: Duration = Duration::from_secs(15);
+
+/// Most tags, and longest tag in bytes, that the list verifier accepts in a v1 heartbeat.
+const HEARTBEAT_V1_MAX_TAGS: usize = 16;
+const HEARTBEAT_V1_MAX_TAG_BYTES: usize = 32;
 /// Least time between two notices to one ended session, and the most notices it gets.
 const ENDED_SESSION_RESEND_GAP: Duration = Duration::from_millis(100);
 const ENDED_SESSION_MAX_RESENDS: u8 = 40;
@@ -6903,7 +6907,11 @@ impl Server {
                 // server.toml (security keys, comments) is kept, and CLI/env overrides held in
                 // self.config are never persisted.
                 let mut toml_updates: Vec<(&str, &[&str], String)> = Vec::new();
-                if let Some(name) = patch.name {
+                if let Some(name) = patch
+                    .name
+                    .map(|n| crate::config::clean_server_name(&n))
+                    .filter(|n| !n.trim().is_empty())
+                {
                     toml_updates.push(("server", &["name"][..], format!("\"{name}\"")));
                     self.config.name = name;
                 }
@@ -8511,16 +8519,30 @@ impl Server {
             .clone()
             .unwrap_or_else(|| self.local_addr.to_string());
         let mut tags = self.config.tags.clone();
-        if let Some(gt) = self.gametype() {
-            let entry = format!("gametype:{gt}");
-            if !tags.contains(&entry) {
-                tags.push(entry);
-            }
-        }
-        if let Some(mn) = self.mapname() {
-            let entry = format!("mapname:{mn}");
-            if !tags.contains(&entry) {
-                tags.push(entry);
+        // The list verifier refuses a v1 heartbeat with more than 16 tags or a tag over 32
+        // bytes, and then the whole server drops off the list. Resource-set values go through
+        // the same `sanitize_tag` the v2 heartbeat uses and are dropped, not sent, when they do
+        // not fit.
+        for meta in [
+            self.gametype().map(|v| format!("gametype:{v}")),
+            self.mapname().map(|v| format!("mapname:{v}")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            match sanitize_tag(&meta) {
+                Ok(clean)
+                    if clean.len() <= HEARTBEAT_V1_MAX_TAG_BYTES
+                        && tags.len() < HEARTBEAT_V1_MAX_TAGS =>
+                {
+                    if !tags.contains(&clean) {
+                        tags.push(clean);
+                    }
+                }
+                _ => tracing::debug!(
+                    tag = %meta,
+                    "left out of the v1 heartbeat: the list accepts 16 tags of 32 bytes"
+                ),
             }
         }
         if self
@@ -8529,6 +8551,7 @@ impl Server {
             .unwrap_or_else(|e| e.into_inner())
             .config()
             .enabled
+            && tags.len() < HEARTBEAT_V1_MAX_TAGS
             && !tags.iter().any(|t| t == "whitelist-apps")
         {
             tags.push("whitelist-apps".to_owned());
