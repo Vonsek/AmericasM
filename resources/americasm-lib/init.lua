@@ -27,21 +27,31 @@ lib = {
 -- ============================================================================
 lib.math = {}
 
--- UI handlers (menu, dialog, radial and target callbacks) run in their own thread, as on FiveM,
--- so they may Wait or await a server callback. The thread reports their errors (pcall here would
--- stop them from yielding).
+-- UI handlers (menu, dialog, radial and target callbacks) start at once, as on FiveM, and may
+-- Wait or await a server callback: the first yield hands the rest of the handler to a scheduler
+-- thread, which passes each yield on and resumes the handler with the answer.
 local function runUiHandler(fn, ...)
     if type(fn) ~= "function" then
         return
     end
-    local args = table.pack(...)
-    if type(CreateThread) == "function" then
-        CreateThread(function()
-            fn(table.unpack(args, 1, args.n))
-        end)
-    else
-        pcall(fn, table.unpack(args, 1, args.n))
+    local co = coroutine.create(fn)
+    local step = table.pack(coroutine.resume(co, ...))
+    local function finished()
+        if not step[1] then
+            print(("[americasm-lib] UI handler failed: %s"):format(tostring(step[2])))
+            return true
+        end
+        return coroutine.status(co) == "dead"
     end
+    if finished() or type(CreateThread) ~= "function" then
+        return
+    end
+    CreateThread(function()
+        repeat
+            local back = table.pack(coroutine.yield(table.unpack(step, 2, step.n)))
+            step = table.pack(coroutine.resume(co, table.unpack(back, 1, back.n)))
+        until finished()
+    end)
 end
 
 function lib.math.vec3(x, y, z)
