@@ -7,6 +7,8 @@ private diagnostics build. Human guide: DIAGNOSTICS.md. Run format: DIAG_SCHEMA.
 
 - Every `AmericasM-Setup.exe diag ...` command takes `--json` and then prints exactly one JSON
   object on stdout. Always pass it and parse the JSON; exit code 0 means `"ok": true`.
+- `AmericasM-Setup.exe` is a GUI program: in PowerShell pipe it (`& $setup diag status ... --json | Write-Output`)
+  so PowerShell waits for it and the JSON arrives in order.
 - Never share the kit, its files or download links outside this PC. The repo is private.
 - Never edit files in the game's `data\` folder (singleplayer data).
 - Close the game before `diag install`, `diag update` or `diag off`.
