@@ -177,6 +177,11 @@ pub fn install_diag_build(
             )?;
         }
         if let Some(diag) = dir.parent() {
+            // The kit's own record (commit, record schema), for agents that check compatibility.
+            let kit_record = kit_dir.join(DIAG_RECORD_FILENAME);
+            if kit_record.is_file() {
+                fs::copy(&kit_record, diag.join("kit-build.json"))?;
+            }
             fs::write(
                 diag.join(DIAG_RECORD_FILENAME),
                 format!(

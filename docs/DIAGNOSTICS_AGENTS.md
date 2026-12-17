@@ -27,6 +27,9 @@ If `diag_installed` is false: `& $setup diag update --target "<game folder>" --j
 the newest kit with the gh login and installs it). If the launcher is not installed yet, use the
 `AmericasM-Setup.exe` inside an unzipped kit with `diag install --kit <folder>`.
 
+`%LOCALAPPDATA%\AmericasM\diag\kit-build.json` names the installed kit's commit and
+`record_schema` (`americasm.diag.record/2`); am-diag reads every schema back to version 1.
+
 ## A test run
 
 1. Pick a run id and set it for every process of the test:

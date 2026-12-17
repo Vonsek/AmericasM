@@ -105,8 +105,15 @@ foreach ($f in $signed) {
   if ($LASTEXITCODE -ne 0) { throw "$f does not verify against the release key" }
 }
 $builtAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+# Record schema the recorder in this kit writes (crates/americasm-diagschema).
+$schema = ""; $schemaVer = 0
+$sm = Select-String -Path crates\americasm-diagschema\src\lib.rs -Pattern '^pub const RECORD_SCHEMA: &str = "([^"]+)"' -ErrorAction SilentlyContinue
+if ($sm) { $schema = $sm.Matches[0].Groups[1].Value }
+$sv = Select-String -Path crates\americasm-diagschema\src\lib.rs -Pattern '^pub const RECORD_SCHEMA_VERSION: u32 = (\d+)' -ErrorAction SilentlyContinue
+if ($sv) { $schemaVer = [int]$sv.Matches[0].Groups[1].Value }
+if (-not $schema) { throw "record schema not found in crates\americasm-diagschema\src\lib.rs" }
 $toolsJson = ($tools | ForEach-Object { "`"$_`"" }) -join ","
-Set-Content "$kit\diag-build.json" "{`"version`":`"$ver`",`"commit`":`"$sha`",`"built_at`":`"$builtAt`",`"features`":[`"diag`"],`"tools`":[$toolsJson]}"
+Set-Content "$kit\diag-build.json" "{`"version`":`"$ver`",`"commit`":`"$sha`",`"built_at`":`"$builtAt`",`"record_schema`":`"$schema`",`"record_schema_version`":$schemaVer,`"features`":[`"diag`"],`"tools`":[$toolsJson]}"
 $zip = "$out\americasm-diag-kit-$ver.zip"
 if (Test-Path $zip) { Remove-Item $zip }
 Compress-Archive -Path "$kit\*" -DestinationPath $zip
@@ -114,7 +121,7 @@ Write-Host "== Kit: $zip" -ForegroundColor Green
 
 # 5. Publish to the private repo.
 if ($Publish) {
-  $notes = "Developer diagnostics build $ver (commit $sha). Private: do not share outside the invited developers.`n`nInstall: unzip, then ``AmericasM-Setup.exe diag install --target <game folder> --kit <unzipped folder>``. Update later with ``diag update``. See docs\DIAGNOSTICS.md in the kit."
+  $notes = "Developer diagnostics build $ver (commit $sha, record schema $schema). Private: do not share outside the invited developers.`n`nInstall: unzip, then ``AmericasM-Setup.exe diag install --target <game folder> --kit <unzipped folder>``. Update later with ``diag update``. See docs\DIAGNOSTICS.md in the kit."
   gh release create "v$ver" $zip --repo $Repo --title "AmericasM diag $ver" --notes $notes
   if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
   Write-Host "== Published v$ver to $Repo" -ForegroundColor Green
