@@ -89,6 +89,44 @@ pub struct HostSpec {
     /// The variable the host reads its save folder from is known. When `false` the launch
     /// moves the host's per-user folders into the multiplayer data folder instead.
     pub isolation_known: bool,
+    /// Catalog advice shown before Play (plan H8), e.g. a release with a broken loader.
+    pub advice: Option<HostAdvice>,
+}
+
+/// How strongly the launcher advises against a host release (plan H8).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AdviceLevel {
+    /// Shown as a warning; Play still works.
+    Warn,
+    /// Known not to work with AmericasM; Play still works, the warning says why.
+    Blocked,
+}
+
+/// Catalog advice for a host, with the reason shown to the player.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostAdvice {
+    pub level: AdviceLevel,
+    pub reason: String,
+}
+
+impl HostAdvice {
+    /// `advice = "warn" | "blocked"` with its reason; `"ok"`, empty or unknown give `None`.
+    pub fn parse(level: &str, reason: &str) -> Option<Self> {
+        let level = match level.trim().to_ascii_lowercase().as_str() {
+            "warn" | "warning" => AdviceLevel::Warn,
+            "blocked" | "block" | "broken" => AdviceLevel::Blocked,
+            _ => return None,
+        };
+        let reason: String = reason
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect();
+        Some(Self {
+            level,
+            reason: reason.trim().to_owned(),
+        })
+    }
 }
 
 /// The hosts whose sources were read and compared.
@@ -104,6 +142,7 @@ pub fn builtin_specs() -> Vec<HostSpec> {
         extra_env: Vec::new(),
         mod_loader_known: true,
         isolation_known: true,
+        advice: None,
     };
     vec![
         // Upstream larp, the CNF build, larp-dilih: `<root>\mods` is read wherever larp.exe is.
@@ -185,6 +224,7 @@ pub fn builtin_specs() -> Vec<HostSpec> {
             extra_env: Vec::new(),
             mod_loader_known: false,
             isolation_known: true,
+            advice: None,
         },
     ]
 }
@@ -213,6 +253,7 @@ pub struct HostProfile {
     /// The variable the host reads its save folder from is known. When `false` the launch
     /// moves the host's per-user folders into the multiplayer data folder instead.
     pub isolation_known: bool,
+    pub advice: Option<HostAdvice>,
     pub source: HostSource,
 }
 
@@ -234,6 +275,8 @@ pub struct HostProfile {
 /// data_env = ["OTHERHOST_SAVE_PATH"]       # variables it reads its save folder from
 /// load = "proxy"                           # it has no mod loader: use the pass-through library
 /// extra_env = ["MYFORK_OPTION=0"]          # further KEY=VALUE variables for its launch
+/// advice = "warn"                          # "ok" | "warn" | "blocked", shown before Play
+/// advice_reason = "0.4.14 doesn't load mods; update to 0.4.15"
 /// ```
 ///
 /// Only `exe` is required. A host without `mods_dir` gets `{root}\mods`, without `mod_file`
@@ -301,6 +344,10 @@ pub fn parse_profiles(text: &str) -> Vec<HostSpec> {
             extra_env,
             mod_loader_known: !use_proxy,
             isolation_known,
+            advice: HostAdvice::parse(
+                &first_or(take("advice"), ""),
+                &first_or(take("advice_reason"), ""),
+            ),
         });
     };
 
@@ -747,6 +794,7 @@ pub fn spec_from_traits(exe_name: &str, traits: &ProgramTraits) -> HostSpec {
         extra_env: Vec::new(),
         mod_loader_known: traits.folder_mod_loader,
         isolation_known: true,
+        advice: None,
     }
 }
 
@@ -851,6 +899,7 @@ fn profile(spec: HostSpec, exe: PathBuf, source: HostSource) -> HostProfile {
         extra_env: spec.extra_env,
         mod_loader_known: spec.mod_loader_known,
         isolation_known: spec.isolation_known,
+        advice: spec.advice,
         source,
     }
 }
@@ -915,6 +964,7 @@ fn guessed_profile(exe: PathBuf) -> Option<HostProfile> {
         extra_env: Vec::new(),
         mod_loader_known: false,
         isolation_known: false,
+        advice: None,
     };
     Some(profile(spec, exe, HostSource::Guessed))
 }
@@ -1415,6 +1465,21 @@ mod tests {
     }
 
     #[test]
+    fn profile_advice_is_read() {
+        let specs = parse_profiles(
+            "[[host]]\nexe = \"old.exe\"\nadvice = \"blocked\"\nadvice_reason = \"no mod loader\"\n\n[[host]]\nexe = \"fine.exe\"\nadvice = \"ok\"\n",
+        );
+        assert_eq!(
+            specs[0].advice,
+            Some(HostAdvice {
+                level: AdviceLevel::Blocked,
+                reason: "no mod loader".to_owned()
+            })
+        );
+        assert_eq!(specs[1].advice, None);
+    }
+
+    #[test]
     fn builtin_hosts_get_the_mod_where_they_load_it() {
         let root = Path::new("root");
         let lad = Path::new("lad");
@@ -1518,6 +1583,7 @@ mod tests {
             extra_env: Vec::new(),
             mod_loader_known: true,
             isolation_known: true,
+            advice: None,
             source: HostSource::ProfileFile,
         };
         let root = Path::new("root");

@@ -234,7 +234,30 @@ pub fn evaluate_preflight(
         .map(|h| check_host_runtimes(h).is_ok())
         .unwrap_or(false);
 
+    let advice = detected_host.as_ref().and_then(|h| h.advice.clone());
     let host_check = match (&detected_host, &host_name) {
+        // Catalog advice for this host release (plan H8): say why before Play.
+        (Some(_), Some(display)) if advice.is_some() => {
+            let advice = advice.unwrap_or_else(|| unreachable!());
+            let (value, lead) = match advice.level {
+                crate::host::AdviceLevel::Warn => (format!("{display} · Check"), "Known issue"),
+                crate::host::AdviceLevel::Blocked => (
+                    format!("{display} · Not working"),
+                    "This version doesn't work with AmericasM",
+                ),
+            };
+            PreflightCheck {
+                kind: PreflightKind::HostRuntime,
+                label: "Host Runtime".to_owned(),
+                value,
+                detail: if advice.reason.is_empty() {
+                    format!("{lead}.")
+                } else {
+                    format!("{lead}: {}", advice.reason)
+                },
+                tone: PreflightTone::Warn,
+            }
+        }
         (Some(_), Some(display)) if host_runtime_ok => PreflightCheck {
             kind: PreflightKind::HostRuntime,
             label: "Host Runtime".to_owned(),
