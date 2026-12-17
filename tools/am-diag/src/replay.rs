@@ -188,8 +188,49 @@ pub fn run(
         None => None,
     };
     let mut peers: BTreeMap<(String, String), Peer> = BTreeMap::new();
+    let mut fallback_notes: Vec<String> = Vec::new();
     for (part, path) in &files {
         let (mut rows, _) = read_jsonl(path)?;
+        // No `render` events (recorder without the proto hook): fall back to the per-tick
+        // interpolation records of the same process, when they carry the render time.
+        if !rows.iter().any(|r| r.get("event").and_then(Value::as_str) == Some("render"))
+            && let Some(dir) = path.parent()
+        {
+            let mut found = 0;
+            for f in ["interpolation.jsonl", "timeline.jsonl"] {
+                let fp = dir.join(f);
+                if !fp.is_file() {
+                    continue;
+                }
+                let (extra, _) = read_jsonl(&fp)?;
+                for mut r in extra {
+                    let ev = r.get("event").and_then(Value::as_str).unwrap_or("");
+                    if ev != "interp" && ev != "sync.remote.interpolate" {
+                        continue;
+                    }
+                    let Some(t) = ["render_server_time_ms", "render_ms", "render_timestamp_ms"]
+                        .iter()
+                        .find_map(|k| r.get(*k).cloned())
+                    else {
+                        continue;
+                    };
+                    let live = r.get("target_pos").cloned();
+                    r.insert("event".into(), Value::from("render"));
+                    r.insert("render_server_time_ms".into(), t);
+                    match live {
+                        Some(l) => r.insert("pos".into(), l),
+                        None => r.remove("pos"),
+                    };
+                    rows.push(r);
+                    found += 1;
+                }
+            }
+            fallback_notes.push(if found > 0 {
+                format!("{part}: no render events; compared against {found} interpolation records instead")
+            } else {
+                format!("{part}: no render events and no render time on interpolation records, so only snapshot intake was replayed (needs the render hook in proto client.rs)")
+            });
+        }
         // Recorded order is the arrival order; `rec` restores it if lines were reordered.
         if rows.iter().all(|r| r.get("rec").is_some()) {
             rows.sort_by_key(|r| r.get("rec").and_then(Value::as_u64).unwrap_or(0));
@@ -339,6 +380,7 @@ pub fn run(
     let mut notes = vec![
         "Simulation replay: checks interpolation decisions only, not the engine body.".to_string(),
     ];
+    notes.extend(fallback_notes);
     if compare.is_none() {
         notes.push("Tip: --out a.jsonl on build A, then --compare a.jsonl on build B.".into());
     }
