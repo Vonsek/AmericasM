@@ -25,6 +25,8 @@ Vehicles are next. The planned `vehicle` command extends this same tool: donor-b
 
 ## Use converted models on a server
 
+Build models you want to see in game with `pack --stream-materials`, even for a single building (one manifest row, one tile). The streamer only loads textures that were prepared that way. A model from the `building` command loads, but its surfaces stay plain grey.
+
 Put the converted files in a resource's `stream/` folder and list them in `resource.toml`. A resource with `api_version = 2` must also turn on the `stream` capability, otherwise the client skips its stream files.
 
 ```toml
@@ -75,7 +77,7 @@ Pass parent dictionaries in the order declared in gtxd.meta, nearest first. Only
 
 Reads a PC RSC7 v165 high-detail drawable with 36 or 52 byte vertices, its embedded images and a v13 dictionary. Accepts BC1, BC3, BC4 and BC5. The single-building limits are 128 MiB of linear image blocks, 4096 geometries and one million vertices and triangles each. Writes a standalone ZDR, synthetic ZTYP and raw-chunk TTPF. Before writing, the converter reads all three back to check geometry, material indices, diffuse keys, archetype bounds and every mip. Discard the destination if a filesystem write fails.
 
-Only diffuse keys are bound to the target prop shader. The auxiliary count reports unbound normal and specular references. Lower detail models, collision, runtime registration, rendering and lighting are outside this offline command. Keep inputs and outputs local.
+Its texture pool is not prepared for the texture streamer, so in game the model draws untextured. Use `pack --stream-materials` for in-game tests. Only diffuse keys are bound to the target prop shader. The auxiliary count reports unbound normal and specular references. Lower detail models, collision, runtime registration, rendering and lighting are outside this offline command. Keep inputs and outputs local.
 
 ## Bake static scenery in tiles
 
