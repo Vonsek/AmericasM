@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+use americasm_installer::host_i18n::{self, HostLang, tr, trf, tx};
 use americasm_installer::server_host::{
     self, Endpoints, HostIo, LiveStatus, NewServer, ServerKind, Step,
 };
@@ -54,6 +55,8 @@ pub enum HostEvent {
 
 pub struct HostState {
     pub mode: Option<HostMode>,
+    /// The language the page is shown in.
+    pub lang: HostLang,
     pub name: TextBox,
     pub kind: ServerKind,
     pub players: u16,
@@ -69,11 +72,22 @@ pub struct HostState {
     last_poll: Option<Instant>,
 }
 
+/// Windows' display language, for the Host page until the player picks one.
+fn windows_display_language() -> HostLang {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+    }
+    // SAFETY: takes no arguments and returns a LANGID.
+    HostLang::from_langid(unsafe { GetUserDefaultUILanguage() })
+}
+
 impl Default for HostState {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
         let mut s = Self {
             mode: None,
+            lang: host_i18n::current(windows_display_language()),
             name: TextBox::new(""),
             kind: ServerKind::Freeroam,
             players: 64,
@@ -282,7 +296,10 @@ impl State {
                         });
                     }
                     self.host.name = TextBox::new("");
-                    self.toast("Your server is ready. Starting it now.", ToastKind::Success);
+                    self.toast(
+                        tr(self.host.lang, "Your server is ready. Starting it now."),
+                        ToastKind::Success,
+                    );
                     if let Some(i) = self.host.servers.iter().position(|s| s.folder == folder) {
                         self.host_start(i);
                     }
@@ -322,11 +339,14 @@ impl State {
             Ok(_) => {
                 s.starting = Some(Instant::now());
                 self.toast(
-                    "Starting. Its window shows what it is doing; keep it open.",
+                    tr(
+                        self.host.lang,
+                        "Starting. Its window shows what it is doing; keep it open.",
+                    ),
                     ToastKind::Info,
                 );
             }
-            Err(e) => self.toast(e, ToastKind::Error),
+            Err(e) => self.toast(tx(self.host.lang, &e), ToastKind::Error),
         }
         self.host.last_poll = None;
     }
@@ -339,9 +359,12 @@ impl State {
             Ok(()) => {
                 s.live = None;
                 s.starting = None;
-                self.toast("The server saves and stops.", ToastKind::Info);
+                self.toast(
+                    tr(self.host.lang, "The server saves and stops."),
+                    ToastKind::Info,
+                );
             }
-            Err(e) => self.toast(e, ToastKind::Error),
+            Err(e) => self.toast(tx(self.host.lang, &e), ToastKind::Error),
         }
         self.host.last_poll = None;
     }
@@ -358,18 +381,26 @@ impl State {
         };
         let Some(panel) = s.ends.panel else {
             self.toast(
-                "The control panel is switched off in this server's config (web_panel_bind).",
+                tr(
+                    self.host.lang,
+                    "The control panel is switched off in this server's config (web_panel_bind).",
+                ),
                 ToastKind::Error,
             );
             return;
         };
         match server_host::request_panel_link(&s.folder, panel) {
             Ok(link) => {
+                // The panel opens in the language picked here.
+                let link = format!("{link}&lang={}", self.host.lang.tag());
                 if !self.shell_open("open", &link) {
-                    self.toast("Couldn't open your web browser.", ToastKind::Error);
+                    self.toast(
+                        tr(self.host.lang, "Couldn't open your web browser."),
+                        ToastKind::Error,
+                    );
                 }
             }
-            Err(e) => self.toast(e, ToastKind::Error),
+            Err(e) => self.toast(tx(self.host.lang, &e), ToastKind::Error),
         }
     }
 
@@ -380,11 +411,21 @@ impl State {
         match server_host::lan_ip() {
             Some(ip) => {
                 let addr = format!("{ip}:{port}");
-                self.copy(&addr, "Your server's address for friends on your network");
+                let lang = self.host.lang;
+                if super::super::copy_text_to_clipboard(self.hwnd, &addr) {
+                    self.toast(
+                        tr(lang, "Copied your server's address for friends on your network."),
+                        ToastKind::Success,
+                    );
+                } else {
+                    self.toast(tr(lang, "Couldn't copy to the clipboard."), ToastKind::Error);
+                }
             }
             None => self.toast(
-                format!(
-                    "Couldn't find this PC's network address. Friends use Direct Connect with your IP and port {port}."
+                trf(
+                    self.host.lang,
+                    "Couldn't find this PC's network address. Friends use Direct Connect with your IP and port {0}.",
+                    &[&port],
                 ),
                 ToastKind::Error,
             ),
@@ -399,7 +440,10 @@ impl State {
             .map(|s| s.folder.display().to_string())
             && !self.shell_open("open", &f)
         {
-            self.toast("Couldn't open the folder.", ToastKind::Error);
+            self.toast(
+                tr(self.host.lang, "Couldn't open the folder."),
+                ToastKind::Error,
+            );
         }
     }
 
@@ -412,11 +456,17 @@ impl State {
             .map(|n| folder.join(n))
             .find(|p| p.is_file());
         let Some(file) = file else {
-            self.toast("This server has no config file yet.", ToastKind::Error);
+            self.toast(
+                tr(self.host.lang, "This server has no config file yet."),
+                ToastKind::Error,
+            );
             return;
         };
         if !self.shell_run("open", "notepad.exe", &format!("\"{}\"", file.display())) {
-            self.toast("Couldn't open Notepad.", ToastKind::Error);
+            self.toast(
+                tr(self.host.lang, "Couldn't open Notepad."),
+                ToastKind::Error,
+            );
         }
     }
 
@@ -438,11 +488,17 @@ impl State {
                 .collect();
         if self.shell_run("runas", "netsh.exe", &args.join(" ")) {
             self.toast(
-                "If Windows asked and you said yes, friends on your network can now join.",
+                tr(
+                    self.host.lang,
+                    "If Windows asked and you said yes, friends on your network can now join.",
+                ),
                 ToastKind::Success,
             );
         } else {
-            self.toast("The firewall rule wasn't added.", ToastKind::Error);
+            self.toast(
+                tr(self.host.lang, "The firewall rule wasn't added."),
+                ToastKind::Error,
+            );
         }
     }
 

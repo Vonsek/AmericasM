@@ -132,7 +132,9 @@ fn matches_template(key: &str, text: &str) -> bool {
     let mut parts: Vec<&str> = Vec::new();
     let mut rest = key;
     while let Some(at) = rest.find('{') {
-        let Some(end) = rest[at..].find('}') else { break };
+        let Some(end) = rest[at..].find('}') else {
+            break;
+        };
         parts.push(&rest[..at]);
         rest = &rest[at + end + 1..];
     }
@@ -141,13 +143,22 @@ fn matches_template(key: &str, text: &str) -> bool {
 }
 
 fn decode(s: &str) -> String {
-    s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
 }
 
 /// The sentences of a page as the panel's walker sees them.
 fn page_sentences(html: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let title = html.split("<title>").nth(1).unwrap().split("</title>").next().unwrap();
+    let title = html
+        .split("<title>")
+        .nth(1)
+        .unwrap()
+        .split("</title>")
+        .next()
+        .unwrap();
     out.push(decode(title));
     let body = &html[html.find("<body").unwrap()..];
     let mut i = 0;
@@ -246,7 +257,11 @@ fn every_language_has_every_sentence_with_the_same_parts() {
         );
         for (en, tr) in table {
             assert!(!tr.trim().is_empty(), "{lang}: empty for {en}");
-            assert_eq!(holes(en), holes(tr), "{lang}: {{n}} parts differ for {en:?} -> {tr:?}");
+            assert_eq!(
+                holes(en),
+                holes(tr),
+                "{lang}: {{n}} parts differ for {en:?} -> {tr:?}"
+            );
             assert!(!tr.contains('<'), "{lang}: markup in {tr:?}");
         }
     }
@@ -269,7 +284,10 @@ fn every_sentence_on_the_pages_and_in_the_code_is_translated() {
             missing.push(s);
         }
     }
-    assert!(missing.is_empty(), "not in panel_i18n/catalog.json: {missing:#?}");
+    assert!(
+        missing.is_empty(),
+        "not in panel_i18n/catalog.json: {missing:#?}"
+    );
 }
 
 #[test]
@@ -292,9 +310,15 @@ fn every_health_line_is_translated() {
     };
     let mut cases = Vec::new();
     for up in [30, 600, 7_200, 500_000] {
-        cases.push(HealthInputs { uptime_secs: up, ..base.clone() });
+        cases.push(HealthInputs {
+            uptime_secs: up,
+            ..base.clone()
+        });
     }
-    cases.push(HealthInputs { not_running: vec![("a".into(), true)], ..base.clone() });
+    cases.push(HealthInputs {
+        not_running: vec![("a".into(), true)],
+        ..base.clone()
+    });
     cases.push(HealthInputs {
         not_running: vec![("a".into(), true), ("b".into(), false)],
         ..base.clone()
@@ -302,11 +326,29 @@ fn every_health_line_is_translated() {
     for reach in [
         Reach::Testing,
         Reach::Failed("timeout".into()),
-        Reach::Done { ip: "1.2.3.4".into(), game: true, assets: Some(false), secs_ago: 5 },
-        Reach::Done { ip: "1.2.3.4".into(), game: true, assets: Some(true), secs_ago: 120 },
-        Reach::Done { ip: "1.2.3.4".into(), game: false, assets: None, secs_ago: 9_000 },
+        Reach::Done {
+            ip: "1.2.3.4".into(),
+            game: true,
+            assets: Some(false),
+            secs_ago: 5,
+        },
+        Reach::Done {
+            ip: "1.2.3.4".into(),
+            game: true,
+            assets: Some(true),
+            secs_ago: 120,
+        },
+        Reach::Done {
+            ip: "1.2.3.4".into(),
+            game: false,
+            assets: None,
+            secs_ago: 9_000,
+        },
     ] {
-        cases.push(HealthInputs { reach, ..base.clone() });
+        cases.push(HealthInputs {
+            reach,
+            ..base.clone()
+        });
     }
     for listing in [
         Listing::Waiting,
@@ -315,11 +357,23 @@ fn every_health_line_is_translated() {
         Listing::Refused("rejected: bad key".into()),
         Listing::Refused("connect failed".into()),
     ] {
-        cases.push(HealthInputs { listing, ..base.clone() });
+        cases.push(HealthInputs {
+            listing,
+            ..base.clone()
+        });
     }
-    cases.push(HealthInputs { database: false, ..base.clone() });
-    cases.push(HealthInputs { newest_backup: Some(("a.db".into(), 60)), ..base.clone() });
-    cases.push(HealthInputs { newest_backup: Some(("a.db".into(), 900_000)), ..base.clone() });
+    cases.push(HealthInputs {
+        database: false,
+        ..base.clone()
+    });
+    cases.push(HealthInputs {
+        newest_backup: Some(("a.db".into(), 60)),
+        ..base.clone()
+    });
+    cases.push(HealthInputs {
+        newest_backup: Some(("a.db".into(), 900_000)),
+        ..base.clone()
+    });
     let mut missing = Vec::new();
     for c in &cases {
         for l in lines(c) {
@@ -331,25 +385,46 @@ fn every_health_line_is_translated() {
         }
     }
     missing.dedup();
-    assert!(missing.is_empty(), "health lines not in panel_i18n/catalog.json: {missing:#?}");
+    assert!(
+        missing.is_empty(),
+        "health lines not in panel_i18n/catalog.json: {missing:#?}"
+    );
 }
 
 #[test]
 fn the_language_code_loads_before_the_panel_and_keeps_the_rules() {
     for html in [BUILTIN_PANEL_HTML, BUILTIN_SETUP_HTML] {
-        let i18n = html.find("<script src=\"/i18n.js\"></script>").expect("i18n.js");
-        let panel = html.find("<script src=\"/panel.js\"></script>").expect("panel.js");
+        let i18n = html
+            .find("<script src=\"/i18n.js\"></script>")
+            .expect("i18n.js");
+        let panel = html
+            .find("<script src=\"/panel.js\"></script>")
+            .expect("panel.js");
         assert!(i18n < panel, "i18n.js must load first");
         assert!(html.contains("id=\"lang-pick\""), "language switch");
     }
     assert!(BUILTIN_PANEL_I18N_JS.starts_with("\"use strict\";"));
-    for lang in ["\"sv\"", "\"pt-BR\"", "\"es\"", "\"de\"", "\"fr\"", "\"pl\""] {
+    for lang in [
+        "\"sv\"",
+        "\"pt-BR\"",
+        "\"es\"",
+        "\"de\"",
+        "\"fr\"",
+        "\"pl\"",
+    ] {
         assert!(BUILTIN_PANEL_I18N_JS.contains(lang));
     }
     assert!(!BUILTIN_PANEL_I18N_JS.contains("innerHTML"));
     assert!(!BUILTIN_PANEL_I18N_JS.contains("eval("));
-    assert!(!BUILTIN_PANEL_I18N_JS.to_ascii_lowercase().contains("gradient("));
+    assert!(
+        !BUILTIN_PANEL_I18N_JS
+            .to_ascii_lowercase()
+            .contains("gradient(")
+    );
     assert!(matches_template("{0} min ago", "5 min ago"));
-    assert!(matches_template("Last backup {0} ({1})", "Last backup 5 min ago (a.db)"));
+    assert!(matches_template(
+        "Last backup {0} ({1})",
+        "Last backup 5 min ago (a.db)"
+    ));
     assert!(!matches_template("{0} min", "5 min ago"));
 }

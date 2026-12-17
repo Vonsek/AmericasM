@@ -15,6 +15,7 @@ pub mod delta_patch;
 pub mod game_dir;
 pub mod host;
 pub mod host_profiles;
+pub mod host_i18n;
 pub mod host_settings;
 pub mod hub;
 pub mod launch_watch;

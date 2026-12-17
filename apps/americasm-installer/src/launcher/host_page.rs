@@ -11,6 +11,7 @@ use super::{
     VERSION, button, content_column, focused, group, hit, hit_cursor, hover, input_style, row_card,
     spinner, wrapped,
 };
+use americasm_installer::host_i18n::{HOST_LANGS, HostLang, tr, trf};
 
 /// A text field for the Host page.
 fn host_field(st: &mut State, g: &mut Gfx, id: Id, r: R, placeholder: &str, mono: bool) {
@@ -71,25 +72,79 @@ fn choice_card(st: &mut State, g: &mut Gfx, id: Id, r: R, title: &str, sub: &str
     );
 }
 
-fn uptime_text(secs: u64) -> String {
+fn uptime_text(lang: HostLang, secs: u64) -> String {
     match secs {
-        0..60 => "just started".to_owned(),
-        60..3600 => format!("up {} min", secs / 60),
-        _ => format!("up {} h {} min", secs / 3600, secs % 3600 / 60),
+        0..60 => tr(lang, "just started").to_owned(),
+        60..3600 => trf(lang, "up {0} min", &[&(secs / 60)]),
+        _ => trf(
+            lang,
+            "up {0} h {1} min",
+            &[&(secs / 3600), &(secs % 3600 / 60)],
+        ),
     }
+}
+
+/// The language switch: one small pill per language, right-aligned at `right`. Returns its width.
+fn language_switch(st: &mut State, g: &mut Gfx, right: f32, y: f32) -> f32 {
+    let (pw, ph, gap) = (40.0, 30.0, 6.0);
+    let total = HOST_LANGS.len() as f32 * (pw + gap) - gap;
+    let mut px = right - total;
+    for (i, (lang, _, name, short)) in HOST_LANGS.iter().enumerate() {
+        let id = Id::HostLang(i as u8);
+        let r = R::new(px, y, pw, ph);
+        let on = st.host.lang == *lang;
+        hit(st, id.clone(), r);
+        let hv = hover(st, &id);
+        g.round(r, 8.0, if on { GREEN.a(0.18) } else { BG_INSET });
+        g.round(r, 8.0, BG_SURFACE_HI.a(0.5 * hv));
+        g.round_stroke(
+            r,
+            8.0,
+            if on { GREEN_HI } else { BORDER },
+            if on { 2.0 } else { 1.0 },
+        );
+        if focused(st, &id) {
+            g.round_stroke(r, 8.0, ui::BLUE, 2.0);
+        }
+        g.text(short, r, ts::SMALL_M, if on { WHITE } else { TEXT_2 });
+        if hv > 0.5 {
+            g.text(
+                name,
+                R::new(right - 220.0, y + ph + 4.0, 220.0, 18.0),
+                {
+                    let mut t = ts::SMALL;
+                    t.align = super::super::gfx::Align::Right;
+                    t
+                },
+                TEXT_3,
+            );
+        }
+        px += pw + gap;
+    }
+    total
 }
 
 pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     use super::super::host::{HostMode, PLAYER_CHOICES};
     use americasm_installer::server_host::{ServerKind, Step};
 
+    let lang = st.host.lang;
     let (x, w) = content_column(st, 860.0);
     let mut y = y0 + (st.view.h * 0.05).clamp(24.0, 56.0);
-    g.text("Host a Server", R::new(x, y, w, 40.0), left(ts::H1), WHITE);
+    let switch_w = language_switch(st, g, x + w, y + 5.0);
+    g.text(
+        tr(lang, "Host a Server"),
+        R::new(x, y, (w - switch_w - 12.0).max(0.0), 40.0),
+        left(ts::H1),
+        WHITE,
+    );
     y += 44.0;
     y += wrapped(
         g,
-        "Run your own AmericasM server on this PC. You and your friends join it like any other server.",
+        tr(
+            lang,
+            "Run your own AmericasM server on this PC. You and your friends join it like any other server.",
+        ),
         x,
         y,
         w,
@@ -99,7 +154,7 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
 
     // Servers made on this PC.
     if !st.host.servers.is_empty() {
-        y = group(g, "Your servers", x, y, w);
+        y = group(g, tr(lang, "Your servers"), x, y, w);
         for i in 0..st.host.servers.len() {
             let (name, folder, port, live, starting) = {
                 let s = &st.host.servers[i];
@@ -115,16 +170,19 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
             row_card(g, rr);
             let (status, c) = match (live, starting) {
                 (Some(l), _) => (
-                    format!(
-                        "Running · {} of {} players · {}",
-                        l.players,
-                        l.max_players,
-                        uptime_text(l.uptime_secs)
+                    trf(
+                        lang,
+                        "Running · {0} of {1} players · {2}",
+                        &[
+                            &l.players,
+                            &l.max_players,
+                            &uptime_text(lang, l.uptime_secs),
+                        ],
                     ),
                     OK,
                 ),
-                (None, true) => ("Starting...".to_owned(), WARN),
-                (None, false) => ("Stopped".to_owned(), TEXT_3),
+                (None, true) => (tr(lang, "Starting...").to_owned(), WARN),
+                (None, false) => (tr(lang, "Stopped").to_owned(), TEXT_3),
             };
             g.text(
                 &name,
@@ -150,7 +208,7 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
                 );
             }
             g.text(
-                &format!("{folder}  ·  port {port}"),
+                &trf(lang, "{0}  ·  port {1}", &[&folder, &port]),
                 R::new(rr.x + 22.0, rr.y + 68.0, rr.w - 44.0, 20.0),
                 left(T::new(12.5, Weight::Regular).mono()),
                 TEXT_3,
@@ -171,7 +229,7 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
                     st,
                     g,
                     Id::HostJoin(i),
-                    "Join my server",
+                    tr(lang, "Join my server"),
                     Icon::Play,
                     BtnKind::Primary,
                 );
@@ -179,7 +237,7 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
                     st,
                     g,
                     Id::HostPanel(i),
-                    "Control panel",
+                    tr(lang, "Control panel"),
                     Icon::Sliders,
                     BtnKind::Secondary,
                 );
@@ -187,18 +245,25 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
                     st,
                     g,
                     Id::HostInvite(i),
-                    "Invite friends",
+                    tr(lang, "Invite friends"),
                     Icon::Users,
                     BtnKind::Secondary,
                 );
-                put(st, g, Id::HostStop(i), "Stop", Icon::Close, BtnKind::Ghost);
+                put(
+                    st,
+                    g,
+                    Id::HostStop(i),
+                    tr(lang, "Stop"),
+                    Icon::Close,
+                    BtnKind::Ghost,
+                );
             } else {
                 if !starting {
                     put(
                         st,
                         g,
                         Id::HostStart(i),
-                        "Start",
+                        tr(lang, "Start"),
                         Icon::Play,
                         BtnKind::Primary,
                     );
@@ -207,7 +272,7 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
                     st,
                     g,
                     Id::HostOpenFolder(i),
-                    "Open folder",
+                    tr(lang, "Open folder"),
                     Icon::Folder,
                     BtnKind::Secondary,
                 );
@@ -215,7 +280,7 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
                     st,
                     g,
                     Id::HostEditConfig(i),
-                    "Edit config",
+                    tr(lang, "Edit config"),
                     Icon::FileText,
                     BtnKind::Secondary,
                 );
@@ -223,7 +288,7 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
                     st,
                     g,
                     Id::HostFirewall(i),
-                    "Allow through firewall",
+                    tr(lang, "Allow through firewall"),
                     Icon::Shield,
                     BtnKind::Ghost,
                 );
@@ -232,7 +297,10 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         }
         y += wrapped(
             g,
-            "Friends on your Wi-Fi join with Invite friends. Friends over the internet need UDP port 30120 and TCP port 30122 open on your router, or a VPS. Guide: docs/START_HERE.md on the AmericasM GitHub page.",
+            tr(
+                lang,
+                "Friends on your Wi-Fi join with Invite friends. Friends over the internet need UDP port 30120 and TCP port 30122 open on your router, or a VPS. Guide: docs/START_HERE.md on the AmericasM GitHub page.",
+            ),
             x + 2.0,
             y,
             w - 4.0,
@@ -242,10 +310,10 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     }
 
     // Make a new server.
-    y = group(g, "Make a new server", x, y, w);
+    y = group(g, tr(lang, "Make a new server"), x, y, w);
     let Some(mode) = st.host.mode else {
         g.text(
-            "How do you want to set up your server?",
+            tr(lang, "How do you want to set up your server?"),
             R::new(x, y, w, 24.0),
             left(ts::LABEL),
             TEXT,
@@ -257,8 +325,11 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
             g,
             Id::HostMode(0),
             R::new(x, y, cw, 104.0),
-            "Easy",
-            "Three short choices in plain words. Best if you haven't run a server before.",
+            tr(lang, "Easy"),
+            tr(
+                lang,
+                "Three short choices in plain words. Best if you haven't run a server before.",
+            ),
             false,
         );
         choice_card(
@@ -266,8 +337,11 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
             g,
             Id::HostMode(1),
             R::new(x + cw + 12.0, y, cw, 104.0),
-            "Advanced",
-            "You pick the folder and every number. Then edit the config file by hand.",
+            tr(lang, "Advanced"),
+            tr(
+                lang,
+                "You pick the folder and every number. Then edit the config file by hand.",
+            ),
             false,
         );
         return y + 104.0 + 60.0 - y0;
@@ -286,11 +360,14 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     };
     label(
         g,
-        if advanced {
-            "Server name (sv_hostname)"
-        } else {
-            "What is your server called?"
-        },
+        tr(
+            lang,
+            if advanced {
+                "Server name (sv_hostname)"
+            } else {
+                "What is your server called?"
+            },
+        ),
         iy,
     );
     iy += 28.0;
@@ -306,11 +383,14 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
 
     label(
         g,
-        if advanced {
-            "Starter (preset and recipe)"
-        } else {
-            "What kind of server?"
-        },
+        tr(
+            lang,
+            if advanced {
+                "Starter (preset and recipe)"
+            } else {
+                "What kind of server?"
+            },
+        ),
         iy,
     );
     iy += 30.0;
@@ -322,8 +402,8 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
             g,
             Id::HostKind(k as u8),
             R::new(ix + k as f32 * (kw + 10.0), iy, kw, 96.0),
-            kind.label(),
-            kind.sentence(),
+            tr(lang, kind.label()),
+            tr(lang, kind.sentence()),
             on,
         );
     }
@@ -331,7 +411,7 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
 
     if advanced {
         let half = (iw - 12.0) / 2.0;
-        label(g, "Max players (sv_maxclients, 1 to 1024)", iy);
+        label(g, tr(lang, "Max players (sv_maxclients, 1 to 1024)"), iy);
         iy += 28.0;
         host_field(
             st,
@@ -342,7 +422,7 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
             true,
         );
         iy += 62.0;
-        label(g, "Folder (must be new or empty)", iy);
+        label(g, tr(lang, "Folder (must be new or empty)"), iy);
         iy += 28.0;
         host_field(
             st,
@@ -355,7 +435,10 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         iy += 58.0;
         iy += wrapped(
             g,
-            "Ports, the control panel address and every other setting are in the config file: use Edit config after it is made, or the control panel's Advanced setup.",
+            tr(
+                lang,
+                "Ports, the control panel address and every other setting are in the config file: use Edit config after it is made, or the control panel's Advanced setup.",
+            ),
             ix,
             iy,
             iw,
@@ -363,7 +446,7 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
             TEXT_3,
         ) + 16.0;
     } else {
-        label(g, "How many players at once?", iy);
+        label(g, tr(lang, "How many players at once?"), iy);
         iy += 30.0;
         let mut px = ix;
         for (i, n) in PLAYER_CHOICES.iter().enumerate() {
@@ -384,7 +467,7 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
             px += 86.0;
         }
         g.text(
-            "64 is fine for most servers.",
+            tr(lang, "64 is fine for most servers."),
             R::new(px + 8.0, iy + 9.0, (ix + iw - px - 8.0).max(0.0), 22.0),
             left(ts::SMALL),
             TEXT_3,
@@ -396,7 +479,7 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
             .map_or_else(String::new, |f| f.display().to_string());
         iy += wrapped(
             g,
-            &format!("It goes in {folder}"),
+            &trf(lang, "It goes in {0}", &[&folder]),
             ix,
             iy,
             iw,
@@ -425,7 +508,7 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
                 g.round(R::new(ix + 5.0, iy + 7.0, 8.0, 8.0), 4.0, TEXT_3.a(0.5));
             }
             g.text(
-                s.text(),
+                tr(lang, s.text()),
                 R::new(ix + 28.0, iy, iw - 28.0, 22.0),
                 left(ts::BODY),
                 c,
@@ -435,13 +518,17 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     } else {
         if let Some(err) = st.host.error.clone() {
             icon(g, Icon::Alert, ix, iy + 2.0, 18.0, DANGER);
+            let err = americasm_installer::host_i18n::tx(lang, &err);
             iy += wrapped(g, &err, ix + 26.0, iy, iw - 26.0, ts::BODY, DANGER) + 12.0;
         }
-        let label = if advanced {
-            "Create server"
-        } else {
-            "Create my server"
-        };
+        let label = tr(
+            lang,
+            if advanced {
+                "Create server"
+            } else {
+                "Create my server"
+            },
+        );
         let bw = ui::button_width(g, label, true);
         button(
             st,
@@ -452,11 +539,14 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
             Some(Icon::Download),
             BtnKind::Primary,
         );
-        let other = if advanced {
-            "Switch to Easy"
-        } else {
-            "Switch to Advanced"
-        };
+        let other = tr(
+            lang,
+            if advanced {
+                "Switch to Easy"
+            } else {
+                "Switch to Advanced"
+            },
+        );
         let ow = ui::button_width(g, other, false);
         button(
             st,
@@ -470,8 +560,10 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         iy += 62.0;
         iy += wrapped(
             g,
-            &format!(
-                "Downloads the server for version {VERSION} from the official GitHub release and checks it against the release's checksums before anything is installed."
+            &trf(
+                lang,
+                "Downloads the server for version {0} from the official GitHub release and checks it against the release's checksums before anything is installed.",
+                &[&VERSION],
             ),
             ix,
             iy,

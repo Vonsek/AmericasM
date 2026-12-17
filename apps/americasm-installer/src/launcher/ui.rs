@@ -99,6 +99,8 @@ pub enum Id {
     ToastClose,
     /// Host page: 0 Easy, 1 Advanced.
     HostMode(u8),
+    /// Host page language (`host_i18n::HOST_LANGS` index).
+    HostLang(u8),
     HostName,
     HostKind(u8),
     HostPlayers(u8),

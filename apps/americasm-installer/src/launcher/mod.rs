@@ -2823,6 +2823,14 @@ impl State {
                         TextBox::new(&root.join("My Server").display().to_string());
                 }
             }
+            Id::HostLang(i) => {
+                if let Some((lang, ..)) =
+                    americasm_installer::host_i18n::HOST_LANGS.get(usize::from(i))
+                {
+                    self.host.lang = *lang;
+                    let _ = americasm_installer::host_i18n::save(*lang);
+                }
+            }
             Id::HostName | Id::HostMaxInput | Id::HostFolderInput => {
                 self.focus = Some(id.clone());
                 self.start_caret();
