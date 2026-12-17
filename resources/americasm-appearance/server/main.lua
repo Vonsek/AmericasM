@@ -229,19 +229,26 @@ local function finish(pid, save, reason)
         apply(pid, undoPatch(s.baseline, s.tried))
         result.appearance = s.baseline
     end
-    if s.identity then
-        kvpDelete(REVERT_KVP .. s.identity)
-    end
     TriggerClientEvent("americasm-appearance:closed", pid, {
         ok = result.ok, price = result.price, changed = result.changed, reason = result.reason, mode = s.mode,
     })
-    if type(s.cb) == "function" then
-        local ok, err = pcall(s.cb, result)
-        if not ok then
-            print(("[%s] OpenCreator callback of %s failed: %s"):format(RESOURCE, tostring(s.invoker), tostring(err)))
+    -- Money and the look are settled above. The rest (a disk write and other resources' handlers)
+    -- runs on the next ticks so one purchase stays inside the per-call watchdog budget.
+    SetTimeout(0, function()
+        if s.identity and sessions[pid] == nil then -- a new session has written its own undo
+            kvpDelete(REVERT_KVP .. s.identity)
         end
-    end
-    TriggerEvent("americasm-appearance:finished", pid, result)
+        SetTimeout(0, function()
+            if type(s.cb) == "function" then
+                local ok, err = pcall(s.cb, result)
+                if not ok then
+                    print(("[%s] OpenCreator callback of %s failed: %s"):format(RESOURCE, tostring(s.invoker),
+                        tostring(err)))
+                end
+            end
+            TriggerEvent("americasm-appearance:finished", pid, result)
+        end)
+    end)
     return result
 end
 
