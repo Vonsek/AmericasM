@@ -13,16 +13,15 @@ use std::time::{Duration, Instant};
 
 use americasm_proto::{BotMode, ServerProfile};
 use americasm_resources::ResourceCatalog;
+use americasm_server::config::write_config_atomically;
+use americasm_server::server_cfg::{
+    is_cfg_path, patch_server_cfg_keys, render_server_cfg, setup_wizard_updates,
+};
 use americasm_server::{
     DEFAULT_ADMIN_TOKEN_FILE, LogRingLayer, OneSyncPopulationMode, Server, ServerCommand,
     ServerConfig, ServerVisibility, SetupWizardConfig, StorageDsn, WorldPreset,
     derive_asset_http_bind, ensure_admin_token_file, format_port_forwarding_hint,
-    format_startup_summary_card_with_asset_port, global_log_buffer, parse_bind_port,
-    render_server_toml, resolve_default_db_path,
-};
-use americasm_server::config::write_config_atomically;
-use americasm_server::server_cfg::{
-    is_cfg_path, patch_server_cfg_keys, render_server_cfg, setup_wizard_updates,
+    global_log_buffer, parse_bind_port, render_server_toml, resolve_default_db_path,
 };
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -46,7 +45,12 @@ struct Cli {
     #[arg(long, hide = true, requires = "supervise")]
     worker_crash_count: Option<u32>,
 
-    #[arg(long, hide = true, requires = "worker_crash_count", default_value_t = 0)]
+    #[arg(
+        long,
+        hide = true,
+        requires = "worker_crash_count",
+        default_value_t = 0
+    )]
     worker_last_crash: u64,
 
     /// Config file: `server.cfg` (one command per line) or `server.toml`. Without it the server
@@ -143,6 +147,10 @@ struct Cli {
     /// Development mode: restart a resource automatically when one of its files is saved.
     #[arg(long, default_value_t = false)]
     dev: bool,
+
+    /// Don't open the control panel in a web browser on the first start (Windows only).
+    #[arg(long, default_value_t = false)]
+    no_browser: bool,
 }
 
 fn main() -> ExitCode {
@@ -194,6 +202,8 @@ fn run_server() -> std::result::Result<(), String> {
     let default_name = config_path
         .file_name()
         .is_some_and(|n| n == "server.cfg" || n == "server.toml");
+    // First start: the config or the admin token was created just now.
+    let mut first_launch = false;
     let mut cfg = if config_path.exists() {
         if cli.config.is_none() && is_cfg_file {
             tracing::info!(config = %config_label, "using server.cfg");
@@ -211,12 +221,16 @@ fn run_server() -> std::result::Result<(), String> {
             .as_deref()
             .unwrap_or_else(|| Path::new("resources"));
         let written = if is_cfg_file {
-            americasm_server::server_cfg::write_first_run_server_cfg(&config_path, Some(res_dir_hint))
+            americasm_server::server_cfg::write_first_run_server_cfg(
+                &config_path,
+                Some(res_dir_hint),
+            )
         } else {
             americasm_server::config::write_first_run_server_toml(&config_path, Some(res_dir_hint))
         };
         match written {
             Ok(true) => {
+                first_launch = true;
                 let abs = std::env::current_dir()
                     .map(|d| d.join(&config_path))
                     .unwrap_or_else(|_| config_path.clone());
@@ -351,6 +365,7 @@ fn run_server() -> std::result::Result<(), String> {
         match ensure_admin_token_file(&default_tok_path) {
             Ok((tok, created)) => {
                 if created {
+                    first_launch = true;
                     tracing::info!(
                         path = %default_tok_path.display(),
                         "generated strong random admin token for built-in localhost Web Admin Panel"
@@ -437,34 +452,31 @@ fn run_server() -> std::result::Result<(), String> {
             .map_err(|err| format!("Startup error: supervisor setup failed ({err})."))?;
     }
 
-    let panel_url = server.web_panel_addr().map(|addr| format!("http://{addr}"));
     let asset_port = server.asset_http_addr().map(|a| a.port());
     let local_addr = server.local_addr();
-    let join_hint = if local_addr.ip().is_unspecified() {
-        format!("127.0.0.1:{}", local_addr.port())
-    } else {
-        local_addr.to_string()
-    };
-    let summary_card = format_startup_summary_card_with_asset_port(
-        &server.config().name,
-        &local_addr.to_string(),
+    let panel_link = server.issue_panel_login_link();
+    let panel_plain = server.web_panel_addr().map(|addr| format!("http://{addr}"));
+    let welcome = WelcomeInfo {
+        name: server.config().name.clone(),
+        game_port: local_addr.port(),
+        bound_ip: local_addr.ip(),
+        lan_ip: guess_lan_ip(),
         asset_port,
-        panel_url.as_deref(),
-        token_file_used.as_deref(),
-        server.config().db_path.as_deref(),
-        server.resource_manager().catalog().running().len(),
-        server.config().max_players,
-        server.config().profile,
-        server.config().onesync_population_mode,
-    );
-    let _ = writeln!(io::stdout(), "\n{summary_card}\n");
-    let _ = writeln!(
-        io::stdout(),
-        "Server listening on UDP {} (port {}) -- join locally at {}\n",
-        local_addr,
-        local_addr.port(),
-        join_hint,
-    );
+        panel_link: panel_link.clone(),
+        panel_plain,
+        token_file: token_file_used.clone(),
+        resources_running: server.resource_manager().catalog().running().len(),
+        max_players: server.config().max_players,
+    };
+    let _ = writeln!(io::stdout(), "\n{}\n", format_welcome_block(&welcome));
+    if let Some(link) = panel_link.as_deref()
+        && first_launch
+        && !cli.no_browser
+        && cli.worker_crash_count.unwrap_or(0) == 0
+        && io::stdout().is_terminal()
+    {
+        open_in_browser(link);
+    }
 
     tracing::info!(
         name = %server.config().name,
@@ -520,6 +532,16 @@ fn run_server() -> std::result::Result<(), String> {
         }
 
         while let Ok(line) = cmd_rx.try_recv() {
+            if line.trim().eq_ignore_ascii_case("panel") {
+                let text = match server.issue_panel_login_link() {
+                    Some(link) => format!(
+                        "Your control panel: {link}\n  (works once, for 10 minutes)"
+                    ),
+                    None => "The control panel is off, or it doesn't listen on 127.0.0.1. Set web_panel_bind = \"127.0.0.1:40120\" to use it.".to_owned(),
+                };
+                let _ = writeln!(io::stdout(), "{text}");
+                continue;
+            }
             match ServerCommand::parse(&line) {
                 Ok(Some(cmd)) => {
                     let (output, quit) = server.execute_command(cmd);
@@ -577,6 +599,115 @@ fn run_server() -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// What the plain-language start block shows.
+struct WelcomeInfo {
+    name: String,
+    game_port: u16,
+    bound_ip: std::net::IpAddr,
+    lan_ip: Option<std::net::IpAddr>,
+    asset_port: Option<u16>,
+    panel_link: Option<String>,
+    panel_plain: Option<String>,
+    token_file: Option<PathBuf>,
+    resources_running: usize,
+    max_players: u16,
+}
+
+/// The block printed on every start: where players join, the panel link, how to stop. Plain
+/// words only, no engine terms.
+fn format_welcome_block(w: &WelcomeInfo) -> String {
+    let line = "=".repeat(72);
+    let mut out = String::new();
+    out.push_str(&line);
+    out.push_str(&format!("\n  {} is running\n\n", w.name));
+    let port = w.game_port;
+    if w.bound_ip.is_loopback() {
+        out.push_str(&format!(
+            "  Join from this PC:            127.0.0.1:{port}\n"
+        ));
+        out.push_str("  (Only this PC can join. Set the address in the config to 0.0.0.0 to let others in.)\n");
+    } else {
+        out.push_str(&format!(
+            "  Join from this PC:            127.0.0.1:{port}\n"
+        ));
+        match w.lan_ip {
+            Some(ip) if !w.bound_ip.is_unspecified() && ip != w.bound_ip => {
+                out.push_str(&format!(
+                    "  Players on your network join: {}:{port}\n",
+                    w.bound_ip
+                ));
+            }
+            Some(ip) => {
+                out.push_str(&format!("  Players on your network join: {ip}:{port}\n"));
+            }
+            None if !w.bound_ip.is_unspecified() => {
+                out.push_str(&format!(
+                    "  Players on your network join: {}:{port}\n",
+                    w.bound_ip
+                ));
+            }
+            None => {}
+        }
+        let doors = match w.asset_port {
+            Some(a) => format!("UDP {port} and TCP {a}"),
+            None => format!("UDP {port}"),
+        };
+        out.push_str(&format!(
+            "  Friends over the internet:    open {doors} on your router, or host on a VPS\n                                (guide: docs/START_HERE.md)\n"
+        ));
+    }
+    out.push('\n');
+    match (&w.panel_link, &w.panel_plain) {
+        (Some(link), _) => {
+            out.push_str(&format!("  Your control panel:           {link}\n"));
+            out.push_str("                                (works once, for 10 minutes; type 'panel' for a new link)\n");
+        }
+        (None, Some(plain)) => {
+            out.push_str(&format!("  Your control panel:           {plain}\n"));
+            if let Some(tok) = &w.token_file {
+                out.push_str(&format!(
+                    "                                (sign in with the token in {})\n",
+                    tok.display()
+                ));
+            }
+        }
+        (None, None) => {
+            out.push_str("  Your control panel:           off (set web_panel_bind = \"127.0.0.1:40120\" to turn it on)\n");
+        }
+    }
+    out.push_str(&format!(
+        "\n  Scripts running: {}    Max players: {}\n",
+        w.resources_running, w.max_players
+    ));
+    out.push_str("  Stop the server: press Ctrl+C or type quit. Type help for all commands.\n");
+    out.push_str(&line);
+    out
+}
+
+/// This PC's address on the home network, found by asking the OS which interface would route
+/// to the internet. Sends no packets.
+fn guess_lan_ip() -> Option<std::net::IpAddr> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.0.2.1:9").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+}
+
+/// Opens a URL in the default browser (Windows only; elsewhere nothing happens).
+fn open_in_browser(url: &str) {
+    #[cfg(windows)]
+    {
+        // `explorer <url>` hands the URL to the default browser without a shell.
+        if let Err(err) = std::process::Command::new("explorer.exe").arg(url).spawn() {
+            tracing::warn!(%err, "could not open the control panel in a browser");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+    }
+}
+
 struct StartupBindSnapshot {
     bind: String,
     asset_http_bind: Option<String>,
@@ -601,10 +732,7 @@ impl StartupBindSnapshot {
                 .is_some_and(|t| !t.trim().is_empty()),
             web_panel_bind: cfg.web_panel_bind.clone(),
             rcon_bind: cfg.rcon_bind.clone(),
-            has_rcon_password: cfg
-                .rcon_password
-                .as_deref()
-                .is_some_and(|p| !p.is_empty()),
+            has_rcon_password: cfg.rcon_password.as_deref().is_some_and(|p| !p.is_empty()),
             database_url: cfg.database_url.clone(),
             db_path: cfg.db_path.clone(),
         }
@@ -640,7 +768,9 @@ fn validate_startup_resources(
     };
     for res_name in &cfg.ensured_resources {
         // `ensure [folder]` starts whatever is in the folder; it is resolved when the server starts.
-        if cfg.disabled_resources.contains(res_name) || americasm_resources::is_category_dir_name(res_name) {
+        if cfg.disabled_resources.contains(res_name)
+            || americasm_resources::is_category_dir_name(res_name)
+        {
             continue;
         }
         if catalog.discovered().contains_key(res_name) {
@@ -670,7 +800,9 @@ fn validate_startup_resources(
     Ok(())
 }
 
-fn detect_busy_socket(snap: &StartupBindSnapshot) -> (&'static str, String, u16, &'static str, &'static str) {
+fn detect_busy_socket(
+    snap: &StartupBindSnapshot,
+) -> (&'static str, String, u16, &'static str, &'static str) {
     if UdpSocket::bind(&snap.bind)
         .err()
         .is_some_and(|e| e.kind() == io::ErrorKind::AddrInUse)
@@ -733,13 +865,7 @@ fn detect_busy_socket(snap: &StartupBindSnapshot) -> (&'static str, String, u16,
             .is_some_and(|e| e.kind() == io::ErrorKind::AddrInUse)
     {
         let port = parse_bind_port(&snap.rcon_bind, 30121);
-        return (
-            "TCP",
-            snap.rcon_bind.clone(),
-            port,
-            "rcon_bind",
-            "[admin]",
-        );
+        return ("TCP", snap.rcon_bind.clone(), port, "rcon_bind", "[admin]");
     }
     let port = parse_bind_port(&snap.bind, americasm_proto::DEFAULT_PORT);
     ("UDP", snap.bind.clone(), port, "bind", "[server]")
@@ -951,7 +1077,12 @@ fn run_init_setup(cli: &Cli, config_path: &Path) -> Result<()> {
         let mut file = americasm_server::config::private_file_options()
             .create_new(true)
             .open(config_path)
-            .with_context(|| format!("--preset needs a new config path: {}", config_path.display()))?;
+            .with_context(|| {
+                format!(
+                    "--preset needs a new config path: {}",
+                    config_path.display()
+                )
+            })?;
         file.write_all(text.as_bytes())
             .with_context(|| format!("failed to write {}", config_path.display()))?;
     } else {
@@ -1053,5 +1184,49 @@ mod tests {
         let mut coarse = [ms(15), ms(16), ms(15), ms(1), ms(16)];
         assert_eq!(sleep_margin_for(&mut coarse), ms(16));
         assert_eq!(sleep_margin_for(&mut []), ms(16));
+    }
+
+    fn welcome(bound: &str, link: Option<&str>) -> WelcomeInfo {
+        WelcomeInfo {
+            name: "Test Town".to_owned(),
+            game_port: 30120,
+            bound_ip: bound.parse().unwrap(),
+            lan_ip: Some("192.168.1.20".parse().unwrap()),
+            asset_port: Some(30122),
+            panel_link: link.map(str::to_owned),
+            panel_plain: Some("http://127.0.0.1:40120".to_owned()),
+            token_file: Some(PathBuf::from("admin_token.txt")),
+            resources_running: 12,
+            max_players: 64,
+        }
+    }
+
+    #[test]
+    fn welcome_block_says_where_to_join_and_the_panel_link() {
+        let text = format_welcome_block(&welcome(
+            "0.0.0.0",
+            Some("http://127.0.0.1:40120/?code=ABCD"),
+        ));
+        assert!(text.contains("Test Town is running"));
+        assert!(text.contains("127.0.0.1:30120"));
+        assert!(text.contains("Players on your network join: 192.168.1.20:30120"));
+        assert!(text.contains("open UDP 30120 and TCP 30122"));
+        assert!(text.contains("http://127.0.0.1:40120/?code=ABCD"));
+        assert!(text.contains("works once, for 10 minutes"));
+        assert!(text.contains("Ctrl+C"));
+        for word in ["OneSync", "LMP2", "AEAD", "tick", "bind"] {
+            assert!(
+                !text.contains(word),
+                "engine word {word} in the start block"
+            );
+        }
+    }
+
+    #[test]
+    fn welcome_block_without_one_click_link_names_the_token_file() {
+        let text = format_welcome_block(&welcome("127.0.0.1", None));
+        assert!(text.contains("Only this PC can join"));
+        assert!(text.contains("http://127.0.0.1:40120"));
+        assert!(text.contains("admin_token.txt"));
     }
 }

@@ -4796,6 +4796,15 @@ impl Server {
         self.web_panel.as_ref().map(AdminHttpServer::local_addr)
     }
 
+    /// A one-click panel link with a fresh one-time code (`http://127.0.0.1:PORT/?code=...`).
+    /// `None` when the panel is off or not on loopback.
+    pub fn issue_panel_login_link(&mut self) -> Option<String> {
+        let panel = self.web_panel.as_mut()?;
+        let addr = panel.local_addr();
+        let code = panel.issue_panel_login_code(Instant::now())?;
+        Some(format!("http://{addr}/?code={code}"))
+    }
+
     pub fn economy(&self) -> &EconomyStore {
         &self.economy
     }

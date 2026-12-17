@@ -543,6 +543,8 @@ pub struct AdminHttpServer {
     auth_failures: HashMap<IpAddr, AdminAuthFailureWindow>,
     pending: Vec<PendingAdminConn>,
     features: AdminFeatureHost,
+    /// One-click panel sign-in (loopback web panel only).
+    panel_sessions: Option<crate::panel_session::PanelSessions>,
 }
 
 impl AdminHttpServer {
@@ -609,7 +611,15 @@ impl AdminHttpServer {
             auth_failures: HashMap::new(),
             pending: Vec::with_capacity(MAX_PENDING_ADMIN_CONNS),
             features: AdminFeatureHost::new_default(),
+            panel_sessions: (serve_web_ui && local_addr.ip().is_loopback())
+                .then(crate::panel_session::PanelSessions::new),
         })
+    }
+
+    /// A one-time sign-in code for the built-in panel (works once, for 10 minutes). `None` when
+    /// the panel isn't served on loopback.
+    pub fn issue_panel_login_code(&mut self, now: Instant) -> Option<String> {
+        self.panel_sessions.as_mut()?.issue_code(now)
     }
 
     /// Configures the persistent F02 [`WhitelistAppStore`] and optional SQLite WAL path.
@@ -1040,7 +1050,8 @@ impl AdminHttpServer {
                     return Err((429, r#"{"error":"auth throttled"}"#));
                 }
                 let token = extract_bearer_token(&headers).unwrap_or("");
-                if !verify_token_hash_ct(&self.token_hash, token) {
+                let session_ok = token.is_empty() && self.panel_session_ok(&headers, now);
+                if !session_ok && !verify_token_hash_ct(&self.token_hash, token) {
                     if !token.is_empty() {
                         let _ = self.record_auth_failure(limit_ip, now);
                     }
@@ -1062,7 +1073,8 @@ impl AdminHttpServer {
             return Err((429, r#"{"error":"auth throttled"}"#));
         }
         let token = extract_bearer_token(&headers).unwrap_or("");
-        if !verify_token_hash_ct(&self.token_hash, token) {
+        let session_ok = token.is_empty() && self.panel_session_ok(&headers, now);
+        if !session_ok && !verify_token_hash_ct(&self.token_hash, token) {
             let _ = self.record_auth_failure(limit_ip, now);
             return Err((401, r#"{"error":"unauthorized"}"#));
         }
@@ -1329,9 +1341,15 @@ impl AdminHttpServer {
             return build_json_response(429, r#"{"error":"auth throttled"}"#);
         }
 
+        // One-click panel sign-in: trade the printed one-time code for a session cookie.
+        if let Some(resp) = self.handle_panel_session_route(method, path, body_str, header_str, limit_ip, now) {
+            return resp;
+        }
+
         // Constant-time BLAKE3 bearer token verification on EVERY API request!
         let provided_token = extract_bearer_token(header_str).unwrap_or("");
-        if !verify_token_hash_ct(&self.token_hash, provided_token) {
+        let session_ok = provided_token.is_empty() && self.panel_session_ok(header_str, now);
+        if !session_ok && !verify_token_hash_ct(&self.token_hash, provided_token) {
             // Only a wrong token is a guess. A request with no token is refused without counting:
             // any web page the admin opens can send those to 127.0.0.1 (no-cors fetch, CORS
             // preflight), and counting them let a page lock the admin out of their own panel.
@@ -1341,7 +1359,11 @@ impl AdminHttpServer {
             return build_json_response(401, r#"{"error":"unauthorized"}"#);
         }
 
-        let caller = self.resolve_caller(ip, header_str, provided_token);
+        let mut caller = self.resolve_caller(ip, header_str, provided_token);
+        if session_ok {
+            // A panel session acts as the admin token's holder.
+            caller.bearer_cred_fp = self.token_hash;
+        }
 
         // F20 per-request live UTC shift & explicit ACE deny verification when delegated operator headers are present.
         if let Some(err_resp) = self.check_temp_shift_headers(header_str) {
@@ -1696,6 +1718,68 @@ impl AdminHttpServer {
             build_static_response(status, "text/plain; version=0.0.4; charset=utf-8", &body)
         } else {
             build_json_response(status, &body)
+        }
+    }
+
+    /// True when the request carries a live panel session cookie and the panel header.
+    fn panel_session_ok(&mut self, header_str: &str, now: Instant) -> bool {
+        let Some(sessions) = self.panel_sessions.as_mut() else {
+            return false;
+        };
+        let header_ok = extract_header(header_str, crate::panel_session::PANEL_HEADER)
+            .is_some_and(|v| v.trim() == "1");
+        header_ok
+            && crate::panel_session::cookie_from_headers(header_str)
+                .is_some_and(|tok| sessions.session_valid(tok, now))
+    }
+
+    /// `POST /v1/panel/login {"code":"..."}` and `POST /v1/panel/logout`.
+    fn handle_panel_session_route(
+        &mut self,
+        method: &str,
+        path: &str,
+        body_str: &str,
+        header_str: &str,
+        limit_ip: IpAddr,
+        now: Instant,
+    ) -> Option<Vec<u8>> {
+        if method != "POST" || !matches!(path, "/v1/panel/login" | "/v1/panel/logout") {
+            return None;
+        }
+        let Some(sessions) = self.panel_sessions.as_mut() else {
+            return Some(build_json_response(
+                404,
+                r#"{"error":"one-click sign-in is only available when the panel listens on 127.0.0.1"}"#,
+            ));
+        };
+        if extract_header(header_str, crate::panel_session::PANEL_HEADER).map(str::trim) != Some("1") {
+            return Some(build_json_response(400, r#"{"error":"missing panel header"}"#));
+        }
+        if path == "/v1/panel/logout" {
+            if let Some(tok) = crate::panel_session::cookie_from_headers(header_str) {
+                sessions.revoke(tok);
+            }
+            return Some(build_json_response_with_cookie(
+                200,
+                r#"{"ok":true}"#,
+                &crate::panel_session::clear_cookie_value(),
+            ));
+        }
+        let code = parse_json_str(body_str, "code").unwrap_or_default();
+        match sessions.exchange(&code, now) {
+            Some(tok) => Some(build_json_response_with_cookie(
+                200,
+                r#"{"ok":true}"#,
+                &crate::panel_session::set_cookie_value(&tok),
+            )),
+            None => {
+                // A wrong code is a guess, like a wrong token.
+                let _ = self.record_auth_failure(limit_ip, now);
+                Some(build_json_response(
+                    401,
+                    r#"{"error":"that sign-in link has expired or was already used","hint":"Use the newest panel link printed in the server window. Each link works once, for 10 minutes. Type panel in the server window for a new one."}"#,
+                ))
+            }
         }
     }
 
@@ -5077,6 +5161,16 @@ fn build_json_response(status: u16, body: &str) -> Vec<u8> {
     out
 }
 
+fn build_json_response_with_cookie(status: u16, body: &str, set_cookie: &str) -> Vec<u8> {
+    let mut out = build_json_response(status, body);
+    // Insert the cookie line right after the status line.
+    if let Some(pos) = out.windows(2).position(|w| w == b"\r\n") {
+        let line = format!("\r\nSet-Cookie: {set_cookie}");
+        out.splice(pos..pos, line.into_bytes());
+    }
+    out
+}
+
 fn build_static_response(status: u16, content_type: &str, body: &str) -> Vec<u8> {
     let reason = match status {
         200 => "OK",
@@ -5148,7 +5242,8 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
 
     <section id="auth-card" class="card">
       <h2>Sign in</h2>
-      <p class="muted">Paste the admin token from <code>admin_token.txt</code> in your server folder.</p>
+      <p>Open the <strong>Your control panel</strong> link shown in the server window. It signs you in with one click.</p>
+      <p class="muted">Link used up or expired? Type <code>panel</code> in the server window for a new one. Or paste the admin token from <code>admin_token.txt</code> in your server folder.</p>
       <form id="auth-form" class="row" autocomplete="off">
         <input id="token-input" type="password" class="input" placeholder="Admin token" aria-label="Admin token" required autofocus>
         <button id="auth-btn" type="submit" class="btn btn-primary">Sign in</button>
@@ -5453,11 +5548,38 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   const KEY = "americasm_builtin_token";
   let token = sessionStorage.getItem(KEY) || "";
   let logSeq = 0;
+  // One-click sign-in: the server prints http://127.0.0.1:40120/?code=... on every start.
+  const signIn = (async function () {
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get("code");
+    if (!code) { return null; }
+    window.history.replaceState(null, "", window.location.pathname);
+    try {
+      const res = await fetch("/v1/panel/login", {
+        method: "POST",
+        headers: { "X-AmericasM-Panel": "1", "Content-Type": "application/json" },
+        body: JSON.stringify({ code: code }),
+        cache: "no-store",
+        credentials: "same-origin"
+      });
+      const data = await res.json().catch(function () { return {}; });
+      return res.ok ? null : String((data && data.hint) || (data && data.error) || "Sign-in failed.");
+    } catch (_) {
+      return "Can't reach the server. Check that americasm-server is still running.";
+    }
+  })();
 
   function el(id) { return document.getElementById(id); }
+  // Panel requests carry the session cookie (from the one-click link) and this header; the
+  // pasted admin token is still accepted.
+  function authHeaders() {
+    const h = { "X-AmericasM-Panel": "1" };
+    if (token) { h.Authorization = "Bearer " + token; }
+    return h;
+  }
   async function api(method, path, body) {
-    const headers = { Authorization: "Bearer " + token };
-    const opts = { method: method, headers: headers, cache: "no-store" };
+    const headers = authHeaders();
+    const opts = { method: method, headers: headers, cache: "no-store", credentials: "same-origin" };
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
@@ -5473,7 +5595,10 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   }
   function describe(r) {
     if (r.status === 0) { return "Can't reach the server. Check that americasm-server is still running."; }
-    if (r.status === 401) { return "That admin token isn't right. Copy it again from admin_token.txt."; }
+    if (r.status === 401) {
+      return token ? "That admin token isn't right. Copy it again from admin_token.txt."
+        : "Open the panel link printed in the server window (or type panel there for a new one).";
+    }
     if (r.status === 403) {
       const err = (r.data && r.data.error) ? String(r.data.error) : "access forbidden";
       const hint = (r.data && r.data.hint) ? (" " + String(r.data.hint)) : "";
@@ -5617,7 +5742,6 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   }
 
   async function refresh() {
-    if (!token) { return; }
     // One request first: a wrong token must cost one failed attempt, not three (the server
     // locks the address out after five), and must not stay saved for the next poll.
     const st = await api("GET", "/v1/status");
@@ -5632,8 +5756,10 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     if (!st.ok) {
       el("auth-card").classList.remove("hidden");
       el("panel-main").classList.add("hidden");
-      el("auth-err").textContent = describe(st);
-      el("auth-err").classList.remove("hidden");
+      if (token || st.status !== 401) {
+        el("auth-err").textContent = describe(st);
+        el("auth-err").classList.remove("hidden");
+      }
       return;
     }
     el("auth-card").classList.add("hidden");
@@ -5815,7 +5941,8 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     try {
       const res = await fetch("/v1/resources/upload", {
         method: "POST",
-        headers: { Authorization: "Bearer " + token, "Content-Type": "application/octet-stream" },
+        headers: Object.assign(authHeaders(), { "Content-Type": "application/octet-stream" }),
+        credentials: "same-origin",
         body: new Blob(parts, { type: "application/octet-stream" }),
         cache: "no-store"
       });
@@ -5846,7 +5973,8 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     try {
       const res = await fetch("/v1/resources/upload", {
         method: "POST",
-        headers: { Authorization: "Bearer " + token, "Content-Type": "application/octet-stream" },
+        headers: Object.assign(authHeaders(), { "Content-Type": "application/octet-stream" }),
+        credentials: "same-origin",
         body: new Blob(parts, { type: "application/octet-stream" }),
         cache: "no-store"
       });
@@ -5860,7 +5988,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   const hrToggle = el("hr-toggle");
   let hrLoaded = false;
   async function loadHotReload() {
-    if (!token || hrLoaded) { return; }
+    if (hrLoaded) { return; }
     const r = await api("GET", "/v1/setup");
     if (r.ok && r.data && typeof r.data.hot_reload === "boolean") {
       hrLoaded = true;
@@ -6048,8 +6176,14 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     appendLog(r.ok ? String(r.data.output || "OK") : ("ERROR: " + describe(r)));
     refresh();
   });
-  if (token) { refresh(); }
-  setInterval(refresh, 2500);
+  signIn.then(function (err) {
+    if (err) {
+      el("auth-err").textContent = err;
+      el("auth-err").classList.remove("hidden");
+    }
+    refresh();
+    setInterval(refresh, 2500);
+  });
 })();
 "#;
 
@@ -6103,6 +6237,72 @@ mod tests {
                 reason: "Mind the queue".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn panel_one_click_sign_in_flow() {
+        use super::AdminHttpServer;
+        let mut http = AdminHttpServer::bind_web_panel("127.0.0.1:0", "test-admin").unwrap();
+        let now = std::time::Instant::now();
+        let code = http.issue_panel_login_code(now).expect("loopback panel issues codes");
+        let addr = http.local_addr();
+        let mut send = |req: String| {
+            let resp = http.process_request(
+                req.as_bytes(),
+                "127.0.0.1".parse().unwrap(),
+                now,
+                false,
+                false,
+                &mut |_| (200, r#"{"ok":true}"#.to_owned()),
+            );
+            String::from_utf8(resp).unwrap()
+        };
+        let login = |code: &str| {
+            let body = format!(r#"{{"code":"{code}"}}"#);
+            format!(
+                "POST /v1/panel/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nX-AmericasM-Panel: 1\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let status = |cookie: &str, header: bool| {
+            let h = if header { "X-AmericasM-Panel: 1\r\n" } else { "" };
+            format!("GET /v1/status HTTP/1.1\r\nHost: {addr}\r\n{h}Cookie: am_panel={cookie}\r\n\r\n")
+        };
+        // No header: refused before the code is looked at (and the code stays valid).
+        let no_header = format!(
+            "POST /v1/panel/login HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        assert!(send(no_header).starts_with("HTTP/1.1 400"));
+        let ok = send(login(&code));
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        let cookie = ok
+            .lines()
+            .find_map(|l| l.strip_prefix("Set-Cookie: am_panel="))
+            .and_then(|v| v.split(';').next())
+            .expect("cookie set")
+            .to_owned();
+        assert!(ok.contains("HttpOnly; SameSite=Strict"));
+        assert!(send(login(&code)).starts_with("HTTP/1.1 401"), "replay refused");
+        assert!(send(status(&cookie, true)).starts_with("HTTP/1.1 200"));
+        assert!(
+            send(status(&cookie, false)).starts_with("HTTP/1.1 401"),
+            "cookie alone is not enough"
+        );
+        assert!(send(status("WRONG", true)).starts_with("HTTP/1.1 401"));
+        // Wrong codes count toward the lockout.
+        for _ in 0..8 {
+            let _ = send(login("AAAA-BBBB"));
+        }
+        assert!(send(login("AAAA-BBBB")).starts_with("HTTP/1.1 429"));
+    }
+
+    #[test]
+    fn panel_sign_in_off_when_not_loopback_or_api_only() {
+        use super::AdminHttpServer;
+        let mut api = AdminHttpServer::bind("127.0.0.1:0", "test-admin").unwrap();
+        assert!(api.issue_panel_login_code(std::time::Instant::now()).is_none());
+        let mut open = AdminHttpServer::bind_web_panel("0.0.0.0:0", "test-admin").unwrap();
+        assert!(open.issue_panel_login_code(std::time::Instant::now()).is_none());
     }
 
     fn upload_body(name: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
@@ -6770,7 +6970,8 @@ mod tests {
             "BUILTIN_PANEL_JS must keep 403 distinct from 401"
         );
         assert!(
-            BUILTIN_PANEL_JS.contains("if (r.status === 401) { return \"That admin token isn't right."),
+            BUILTIN_PANEL_JS.contains("if (r.status === 401) {")
+                && BUILTIN_PANEL_JS.contains("That admin token isn't right."),
             "401 must retain the wrong-token diagnostic"
         );
         assert!(
