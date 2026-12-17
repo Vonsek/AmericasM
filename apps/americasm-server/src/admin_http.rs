@@ -5344,7 +5344,7 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
           <div class="kpi"><div class="kpi-l">Tick Health</div><div id="k-tick" class="kpi-v">25 Hz · 0 us</div></div>
           <div class="kpi"><div class="kpi-l">Resources</div><div id="k-res" class="kpi-v">0</div></div>
           <div class="kpi"><div class="kpi-l">Entities</div><div id="k-ent" class="kpi-v">0</div></div>
-          <div class="kpi" title="Players type this in Direct Connect"><div class="kpi-l">Address</div><div id="k-addr" class="kpi-v mono sel">Run the reach test</div></div>
+          <div class="kpi" title="Players type this in Direct Connect"><div class="kpi-l">Address</div><div id="k-addr" class="kpi-v mono sel">Not tested yet</div></div>
           <div class="kpi" title="Players can type this in Direct Connect instead of the address"><div class="kpi-l">Join code</div><div id="k-code" class="kpi-v mono sel">Waiting for the server list</div></div>
         </div>
 
@@ -6166,7 +6166,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     el("srv-sub").textContent = String(st.data.name || "AmericasM Server") + " · " + String(st.data.profile || "high");
     el("k-players").textContent = String(st.data.players || 0) + " / " + String(st.data.max_players || 64);
     el("k-res").textContent = String(st.data.running_resources || 0);
-    el("k-addr").textContent = st.data.public_address ? String(st.data.public_address) : "Run the reach test";
+    el("k-addr").textContent = st.data.public_address ? String(st.data.public_address) : "Not tested yet";
     el("k-code").textContent = st.data.join_code ? String(st.data.join_code)
       : (st.data.server_list === false ? "Off (no server list)" : "Waiting for the server list");
     if (healthTick++ % 8 === 0) { loadHealth(); }

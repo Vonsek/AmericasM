@@ -902,7 +902,11 @@ pub fn render_server_toml_from_config(cfg: &ServerConfig) -> String {
     let mut visibility_extras = String::new();
     // A code-only private server gets its list URL from `visibility`; writing it out would
     // turn the server public on the next start.
-    if let Some(url) = cfg.masterlist_url.as_ref().filter(|_| !cfg.unlisted) {
+    if let Some(url) = cfg
+        .masterlist_url
+        .as_ref()
+        .filter(|u| !(cfg.unlisted && *u == DEFAULT_PUBLIC_MASTERLIST_URL))
+    {
         visibility_extras.push_str(&format!("masterlist_url = \"{}\"\n", escape_toml_str(url)));
     }
     if !cfg.join_code {
@@ -3936,12 +3940,12 @@ impl ServerConfig {
             match cfg.visibility {
                 ServerVisibility::Private => {
                     if !st.saw_masterlist_url {
-                        // Off every list; with a join code the server list still knows it.
-                        cfg.unlisted = cfg.join_code;
                         cfg.masterlist_url = cfg
                             .join_code
                             .then(|| DEFAULT_PUBLIC_MASTERLIST_URL.to_owned());
                     }
+                    // Off every list; with a join code the server list still knows it.
+                    cfg.unlisted = cfg.join_code && cfg.masterlist_url.is_some();
                 }
                 ServerVisibility::Public => {
                     if !st.saw_masterlist_url {
