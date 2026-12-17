@@ -694,7 +694,11 @@ mod tests {
         "#;
         let (root, bundle) = make_temp_js_resource("js_cpu_bound", script);
         let host = InMemoryHostApi::new();
-        let mut rt = JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default());
+        let cfg = JsSandboxConfig {
+            step_budget: 100_000,
+            ..JsSandboxConfig::default()
+        };
+        let mut rt = JsScriptRuntime::new(ScriptSide::Server, cfg);
         rt.load_resource(&bundle, &host).unwrap();
         for name in ["spin:read", "spin:len", "spin:scope"] {
             let start = Instant::now();

@@ -50,16 +50,16 @@ pub struct JsSandboxConfig {
     pub step_budget: u64,
     /// Soft time budget in microseconds reported in watchdog errors.
     pub hard_budget_us: u64,
-    /// Hard memory ceiling per VM in bytes (default `16 MiB`).
+    /// Hard memory ceiling per VM in bytes (default `256 MiB`).
     pub max_memory_bytes: usize,
 }
 
 impl Default for JsSandboxConfig {
     fn default() -> Self {
         Self {
-            step_budget: 100_000,
-            hard_budget_us: 2_000,
-            max_memory_bytes: 16 * 1024 * 1024,
+            step_budget: 20_000_000,
+            hard_budget_us: 5_000_000,
+            max_memory_bytes: 256 * 1024 * 1024,
         }
     }
 }
