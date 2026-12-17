@@ -7,7 +7,8 @@
 # server refused them with a plain reason (an expected refusal, e.g. a [compat] rule).
 #
 # Usage: tools/ci/skew-grid.sh [ref ...]      (default: v3.3.0 v3.5.0 HEAD)
-# Env:   SKEW_PLAYERS (4), SKEW_SECS (15), SKEW_PROFILE (release), SKEW_OUT (skew-grid.md)
+# Env:   SKEW_PLAYERS (4), SKEW_SECS (15), SKEW_PROFILE (release), SKEW_OUT (skew-grid.md),
+#        SKEW_BIN_DIR (reuse bin-<ref> folders built earlier)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -24,6 +25,10 @@ profile_dir() { [ "$PROFILE" = "dev" ] && echo debug || echo "$PROFILE"; }
 
 build() {
   local ref="$1" dir="$WORK/src-${1//\//_}"
+  if [ -n "${SKEW_BIN_DIR:-}" ] && [ -x "$SKEW_BIN_DIR/bin-${ref//\//_}/americasm-server" ]; then
+    cp -r "$SKEW_BIN_DIR/bin-${ref//\//_}" "$WORK/"
+    return
+  fi
   git -C "$ROOT" worktree add --detach "$dir" "$ref" >/dev/null 2>&1
   (cd "$dir" && CARGO_TARGET_DIR="$WORK/target-${ref//\//_}" \
     cargo build --locked --profile "$PROFILE" -p americasm-server -p americasm-cli >&2)
@@ -48,8 +53,10 @@ visibility = "private"
 
 [admin]
 web_panel_bind = "127.0.0.1:$((port + 20))"
+admin_api_bind = "127.0.0.1:$((port + 21))"
+rcon_bind = "127.0.0.1:$((port + 22))"
 TOML
-  (cd "$cell" && "$WORK/bin-${sref//\//_}/americasm-server" > server.log 2>&1) &
+  (cd "$cell" && exec "$WORK/bin-${sref//\//_}/americasm-server" > server.log 2>&1) &
   local pid=$!
   for _ in $(seq 1 30); do
     sleep 1
@@ -82,7 +89,7 @@ for r in "${REFS[@]}"; do
 done
 
 {
-  echo "| server \\ client | ${REFS[*]// / | } |"
+  printf '| server \\ client |'; printf ' %s |' "${REFS[@]}"; echo
   printf '| --- |'; for _ in "${REFS[@]}"; do printf ' --- |'; done; echo
 } > "$OUT"
 failed=0

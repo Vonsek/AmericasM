@@ -1,0 +1,41 @@
+name: Version skew
+
+# Old and new servers against old and new headless clients (tools/ci/skew-grid.sh).
+# Weekly and on demand only, so it never slows down pushes or pull requests.
+on:
+  workflow_dispatch:
+    inputs:
+      refs:
+        description: "Git refs to compare (space separated). Empty = the two newest releases and this branch."
+        required: false
+        default: ""
+  schedule:
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  grid:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Pick refs
+        id: refs
+        run: |
+          refs="${{ github.event.inputs.refs }}"
+          if [ -z "$refs" ]; then
+            refs="$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 2 | tac | tr '\n' ' ') HEAD"
+          fi
+          echo "refs=$refs" >> "$GITHUB_OUTPUT"
+      - name: Run the grid
+        env:
+          SKEW_PROFILE: dev
+          SKEW_OUT: skew-grid.md
+        run: tools/ci/skew-grid.sh ${{ steps.refs.outputs.refs }}
+      - name: Summary
+        if: always()
+        run: cat skew-grid.md >> "$GITHUB_STEP_SUMMARY" || true

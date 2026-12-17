@@ -22,6 +22,8 @@ visibility = "private"
 
 [admin]
 web_panel_bind = "127.0.0.1:39140"
+admin_api_bind = "127.0.0.1:39141"
+rcon_bind = "127.0.0.1:39142"
 TOML
 
 cd "$WORK"
