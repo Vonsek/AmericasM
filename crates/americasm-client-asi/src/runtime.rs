@@ -5676,6 +5676,127 @@ fn take_requeued_overlay_commands() -> Vec<OverlayCommand> {
         .unwrap_or_default()
 }
 
+/// Maximum time allowed for `detach()` + graceful `WM_CLOSE` before a dedicated watchdog thread
+/// forcibly ends the host process so a deadlocked DLL detach or COM teardown never leaves a
+/// zombie `vodka.exe` / host process behind.
+const QUIT_WATCHDOG_DEADLINE: Duration = Duration::from_millis(2500);
+/// Brief window after posting `WM_CLOSE` to let the host flush its own state and exit cleanly
+/// before falling back to `TerminateProcess` (bypassing `LdrShutdownProcess` / `DllMain` locks).
+const QUIT_GRACEFUL_CLOSE_WAIT: Duration = Duration::from_millis(400);
+
+static QUIT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+fn terminate_current_process(code: u32) -> ! {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    // SAFETY: `GetCurrentProcess()` returns the valid pseudo-handle for the current process.
+    // Calling `TerminateProcess` after our own cleanup avoids `std::process::exit` ->
+    // `ExitProcess` -> `LdrShutdownProcess` deadlocks inside host runtimes (e.g. `vodka.exe`,
+    // D3D12, SDL3, WebView2) that otherwise leave a zombie process running after the window closes.
+    unsafe {
+        TerminateProcess(GetCurrentProcess(), code);
+    }
+    std::process::abort()
+}
+
+#[cfg(not(windows))]
+fn terminate_current_process(code: u32) -> ! {
+    std::process::exit(code as i32)
+}
+
+#[cfg(windows)]
+fn post_window_close(hwnd: usize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    // SAFETY: `PostMessageW` is asynchronous and returns 0 when `hwnd` is no longer valid.
+    unsafe { PostMessageW(hwnd as *mut core::ffi::c_void, WM_CLOSE, 0, 0) != 0 }
+}
+
+#[cfg(not(windows))]
+fn post_window_close(_hwnd: usize) -> bool {
+    false
+}
+
+struct QuitTarget<'a> {
+    hwnd: usize,
+    reason: Option<&'a str>,
+    graceful_wait: Duration,
+}
+
+/// Executes the ordered quit sequence: mark clean exit, optional server disconnect, client detach,
+/// asynchronous `WM_CLOSE` with a brief graceful window, then hard termination if still alive.
+fn run_quit_sequence(
+    target: QuitTarget<'_>,
+    mut mark_clean_exit: impl FnMut(),
+    mut do_disconnect: impl FnMut(&str),
+    mut do_detach: impl FnMut(),
+    mut post_close: impl FnMut(usize) -> bool,
+    mut sleep_fn: impl FnMut(Duration),
+    mut hard_terminate: impl FnMut(u32),
+) {
+    mark_clean_exit();
+    if let Some(r) = target.reason {
+        do_disconnect(r);
+    }
+    do_detach();
+    if target.hwnd != 0 && post_close(target.hwnd) && !target.graceful_wait.is_zero() {
+        sleep_fn(target.graceful_wait);
+    }
+    hard_terminate(0);
+}
+
+/// Arms a lock-free watchdog that calls `on_timeout(0)` if shutdown does not finish within
+/// `deadline`, guaranteeing the host process exits even if `detach()` blocks on a host lock.
+fn arm_quit_watchdog(deadline: Duration, on_timeout: impl FnOnce(u32) + Send + 'static) {
+    let _ = std::thread::Builder::new()
+        .name("cta-asi-quit-watchdog".to_owned())
+        .spawn(move || {
+            std::thread::sleep(deadline);
+            on_timeout(0);
+        });
+}
+
+fn quit_host_process(reason: Option<&str>) -> ! {
+    if QUIT_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+        // Another thread is already shutting down the process; wait briefly for it to finish,
+        // then ensure termination so we never return into a half-detached runtime.
+        std::thread::sleep(QUIT_WATCHDOG_DEADLINE);
+        terminate_current_process(0);
+    }
+    let hwnd = crate::overlay_d3d12::captured_game_hwnd();
+    arm_quit_watchdog(QUIT_WATCHDOG_DEADLINE, |code| {
+        terminate_current_process(code);
+    });
+    run_quit_sequence(
+        QuitTarget {
+            hwnd,
+            reason,
+            graceful_wait: QUIT_GRACEFUL_CLOSE_WAIT,
+        },
+        || crate::boot_guard::mark(crate::boot_guard::Stage::CleanExit),
+        |r| {
+            let _ = disconnect(r);
+        },
+        detach,
+        |h| {
+            let posted = post_window_close(h);
+            crate::diag_log::log(
+                "quit_host",
+                &format!(
+                    "hwnd=0x{h:x} wm_close_posted={posted} reason={}",
+                    reason.unwrap_or("quit")
+                ),
+            );
+            posted
+        },
+        std::thread::sleep,
+        |code| terminate_current_process(code),
+    );
+    terminate_current_process(0)
+}
+
 /// Runs the overlay's queued commands. `in_script_tick` is false on the background poll thread
 /// (script tick stalled): `/`-commands then wait for the next script tick, where client scripts
 /// handling them may call game natives.
@@ -5766,20 +5887,15 @@ fn drain_overlay_commands(in_script_tick: bool) {
                 let _ = disconnect("console disconnect");
             }
             OverlayCommand::Quit => {
-                detach();
-                std::process::exit(0);
+                quit_host_process(None);
             }
             OverlayCommand::QuitWithReason(reason) => {
-                let _ = disconnect(&reason);
-                detach();
-                std::process::exit(0);
+                quit_host_process(Some(&reason));
             }
             OverlayCommand::StoryMode => match crate::dev_console::story::spawn_story_mode_relaunch() {
                 Ok(()) => {
                     crate::diag_log::log("storymode", "restarting the game in story mode");
-                    let _ = disconnect("left for story mode");
-                    detach();
-                    std::process::exit(0);
+                    quit_host_process(Some("left for story mode"));
                 }
                 Err(e) => {
                     crate::overlay_d3d12::push_console_log(format!("ERROR: storymode: {e}"));
@@ -17203,5 +17319,94 @@ mod f06_production_wiring_tests {
                 "phase={phase}: 180 ms AfterRead hitch observer spike {peak_cm:.2} cm >= 12.0 cm"
             );
         }
+    }
+
+    #[test]
+    fn quit_sequence_posts_close_waits_and_falls_back_to_hard_terminate() {
+        let steps = std::cell::RefCell::new(Vec::new());
+        run_quit_sequence(
+            QuitTarget {
+                hwnd: 0x1234,
+                reason: Some("closing browser"),
+                graceful_wait: Duration::from_millis(400),
+            },
+            || steps.borrow_mut().push("clean_exit".to_owned()),
+            |r| steps.borrow_mut().push(format!("disconnect:{r}")),
+            || steps.borrow_mut().push("detach".to_owned()),
+            |h| {
+                steps.borrow_mut().push(format!("post_close:0x{h:x}"));
+                true
+            },
+            |d| steps.borrow_mut().push(format!("sleep:{}ms", d.as_millis())),
+            |code| steps.borrow_mut().push(format!("terminate:{code}")),
+        );
+        assert_eq!(
+            *steps.borrow(),
+            vec![
+                "clean_exit",
+                "disconnect:closing browser",
+                "detach",
+                "post_close:0x1234",
+                "sleep:400ms",
+                "terminate:0",
+            ]
+        );
+    }
+
+    #[test]
+    fn quit_sequence_skips_graceful_wait_when_no_hwnd_or_close_fails() {
+        let steps = std::cell::RefCell::new(Vec::new());
+        run_quit_sequence(
+            QuitTarget {
+                hwnd: 0,
+                reason: None,
+                graceful_wait: Duration::from_millis(400),
+            },
+            || steps.borrow_mut().push("clean_exit"),
+            |_| steps.borrow_mut().push("disconnect"),
+            || steps.borrow_mut().push("detach"),
+            |_| {
+                steps.borrow_mut().push("post_close");
+                true
+            },
+            |_| steps.borrow_mut().push("sleep"),
+            |_| steps.borrow_mut().push("terminate"),
+        );
+        assert_eq!(*steps.borrow(), vec!["clean_exit", "detach", "terminate"]);
+
+        let steps2 = std::cell::RefCell::new(Vec::new());
+        run_quit_sequence(
+            QuitTarget {
+                hwnd: 0x5678,
+                reason: None,
+                graceful_wait: Duration::from_millis(400),
+            },
+            || steps2.borrow_mut().push("clean_exit"),
+            |_| steps2.borrow_mut().push("disconnect"),
+            || steps2.borrow_mut().push("detach"),
+            |_| {
+                steps2.borrow_mut().push("post_close");
+                false
+            },
+            |_| steps2.borrow_mut().push("sleep"),
+            |_| steps2.borrow_mut().push("terminate"),
+        );
+        assert_eq!(
+            *steps2.borrow(),
+            vec!["clean_exit", "detach", "post_close", "terminate"]
+        );
+    }
+
+    #[test]
+    fn quit_watchdog_fires_hard_terminate_when_shutdown_stalls() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        arm_quit_watchdog(Duration::from_millis(30), move |code| {
+            let _ = tx.send(code);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Ok(0),
+            "quit watchdog must trigger hard termination even if detach stalls"
+        );
     }
 }
