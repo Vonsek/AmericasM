@@ -2212,6 +2212,7 @@ impl ClientResourceManager {
                 self.pending_help_text = Some(h);
             }
         }
+        crate::crash_context::note_resource_started(&name);
         crate::diag_log::log(
             "resource_loaded",
             &format!("resource={name} version={}", version.replace(' ', "_")),
