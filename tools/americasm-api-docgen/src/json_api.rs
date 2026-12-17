@@ -390,6 +390,29 @@ mod tests {
             .find(|e| e["name"] == "explosionEvent")
             .unwrap();
         assert_eq!(explosion["params"][1]["typeRef"], "ExplosionEventData");
+        // Parameters and fields read the way the code reads them.
+        let shop = find("SubmitShopAppearance");
+        assert_eq!(shop["params"][2]["name"], "patchTable");
+        assert_eq!(shop["params"][2]["optional"], false);
+        let field = |ty: &str, name: &str| {
+            let t = v["types"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == ty)
+                .unwrap_or_else(|| panic!("no type {ty}"));
+            t["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["name"] == name)
+                .unwrap_or_else(|| panic!("no field {ty}.{name}"))["type"]
+                .clone()
+        };
+        assert_eq!(field("ScreenEffect", "group"), "integer");
+        assert_eq!(field("WorldMarkerOptions", "kind"), "integer");
+        assert_eq!(field("WorldMarkerOptions", "scale"), "table");
+        assert_eq!(field("ServerVehicleOptions", "color_primary"), "integer");
 
         let published = publish_files(&text);
         assert_eq!(published.len(), 3);

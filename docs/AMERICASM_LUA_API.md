@@ -3444,7 +3444,7 @@ Sends a server-verified `ReliableMsg::ShopAppearance` clothing/barber patch for 
 |---|---|---|
 | `shopId` | `string` | Registered ShopZone ID. |
 | `kind` | `string|integer` | `'clothing'` (0) or `'barber'` (1). |
-| `patchTable` | `table` | Optional appearance fields `{ hair_style, hair_color, beard_style, top_drawable, top_texture, pants_drawable, pants_texture, shoes_drawable, shoes_texture, accessories_drawable, accessories_texture }`. |
+| `patchTable` | `table` | The appearance fields to change, each optional: `{ hair_style, hair_color, beard_style, top_drawable, top_texture, pants_drawable, pants_texture, shoes_drawable, shoes_texture, accessories_drawable, accessories_texture }`. The table itself is required. |
 
 ```lua
 SubmitShopAppearance('midtown_clothing_1', 'clothing', { top_drawable = 4, top_texture = 1 })

@@ -5984,9 +5984,9 @@
           "type": "string|integer"
         },
         {
-          "description": "Optional appearance fields `{ hair_style, hair_color, beard_style, top_drawable, top_texture, pants_drawable, pants_texture, shoes_drawable, shoes_texture, accessories_drawable, accessories_texture }`.",
+          "description": "The appearance fields to change, each optional: `{ hair_style, hair_color, beard_style, top_drawable, top_texture, pants_drawable, pants_texture, shoes_drawable, shoes_texture, accessories_drawable, accessories_texture }`. The table itself is required.",
           "name": "patchTable",
-          "optional": true,
+          "optional": false,
           "type": "table"
         }
       ],
@@ -73108,10 +73108,10 @@
           "type": "integer"
         },
         {
-          "description": "The part of the game that plays it.",
+          "description": "Number of the part of the game that plays it (StopScreenEffect takes it).",
           "name": "group",
           "optional": false,
-          "type": "string"
+          "type": "integer"
         },
         {
           "description": "0 to 1.",
@@ -73294,13 +73294,13 @@
           "type": "string"
         },
         {
-          "description": "Primary colour index.",
+          "description": "Primary colour as RGB, 0 to 0xFFFFFF.",
           "name": "color_primary",
           "optional": true,
           "type": "integer"
         },
         {
-          "description": "Secondary colour index.",
+          "description": "Secondary colour as RGB, 0 to 0xFFFFFF.",
           "name": "color_secondary",
           "optional": true,
           "type": "integer"
@@ -73366,16 +73366,16 @@
           "type": "number"
         },
         {
-          "description": "Marker kind.",
+          "description": "Marker kind number, 0 to 255 (`type` works too).",
           "name": "kind",
           "optional": true,
-          "type": "integer|string"
+          "type": "integer"
         },
         {
-          "description": "Size.",
+          "description": "Size `{ x = 2, y = 2, z = 1 }` or a list `{ 2, 2, 1 }`; y defaults to x, z to 1.",
           "name": "scale",
           "optional": true,
-          "type": "number"
+          "type": "table"
         },
         {
           "description": "Colour.",
