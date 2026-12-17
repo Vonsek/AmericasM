@@ -36,7 +36,10 @@ pub(super) fn tick_net(rt: &mut AsiRuntime, now: Instant) {
             .num("rx_bytes_per_s", rx_bps)
             .num("tx_bytes_per_s", tx_bps)
             .debug("status", &t.status())
-            .opt_str("player_id", t.local_player_id().map(|p| p.raw().to_string()).as_deref())
+            .opt_str(
+                "player_id",
+                t.local_player_id().map(|p| p.raw().to_string()).as_deref(),
+            )
             .uint("rtt_ms", u64::from(t.rtt_ms()))
             .num("loss_pct", f64::from(t.packet_loss_pct()))
             .uint("rx_pps", u64::from(t.rx_packets_per_sec()))
@@ -46,10 +49,21 @@ pub(super) fn tick_net(rt: &mut AsiRuntime, now: Instant) {
             .uint("tx_packets_total", t.tx_wire_packets())
             .uint("replay_drops_total", t.replay_window_drops())
             .uint("skipped_unknown_total", t.skipped_unknown_packets())
-            .uint("vehicle_motion_overflows_total", t.vehicle_motion_overflows())
+            .uint(
+                "vehicle_motion_overflows_total",
+                t.vehicle_motion_overflows(),
+            )
             .uint("server_tick_hz", u64::from(t.server_tick_hz()))
-            .uint("last_rx_snapshot_tick", u64::from(t.last_rx_snapshot_tick()))
-            .opt_str("est_server_time_ms", t.estimated_server_time_ms().map(|v| v.to_string()).as_deref())
+            .uint(
+                "last_rx_snapshot_tick",
+                u64::from(t.last_rx_snapshot_tick()),
+            )
+            .opt_str(
+                "est_server_time_ms",
+                t.estimated_server_time_ms()
+                    .map(|v| v.to_string())
+                    .as_deref(),
+            )
             .num("render_delay_ms", f64::from(clock.delay_ms()))
             .num("render_jitter_ms", f64::from(clock.jitter_ms()))
             .uint("render_clock_snaps_total", u64::from(clock.snap_count()))
@@ -115,7 +129,10 @@ fn rates(now: Instant, rx: u64, tx: u64) -> (f64, f64) {
     let out = match *last {
         Some((at, prx, ptx)) => {
             let secs = now.saturating_duration_since(at).as_secs_f64().max(1e-3);
-            (rx.saturating_sub(prx) as f64 / secs, tx.saturating_sub(ptx) as f64 / secs)
+            (
+                rx.saturating_sub(prx) as f64 / secs,
+                tx.saturating_sub(ptx) as f64 / secs,
+            )
         }
         None => (0.0, 0.0),
     };
@@ -133,7 +150,10 @@ pub(super) fn tick(rt: &mut AsiRuntime, local: Option<&PlayerState>, now: Instan
         r.bool("in_creator", crate::overlay_d3d12::is_creator_open())
             .bool("world_ready", rt.world_ready)
             .bool("loading", !rt.entered_world_notified)
-            .bool("connected", rt.transport.status() == americasm_proto::ConnectionStatus::Connected)
+            .bool(
+                "connected",
+                rt.transport.status() == americasm_proto::ConnectionStatus::Connected,
+            )
             .debug("routing_bucket", &rt.world_sync.current_routing_bucket())
             .bool("downed", rt.local_downed)
             .uint("remote_players", rt.transport.remote_players().len() as u64);
@@ -163,7 +183,10 @@ pub(super) fn tick(rt: &mut AsiRuntime, local: Option<&PlayerState>, now: Instan
                 .num("peer_delay_ms", f64::from(p.peer_delay_ms()))
                 .uint("newest_server_ms", p.latest_server_time_ms());
             if let Some(e) = est {
-                o.int("behind_server_ms", e as i64 - p.latest_server_time_ms() as i64);
+                o.int(
+                    "behind_server_ms",
+                    e as i64 - p.latest_server_time_ms() as i64,
+                );
             }
             if let Some(s) = p.latest_state() {
                 o.obj("latest", |l| diag_probes::put_player_state(l, s));
@@ -181,7 +204,10 @@ pub(super) fn tick(rt: &mut AsiRuntime, local: Option<&PlayerState>, now: Instan
             if let Some(ms) = t.vehicle_server_time_ms(**id) {
                 o.uint("server_ms", ms);
             }
-            o.bool("spawned_here", rt.world_sync.veh_ptr_for_net_id(**id).is_some());
+            o.bool(
+                "spawned_here",
+                rt.world_sync.veh_ptr_for_net_id(**id).is_some(),
+            );
         });
     });
 
@@ -206,7 +232,8 @@ pub(super) fn tick(rt: &mut AsiRuntime, local: Option<&PlayerState>, now: Instan
 }
 
 /// Last physical position and time per traced instance, for body speed.
-static BODY_PREV: Mutex<Option<std::collections::HashMap<usize, ([f32; 3], Instant)>>> = Mutex::new(None);
+static BODY_PREV: Mutex<Option<std::collections::HashMap<usize, ([f32; 3], Instant)>>> =
+    Mutex::new(None);
 /// Newest received sequence per remote player, for `sync.remote.receive`.
 static SEEN_SEQ: Mutex<Option<std::collections::HashMap<u16, u32>>> = Mutex::new(None);
 
@@ -216,7 +243,13 @@ fn body_vel(ptr: usize, pos: [f32; 3], now: Instant) -> Option<[f32; 3]> {
     let prev = map.insert(ptr, (pos, now));
     let (p, at) = prev?;
     let dt = now.saturating_duration_since(at).as_secs_f32();
-    (dt > 1e-3 && dt < 1.0).then(|| [(pos[0] - p[0]) / dt, (pos[1] - p[1]) / dt, (pos[2] - p[2]) / dt])
+    (dt > 1e-3 && dt < 1.0).then(|| {
+        [
+            (pos[0] - p[0]) / dt,
+            (pos[1] - p[1]) / dt,
+            (pos[2] - p[2]) / dt,
+        ]
+    })
 }
 
 /// Per-game-tick sync trace (every tick, traced entities only; `AMERICASM_DIAG_TRACE`):
@@ -233,14 +266,27 @@ pub(super) fn body_tick(rt: &AsiRuntime, local: Option<&PlayerState>, now: Insta
     let me = t.local_player_id().map(|p| u32::from(p.raw()));
 
     if let (Some(s), Some(id)) = (local, me) {
-        let ent = Ent { model: Some(s.ped_model), ..Ent::player(id) };
+        let ent = Ent {
+            model: Some(s.ped_model),
+            ..Ent::player(id)
+        };
         sync::stage(
             Stage::LocalSample,
             &ent,
-            &Src { source_tick: Some(s.tick_ms), seq: Some(s.seq), ..Src::default() },
-            &Pose { pos: s.pos, vel: Some(s.vel), yaw_rad: Some(s.heading), rot: None },
+            &Src {
+                source_tick: Some(s.tick_ms),
+                seq: Some(s.seq),
+                ..Src::default()
+            },
+            &Pose {
+                pos: s.pos,
+                vel: Some(s.vel),
+                yaw_rad: Some(s.heading),
+                rot: None,
+            },
             |r| {
-                r.int("seat", i64::from(s.seat_idx)).str("flags", &format!("{:#x}", s.flags));
+                r.int("seat", i64::from(s.seat_idx))
+                    .str("flags", &format!("{:#x}", s.flags));
             },
         );
     }
@@ -257,14 +303,28 @@ pub(super) fn body_tick(rt: &AsiRuntime, local: Option<&PlayerState>, now: Insta
                     continue;
                 }
                 newest = Some(newest.map_or(s.seq, |n| n.max(s.seq)));
-                let ent = Ent { model: Some(s.ped_model), ..Ent::player(u32::from(key)) };
+                let ent = Ent {
+                    model: Some(s.ped_model),
+                    ..Ent::player(u32::from(key))
+                };
                 sync::stage(
                     Stage::RemoteReceive,
                     &ent,
-                    &Src { source_tick: Some(s.tick_ms), seq: Some(s.seq), server_ms: Some(server_ms), ..Src::default() },
-                    &Pose { pos: s.pos, vel: Some(s.vel), yaw_rad: Some(s.heading), rot: None },
+                    &Src {
+                        source_tick: Some(s.tick_ms),
+                        seq: Some(s.seq),
+                        server_ms: Some(server_ms),
+                        ..Src::default()
+                    },
+                    &Pose {
+                        pos: s.pos,
+                        vel: Some(s.vel),
+                        yaw_rad: Some(s.heading),
+                        rot: None,
+                    },
                     |r| {
-                        r.uint("arrival_ms", recv_ms).int("seat", i64::from(s.seat_idx));
+                        r.uint("arrival_ms", recv_ms)
+                            .int("seat", i64::from(s.seat_idx));
                     },
                 );
             }
@@ -292,7 +352,11 @@ pub(super) fn body_tick(rt: &AsiRuntime, local: Option<&PlayerState>, now: Insta
         let body_v = body_pos.and_then(|p| body_vel(a.ped_ptr, p, now));
         let loco = a.loco;
         let gait = format!("{:?}", loco.last_gait).to_ascii_lowercase();
-        let command = if loco.active_move_task { "move_task" } else { "none" };
+        let command = if loco.active_move_task {
+            "move_task"
+        } else {
+            "none"
+        };
         let target = Pose {
             pos: a.net_pos,
             vel: latest.map(|s| s.vel),
@@ -318,7 +382,9 @@ pub(super) fn body_tick(rt: &AsiRuntime, local: Option<&PlayerState>, now: Insta
                 body_yaw_rad: body_yaw,
                 body_vel: body_v,
                 command: Some(command),
-                command_age_ms: loco.last_task_at.map(|at| now.saturating_duration_since(at).as_millis() as u32),
+                command_age_ms: loco
+                    .last_task_at
+                    .map(|at| now.saturating_duration_since(at).as_millis() as u32),
                 gait: Some(&gait),
                 src,
                 ..Body::default()
@@ -347,7 +413,12 @@ pub(super) fn body_tick(rt: &AsiRuntime, local: Option<&PlayerState>, now: Insta
         sync::vehicle(
             &ent,
             &sync::VehBody {
-                target: net.map(|n| Pose { pos: n.pos, vel: Some(n.vel), yaw_rad: None, rot: Some(n.rot_quat) }),
+                target: net.map(|n| Pose {
+                    pos: n.pos,
+                    vel: Some(n.vel),
+                    yaw_rad: None,
+                    rot: Some(n.rot_quat),
+                }),
                 body: body_pos.map(|p| Pose {
                     pos: p,
                     vel: body_v,
@@ -358,15 +429,22 @@ pub(super) fn body_tick(rt: &AsiRuntime, local: Option<&PlayerState>, now: Insta
                 steer: net.map(|n| n.steer_angle),
                 engine_health: v.engine_hp,
                 body_health: v.body_hp,
-                src: Src { server_ms: t.vehicle_server_time_ms(v.net_id), ..Src::default() },
+                src: Src {
+                    server_ms: t.vehicle_server_time_ms(v.net_id),
+                    ..Src::default()
+                },
                 ..sync::VehBody::default()
             },
             |r| {
                 r.v3("written_pos", v.written_pos)
-                    .raw("written_rot", &americasm_diagrun::debug_to_json(&format!("{:?}", v.written_rot)))
+                    .raw(
+                        "written_rot",
+                        &americasm_diagrun::debug_to_json(&format!("{:?}", v.written_rot)),
+                    )
                     .str("flags", &format!("{:#x}", v.flags));
                 if let Some(n) = net {
-                    r.uint("owner_id_net", u64::from(n.owner.raw())).debug("seats", &n.seat_occupants);
+                    r.uint("owner_id_net", u64::from(n.owner.raw()))
+                        .debug("seats", &n.seat_occupants);
                 }
             },
         );

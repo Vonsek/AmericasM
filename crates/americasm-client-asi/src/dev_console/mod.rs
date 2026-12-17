@@ -286,6 +286,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         "Export a redacted diagnostics report",
         false,
     ),
+    cmd(
+        "diagmark",
+        "diagmark [note]",
+        "Put a marker in the diagnostics recording (diag builds)",
+        false,
+    ),
     cmd("photo", "photo", "Toggle photo mode", false),
     cmd(
         "gadget",

@@ -92,15 +92,27 @@ pub struct Ent {
 
 impl Ent {
     pub fn player(id: u32) -> Self {
-        Self { kind: Kind::Player, net_id: id, ..Self::default() }
+        Self {
+            kind: Kind::Player,
+            net_id: id,
+            ..Self::default()
+        }
     }
 
     pub fn vehicle(net_id: u32) -> Self {
-        Self { kind: Kind::Vehicle, net_id, ..Self::default() }
+        Self {
+            kind: Kind::Vehicle,
+            net_id,
+            ..Self::default()
+        }
     }
 
     pub fn npc(net_id: u32) -> Self {
-        Self { kind: Kind::Npc, net_id, ..Self::default() }
+        Self {
+            kind: Kind::Npc,
+            net_id,
+            ..Self::default()
+        }
     }
 
     /// `player:2`, the key the analyser groups timelines by.
@@ -108,8 +120,10 @@ impl Ent {
         format!("{}:{}", self.kind.as_str(), self.net_id)
     }
 
-    fn put(&self, r: &mut Rec) {
-        r.str("entity", &self.key()).str("entity_type", self.kind.as_str()).uint("net_id", u64::from(self.net_id));
+    pub(crate) fn put(&self, r: &mut Rec) {
+        r.str("entity", &self.key())
+            .str("entity_type", self.kind.as_str())
+            .uint("net_id", u64::from(self.net_id));
         opt_u(r, "generation", self.generation);
         opt_u(r, "owner_id", self.owner);
         opt_u(r, "routing_bucket", self.bucket);
@@ -164,13 +178,17 @@ pub struct Pose {
 
 impl Pose {
     pub fn at(pos: [f32; 3]) -> Self {
-        Self { pos, ..Self::default() }
+        Self {
+            pos,
+            ..Self::default()
+        }
     }
 
     fn put(&self, r: &mut Rec, prefix: &str) {
         r.v3(&format!("{prefix}pos"), self.pos);
         if let Some(v) = self.vel {
-            r.v3(&format!("{prefix}vel"), v).num(&format!("{prefix}speed_mps"), f64::from(len3(v)));
+            r.v3(&format!("{prefix}vel"), v)
+                .num(&format!("{prefix}speed_mps"), f64::from(len3(v)));
         }
         if let Some(y) = self.yaw_rad {
             r.num(&format!("{prefix}yaw_rad"), f64::from(y));
@@ -225,7 +243,10 @@ impl Stage {
     /// Stages recorded at every occurrence only at full level or for traced entities; the rest
     /// (receive/publish) are recorded whenever recording is on.
     fn per_tick(self) -> bool {
-        matches!(self, Self::LocalSample | Self::RemoteInterpolate | Self::RemoteApply | Self::RemoteBody)
+        matches!(
+            self,
+            Self::LocalSample | Self::RemoteInterpolate | Self::RemoteApply | Self::RemoteBody
+        )
     }
 }
 
@@ -286,7 +307,11 @@ pub struct Correction<'a> {
 /// Records [`Body`] on `locomotion` and as the `sync.remote.body` timeline stage. Position error,
 /// heading error and speeds are derived here.
 pub fn body(e: &Ent, b: &Body<'_>) {
-    if !enabled() || !traced(e) {
+    if !enabled() {
+        return;
+    }
+    crate::detect::ped(e, b);
+    if !traced(e) {
         return;
     }
     let fill = |r: &mut Rec| {
@@ -306,17 +331,24 @@ pub fn body(e: &Ent, b: &Body<'_>) {
             r.v3("body_after", p);
             let d = sub3(p, b.target.pos);
             r.num("position_error_m", f64::from(len3(d)))
-                .num("position_error_xy_m", f64::from((d[0] * d[0] + d[1] * d[1]).sqrt()))
+                .num(
+                    "position_error_xy_m",
+                    f64::from((d[0] * d[0] + d[1] * d[1]).sqrt()),
+                )
                 .num("position_error_z_m", f64::from(d[2]));
         }
         if let Some(y) = b.body_yaw_rad {
             r.num("body_yaw_rad", f64::from(y));
             if let Some(t) = b.target.yaw_rad {
-                r.num("heading_error_deg", f64::from(angle_diff_rad(t, y).to_degrees()));
+                r.num(
+                    "heading_error_deg",
+                    f64::from(angle_diff_rad(t, y).to_degrees()),
+                );
             }
         }
         if let Some(v) = b.body_vel {
-            r.v3("body_vel", v).num("engine_speed_mps", f64::from(len3(v)));
+            r.v3("body_vel", v)
+                .num("engine_speed_mps", f64::from(len3(v)));
         }
         opt_s(r, "command", b.command);
         opt_s(r, "prev_command", b.prev_command);
@@ -380,10 +412,12 @@ pub fn feet(e: &Ent, f: &Feet<'_>) {
         opt_b(r, "left_contact", f.left_contact);
         opt_b(r, "right_contact", f.right_contact);
         if let Some((c, conf)) = f.left_contact_est {
-            r.bool("left_contact_est", c).num("left_contact_conf", f64::from(conf));
+            r.bool("left_contact_est", c)
+                .num("left_contact_conf", f64::from(conf));
         }
         if let Some((c, conf)) = f.right_contact_est {
-            r.bool("right_contact_est", c).num("right_contact_conf", f64::from(conf));
+            r.bool("right_contact_est", c)
+                .num("right_contact_conf", f64::from(conf));
         }
         opt_v(r, "pelvis_pos", f.pelvis_pos);
         opt_f(r, "anim_phase", f.anim_phase);
@@ -491,7 +525,14 @@ pub fn new_action_id() -> u64 {
 
 /// One action lifecycle step. `kind` = `jump`, `vault`, `climb`, `cover`, ...; `extra` holds
 /// positions, obstacle data, native results and states (see the schema doc for field names).
-pub fn action(e: &Ent, phase: ActionPhase, action_id: u64, kind: &str, pos: Option<[f32; 3]>, extra: impl FnOnce(&mut Rec)) {
+pub fn action(
+    e: &Ent,
+    phase: ActionPhase,
+    action_id: u64,
+    kind: &str,
+    pos: Option<[f32; 3]>,
+    extra: impl FnOnce(&mut Rec),
+) {
     if !enabled() {
         return;
     }
@@ -522,7 +563,11 @@ pub struct VehBody {
 }
 
 pub fn vehicle(e: &Ent, v: &VehBody, extra: impl FnOnce(&mut Rec)) {
-    if !enabled() || !traced(e) {
+    if !enabled() {
+        return;
+    }
+    crate::detect::vehicle(e, v);
+    if !traced(e) {
         return;
     }
     emit(streams::VEHICLES, "vehicle.body", |r| {
@@ -569,7 +614,14 @@ pub fn lifecycle(e: &Ent, what: &str, reason: Option<&str>, extra: impl FnOnce(&
 }
 
 /// Ownership handoff step: `begin`, `ack`, `reject`, `complete` (failed attempts too).
-pub fn ownership(e: &Ent, phase: &str, from: Option<u32>, to: Option<u32>, epoch: Option<u32>, reason: Option<&str>) {
+pub fn ownership(
+    e: &Ent,
+    phase: &str,
+    from: Option<u32>,
+    to: Option<u32>,
+    epoch: Option<u32>,
+    reason: Option<&str>,
+) {
     if !enabled() {
         return;
     }
@@ -584,7 +636,15 @@ pub fn ownership(e: &Ent, phase: &str, from: Option<u32>, to: Option<u32>, epoch
 }
 
 /// Seat request / change, including failures. Seats: protocol index (-1 on foot).
-pub fn seat(e: &Ent, phase: &str, player: u32, requested: Option<i8>, protocol_seat: Option<i8>, native_seat: Option<i32>, reason: Option<&str>) {
+pub fn seat(
+    e: &Ent,
+    phase: &str,
+    player: u32,
+    requested: Option<i8>,
+    protocol_seat: Option<i8>,
+    native_seat: Option<i32>,
+    reason: Option<&str>,
+) {
     if !enabled() {
         return;
     }
@@ -659,7 +719,12 @@ struct Selection {
     ids: Vec<(Kind, u32)>,
 }
 
-static SELECTION: Mutex<Selection> = Mutex::new(Selection { loaded: false, all: false, kinds: Vec::new(), ids: Vec::new() });
+static SELECTION: Mutex<Selection> = Mutex::new(Selection {
+    loaded: false,
+    all: false,
+    kinds: Vec::new(),
+    ids: Vec::new(),
+});
 
 fn parse_kind(s: &str) -> Option<Kind> {
     Some(match s.trim().trim_end_matches('s') {
@@ -675,7 +740,9 @@ fn parse_kind(s: &str) -> Option<Kind> {
 
 fn load_selection(sel: &mut Selection) {
     sel.loaded = true;
-    let raw = std::env::var(ENV_TRACE).unwrap_or_default().to_ascii_lowercase();
+    let raw = std::env::var(ENV_TRACE)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     let raw = raw.trim();
     if raw.is_empty() {
         sel.all = true;
@@ -742,7 +809,10 @@ pub fn instance_id(addr: usize) -> Option<u32> {
         return None;
     }
     let mut g = INSTANCES.lock().ok()?;
-    let inst = g.get_or_insert_with(|| Instances { next: 1, by_addr: HashMap::new() });
+    let inst = g.get_or_insert_with(|| Instances {
+        next: 1,
+        by_addr: HashMap::new(),
+    });
     if let Some(id) = inst.by_addr.get(&addr) {
         return Some(*id);
     }

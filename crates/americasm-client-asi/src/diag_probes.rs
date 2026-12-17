@@ -43,7 +43,10 @@ pub fn init(log_dir: Option<&Path>, data_mp_dir: Option<&Path>) {
             .uint("protocol", u64::from(americasm_proto::PROTOCOL_VERSION))
             .opt_str("exe", exe.as_ref().map(|p| p.to_string_lossy()).as_deref())
             .opt_str("log_dir", log_dir.map(|p| p.to_string_lossy()).as_deref())
-            .opt_str("data_mp_dir", data_mp_dir.map(|p| p.to_string_lossy()).as_deref())
+            .opt_str(
+                "data_mp_dir",
+                data_mp_dir.map(|p| p.to_string_lossy()).as_deref(),
+            )
             .strs(
                 "crash_logs",
                 crash_logs.iter().map(|p| p.to_str().unwrap_or_default()),
@@ -146,10 +149,28 @@ struct Timing {
 }
 
 static TIMING: Mutex<Timing> = Mutex::new(Timing {
-    present: Times { v: Vec::new(), max: 0.0, n: 0, sum: 0.0, hitches: 0 },
+    present: Times {
+        v: Vec::new(),
+        max: 0.0,
+        n: 0,
+        sum: 0.0,
+        hitches: 0,
+    },
     last_present: None,
-    tick_gap: Times { v: Vec::new(), max: 0.0, n: 0, sum: 0.0, hitches: 0 },
-    tick_cost: Times { v: Vec::new(), max: 0.0, n: 0, sum: 0.0, hitches: 0 },
+    tick_gap: Times {
+        v: Vec::new(),
+        max: 0.0,
+        n: 0,
+        sum: 0.0,
+        hitches: 0,
+    },
+    tick_cost: Times {
+        v: Vec::new(),
+        max: 0.0,
+        n: 0,
+        sum: 0.0,
+        hitches: 0,
+    },
     last_tick: None,
 });
 
@@ -206,11 +227,14 @@ pub fn note_tick(entered: Instant, cost: Duration) {
     };
     let cost_ms = cost.as_secs_f64() * 1000.0;
     dr::emit_full("frames", "frame.tick", |r| {
-        r.num("gap_ms", gap.map_or(0.0, f64::from)).num("cost_ms", cost_ms);
+        r.num("gap_ms", gap.map_or(0.0, f64::from))
+            .num("cost_ms", cost_ms);
     });
     if gap.is_some_and(|g| f64::from(g) >= HITCH_MS) || cost_ms >= 16.0 {
         dr::emit("perf", "frame.hitch", |r| {
-            r.str("thread", "main").num("frame_ms", gap.map_or(0.0, f64::from)).num("our_cost_ms", cost_ms);
+            r.str("thread", "main")
+                .num("frame_ms", gap.map_or(0.0, f64::from))
+                .num("our_cost_ms", cost_ms);
         });
     }
 }
@@ -252,9 +276,16 @@ pub fn net_events(events: &[americasm_proto::ClientEvent]) {
     let mut c = COUNTERS.lock().ok();
     for ev in events {
         match ev {
-            E::NetEvent { sender_id, name, payload } => {
+            E::NetEvent {
+                sender_id,
+                name,
+                payload,
+            } => {
                 if let Some(c) = c.as_mut() {
-                    let e = c.net_in.entry(("NetEvent".into(), name.clone())).or_default();
+                    let e = c
+                        .net_in
+                        .entry(("NetEvent".into(), name.clone()))
+                        .or_default();
                     e.0 += 1;
                     e.1 += payload.len() as u64;
                 }
@@ -266,17 +297,24 @@ pub fn net_events(events: &[americasm_proto::ClientEvent]) {
             }
             E::SnapshotReceived { server_tick, count } => {
                 if let Some(c) = c.as_mut() {
-                    let e = c.net_in.entry(("Snapshot".into(), String::new())).or_default();
+                    let e = c
+                        .net_in
+                        .entry(("Snapshot".into(), String::new()))
+                        .or_default();
                     e.0 += 1;
                     e.1 += *count as u64;
                 }
                 dr::emit_full("transport", "net.snapshot", |r| {
-                    r.uint("server_tick", u64::from(*server_tick)).uint("count", *count as u64);
+                    r.uint("server_tick", u64::from(*server_tick))
+                        .uint("count", *count as u64);
                 });
             }
-            E::Chat { sender_id, message, .. } => {
+            E::Chat {
+                sender_id, message, ..
+            } => {
                 dr::emit("transport", "net.chat", |r| {
-                    r.uint("from", u64::from(sender_id.raw())).uint("chars", message.chars().count() as u64);
+                    r.uint("from", u64::from(sender_id.raw()))
+                        .uint("chars", message.chars().count() as u64);
                 });
             }
             other => {
@@ -347,7 +385,10 @@ pub(crate) fn put_player_state(r: &mut dr::Rec, s: &americasm_proto::PlayerState
         .v3("pos", s.pos)
         .num("hdg", f64::from(s.heading))
         .v3("vel", s.vel)
-        .num("speed", f64::from((s.vel[0] * s.vel[0] + s.vel[1] * s.vel[1] + s.vel[2] * s.vel[2]).sqrt()))
+        .num(
+            "speed",
+            f64::from((s.vel[0] * s.vel[0] + s.vel[1] * s.vel[1] + s.vel[2] * s.vel[2]).sqrt()),
+        )
         .str("model", &format!("{:#x}", s.ped_model))
         .str("weapon", &format!("{:#x}", s.weapon_hash))
         .str("flags", &format!("{:#x}", s.flags))
@@ -405,9 +446,9 @@ pub fn script_error(err: &americasm_scripting::ScriptError, quarantined: &[Strin
         c.script_errors += 1;
     }
     let resource = match err {
-        E::Runtime { resource, .. } | E::WatchdogTimeout { resource, .. } | E::ExportNotFound { resource, .. } => {
-            resource.as_str()
-        }
+        E::Runtime { resource, .. }
+        | E::WatchdogTimeout { resource, .. }
+        | E::ExportNotFound { resource, .. } => resource.as_str(),
         E::ResourceNotLoaded(r) => r.as_str(),
         _ => "",
     };
@@ -436,7 +477,9 @@ pub fn script_event_in(sender: u16, name: &str, bytes: usize) {
         count(&mut c.script_in, name, bytes);
     }
     dr::emit_full("scripts", "script.event_in", |r| {
-        r.uint("from", u64::from(sender)).str("name", name).uint("bytes", bytes as u64);
+        r.uint("from", u64::from(sender))
+            .str("name", name)
+            .uint("bytes", bytes as u64);
     });
 }
 
@@ -463,7 +506,9 @@ pub fn script_event_out(name: &str, bytes: usize) {
 /// A JS → Lua NUI callback.
 pub fn nui_callback(resource: &str, callback: &str, bytes: usize) {
     dr::emit_full("nui", "nui.callback", |r| {
-        r.str("resource", resource).str("callback", callback).uint("bytes", bytes as u64);
+        r.str("resource", resource)
+            .str("callback", callback)
+            .uint("bytes", bytes as u64);
     });
 }
 
@@ -484,10 +529,17 @@ pub fn nui_js_error(resource: &str, payload_json: &str) {
 
 /// Writes the counters gathered since the last sample and resets them.
 pub fn flush_counters(r: &mut dr::Rec) {
-    let c = COUNTERS.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default();
-    r.uint("local_sends", c.local_sends).uint("script_errors", c.script_errors);
+    let c = COUNTERS
+        .lock()
+        .map(|mut c| std::mem::take(&mut *c))
+        .unwrap_or_default();
+    r.uint("local_sends", c.local_sends)
+        .uint("script_errors", c.script_errors);
     r.objs("net_in", c.net_in.iter(), |o, ((kind, name), (n, b))| {
-        o.str("kind", kind).str("name", name).uint("n", *n).uint("bytes", *b);
+        o.str("kind", kind)
+            .str("name", name)
+            .uint("n", *n)
+            .uint("bytes", *b);
     });
     r.objs("script_in", c.script_in.iter(), |o, (name, (n, b))| {
         o.str("name", name).uint("n", *n).uint("bytes", *b);
@@ -518,7 +570,11 @@ pub fn sample_perf(fps: u32) {
         Ok(mut t) => (t.present.take(), t.tick_gap.take(), t.tick_cost.take()),
         Err(_) => return,
     };
-    let frame_ms = if present.n > 0 { present.sum / present.n as f64 } else { 0.0 };
+    let frame_ms = if present.n > 0 {
+        present.sum / present.n as f64
+    } else {
+        0.0
+    };
     dr::emit("perf", "frame.stats", |r| {
         r.uint("fps", u64::from(fps)).num("frame_ms", frame_ms);
         put_times(r, "render_frame", present);
@@ -543,7 +599,8 @@ fn watch_crash_logs() {
             let grew = len - *seen;
             *seen = len;
             dr::emit_error("crashes", "crash.log_grew", |r| {
-                r.str("path", &path.to_string_lossy()).uint("bytes_added", grew);
+                r.str("path", &path.to_string_lossy())
+                    .uint("bytes_added", grew);
             });
             let name = format!("asi-crash-{}.log", dr::unix_ms());
             dr::attach_file(path, Some(&name));
@@ -556,7 +613,9 @@ mod mem {
 
     #[cfg(windows)]
     pub fn put(r: &mut Rec) {
-        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+        };
         use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         const MIB: f64 = 1024.0 * 1024.0;
@@ -590,8 +649,9 @@ mod mem {
     #[cfg(windows)]
     fn vram(r: &mut Rec) {
         use windows::Win32::Graphics::Dxgi::{
-            CreateDXGIFactory1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
-            DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory4,
+            CreateDXGIFactory1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+            DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
+            IDXGIFactory4,
         };
         use windows::core::Interface;
         const MIB: f64 = 1024.0 * 1024.0;
@@ -602,7 +662,8 @@ mod mem {
         unsafe impl Send for SendFactory {}
         unsafe impl Sync for SendFactory {}
         // SAFETY: plain DXGI factory creation.
-        let factory = FACTORY.get_or_init(|| unsafe { CreateDXGIFactory1::<IDXGIFactory4>().ok().map(SendFactory) });
+        let factory = FACTORY
+            .get_or_init(|| unsafe { CreateDXGIFactory1::<IDXGIFactory4>().ok().map(SendFactory) });
         let Some(SendFactory(factory)) = factory else {
             return;
         };
@@ -619,13 +680,20 @@ mod mem {
             let mut nonlocal = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
             // SAFETY: out-params are valid; the query reports this process's own usage.
             let ok = unsafe {
-                a3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local).is_ok()
-                    && a3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut nonlocal).is_ok()
+                a3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local)
+                    .is_ok()
+                    && a3
+                        .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut nonlocal)
+                        .is_ok()
             };
             // SAFETY: plain descriptor read.
             let name = unsafe { adapter.GetDesc1() }
                 .map(|d| {
-                    let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+                    let end = d
+                        .Description
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(d.Description.len());
                     String::from_utf16_lossy(&d.Description[..end])
                 })
                 .unwrap_or_default();
@@ -639,7 +707,14 @@ mod mem {
             o.str("gpu", name)
                 .num("used_mib", l.CurrentUsage as f64 / MIB)
                 .num("budget_mib", l.Budget as f64 / MIB)
-                .num("pct_of_budget", if l.Budget > 0 { l.CurrentUsage as f64 * 100.0 / l.Budget as f64 } else { 0.0 })
+                .num(
+                    "pct_of_budget",
+                    if l.Budget > 0 {
+                        l.CurrentUsage as f64 * 100.0 / l.Budget as f64
+                    } else {
+                        0.0
+                    },
+                )
                 .num("shared_used_mib", nl.CurrentUsage as f64 / MIB);
         });
     }
@@ -674,4 +749,45 @@ mod tests {
         assert!(j.contains("\"pos\":[1,2,3]"), "{j}");
         assert!(j.contains("\"speed\":5"), "{j}");
     }
+}
+
+/// `AMERICASM_DIAG_HUD=all`: the netgraph strip is forced on as well.
+pub fn hud_all() -> bool {
+    dr::COMPILED && dr::enabled() && dr::hud_level() >= 2
+}
+
+static HUD_TEXT: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+
+/// The diagnostics HUD strip text (`AMERICASM_DIAG_HUD=1`), refreshed twice a second so the
+/// overlay does not redraw every frame. `None` when recording or the HUD is off.
+pub fn hud_text() -> Option<String> {
+    if !dr::COMPILED || !dr::enabled() || dr::hud_level() == 0 {
+        return None;
+    }
+    let now = Instant::now();
+    let mut g = HUD_TEXT.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((at, text)) = g.as_ref()
+        && now.duration_since(*at) < Duration::from_millis(500)
+    {
+        return Some(text.clone());
+    }
+    let text = dr::hud_line()?;
+    *g = Some((now, text.clone()));
+    Some(text)
+}
+
+/// `diagmark [note]` console command: a marker the analyser shows on the timeline ("here it
+/// broke"). Returns the console reply.
+pub fn mark(note: &str) -> String {
+    if !dr::COMPILED {
+        return "DIAGMARK: this build has no diagnostics recorder".into();
+    }
+    if !dr::enabled() {
+        return "DIAGMARK: recording is off (AMERICASM_DIAG=0)".into();
+    }
+    let note: String = note.chars().take(200).collect();
+    dr::sync::marker("console", |r| {
+        r.str("note", &note);
+    });
+    format!("DIAGMARK: marked \"{note}\"")
 }

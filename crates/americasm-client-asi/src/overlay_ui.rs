@@ -3901,6 +3901,12 @@ impl StandaloneOverlayUi {
                     args: rest.to_owned(),
                 })
             }
+            "diagmark" => {
+                let note = rest.trim();
+                let msg = crate::diag_probes::mark(if note.is_empty() { "mark" } else { note });
+                self.push_console_log(msg);
+                None
+            }
             "diag" | "diagnostics" => {
                 self.push_console_log("EXPORTING REDACTED DIAGNOSTICS REPORT...");
                 Some(OverlayCommand::ExportDiagnostics)
@@ -6099,6 +6105,7 @@ impl StandaloneOverlayUi {
                 h.bool(self.netgraph_open);
                 h.bool(self.devhud_open);
                 h.bool(self.scoreboard_open);
+                h.opt_str(crate::diag_probes::hud_text().as_deref());
                 if self.netgraph_open {
                     let loss = if hud.packet_loss_pct.is_finite() {
                         hud.packet_loss_pct.clamp(0.0, 100.0)
@@ -6592,6 +6599,27 @@ impl StandaloneOverlayUi {
         self.hit_rects.push((rect, action));
     }
 
+    /// Diagnostics recorder strip, top-left: run id, tag, level, lines, drops (flat, no gradients).
+    fn render_diag_strip(canvas: &mut OverlayCanvas, text: &str) {
+        let w = canvas.width as i32;
+        let (tw, th) = OverlayCanvas::measure_text(text, OverlayFont::Consolas, 12, 600);
+        let strip_w = (tw + 24).clamp(200, (w - 40).max(200));
+        let (sx, sy, strip_h) = (16, 16, th + 10);
+        canvas.fill_rect(sx, sy, strip_w, strip_h, COL_BG_APP);
+        canvas.stroke_rect(sx, sy, strip_w, strip_h, 1, COL_CONSOLE_BORDER);
+        canvas.fill_rect(sx, sy, 3, strip_h, COL_DANGER);
+        canvas.draw_text_clipped(
+            sx + 10,
+            sy + 5,
+            (strip_w - 18).max(20),
+            text,
+            OverlayFont::Consolas,
+            12,
+            600,
+            COL_TEXT_PRIMARY,
+        );
+    }
+
     /// Renders a compact Flat Industrial `netgraph` corner strip in the bottom-right corner
     /// (zero gradients), showing Ping, Packet Loss %, Server Tick Hz, Active Remote Entities, and FPS.
     fn render_netgraph_strip(&self, canvas: &mut OverlayCanvas, hud: &InWorldHudSnapshot) {
@@ -7033,6 +7061,11 @@ impl StandaloneOverlayUi {
         // 0d. Flat Industrial Developer HUD Strip (toggled via F8 `devhud` command, zero gradients).
         if self.devhud_open {
             self.render_devhud_strip(canvas, hud);
+        }
+
+        // 0d1. Diagnostics recorder strip (diag builds with `AMERICASM_DIAG_HUD`).
+        if let Some(text) = crate::diag_probes::hud_text() {
+            Self::render_diag_strip(canvas, &text);
         }
 
         // 0d2. The console's own overlays (`cl_drawfps`, `cl_drawperf`, `netobjviewer`, `strdbg`).
