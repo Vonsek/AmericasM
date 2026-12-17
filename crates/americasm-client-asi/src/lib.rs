@@ -13,6 +13,7 @@ pub mod command_palette;
 pub mod crash;
 pub mod crash_bundle;
 pub mod crash_context;
+pub mod crash_dump;
 pub mod crash_fixes;
 pub mod dev_console;
 pub mod diag_log;

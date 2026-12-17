@@ -1,0 +1,262 @@
+//! A small crash dump when the game dies, kept on the player's PC.
+//!
+//! The final unhandled-exception filter (`crash.rs`) calls [`write_dump`] after the text report.
+//! It writes `<data-mp>/last-crash.dmp` with:
+//!
+//! - the module list (file names only, never folder paths: `MiniDumpFilterModulePaths`),
+//! - the faulting thread's registers and stack, with every stack value that is not a pointer
+//!   zeroed (`MiniDumpFilterMemory`), so text such as names or chat on the stack is not kept,
+//! - for every other thread only its registers, no stack,
+//! - no heap or other process memory.
+//!
+//! The launcher moves the file into its own folder and sends it only when the player presses
+//! "Send this crash" (`session_health.rs` and `bug_report.rs` in the installer). Automatic bug
+//! reports never carry it.
+//!
+//! `dbghelp.dll` and the target path are prepared at install, so the crash path loads no
+//! library and allocates nothing.
+
+use std::path::Path;
+#[cfg(all(windows, target_arch = "x86_64"))]
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+
+/// File name inside `<data-mp>`.
+pub const DUMP_FILENAME: &str = "last-crash.dmp";
+
+/// `MiniDumpNormal | MiniDumpFilterMemory | MiniDumpFilterModulePaths`.
+pub const DUMP_TYPE: u32 = 0x0000_0008 | 0x0000_0080;
+
+/// Thread write flags removed for every thread but the faulting one: stack, backing store and
+/// the code bytes around its instruction pointer.
+pub const OTHER_THREAD_DROP_FLAGS: u32 = 0x0000_0002 | 0x0000_0008 | 0x0000_0010;
+
+/// `ThreadCallback` and `ThreadExCallback`.
+pub fn is_thread_callback(callback_type: u32) -> bool {
+    callback_type == 0 || callback_type == 1
+}
+
+/// The thread write flags to keep for `thread_id` when `crash_tid` faulted.
+pub fn thread_write_flags(flags: u32, thread_id: u32, crash_tid: u32) -> u32 {
+    if thread_id == crash_tid {
+        flags
+    } else {
+        flags & !OTHER_THREAD_DROP_FLAGS
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod win {
+    use super::*;
+
+    const MAX_PATH_U16: usize = 520;
+    static PATH: [AtomicU16; MAX_PATH_U16] = [const { AtomicU16::new(0) }; MAX_PATH_U16];
+    static READY: AtomicBool = AtomicBool::new(false);
+    static WRITE_DUMP: AtomicUsize = AtomicUsize::new(0);
+    static WRITTEN: AtomicBool = AtomicBool::new(false);
+    static CRASH_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    type MiniDumpWriteDumpFn = unsafe extern "system" fn(
+        process: *mut core::ffi::c_void,
+        pid: u32,
+        file: *mut core::ffi::c_void,
+        dump_type: u32,
+        exception: *const ExceptionInfo,
+        user_stream: *const core::ffi::c_void,
+        callback: *const CallbackInfo,
+    ) -> i32;
+
+    /// `MINIDUMP_EXCEPTION_INFORMATION` (dbghelp packs its structs to 4).
+    #[repr(C, packed(4))]
+    pub struct ExceptionInfo {
+        thread_id: u32,
+        pointers: *const core::ffi::c_void,
+        client_pointers: i32,
+    }
+
+    /// `MINIDUMP_CALLBACK_INFORMATION`.
+    #[repr(C, packed(4))]
+    pub struct CallbackInfo {
+        routine: unsafe extern "system" fn(*mut core::ffi::c_void, *const u8, *mut u32) -> i32,
+        param: *mut core::ffi::c_void,
+    }
+
+    const _: () = assert!(core::mem::size_of::<ExceptionInfo>() == 16);
+    const _: () = assert!(core::mem::size_of::<CallbackInfo>() == 16);
+
+    /// `MINIDUMP_CALLBACK_INPUT`: `ProcessId` u32 @0, `ProcessHandle` @4, `CallbackType` u32 @12,
+    /// then the union, whose thread variants start with `ThreadId` u32 @16.
+    const CALLBACK_TYPE_OFF: usize = 12;
+    const THREAD_ID_OFF: usize = 16;
+
+    unsafe extern "system" fn callback(
+        _param: *mut core::ffi::c_void,
+        input: *const u8,
+        output: *mut u32,
+    ) -> i32 {
+        if input.is_null() || output.is_null() {
+            return 1;
+        }
+        // SAFETY: dbghelp passes a valid MINIDUMP_CALLBACK_INPUT / OUTPUT for the call.
+        unsafe {
+            let kind = core::ptr::read_unaligned(input.add(CALLBACK_TYPE_OFF) as *const u32);
+            if is_thread_callback(kind) {
+                let tid = core::ptr::read_unaligned(input.add(THREAD_ID_OFF) as *const u32);
+                let flags = core::ptr::read_unaligned(output);
+                core::ptr::write_unaligned(
+                    output,
+                    thread_write_flags(flags, tid, CRASH_TID.load(Ordering::Relaxed)),
+                );
+            }
+        }
+        1
+    }
+
+    pub fn prepare(data_mp_dir: &Path) {
+        use std::os::windows::ffi::OsStrExt;
+        let Ok(path) =
+            crate::sp_isolation::guard_mp_write_path(&data_mp_dir.join(DUMP_FILENAME))
+        else {
+            return;
+        };
+        READY.store(false, Ordering::Release);
+        let mut i = 0usize;
+        for u in path.as_os_str().encode_wide() {
+            if i + 1 >= MAX_PATH_U16 {
+                return;
+            }
+            PATH[i].store(u, Ordering::Relaxed);
+            i += 1;
+        }
+        PATH[i].store(0, Ordering::Relaxed);
+        if WRITE_DUMP.load(Ordering::Acquire) == 0 {
+            let name: Vec<u16> = "dbghelp.dll\0".encode_utf16().collect();
+            // SAFETY: plain library load and symbol lookup at install time.
+            unsafe {
+                let module =
+                    windows_sys::Win32::System::LibraryLoader::LoadLibraryW(name.as_ptr());
+                if !module.is_null()
+                    && let Some(f) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                        module,
+                        c"MiniDumpWriteDump".as_ptr().cast(),
+                    )
+                {
+                    WRITE_DUMP.store(f as usize, Ordering::Release);
+                }
+            }
+        }
+        READY.store(i > 0, Ordering::Release);
+    }
+
+    /// # Safety
+    /// Only from the final unhandled-exception filter, with the pointers the OS passed it.
+    pub unsafe fn write(pointers: *const core::ffi::c_void) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                share: u32,
+                security: *const core::ffi::c_void,
+                disposition: u32,
+                flags: u32,
+                template: *mut core::ffi::c_void,
+            ) -> *mut core::ffi::c_void;
+        }
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
+        };
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const CREATE_ALWAYS: u32 = 2;
+        const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+        const INVALID_HANDLE: isize = -1;
+
+        if !READY.load(Ordering::Acquire) || WRITTEN.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let f = WRITE_DUMP.load(Ordering::Acquire);
+        if f == 0 {
+            return;
+        }
+        let mut path = [0u16; MAX_PATH_U16];
+        for (d, s) in path.iter_mut().zip(PATH.iter()) {
+            *d = s.load(Ordering::Relaxed);
+            if *d == 0 {
+                break;
+            }
+        }
+        // SAFETY: Win32 calls with a NUL-terminated path; `f` is MiniDumpWriteDump.
+        unsafe {
+            let file = CreateFileW(
+                path.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                core::ptr::null(),
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                core::ptr::null_mut(),
+            );
+            if file.is_null() || file as isize == INVALID_HANDLE {
+                return;
+            }
+            let tid = GetCurrentThreadId();
+            CRASH_TID.store(tid, Ordering::Relaxed);
+            let exc = ExceptionInfo {
+                thread_id: tid,
+                pointers,
+                client_pointers: 0,
+            };
+            let cb = CallbackInfo {
+                routine: callback,
+                param: core::ptr::null_mut(),
+            };
+            let write = core::mem::transmute::<usize, MiniDumpWriteDumpFn>(f);
+            let _ = write(
+                GetCurrentProcess(),
+                GetCurrentProcessId(),
+                file,
+                DUMP_TYPE,
+                if pointers.is_null() { core::ptr::null() } else { &exc },
+                core::ptr::null(),
+                &cb,
+            );
+            CloseHandle(file);
+        }
+    }
+}
+
+/// Prepares the dump path and `dbghelp.dll` (from `install_veh_crash_handler`).
+pub fn prepare(data_mp_dir: &Path) {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    win::prepare(data_mp_dir);
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let _ = data_mp_dir;
+}
+
+/// Writes the dump once per process.
+///
+/// # Safety
+/// Only from the final unhandled-exception filter, with the `EXCEPTION_POINTERS` it was given.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub unsafe fn write_dump(pointers: *const core::ffi::c_void) {
+    unsafe { win::write(pointers) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_faulting_thread_keeps_its_stack() {
+        let all = 0x7f;
+        assert_eq!(thread_write_flags(all, 5, 5), all);
+        let other = thread_write_flags(all, 6, 5);
+        assert_eq!(other & 0x2, 0, "stack dropped");
+        assert_eq!(other & 0x8, 0, "backing store dropped");
+        assert_eq!(other & 0x10, 0, "instruction window dropped");
+        assert_eq!(other & 0x4, 0x4, "registers kept");
+        assert!(is_thread_callback(0) && is_thread_callback(1) && !is_thread_callback(2));
+        // Filtered memory and no module paths, nothing beyond a normal dump.
+        assert_eq!(DUMP_TYPE, 0x88);
+    }
+}

@@ -452,8 +452,14 @@ fn crash_notice_popup(st: &mut State, g: &mut Gfx, w: f32, h: f32) {
     } else if n.sent {
         "Sent. Thank you!"
     } else {
-        "Send this crash shares the crash report and the game's log lines from that session, \
-         anonymised the same way as bug reports."
+        if n.dump_path.is_empty() {
+            "Send this crash shares the crash report and the game's log lines from that session, \
+             anonymised the same way as bug reports."
+        } else {
+            "Send this crash shares the crash report, the game's log lines from that session \
+             (anonymised like bug reports) and a small crash dump: the crashed thread's call \
+             stack and the list of loaded files, without names, chat or folder paths."
+        }
     };
     let body_t = ts::BODY.wrap(1.5);
     let small_t = ts::SMALL.wrap(1.45);
