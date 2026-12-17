@@ -15,6 +15,7 @@ use thiserror::Error;
 
 use crate::codec::{
     CodecError, DecodedPacket, SkippedPacket, decode_packet_compat, encode_packet_into,
+    encode_reliable_msg_into,
 };
 use crate::compat::{BuildInfo, CompatReport, EVENT_COMPAT_BUILD};
 use crate::crypto::{
@@ -38,9 +39,10 @@ use crate::sync::{
     VehicleState, VoiceFrame, WeaponFireEvent, WorldEnvState,
 };
 use crate::types::{
-    DEFAULT_PORT, EVENT_VEHICLE_REMOVED, EventTarget, ForceTeleport, MAX_PACKET_SIZE, NetEntityId,
-    PROTOCOL_VERSION, Packet, PacketPayload, PeerInfo, PlayerId, PlayerState, ReliableLane,
-    ReliableMsg, ServerInfo, ServerProfile, UnreliableMsg, decode_vehicle_removed,
+    DEFAULT_PORT, EVENT_VEHICLE_REMOVED, EventTarget, ForceTeleport, MAX_EVENT_PAYLOAD_LEN,
+    MAX_PACKET_SIZE, NetEntityId, PROTOCOL_VERSION, Packet, PacketHeader, PacketPayload, PeerInfo,
+    PlayerId, PlayerState, ReliableLane, ReliableMsg, ServerInfo, ServerProfile, UnreliableMsg,
+    decode_vehicle_removed,
 };
 
 /// Normalizes a user-supplied server endpoint string into a `host:port` form ready for
@@ -1521,9 +1523,7 @@ impl ClientTransport {
             revision: 0,
             replicated,
         };
-        let pkt = self
-            .reliable
-            .queue_reliable(ReliableMsg::StateBagDelta(delta), Instant::now());
+        let pkt = self.queue_reliable_checked(ReliableMsg::StateBagDelta(delta))?;
         self.send_packet(&pkt)
     }
 
@@ -1731,14 +1731,11 @@ impl ClientTransport {
         let Some(local_id) = self.local_player_id else {
             return Err(TransportError::NotConnected);
         };
-        let pkt = self.reliable.queue_reliable(
-            ReliableMsg::Chat {
-                sender_id: local_id,
-                sender_name: self.nickname.clone(),
-                message: message.to_owned(),
-            },
-            Instant::now(),
-        );
+        let pkt = self.queue_reliable_checked(ReliableMsg::Chat {
+            sender_id: local_id,
+            sender_name: self.nickname.clone(),
+            message: message.to_owned(),
+        })?;
         self.send_packet(&pkt)
     }
 
@@ -1957,9 +1954,24 @@ impl ClientTransport {
         name: &str,
         payload: &[u8],
     ) -> Result<bool, TransportError> {
-        if self.local_player_id.is_none() {
+        let Some(local_id) = self.local_player_id else {
             return Err(TransportError::NotConnected);
+        };
+        // Refuse an event that cannot encode here, where the script author sees the error,
+        // not later when the paced backlog reaches it. Checked without copying a huge payload.
+        if payload.len() > MAX_EVENT_PAYLOAD_LEN {
+            return Err(CodecError::LengthLimitExceeded {
+                len: payload.len(),
+                limit: MAX_EVENT_PAYLOAD_LEN,
+            }
+            .into());
         }
+        self.reliable_encodes(&ReliableMsg::NetEvent {
+            target: EventTarget::Server,
+            sender_id: local_id,
+            name: name.to_owned(),
+            payload: payload.to_vec(),
+        })?;
         let size = name.len() + payload.len();
         if self.script_backlog_bytes + size > MAX_SCRIPT_BACKLOG_BYTES {
             self.script_events_dropped += 1;
@@ -2031,16 +2043,35 @@ impl ClientTransport {
         let Some(local_id) = self.local_player_id else {
             return Err(TransportError::NotConnected);
         };
-        let pkt = self.reliable.queue_reliable(
-            ReliableMsg::NetEvent {
-                target,
-                sender_id: local_id,
-                name: name.to_owned(),
-                payload: payload.to_vec(),
-            },
-            Instant::now(),
-        );
+        let pkt = self.queue_reliable_checked(ReliableMsg::NetEvent {
+            target,
+            sender_id: local_id,
+            name: name.to_owned(),
+            payload: payload.to_vec(),
+        })?;
         self.send_packet(&pkt)
+    }
+
+    /// Queues `msg` on its reliable lane, but only when it encodes. A message the wire format
+    /// cannot carry (an event over [`MAX_EVENT_PAYLOAD_LEN`] bytes, a string over its limit)
+    /// would take a sequence number, never leave, and block every later message on its lane
+    /// until the server dropped the player for lost packets. It is refused with the codec
+    /// error instead and the lane is untouched.
+    fn queue_reliable_checked(&mut self, msg: ReliableMsg) -> Result<Packet, TransportError> {
+        self.reliable_encodes(&msg)?;
+        Ok(self.reliable.queue_reliable(msg, Instant::now()))
+    }
+
+    /// Whether `msg` fits the wire format, without spending a sequence number on it.
+    fn reliable_encodes(&mut self, msg: &ReliableMsg) -> Result<(), CodecError> {
+        let placeholder = PacketHeader {
+            version: PROTOCOL_VERSION,
+            flags: crate::types::header_flags::RELIABLE,
+            seq: 0,
+            ack: 0,
+            ack_bits: 0,
+        };
+        encode_reliable_msg_into(placeholder, msg, &mut self.tx_buf)
     }
 
     /// Sends an LMP2 encrypted unreliable 3D proximity or radio voice frame to the server.
@@ -2695,14 +2726,21 @@ impl ClientTransport {
                         self.authenticated_server_ed_pub = Some(server_ed_pub);
                         self.last_heard = now;
                         self.handshake = HandshakeState::Established(Box::new(cipher));
-                        let hello = self.reliable.queue_reliable(
-                            ReliableMsg::Hello {
-                                protocol_version: PROTOCOL_VERSION,
-                                nickname: self.nickname.clone(),
-                                ped_model: self.ped_model,
-                            },
-                            now,
-                        );
+                        let hello = ReliableMsg::Hello {
+                            protocol_version: PROTOCOL_VERSION,
+                            nickname: self.nickname.clone(),
+                            ped_model: self.ped_model,
+                        };
+                        // A nickname the wire cannot carry would leave the Events lane wedged
+                        // behind a Hello that never leaves; say why instead of timing out.
+                        if let Err(err) = self.reliable_encodes(&hello) {
+                            let reason =
+                                format!("Your nickname cannot be sent to the server: {err}.");
+                            self.reset_disconnected(Some(reason.clone()));
+                            events.push(ClientEvent::Disconnected { reason });
+                            return;
+                        }
+                        let hello = self.reliable.queue_reliable(hello, now);
                         let _ = self.send_packet(&hello);
                     }
                     Err(err) => {

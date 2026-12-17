@@ -6467,6 +6467,36 @@ fn show_script_lines(lines: Vec<(String, String)>) {
     }
 }
 
+/// Tells the script author in F8 that an event to the server was refused because it cannot
+/// be encoded (over the 900-byte wire limit). Nothing was queued; no message is added to the
+/// wire, so this works with every server. At most 5 lines a second, so a loop that fires such
+/// events cannot flood the console. Other errors (not connected) stay silent as before.
+fn report_script_event_refused(name: &str, size: usize, err: &americasm_proto::TransportError) {
+    static GATE: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+    if !matches!(err, americasm_proto::TransportError::Codec(_)) {
+        return;
+    }
+    {
+        let mut gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let (since, count) = gate.get_or_insert((now, 0));
+        if now.duration_since(*since) >= Duration::from_secs(1) {
+            *since = now;
+            *count = 0;
+        }
+        *count += 1;
+        if *count > 5 {
+            return;
+        }
+    }
+    let line = format!(
+        "[script] event \"{name}\" to the server was not sent ({size} bytes of arguments): {err}. One event carries at most {} bytes; split larger values into parts",
+        americasm_proto::MAX_EVENT_PAYLOAD_LEN
+    );
+    crate::diag_log::log("script", &line);
+    crate::overlay_d3d12::push_console_log(line);
+}
+
 /// Client script events to the server are paced under the server's event budget. Tells the
 /// player in F8 when a script queues more than leaves in a few seconds, and when events are
 /// dropped because too much is waiting, instead of letting the server drop them silently.
@@ -6652,7 +6682,9 @@ fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
     }
     for (name, payload) in flush.server_events {
         note_net_event(rt, true, &name, payload.len());
-        let _ = rt.transport.send_script_event(&name, &payload);
+        if let Err(err) = rt.transport.send_script_event(&name, &payload) {
+            report_script_event_refused(&name, payload.len(), &err);
+        }
     }
     report_script_event_pacing(rt);
     for (target, key, value, replicated) in flush.state_bag_writes {
