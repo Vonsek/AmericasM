@@ -87,6 +87,7 @@ fn with_main(f: impl FnOnce(&mut MainThreadStats)) {
 
 /// One `Present` hook ran for `spent`, entered at `entered`.
 pub fn record_present_hook(entered: Instant, spent: Duration) {
+    crate::diag_probes::note_present(entered);
     with_render(|s| {
         if let Some(prev) = s.last_present.replace(entered) {
             let dt = entered.saturating_duration_since(prev);

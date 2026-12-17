@@ -111,6 +111,7 @@ version = "3.3.0"
 dependencies = [
  "americasm-aob",
  "americasm-browser",
+ "americasm-diagrun",
  "americasm-hook",
  "americasm-nui",
  "americasm-proto",
@@ -130,10 +131,15 @@ dependencies = [
 name = "americasm-diag"
 version = "3.3.0"
 dependencies = [
+ "americasm-diagrun",
  "blake3",
  "clap",
  "thiserror",
 ]
+
+[[package]]
+name = "americasm-diagrun"
+version = "3.3.0"
 
 [[package]]
 name = "americasm-hook"
@@ -163,6 +169,7 @@ dependencies = [
 name = "americasm-nui"
 version = "3.3.0"
 dependencies = [
+ "americasm-diagrun",
  "americasm-proto",
  "americasm-resources",
  "blake3",
@@ -273,6 +280,7 @@ name = "americasm-server"
 version = "3.3.0"
 dependencies = [
  "americasm-browser",
+ "americasm-diagrun",
  "americasm-proto",
  "americasm-resources",
  "americasm-script-cs",

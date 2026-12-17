@@ -4011,6 +4011,12 @@ impl ClientTransport {
     }
 
     /// Interpolation statistics since the last call (extrapolation share, buffer depth).
+    /// Peer interpolation counters gathered since the last [`Self::take_interp_stats`], without
+    /// resetting them (read-only, for diagnostics samplers).
+    pub fn interp_stats(&self) -> InterpStats {
+        self.interp_stats
+    }
+
     pub fn take_interp_stats(&mut self) -> InterpStats {
         std::mem::take(&mut self.interp_stats)
     }

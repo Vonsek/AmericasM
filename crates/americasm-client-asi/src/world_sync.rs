@@ -3754,6 +3754,12 @@ impl StandaloneWorldSync {
         }
     }
 
+    /// Smoothness / cost counters gathered since the last [`Self::take_feel_stats`], without
+    /// resetting them (read-only, for diagnostics samplers).
+    pub fn feel_stats(&self) -> &WorldSyncFeelStats {
+        &self.feel
+    }
+
     /// Smoothness / cost counters since the last call.
     pub fn take_feel_stats(&mut self) -> WorldSyncFeelStats {
         std::mem::take(&mut self.feel)

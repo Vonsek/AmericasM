@@ -7,7 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Diagnostics build (docs/DIAGNOSTICS.md): records runs when AMERICASM_DIAG is set.
+diag = ["americasm-diagrun/enabled"]
+
 [dependencies]
+americasm-diagrun.workspace = true
 americasm-browser.workspace = true
 americasm-proto.workspace = true
 americasm-resources.workspace = true

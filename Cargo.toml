@@ -18,6 +18,7 @@ members = [
     "crates/americasm-voice",
     "crates/americasm-nui",
     "crates/americasm-browser",
+    "crates/americasm-diagrun",
     "apps/americasm-server",
     "apps/americasm-webpanel",
     "apps/americasm-installer",
@@ -42,6 +43,7 @@ americasm-proto = { path = "crates/americasm-proto" }
 americasm-aob = { path = "crates/americasm-aob" }
 americasm-api-docgen = { path = "tools/americasm-api-docgen" }
 americasm-browser = { path = "crates/americasm-browser" }
+americasm-diagrun = { path = "crates/americasm-diagrun" }
 americasm-hook = { path = "crates/americasm-hook" }
 americasm-nui = { path = "crates/americasm-nui" }
 americasm-resources = { path = "crates/americasm-resources" }

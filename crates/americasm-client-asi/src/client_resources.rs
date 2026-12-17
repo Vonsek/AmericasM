@@ -1542,6 +1542,15 @@ impl ClientResourceManager {
         let nui_callbacks_processed = inbound_nui.len();
         let mut player_block_nui_callbacks = Vec::new();
         for req in inbound_nui {
+            crate::diag_probes::nui_callback(&req.resource, &req.callback, req.payload_json.len());
+            // Page errors from the diagnostics page script: recorded, never given to Lua.
+            if req.callback == crate::diag_probes::NUI_DIAG_CALLBACK {
+                if americasm_diagrun::enabled() {
+                    crate::diag_probes::nui_js_error(&req.resource, &req.payload_json);
+                }
+                let _ = self.nui.reply_to_callback(&req.resource, req.req_id, true, "{}");
+                continue;
+            }
             if is_player_block_nui_callback(&req.callback) {
                 let (ok, reply_json) = if req.resource != "americasm-core-ui" {
                     (
@@ -1642,6 +1651,7 @@ impl ClientResourceManager {
         if self.active_bundles.is_empty() {
             return ClientScriptFlush::default();
         }
+        crate::diag_probes::script_event_local(name);
         let ev = ScriptEvent {
             name: name.to_owned(),
             source: None,
@@ -1659,6 +1669,7 @@ impl ClientResourceManager {
         name: &str,
         payload: &[u8],
     ) -> ClientScriptFlush {
+        crate::diag_probes::script_event_in(sender_id.raw(), name, payload.len());
         if sender_id == PlayerId::SERVER && name == EVENT_RESOURCE_STOPPED {
             if let Some(res_name) = parse_resource_event_name(payload) {
                 self.handle_resource_stopped(&res_name);
@@ -2253,6 +2264,7 @@ impl ClientResourceManager {
 
     fn note_script_error(&mut self, err: &ScriptError) {
         let stopped = self.runtime.quarantined_resources();
+        crate::diag_probes::script_error(err, &stopped);
         self.pending_script_lines
             .extend(self.script_errors.lines(err, &stopped, Instant::now()));
     }
@@ -2448,6 +2460,19 @@ impl ClientResourceManager {
                 NuiBackendMode::WebView2DirectComposition => self.nui.focus(),
                 NuiBackendMode::HeadlessFallback => NuiFocusState::default(),
             });
+        }
+        if americasm_diagrun::enabled() {
+            for (name, bytes) in &flush.server_events {
+                crate::diag_probes::script_event_out(name, bytes.len());
+            }
+            for (res, text) in &flush.logs {
+                crate::diag_probes::script_print(res, text);
+            }
+            if let Some(focus) = &flush.nui_focus {
+                crate::diag_probes::emit_full("nui", "focus_grant", |r| {
+                    r.debug("focus", focus);
+                });
+            }
         }
         flush
     }

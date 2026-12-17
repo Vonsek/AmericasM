@@ -107,6 +107,22 @@ pub const WEBRTC_IP_POLICY_FLAG: &str = "--force-webrtc-ip-handling-policy=disab
 /// runtime WebRTC APIs cannot be reached even via computed property lookups (`window["RTC"+"PeerConnection"]`).
 pub const WEBRTC_DISABLE_INIT_SCRIPT: &str = "(function(){try{var b=function(){throw new Error('WebRTC disabled by AmericasM NUI security policy');};var ks=['RTCPeerConnection','webkitRTCPeerConnection','mozRTCPeerConnection','RTCDataChannel','RTCSessionDescription','RTCIceCandidate'];for(var i=0;i<ks.length;i++){try{Object.defineProperty(window,ks[i],{value:b,writable:false,configurable:false});}catch(_){}}}catch(_){}})();";
 
+/// NUI callback the diagnostics page script reports page errors on (recorded by the client's
+/// diagnostics run, never dispatched to Lua). Only injected while `AMERICASM_DIAG` is set.
+pub const DIAG_JS_CALLBACK: &str = "americasmDiagJs";
+
+/// Pre-document script injected only while `AMERICASM_DIAG` is set: reports uncaught errors,
+/// unhandled promise rejections and `console.error`/`console.warn` of every NUI page to
+/// [`DIAG_JS_CALLBACK`] through the page's normal resource callback route. At most 200 reports a
+/// page; text is cut and defanged so the host's XSS screen accepts it.
+pub const DIAG_INIT_SCRIPT: &str = r#"(function(){try{if(window.__amDiag)return;window.__amDiag=1;var n=0;var clean=function(v){var s;try{s=(typeof v==='string')?v:(v&&v.stack)?String(v.stack):(v&&v.message)?String(v.message):JSON.stringify(v);}catch(_){s=String(v);}s=String(s).slice(0,3000);return s.replace(/</g,'\u2039').replace(/>/g,'\u203a').replace(/(eval|function|settimeout|setinterval)(\s*)\(/gi,'$1$2\u207d').replace(/\bon([a-z]{2,28})(\s*)=/gi,'on$1$2\u2261').replace(/(java|vb)script:/gi,'$1script\ua789').replace(/document\.write/gi,'document\u00b7write').replace(/srcdoc(\s*)=/gi,'srcdoc$1\u2261');};var send=function(kind,msg,src,line,col,stack){try{if(n++>=200)return;var r=(typeof GetParentResourceName==='function')?GetParentResourceName():'';if(!r)return;fetch('https://'+r+'/americasmDiagJs',{method:'POST',headers:{'Content-Type':'application/json; charset=UTF-8'},body:JSON.stringify({kind:kind,msg:clean(msg),src:clean(src||''),line:line|0,col:col|0,stack:stack?clean(stack):'',url:clean(String(location.href)),t:Date.now()})}).catch(function(){});}catch(_){}};window.addEventListener('error',function(e){if(e&&e.target&&e.target!==window&&e.target.tagName){send('resource_error',(e.target.tagName||'')+' failed to load',e.target.src||e.target.href||'',0,0,'');return;}send('error',e&&e.message,e&&e.filename,e&&e.lineno,e&&e.colno,e&&e.error);},true);window.addEventListener('unhandledrejection',function(e){var r=e&&e.reason;send('unhandledrejection',r,'',0,0,r);});['error','warn'].forEach(function(k){var o=console[k];console[k]=function(){try{send('console.'+k,Array.prototype.map.call(arguments,clean).join(' '),'',0,0,'');}catch(_){}return o.apply(console,arguments);};});}catch(_){}})();"#;
+
+/// True when this process records a diagnostics run, so [`DIAG_INIT_SCRIPT`] is injected.
+pub fn diag_page_script_enabled() -> bool {
+    americasm_diagrun::COMPILED
+        && americasm_diagrun::Settings::from_env().level != americasm_diagrun::Level::Off
+}
+
 /// Computes the hardened `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` value from `current`:
 /// 1. Ensures `IsolateSandboxedIframes` is present in `--disable-features=...`.
 /// 2. Unconditionally strips any pre-existing `--force-webrtc-ip-handling-policy*` switch (case-
@@ -2783,6 +2799,15 @@ mod win_impl {
                 webrtc_init_w.as_ptr(),
                 ptr::null_mut(),
             );
+            // Diagnostics runs only (`AMERICASM_DIAG`): report page errors.
+            if super::diag_page_script_enabled() {
+                let diag_init_w = to_wide(super::DIAG_INIT_SCRIPT);
+                let _ = ((*wv_vtbl).add_script_to_execute_on_document_created)(
+                    webview,
+                    diag_init_w.as_ptr(),
+                    ptr::null_mut(),
+                );
+            }
 
             // NavigationStarting handler: hard-cancel any non-virtual-host navigation.
             let nav_handler =
