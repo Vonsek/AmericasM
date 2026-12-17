@@ -9,8 +9,8 @@ use std::str::FromStr;
 
 use americasm_proto::{
     BotMode, DEFAULT_GAME_BUILD_HASH, DEFAULT_PORT, MAX_ALLOWED_PLAYERS, MAX_RESOURCES_IN_WELCOME,
-    MAX_SERVER_IMAGE_URL_LEN, MAX_SERVER_WEBSITE_URL_LEN, ServerMetadata, ServerPrivacy,
-    ServerProfile, sanitize_discord_invite_url, sanitize_https_public_url,
+    MAX_SERVER_IMAGE_URL_LEN, MAX_SERVER_WEBSITE_URL_LEN, ServerLocale, ServerMetadata,
+    ServerPrivacy, ServerProfile, parse_server_locale, sanitize_discord_invite_url, sanitize_https_public_url,
     sanitize_server_description,
 };
 use americasm_scripting::{parse_ace_principal_spec, parse_ace_rule_spec};
@@ -427,9 +427,13 @@ visibility = "public"
 # list only gets "Player" once per connected player. Set sv_privacy_player = false to publish the
 # real names. Raise sv_privacy_join_epoch to get a new join link; the old one stops working.
 # The list of resources is always public.
-sv_privacy = false
+sv_privacy = true
 # sv_privacy_player = false
 sv_privacy_join_epoch = 0
+
+# The server's language on the server list: ONE BCP 47 tag such as pt-BR, en or pl-PL, set as
+# locale = "pt-BR" under [server_info_convars] (in server.cfg: sets locale "pt-BR"). Left out, or
+# not a single tag (a list such as "pt-BR,en-US"), the server is listed as International.
 
 # Restrict joins to Ed25519 cta: identities listed in whitelist_ids / SQLite whitelist.
 # true: only whitelisted identities may join, and the server is marked "Whitelist" on
@@ -453,6 +457,10 @@ enable_wanted_police = true
 # Police scanner and dispatch chatter for players. Off unless you turn it on
 # (server.cfg: `setr police_chatter true`).
 police_chatter = false
+
+# Car radio sync for players. On by default; set `false` to turn it off
+# (server.cfg: `setr vehicle_radio false`).
+vehicle_radio = true
 
 # Enable or suppress ambient story/world NPC encounters.
 enable_npc_encounters = true
@@ -1581,6 +1589,7 @@ pub(crate) const KNOWN_SERVER_TOML_KEYS: &[&str] = &[
     "enable_police",
     "enable_wanted_police",
     "police_chatter",
+    "vehicle_radio",
     "enable_npc_encounters",
     "traffic_density",
     "ped_density",
@@ -1858,6 +1867,7 @@ pub(crate) fn validate_typed_toml_value(
         | "enable_police"
         | "enable_wanted_police"
         | "police_chatter"
+        | "vehicle_radio"
         | "enable_npc_encounters"
         | "enable_pvp"
         | "purge_story_hud"
@@ -2185,6 +2195,32 @@ pub const DEFAULT_CLIENT_TIMEOUT_MS: u64 = 15_000;
 
 /// Maximum entries accepted in `ServerConfig::allowed_client_builds` (DoS cap on `ClientAuth`).
 pub const MAX_ALLOWED_CLIENT_BUILDS: usize = 32;
+
+/// Longest server name in bytes: the v1 heartbeat verifier refuses more than 128 (the Welcome
+/// message could carry 256, but a name between the two would drop the server off the list).
+pub const MAX_SERVER_NAME_BYTES: usize = 128;
+
+/// Control characters and bidi embedding, override and isolate characters, which can make a
+/// name read differently from what it is. Joiners and direction marks that some scripts need
+/// (U+200C, U+200D, U+200E, U+200F) are kept.
+fn is_hidden_name_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Returns `raw` without control and bidi override characters and cut to
+/// [`MAX_SERVER_NAME_BYTES`] at a character boundary. A name that needs no change is returned
+/// as is.
+pub fn clean_server_name(raw: &str) -> String {
+    let mut name: String = raw.chars().filter(|c| !is_hidden_name_char(*c)).collect();
+    if name.len() > MAX_SERVER_NAME_BYTES {
+        let mut end = MAX_SERVER_NAME_BYTES;
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name.truncate(end);
+    }
+    name
+}
 
 /// Deterministically resolves a build identifier string from `allowed_client_builds` into a
 /// 32-byte `game_build_hash` bound into the LMP2 handshake transcript:
@@ -2988,7 +3024,7 @@ impl Default for ServerConfig {
             description: None,
             website: None,
             discord: None,
-            privacy: false,
+            privacy: true,
             privacy_player: None,
             privacy_join_epoch: 0,
             ensured_resources: Vec::new(),
@@ -3044,6 +3080,24 @@ impl Default for ServerConfig {
     }
 }
 
+/// The signed server language from a `sets locale` value: one BCP 47 tag, normalized (`pt_br`
+/// becomes `pt-BR`). Unset or empty means international, with no warning. Anything that is not
+/// exactly one tag, such as a list, also means international, with a warning for the owner.
+pub fn server_locale_from(raw: Option<&str>) -> (ServerLocale, Option<String>) {
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return (ServerLocale::default(), None);
+    };
+    match parse_server_locale(raw) {
+        Some(tag) => (ServerLocale { tag }, None),
+        None => (
+            ServerLocale::default(),
+            Some(format!(
+                "sets locale must be ONE language tag such as pt-BR; got '{raw}'. The server will be listed as International."
+            )),
+        ),
+    }
+}
+
 /// Keys seen so far while reading a config, for the settings that depend on each other.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TomlKeyState {
@@ -3076,10 +3130,18 @@ impl ServerConfig {
     pub fn server_privacy(&self) -> ServerPrivacy {
         ServerPrivacy {
             hide_endpoint: self.privacy,
-            // Signed only when the owner set it, so default heartbeats keep their old bytes.
+            // Player names are already masked locally unless explicitly enabled.
             hide_player_names: self.privacy_player == Some(true),
             join_id_epoch: self.privacy_join_epoch,
         }
+    }
+
+    /// The raw `sets locale` value from `server.cfg` or `[server_info_convars]`, if any.
+    pub fn locale_setting(&self) -> Option<&str> {
+        self.server_info_convars
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("locale"))
+            .map(|(_, v)| v.as_str())
     }
 
     /// Whether real player names may be sent to the server list (`sv_privacy_player false`).
@@ -3604,6 +3666,14 @@ impl ServerConfig {
                             .insert("police_chatter".to_owned(), b.to_string());
                     }
                 }
+                // Car radio sync on clients. On unless the owner turns it off;
+                // server.cfg sets the same switch with `setr vehicle_radio false`.
+                "vehicle_radio" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.replicated_convars
+                            .insert("vehicle_radio".to_owned(), b.to_string());
+                    }
+                }
                 "enable_npc_encounters" => {
                     if let Some(b) = parse_bool(unquoted) {
                         cfg.enable_npc_encounters = b;
@@ -3961,6 +4031,14 @@ impl ServerConfig {
         self.max_players = self.max_players.clamp(1, MAX_ALLOWED_PLAYERS);
         self.tick_rate_hz = self.tick_rate_hz.clamp(5, 120);
         self.client_timeout_ms = self.client_timeout_ms.clamp(500, 300_000);
+        let cleaned_name = clean_server_name(&self.name);
+        if cleaned_name != self.name {
+            tracing::warn!(
+                limit = MAX_SERVER_NAME_BYTES,
+                "server name had control characters or was longer than {MAX_SERVER_NAME_BYTES} bytes; using the cleaned and shortened name"
+            );
+            self.name = cleaned_name;
+        }
         if self.name.is_empty() {
             self.name = "LARP Server".to_owned();
         }
@@ -4847,6 +4925,40 @@ disabled_resources = ["americasm-economy"]
     }
 
     #[test]
+    fn vehicle_radio_is_on_unless_the_owner_turns_it_off() {
+        let example = ServerConfig::parse_toml(DEFAULT_SERVER_TOML);
+        assert_eq!(
+            example
+                .replicated_convars
+                .get("vehicle_radio")
+                .map(String::as_str),
+            Some("true")
+        );
+        let off = ServerConfig::parse_toml(
+            &DEFAULT_SERVER_TOML.replace("vehicle_radio = true", "vehicle_radio = false"),
+        );
+        assert_eq!(
+            off.replicated_convars
+                .get("vehicle_radio")
+                .map(String::as_str),
+            Some("false")
+        );
+        for cfg in [
+            ServerConfig::parse_cfg("setr vehicle_radio false\n"),
+            ServerConfig::parse_cfg("vehicle_radio false\n"),
+        ] {
+            assert_eq!(
+                cfg.replicated_convars
+                    .get("vehicle_radio")
+                    .map(String::as_str),
+                Some("false")
+            );
+        }
+        let legacy = ServerConfig::parse_toml("[server]\nname = \"Legacy RP\"\n");
+        assert!(!legacy.replicated_convars.contains_key("vehicle_radio"));
+    }
+
+    #[test]
     fn v2_qa_p0_1_default_asset_http_bind_and_non_destructive_setup_render() {
         // 1. Default ServerConfig, DEFAULT_SERVER_TOML, and render_server_toml enable asset_http_bind.
         assert_eq!(
@@ -5126,11 +5238,51 @@ discord = "https://discord.com/channels/1/2"
     }
 
     #[test]
+    fn directory_privacy_defaults_to_join_links_and_accepts_explicit_opt_out() {
+        assert!(ServerConfig::default().server_privacy().hide_endpoint);
+        assert!(ServerConfig::parse_toml(DEFAULT_SERVER_TOML).server_privacy().hide_endpoint);
+        assert!(!ServerConfig::parse_cfg("sv_privacy false\n").server_privacy().hide_endpoint);
+        assert!(!ServerConfig::parse_toml("sv_privacy = false\n").server_privacy().hide_endpoint);
+    }
+
+    #[test]
+    fn sets_locale_is_one_language_tag_or_international() {
+        let locale = |c: &ServerConfig| server_locale_from(c.locale_setting());
+        assert_eq!(locale(&ServerConfig::default()), (ServerLocale::default(), None));
+        assert_eq!(
+            locale(&ServerConfig::parse_toml(DEFAULT_SERVER_TOML)),
+            (ServerLocale::default(), None)
+        );
+
+        let cfg = ServerConfig::parse_cfg("sets locale \"pt_br\"\n");
+        assert_eq!(locale(&cfg).0.tag, "pt-BR");
+        assert_eq!(locale(&cfg).1, None);
+        let toml = ServerConfig::parse_toml("[server_info_convars]\nlocale = \"pl-PL\"\n");
+        assert_eq!(locale(&toml).0.tag, "pl-PL");
+
+        // A list (or any other non-tag) is listed as International, with a warning.
+        let list = ServerConfig::parse_cfg("sets locale \"pt-BR,en-US\"\n");
+        let (tag, warning) = locale(&list);
+        assert!(tag.is_international());
+        assert_eq!(
+            warning.as_deref(),
+            Some(
+                "sets locale must be ONE language tag such as pt-BR; got 'pt-BR,en-US'. The server will be listed as International."
+            )
+        );
+        assert_eq!(server_locale_from(Some("  ")), (ServerLocale::default(), None));
+    }
+
+    #[test]
     fn server_list_convars_parse_from_toml_and_cfg() {
         let privacy = |c: &ServerConfig| c.server_privacy();
-        assert!(privacy(&ServerConfig::default()).is_default());
+        let defaults = ServerPrivacy {
+            hide_endpoint: true,
+            ..ServerPrivacy::default()
+        };
+        assert_eq!(privacy(&ServerConfig::default()), defaults);
         let fresh = ServerConfig::parse_toml(DEFAULT_SERVER_TOML);
-        assert!(privacy(&fresh).is_default());
+        assert_eq!(privacy(&fresh), defaults);
         // Player names are opt-in: only an explicit `false` publishes them.
         assert!(!fresh.publishes_player_names());
         assert!(!ServerConfig::default().publishes_player_names());
@@ -5215,7 +5367,7 @@ sv_privacy_join_epoch 7
         let odd = ServerConfig::parse_cfg(
             "sv_privacy maybe\nsv_privacy_join_epoch -1\nsv_icon_url http://x.example/i.png\n",
         );
-        assert!(privacy(&odd).is_default());
+        assert_eq!(privacy(&odd), defaults);
         assert_eq!(odd.icon_url, None);
         assert!(validate_server_toml("server.toml", "sv_privacy = maybe\n").is_err());
         assert!(validate_server_toml("server.toml", "sv_privacy_join_epoch = -1\n").is_err());
