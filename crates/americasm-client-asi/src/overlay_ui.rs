@@ -141,7 +141,7 @@ pub const COL_TRANSPARENT: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
 
 /// Maximum characters stored in Direct Connect input.
 pub const MAX_DIRECT_CONNECT_LEN: usize = 128;
-mod chat;
+pub(crate) mod chat;
 mod console_cmds;
 mod console_view;
 #[cfg(test)]
@@ -4196,9 +4196,15 @@ impl StandaloneOverlayUi {
         self.pending_palette_requests.clear();
     }
 
+    /// Empties the chat history (`chat:clear`).
+    pub fn clear_chat_history(&mut self) {
+        self.chat_history.clear();
+        self.chat_layout = chat::ChatLayout::default();
+    }
+
     pub fn push_chat_line(&mut self, line: impl Into<String>) {
-        let text = line.into();
-        if text.is_empty() {
+        let text = chat::with_color_codes(&line.into());
+        if chat::plain_text(&text).is_empty() {
             return;
         }
         if self.chat_history.len() >= MAX_CHAT_HISTORY {
@@ -7467,7 +7473,12 @@ impl StandaloneOverlayUi {
             self.chat_open
                 || (chat_layout_rw.is_none_or(|rw| rw.visible && !rw.collapsed)
                     && !crate::ui_theme::is_hidden(crate::hud_layout::WIDGET_CHAT));
+        if self.chat_open && !chat::builtin_chat() {
+            self.chat_open = false;
+            self.chat_input.clear();
+        }
         let show_chat = chat_allowed_by_layout
+            && chat::builtin_chat()
             && ((!self.chat_history.is_empty() && !paused && !self.creator_open) || self.chat_open);
         let help_bottom = self.render_help(canvas, show_chat && w < 1400);
         let chat_bottom = if show_chat {

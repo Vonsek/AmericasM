@@ -12223,6 +12223,18 @@ fn run_script_tick_inner(paused: bool) {
                     _ => true,
                 };
                 crate::vehicle_radio::set_enabled(radio_on);
+                let chat_on = match rt_ref.transport.state_bags().get(
+                    americasm_proto::state_bag::BagTarget::Global,
+                    "__convar:defaultchat",
+                ) {
+                    Some(americasm_proto::state_bag::BagValue::Str(s)) => {
+                        crate::police_quiet::convar_on(Some(s.as_str()))
+                    }
+                    Some(americasm_proto::state_bag::BagValue::Bool(b)) => *b,
+                    // On by default: only an explicit `defaultchat false` turns it off.
+                    _ => true,
+                };
+                rt_ref.resources.set_builtin_chat(chat_on);
                 // Streamer Mode keeps the car radio quiet on purpose: neither share nor follow.
                 if !rt_ref.car_radio_suppressor.is_suppressed() {
                     rt_ref.world_sync.sync_vehicle_radio(

@@ -1749,6 +1749,16 @@ impl ClientResourceManager {
         self.drain_flush()
     }
 
+    /// Turns the built-in chat on or off (the server's replicated `defaultchat`): its window,
+    /// its key, the `chat:*` events it shows and the `exports.chat` client scripts call.
+    pub fn set_builtin_chat(&mut self, on: bool) {
+        if crate::overlay_ui::chat::builtin_chat() != on || self.runtime.builtin_chat() != on {
+            crate::overlay_ui::chat::set_builtin_chat(on);
+            self.runtime.set_builtin_chat(on);
+            crate::diag_log::log("defaultchat", if on { "on" } else { "off" });
+        }
+    }
+
     /// Fires a client-local event (no source player) at every loaded client resource, for
     /// built-in client state changes such as `americasm:photoMode`.
     pub fn dispatch_local_event(
@@ -1783,7 +1793,8 @@ impl ClientResourceManager {
             return self.drain_flush();
         }
         let proximity = sender_id == PlayerId::SERVER && name == "cta:chat:proximity";
-        let chat = sender_id == PlayerId::SERVER && name.starts_with("chat:");
+        let chat =
+            sender_id == PlayerId::SERVER && (name.starts_with("chat:") || name == "chatMessage");
         if self.active_bundles.is_empty() && !proximity && !chat {
             return ClientScriptFlush::default();
         }
@@ -2811,34 +2822,173 @@ fn parse_hud_widget_spec_from_lua(
     })
 }
 
-fn handle_chat_event(resource: &str, name: &str, args: &[ScriptValue]) {
-    use crate::overlay_d3d12::{push_incoming_chat, update_chat_suggestion};
-    match (name, args) {
-        ("chat:addMessage", [ScriptValue::Str(text), ..]) => {
-            push_incoming_chat(text.chars().take(512).collect());
+
+/// Chat templates scripts added with `chat:addTemplate`, by id.
+static CHAT_TEMPLATES: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+const MAX_CHAT_TEMPLATES: usize = 64;
+const MAX_CHAT_LINE: usize = 512;
+
+/// A template's text without its HTML tags, which the chat does not draw.
+fn chat_template_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
         }
-        ("chat:addMessage", [ScriptValue::Map(message), ..]) => {
-            let Some(ScriptValue::Array(parts)) = message.get("args") else {
-                return;
-            };
-            let mut fields = parts.iter().filter_map(|value| match value {
-                ScriptValue::Str(text) => Some(text.as_str()),
-                _ => None,
-            });
-            let Some(first) = fields.next() else { return };
-            let mut line = first.to_owned();
+    }
+    out.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+}
+
+fn chat_text(value: &ScriptValue) -> Option<String> {
+    match value {
+        ScriptValue::Str(text) => Some(text.clone()),
+        ScriptValue::Int(n) => Some(n.to_string()),
+        ScriptValue::Float(f) => Some(f.to_string()),
+        ScriptValue::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// `{ r, g, b }` (or `{ r = .., g = .., b = .. }`) as a colour.
+fn chat_color(value: Option<&ScriptValue>) -> Option<[u8; 3]> {
+    let channel = |v: Option<&ScriptValue>| match v? {
+        ScriptValue::Int(n) => Some((*n).clamp(0, 255) as u8),
+        ScriptValue::Float(f) if f.is_finite() => Some(f.clamp(0.0, 255.0) as u8),
+        _ => None,
+    };
+    match value? {
+        ScriptValue::Array(rgb) if rgb.len() >= 3 => {
+            Some([channel(rgb.first())?, channel(rgb.get(1))?, channel(rgb.get(2))?])
+        }
+        ScriptValue::Map(rgb) => Some([
+            channel(rgb.get("r"))?,
+            channel(rgb.get("g"))?,
+            channel(rgb.get("b"))?,
+        ]),
+        _ => None,
+    }
+}
+
+/// The chat line for a `chat:addMessage` message: plain text, or a table with `args`, and
+/// optionally `color`, `template` (`{0}`, `{1}`... stand for the args) or `templateId`.
+fn chat_message_line(message: &ScriptValue) -> Option<String> {
+    let ScriptValue::Map(message) = message else {
+        return chat_text(message).map(|text| text.chars().take(MAX_CHAT_LINE).collect());
+    };
+    let args: Vec<String> = match message.get("args") {
+        Some(ScriptValue::Array(parts)) => parts.iter().filter_map(chat_text).collect(),
+        Some(other) => chat_text(other).into_iter().collect(),
+        None => Vec::new(),
+    };
+    let template = match (message.get("template"), message.get("templateId")) {
+        (Some(ScriptValue::Str(template)), _) => Some(chat_template_text(template)),
+        (_, Some(ScriptValue::Str(id))) => CHAT_TEMPLATES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned(),
+        _ => None,
+    };
+    let body = match template {
+        Some(mut text) => {
+            for (index, arg) in args.iter().enumerate() {
+                text = text.replace(&format!("{{{index}}}"), arg);
+            }
+            text
+        }
+        None => {
+            let mut fields = args.iter().filter(|a| !a.is_empty());
+            let first = fields.next()?;
+            let mut line = first.clone();
             for (index, field) in fields.enumerate() {
                 line.push_str(if index == 0 { ": " } else { " " });
                 line.push_str(field);
             }
-            push_incoming_chat(line.chars().take(512).collect());
+            line
         }
-        ("chat:addSuggestion", [ScriptValue::Str(command), ScriptValue::Str(help), ..]) => {
+    };
+    let body: String = body.chars().take(MAX_CHAT_LINE).collect();
+    if body.trim().is_empty() {
+        return None;
+    }
+    Some(match chat_color(message.get("color")) {
+        Some(rgb) => format!("{}{body}", crate::overlay_ui::chat::color_mark(rgb)),
+        None => body,
+    })
+}
+
+/// The built-in chat's client events: `chat:addMessage`, `chat:addSuggestion(s)`,
+/// `chat:removeSuggestion`, `chat:addTemplate`, `chat:clear` and the deprecated
+/// `chatMessage(author, color, text)`. Off with the server's `defaultchat`.
+fn handle_chat_event(resource: &str, name: &str, args: &[ScriptValue]) {
+    use crate::overlay_d3d12::{clear_chat, push_incoming_chat, update_chat_suggestion};
+    if !crate::overlay_ui::chat::builtin_chat() {
+        return;
+    }
+    match (name, args) {
+        ("chat:addMessage", [message, ..]) => {
+            if let Some(line) = chat_message_line(message) {
+                push_incoming_chat(line);
+            }
+        }
+        // Deprecated: `chat:addMessage` replaces it.
+        ("chatMessage", [author, color, text, ..]) => {
+            let mut fields = Vec::new();
+            if let Some(author) = chat_text(author).filter(|a| !a.is_empty()) {
+                fields.push(ScriptValue::Str(author));
+            }
+            if let Some(text) = chat_text(text) {
+                fields.push(ScriptValue::Str(text));
+            }
+            let message = ScriptValue::Map(BTreeMap::from([
+                ("args".to_owned(), ScriptValue::Array(fields)),
+                ("color".to_owned(), color.clone()),
+            ]));
+            if let Some(line) = chat_message_line(&message) {
+                push_incoming_chat(line);
+            }
+        }
+        ("chat:addSuggestion", [ScriptValue::Str(command), rest @ ..]) => {
+            let help = match rest.first() {
+                Some(ScriptValue::Str(help)) => help.as_str(),
+                _ => "",
+            };
             update_chat_suggestion(resource, command, Some(help));
+        }
+        ("chat:addSuggestions", [ScriptValue::Array(list), ..]) => {
+            for entry in list {
+                if let ScriptValue::Map(entry) = entry
+                    && let Some(ScriptValue::Str(command)) = entry.get("name")
+                {
+                    let help = match entry.get("help") {
+                        Some(ScriptValue::Str(help)) => help.as_str(),
+                        _ => "",
+                    };
+                    update_chat_suggestion(resource, command, Some(help));
+                }
+            }
         }
         ("chat:removeSuggestion", [ScriptValue::Str(command), ..]) => {
             update_chat_suggestion(resource, command, None);
         }
+        ("chat:addTemplate", [id, ScriptValue::Str(html), ..]) => {
+            if let Some(id) = chat_text(id) {
+                let mut templates = CHAT_TEMPLATES.lock().unwrap_or_else(|e| e.into_inner());
+                if templates.len() < MAX_CHAT_TEMPLATES || templates.contains_key(&id) {
+                    templates.insert(id, chat_template_text(html));
+                }
+            }
+        }
+        ("chat:clear", _) => clear_chat(),
         _ => {}
     }
 }
@@ -4269,6 +4419,57 @@ mod asset_port_tests {
             advertised_asset_http_addr(server, Some(&BagValue::Str("8080".into()))),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod chat_message_tests {
+    use super::*;
+    use crate::overlay_ui::chat::{color_mark, plain_text};
+
+    fn s(text: &str) -> ScriptValue {
+        ScriptValue::Str(text.to_owned())
+    }
+
+    fn message(fields: &[(&str, ScriptValue)]) -> ScriptValue {
+        ScriptValue::Map(
+            fields
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn args_join_as_author_and_text() {
+        assert_eq!(chat_message_line(&s("hello")).as_deref(), Some("hello"));
+        let m = message(&[("args", ScriptValue::Array(vec![s("Ann"), s("hi"), ScriptValue::Int(3)]))]);
+        assert_eq!(chat_message_line(&m).as_deref(), Some("Ann: hi 3"));
+        assert_eq!(chat_message_line(&message(&[])), None);
+    }
+
+    #[test]
+    fn a_color_starts_the_line() {
+        let rgb = ScriptValue::Array(vec![ScriptValue::Int(255), ScriptValue::Int(0), ScriptValue::Int(0)]);
+        let m = message(&[("args", ScriptValue::Array(vec![s("Sys"), s("up")])), ("color", rgb)]);
+        let line = chat_message_line(&m).unwrap();
+        assert!(line.starts_with(&color_mark([255, 0, 0])));
+        assert_eq!(plain_text(&line), "Sys: up");
+    }
+
+    #[test]
+    fn templates_fill_in_the_args_without_html() {
+        let m = message(&[
+            ("template", s("<div class=\"x\"><b>{0}</b> &amp; {1}</div>")),
+            ("args", ScriptValue::Array(vec![s("Ann"), s("Bo")])),
+        ]);
+        assert_eq!(chat_message_line(&m).as_deref(), Some("Ann & Bo"));
+        handle_chat_event("t", "chat:addTemplate", &[s("ooc49"), s("[OOC] <i>{0}</i>: {1}")]);
+        let m = message(&[
+            ("templateId", s("ooc49")),
+            ("args", ScriptValue::Array(vec![s("Ann"), s("brb")])),
+        ]);
+        assert_eq!(chat_message_line(&m).as_deref(), Some("[OOC] Ann: brb"));
     }
 }
 

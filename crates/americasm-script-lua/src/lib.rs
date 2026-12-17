@@ -14,6 +14,7 @@
 
 mod audio_lua;
 mod blip_lua;
+pub mod chat_lua;
 mod hash_literals;
 mod natives_lua;
 mod discord_lua;
@@ -1532,6 +1533,8 @@ pub struct LuaScriptRuntime {
     /// NUI callback requests whose handler has not called `cb` yet (it may call it later, e.g.
     /// after a server reply).
     pending_nui: Vec<PendingNuiReply>,
+    /// The built-in chat's switch and the message its hooks are changing, see [`chat_lua`].
+    chat: Arc<chat_lua::ChatShared>,
 }
 
 /// What a NUI callback request came to ([`LuaScriptRuntime::dispatch_nui_callback_deferred`]).
@@ -1611,7 +1614,31 @@ impl LuaScriptRuntime {
             draw: Arc::default(),
             watchdog_clock: Arc::new(Instant::now),
             pending_nui: Vec::new(),
+            chat: Arc::default(),
         }
+    }
+
+    /// Turns the built-in chat's `exports.chat` on or off (the server's `defaultchat`). Off,
+    /// `exports.chat` reaches only a resource named `chat`.
+    pub fn set_builtin_chat(&self, on: bool) {
+        self.chat.set_enabled(on);
+    }
+
+    /// Whether `exports.chat` falls back to the built-in chat (on unless turned off).
+    pub fn builtin_chat(&self) -> bool {
+        self.chat.enabled()
+    }
+
+    /// Server side: puts a typed chat `message` where the message hooks read and change it.
+    /// Dispatch [`chat_lua::CHAT_HOOK_EVENT`], then take the result with
+    /// [`Self::finish_chat_hook`].
+    pub fn begin_chat_hook(&self, message: ScriptValue) {
+        self.chat.begin_hook(message);
+    }
+
+    /// Server side: what the message hooks did since [`Self::begin_chat_hook`].
+    pub fn finish_chat_hook(&self) -> chat_lua::ChatHookOutcome {
+        self.chat.finish_hook()
     }
 
     /// Overrides the monotonic clock used by the rolling single-call watchdog strike window
@@ -7640,6 +7667,8 @@ impl LuaScriptRuntime {
             let regs_for_self_export = local_handlers;
             let caller_wd = Arc::clone(watchdog);
             let export_depth = Arc::clone(&self.export_call_depth);
+            let chat = Arc::clone(&self.chat);
+            let side = self.side;
 
             let exports_tbl = lua.create_table()?;
             let exports_mt = lua.create_table()?;
@@ -7667,6 +7696,7 @@ impl LuaScriptRuntime {
                     let self_regs_inner = regs_for_self_export.clone();
                     let wd_outer = Arc::clone(&caller_wd);
                     let depth_outer = Arc::clone(&export_depth);
+                    let chat_outer = Arc::clone(&chat);
                     proxy_mt.set(
                         "__index",
                         lua.create_function(move |lua, (proxy_tbl, export_name): (Table, String)| {
@@ -7676,6 +7706,7 @@ impl LuaScriptRuntime {
                             let self_regs = self_regs_inner.clone();
                             let wd_call = Arc::clone(&wd_outer);
                             let depth_call = Arc::clone(&depth_outer);
+                            let chat_call = Arc::clone(&chat_outer);
                             let proxy_ptr = proxy_tbl.to_pointer() as usize;
                             lua.create_function(move |lua, args: MultiValue| {
                                 wd_call.check_budget()?;
@@ -7686,6 +7717,22 @@ impl LuaScriptRuntime {
                                     && (t.to_pointer() as usize) == proxy_ptr
                                 {
                                     let _ = iter.next();
+                                }
+                                // `exports.chat` without a `chat` resource: the built-in chat.
+                                // Its functions run here, so a hook function stays a function.
+                                if target_res == chat_lua::CHAT_RESOURCE
+                                    && target_res != self_res
+                                    && !vms.lock_recover().contains_key(&target_res)
+                                    && let Some(func) = chat_lua::builtin_export(
+                                        lua,
+                                        side,
+                                        &chat_call,
+                                        &export_name,
+                                    )?
+                                {
+                                    let out = func.call::<Value>(iter.collect::<MultiValue>())?;
+                                    wd_call.check_budget()?;
+                                    return Ok(out);
                                 }
                                 let mut sv_args = Vec::new();
                                 for a in iter {
@@ -8579,7 +8626,10 @@ impl LuaScriptRuntime {
             // FiveM-style handlers read the subject player from `source` in these local server
             // hooks; the event itself stays local (`is_network == false`).
             None if self.side == ScriptSide::Server
-                && matches!(ev.name.as_str(), "playerJoining" | "playerDropped") =>
+                && matches!(
+                    ev.name.as_str(),
+                    "playerJoining" | "playerDropped" | "chatMessage" | chat_lua::CHAT_HOOK_EVENT
+                ) =>
             {
                 match ev.args.first() {
                     Some(ScriptValue::Int(id)) => *id,

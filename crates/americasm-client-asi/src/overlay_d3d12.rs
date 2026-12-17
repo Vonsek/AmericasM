@@ -496,7 +496,12 @@ impl SharedOverlayState {
         // Both platforms already draw these in the native HUD. Feeding them
         // into the Proton command list too would render another copy.
         for line in pending.chat.drain(..) {
-            self.ui.push_chat_line(line);
+            // An empty line is `chat:clear` (see `clear_chat`), kept in order with the lines.
+            if line.is_empty() {
+                self.ui.clear_chat_history();
+            } else {
+                self.ui.push_chat_line(line);
+            }
         }
         for notice in pending.toasts.drain(..) {
             if self.proton_bridge.is_proton_dx12_fallback() {
@@ -1048,6 +1053,13 @@ pub fn push_incoming_chat(line: String) {
         }
         queue.chat.push_back(line);
     }
+}
+
+/// Empties the chat (`chat:clear`). Lines queued before it go too; lines after it stay.
+pub fn clear_chat() {
+    let mut queue = pending_messages();
+    queue.chat.clear();
+    queue.chat.push_back(String::new());
 }
 
 /// Opens the standalone Design #2 RP Character Creator modal on first login.

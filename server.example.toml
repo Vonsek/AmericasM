@@ -103,6 +103,11 @@ police_chatter = false
 # (server.cfg: `setr vehicle_radio false`).
 vehicle_radio = true
 
+# The built-in chat and its script API (`exports.chat`, `chat:addMessage`, the `chatMessage`
+# event). On by default; set `false` when the server brings its own chat resource
+# (server.cfg: `setr defaultchat false`).
+defaultchat = true
+
 # Enable or suppress ambient story/world NPC encounters.
 enable_npc_encounters = true
 

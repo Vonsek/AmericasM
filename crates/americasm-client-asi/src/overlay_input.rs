@@ -771,7 +771,7 @@ where
                 let chat_vk = BOUND_VK_CHAT.load(Ordering::Relaxed);
                 let scoreboard_vk = BOUND_VK_SCOREBOARD.load(Ordering::Relaxed);
                 let ptt_vk = BOUND_VK_VOICE_PTT.load(Ordering::Relaxed);
-                if vk == chat_vk {
+                if vk == chat_vk && crate::overlay_ui::chat::builtin_chat() {
                     ui.chat_open = true;
                     ui.chat_input.clear();
                     ui.chat_select_all = false;
