@@ -101,6 +101,23 @@ pub fn invoke(
         crate::diag_log::log("native_call_refused", &e);
         return Err(e);
     }
+    // The gearbox natives crash the game on a car with no active gearbox (see `vehicle_gearbox`).
+    // SAFETY: inside the active script tick on this thread (checked above).
+    match unsafe { crate::vehicle_gearbox::check_gear_native(hash, &packed) } {
+        crate::vehicle_gearbox::GearNativeVerdict::Call => {}
+        crate::vehicle_gearbox::GearNativeVerdict::NoGearbox => {
+            let outs = kinds.iter().filter(|k| **k == native_guard::SlotKind::Out).count();
+            return Ok(NativeResult {
+                ret: [0; 4],
+                outs: vec![[0, 0]; outs],
+                string: None,
+            });
+        }
+        crate::vehicle_gearbox::GearNativeVerdict::Refuse(e) => {
+            crate::diag_log::log("native_call_refused", &e);
+            return Err(e);
+        }
+    }
     let result = ARENA.with(|cell| {
         let mut cell = cell.borrow_mut();
         if cell.is_none() {

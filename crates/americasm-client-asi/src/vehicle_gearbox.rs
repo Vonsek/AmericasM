@@ -295,10 +295,93 @@ impl americasm_script_lua::VehicleGearboxHost for GameGearbox {
     }
 }
 
+/// The game's gear count native. Its handler reads the gearbox without checking that the car
+/// has one, so on a car nobody has driven yet (no active gearbox) it crashes the game.
+pub const GET_NUM_AVAILABLE_VEHICLE_GEARS: u64 = 0x5480F51BCA4DD119;
+/// The game's max/min gear native, which reads the same gearbox the same way.
+pub const SET_VEHICLE_MAXIMUM_AND_MINIMUM_GEAR: u64 = 0xAD1695F626AD9EE8;
+
+/// What `InvokeNative` does with a call to one of the gearbox natives above.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GearNativeVerdict {
+    /// Not a gearbox native, or the car has a gearbox: call the native.
+    Call,
+    /// The car has no active gearbox: answer 0 (no gears, nothing set) without calling it.
+    NoGearbox,
+    /// The gearbox cannot be checked on this build: refuse the call.
+    Refuse(String),
+}
+
+fn is_gear_native(hash: u64) -> bool {
+    hash == GET_NUM_AVAILABLE_VEHICLE_GEARS || hash == SET_VEHICLE_MAXIMUM_AND_MINIMUM_GEAR
+}
+
+/// Decides a call to `hash`; `has_gearbox` is `None` when the gearbox cannot be looked up.
+pub fn gear_native_verdict(hash: u64, has_gearbox: Option<bool>) -> GearNativeVerdict {
+    if !is_gear_native(hash) {
+        return GearNativeVerdict::Call;
+    }
+    match has_gearbox {
+        Some(true) => GearNativeVerdict::Call,
+        Some(false) => GearNativeVerdict::NoGearbox,
+        None => GearNativeVerdict::Refuse(format!(
+            "native 0x{hash:016x} needs the car's gearbox checked first, which this game build does not allow"
+        )),
+    }
+}
+
+/// The addresses [`check_gear_native`] looks the gearbox up with, once resolved.
+static NATIVE_CHECK_ADDRS: std::sync::Mutex<Option<GearboxAddrs>> = std::sync::Mutex::new(None);
+
+/// Lets [`check_gear_native`] look gearboxes up with `addrs`.
+pub fn set_native_check_addrs(addrs: GearboxAddrs) {
+    *NATIVE_CHECK_ADDRS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(addrs);
+}
+
+/// Decides an `InvokeNative` call to `hash` whose packed argument slots are `slots` (the
+/// vehicle handle in the first two). Only the gearbox natives look anything up.
+///
+/// # Safety
+/// Main script tick thread, inside the game's active script tick.
+pub unsafe fn check_gear_native(hash: u64, slots: &[u64]) -> GearNativeVerdict {
+    if !is_gear_native(hash) {
+        return GearNativeVerdict::Call;
+    }
+    let addrs = *NATIVE_CHECK_ADDRS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let has_gearbox = addrs.map(|addrs| {
+        let handle = [
+            slots.first().copied().unwrap_or(0),
+            slots.get(1).copied().unwrap_or(0),
+        ];
+        // SAFETY: the caller is on the main script tick thread; `addrs` were resolved from
+        // the running game.
+        unsafe { with_gearbox(addrs, handle, |_, _| Some(())) }.is_some()
+    });
+    gear_native_verdict(hash, has_gearbox)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn gearbox_natives_wait_for_a_gearbox() {
+        use GearNativeVerdict::*;
+        for hash in [GET_NUM_AVAILABLE_VEHICLE_GEARS, SET_VEHICLE_MAXIMUM_AND_MINIMUM_GEAR] {
+            assert_eq!(gear_native_verdict(hash, Some(true)), Call);
+            assert_eq!(gear_native_verdict(hash, Some(false)), NoGearbox);
+            assert!(matches!(gear_native_verdict(hash, None), Refuse(_)));
+        }
+        // Any other native is called as before, gearbox or not.
+        for has in [Some(true), Some(false), None] {
+            assert_eq!(gear_native_verdict(0x1234, has), Call);
+        }
+    }
 
     const VEH: usize = 0x7ff6_0000_1000;
     const GB: usize = 0x7ff6_0000_2000;
