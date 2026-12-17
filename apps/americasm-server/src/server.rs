@@ -1757,6 +1757,23 @@ impl CompactActorBuffers {
 /// (keeps initial burst well below `ReplayWindow::WINDOW_SIZE = 256` and OS `SO_RCVBUF`).
 const JOIN_INITIAL_BURST_PACKETS: usize = 48;
 
+/// True when this manifest chunk encodes into one datagram. Used to cut chunks by size.
+fn manifest_chunk_encodes(chunk: &ResourceManifestPacket, scratch: &mut Vec<u8>) -> bool {
+    let header = PacketHeader {
+        version: PROTOCOL_VERSION,
+        flags: header_flags::RELIABLE,
+        seq: 0,
+        ack: 0,
+        ack_bits: 0,
+    };
+    encode_reliable_msg_into(
+        header,
+        &ReliableMsg::ResourceManifest(chunk.clone()),
+        scratch,
+    )
+    .is_ok()
+}
+
 /// Number of queued post-join reliable messages (overflow peers / state bags / doors) drained
 /// per client per server broadcast tick (~600 pkt/s at 25 Hz).
 const JOIN_DRAIN_PER_TICK: usize = 24;
@@ -5450,15 +5467,65 @@ impl Server {
                 });
                 continue;
             }
-            let total_chunks = files.len().div_ceil(FILES_PER_CHUNK) as u16;
-            for (idx, chunk) in files.chunks(FILES_PER_CHUNK).enumerate() {
+            // A chunk holds at most FILES_PER_CHUNK files and must also encode into one datagram:
+            // long paths (up to MAX_MANIFEST_PATH_LEN each) make eight files too big, and a chunk
+            // that does not encode never reaches the client, so its files are never authorised.
+            // Cut by encoded size; the probe carries the widest chunk fields so the size it
+            // measures is never smaller than the real one.
+            let mut probe = ResourceManifestPacket {
+                revision: self.manifest_revision,
+                total_chunks: u16::MAX,
+                chunk_index: u16::MAX,
+                resource: res_name.clone(),
+                blake3_root,
+                files: Vec::new(),
+            };
+            let mut scratch = Vec::new();
+            let mut chunks: Vec<Vec<ResourceManifestFile>> = Vec::new();
+            for file in files {
+                probe.files.push(file);
+                if probe.files.len() <= FILES_PER_CHUNK
+                    && manifest_chunk_encodes(&probe, &mut scratch)
+                {
+                    continue;
+                }
+                let file = probe.files.pop().expect("pushed above");
+                if !probe.files.is_empty() {
+                    chunks.push(std::mem::take(&mut probe.files));
+                }
+                probe.files.push(file);
+                if !manifest_chunk_encodes(&probe, &mut scratch) {
+                    tracing::warn!(
+                        resource = %res_name,
+                        path = %probe.files[0].path,
+                        "manifest entry skipped: it does not fit into one packet, so clients cannot load this file"
+                    );
+                    probe.files.clear();
+                }
+            }
+            if !probe.files.is_empty() {
+                chunks.push(std::mem::take(&mut probe.files));
+            }
+            if chunks.is_empty() {
+                packets.push(ResourceManifestPacket {
+                    revision: self.manifest_revision,
+                    total_chunks: 1,
+                    chunk_index: 0,
+                    resource: res_name.clone(),
+                    blake3_root,
+                    files: Vec::new(),
+                });
+                continue;
+            }
+            let total_chunks = chunks.len() as u16;
+            for (idx, chunk) in chunks.into_iter().enumerate() {
                 packets.push(ResourceManifestPacket {
                     revision: self.manifest_revision,
                     total_chunks,
                     chunk_index: idx as u16,
                     resource: res_name.clone(),
                     blake3_root,
-                    files: chunk.to_vec(),
+                    files: chunk,
                 });
             }
         }
@@ -11988,6 +12055,10 @@ impl Server {
         // Send only the first `JOIN_INITIAL_BURST_PACKETS` (48) synchronously on join so
         // large servers never overflow `ReplayWindow` (1024) or OS UDP receive buffers;
         // drain the tail smoothly over subsequent ticks.
+        // Every message gets the encode check the later sends have (`queue_client_reliable`):
+        // one that cannot be encoded would take a sequence number, never leave, and block its
+        // lane for this player until they time out.
+        extra_msgs.retain(|msg| self.reliable_msg_encodes(player_id, msg));
         let mut extra_packets =
             Vec::with_capacity(extra_msgs.len().min(JOIN_INITIAL_BURST_PACKETS));
         let mut pending_join_msgs = VecDeque::new();
