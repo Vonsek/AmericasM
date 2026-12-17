@@ -209,7 +209,7 @@ pub const BODY_EVENTS: &[&str] = &[
 /// Ped body events only.
 pub const PED_BODY_EVENTS: &[&str] = &["sync.remote.body", "body"];
 /// Foot sample events.
-pub const FEET_EVENTS: &[&str] = &["sync.remote.feet", "sync.remote.body"];
+pub const FEET_EVENTS: &[&str] = &["sync.remote.feet", "sync.local.feet", "sync.remote.body"];
 /// Interpolation decision events.
 pub const INTERP_EVENTS: &[&str] = &["sync.remote.interpolate", "interp"];
 /// Vehicle body events.
@@ -713,6 +713,9 @@ pub const PASSTHROUGH: &[(&str, &[&str])] = &[
     ),
     // Synthetic and older bundles put the animation phase on the body row.
     ("sync.remote.body", &["anim_phase"]),
+    // Imported QA40 logs (`am-diag import-qa`): the driver's body flags.
+    ("sync.remote.body", &["qa_flags"]),
+    ("sync.local.sample", &["gait"]),
     (
         "interp",
         &[

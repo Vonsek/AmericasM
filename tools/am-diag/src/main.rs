@@ -6,6 +6,7 @@ mod bundle;
 mod chain;
 mod detect;
 mod diff;
+mod import_qa;
 mod incident;
 mod metrics;
 mod replay;
@@ -88,6 +89,22 @@ enum Command {
     Detectors {
         #[arg(long)]
         json: bool,
+    },
+    /// Convert a QA40 two-client log archive (turns-*, vault-*) into a run bundle.
+    ImportQa {
+        archive: PathBuf,
+        /// Output bundle folder (must not exist or be empty).
+        #[arg(long, short)]
+        out: PathBuf,
+        /// Only lines at or after this UTC time (2026-12-17T13:15:20Z).
+        #[arg(long)]
+        from: Option<String>,
+        /// Only lines at or before this UTC time.
+        #[arg(long)]
+        to: Option<String>,
+        /// Copy the screenshots in the window into the bundle.
+        #[arg(long)]
+        shots: bool,
     },
     /// Write a synthetic two-client run bundle (for trying the tools or tests).
     Synth {
@@ -206,6 +223,39 @@ fn run() -> Result<ExitCode> {
             } else {
                 print!("{}", detect::describe(&th));
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ImportQa {
+            archive,
+            out,
+            from,
+            to,
+            shots,
+        } => {
+            let t = |s: Option<String>| -> Result<Option<i64>> {
+                s.map(|s| {
+                    import_qa::parse_iso_us(&s)
+                        .ok_or_else(|| anyhow::anyhow!("not a UTC time like 2026-12-17T13:15:20Z: {s}"))
+                })
+                .transpose()
+            };
+            let r = import_qa::import(
+                &archive,
+                &out,
+                &import_qa::Options {
+                    from_us: t(from)?,
+                    to_us: t(to)?,
+                    shots,
+                },
+            )?;
+            println!(
+                "{}  {} records  participants {}  actor {} (player:{})",
+                out.display(),
+                r.records,
+                r.participants.join(","),
+                r.actor,
+                r.actor_id.map_or("?".into(), |i| i.to_string())
+            );
             Ok(ExitCode::SUCCESS)
         }
         Command::Synth {
