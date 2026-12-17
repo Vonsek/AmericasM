@@ -37,11 +37,40 @@ Never guess from screenshots first; read the summary.
 
 ## Reading the pipeline
 
-Stages, in order: `sync.local.sample → sync.local.publish → sync.server.receive →
-sync.server.accept → sync.server.publish → sync.remote.receive → sync.remote.interpolate (interp)
-→ sync.remote.apply → sync.remote.body`. They are joined by `entity` + `sequence`. Where the
-latency jumps is where to look. A stage in `missing_stages` was never recorded (probe missing or
-trace filter), which is different from "slow".
+Stage numbers and names come from `americasm_diagschema::STAGES` (24 stages). The chain for one
+body sample is joined the way the recorder numbers things: receiver rows (stage 12 onward) by
+`frame_id` and `server_tick` (receiver `sequence` is the server tick), the server publish row
+bridges `server_tick` to the sender `seq`, and stages 4 to 9 join by `seq`. Every hop carries a
+join quality, `exact`, `derived`, `estimated` or `none`. `pipeline_latency[]` and
+`end_to_end_ms` use these joins. A stage in `missing_stages` was never recorded (probe missing or
+trace filter), which is different from "slow". Stage 17 (correction) only logs when it fires and
+is never listed as missing.
+
+## Incident records (root cause)
+
+`incident_records[]` (schema `am-diag.incident/1`, one per incident; `summary --write-incidents`
+also writes them to `<run>/am-diag-incidents.jsonl`) walk the chain for the worst sample and
+compare every stage with what the sender actually sent:
+
+* `first_divergent_stage {index,name,category,corr}`: the first stage that is off and does not
+  heal before render. `absorbed` lists stages that were off but healed. `last_verified_stage`
+  is the last good one. `per_stage[]` holds `status` (`ok`, `divergent`, `missing`,
+  `not_compared`), `error_m`, `tolerance_m`, `latency_ms`, `corr` per stage.
+* `attribution` uses the crate's verdicts: `FAIL` only when nothing before the divergent stage
+  is missing and every join up to it is `exact` or `derived`. A gap before it gives
+  `INCONCLUSIVE` and the stage moves to hypotheses.
+* `suspected_root_cause.confirmed[]` vs `.hypotheses[]`: never present a hypothesis as a fact.
+  Each entry has `stage`, `category`, `claim`, `rule`, `confidence`.
+* `source_file` / `source_function` say where that stage lives in code;
+  `recommended_regression_test` gives a replay command (stages up to 16) or a live scenario.
+* `incident_id` is stable for the same run, detector, entity and start time.
+
+`detector_coverage[]` says per detector whether the run had its input fields (`PASS`,
+`MISSING_DATA`, `NOT_APPLICABLE`) and lists what was missing. A detector with `MISSING_DATA`
+found nothing because it could not look, not because the run was fine.
+
+To test the walk without the game: `am-diag synth <dir> --quality bad --fault server|decode|interp`
+injects a 0.8 m error at stage 9, 12 or 15; `ped_frozen` must point at that stage.
 
 * Correct network target but large position error → the engine body did not follow
   (look at `command`, `native_executing`, `correction_reasons`).
@@ -59,13 +88,9 @@ which spellings were translated, which fields were not understood and how many b
 A foot slide needs contact information: positions alone are counted in
 `foot_samples_without_contact` and make the foot check INCONCLUSIVE.
 
-Caution (recorder <= c225bdd1): receiver `sequence` holds the server tick and
-`sync.local.sample` writes sequence 0, so `pipeline_latency` joined on `sequence` is not
-trustworthy on real runs until the server-publish bridge lands.
-
 ## Stable JSON
 
-Schema ids: `am-diag.summary/1`, `am-diag.diff/1`, `am-diag.replay/1`. Within `/1` fields are
+Schema ids: `am-diag.summary/1`, `am-diag.incident/1`, `am-diag.diff/1`, `am-diag.replay/1`. Within `/1` fields are
 only added, never renamed or removed. Units are in field names (`_m`, `_deg`, `_ms`, `_s`).
 `am-diag detectors --json` prints the detector thresholds in use.
 

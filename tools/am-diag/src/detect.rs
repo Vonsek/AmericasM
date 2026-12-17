@@ -323,30 +323,35 @@ pub fn detect(b: &Bundle, th: &Thresholds) -> Vec<Incident> {
         type Key = (String, String, Option<i64>);
         // key -> (anchor, start, drift, native)
         let mut open: BTreeMap<Key, ([f64; 3], i64, f64, bool)> = BTreeMap::new();
-        let close = |out: &mut Vec<Incident>, key: Key, end: i64, span: ([f64; 3], i64, f64, bool)| {
-            let (_, start, drift, native) = span;
-            if drift > th.foot_slide_m {
-                let mut i = mk(
-                    "foot_sliding",
-                    key.0,
-                    key.1,
-                    start,
-                    end,
-                    drift,
-                    th.foot_slide_m,
-                    format!(
-                        "{} foot drifted {:.0} cm while planted ({})",
-                        side.as_str(),
-                        drift * 100.0,
-                        if native { "native contact" } else { "estimated contact, unconfirmed" }
-                    ),
-                );
-                if !native {
-                    i.evidence = "estimated";
+        let close =
+            |out: &mut Vec<Incident>, key: Key, end: i64, span: ([f64; 3], i64, f64, bool)| {
+                let (_, start, drift, native) = span;
+                if drift > th.foot_slide_m {
+                    let mut i = mk(
+                        "foot_sliding",
+                        key.0,
+                        key.1,
+                        start,
+                        end,
+                        drift,
+                        th.foot_slide_m,
+                        format!(
+                            "{} foot drifted {:.0} cm while planted ({})",
+                            side.as_str(),
+                            drift * 100.0,
+                            if native {
+                                "native contact"
+                            } else {
+                                "estimated contact, unconfirmed"
+                            }
+                        ),
+                    );
+                    if !native {
+                        i.evidence = "estimated";
+                    }
+                    out.push(i);
                 }
-                out.push(i);
-            }
-        };
+            };
         for r in b
             .records
             .iter()
@@ -358,9 +363,7 @@ pub fn detect(b: &Bundle, th: &Thresholds) -> Vec<Incident> {
             let c = contact(r, side);
             let key = (r.participant.clone(), e, r.instance());
             if c.planted() == Some(true) && !excluded(r) {
-                let s = open
-                    .entry(key)
-                    .or_insert((p, r.t_us, 0.0, true));
+                let s = open.entry(key).or_insert((p, r.t_us, 0.0, true));
                 let d = ((p[0] - s.0[0]).powi(2) + (p[1] - s.0[1]).powi(2)).sqrt();
                 s.2 = s.2.max(d);
                 s.3 &= matches!(c, Contact::Native(_));
@@ -734,4 +737,156 @@ pub fn describe(th: &Thresholds) -> String {
     }
     s.push_str("\nExcluded: records flagged teleport/loading/knockdown/ownership_change/exclude_reason,\nscenario.json exclusions, and ±1 s around teleport/loading markers.\n");
     s
+}
+
+/// What one detector needs before its silence means anything.
+pub struct Requirement {
+    pub detector: &'static str,
+    /// Rows the detector reads. No such rows = not applicable (nothing of that kind happened).
+    pub events: fn(&str) -> bool,
+    /// Every group must be present on the same row; a group is satisfied by any one field.
+    pub groups: &'static [&'static [americasm_diagschema::Field]],
+}
+
+fn ped_body(e: &str) -> bool {
+    americasm_diagschema::PED_BODY_EVENTS.contains(&e)
+}
+fn veh_body(e: &str) -> bool {
+    americasm_diagschema::VEHICLE_BODY_EVENTS.contains(&e)
+}
+fn feet_ev(e: &str) -> bool {
+    americasm_diagschema::FEET_EVENTS.contains(&e)
+}
+fn seat_ev(e: &str) -> bool {
+    e.starts_with("seat.") || e == "sync.vehicle.seat" || e == "sync.remote.seat"
+}
+fn life_ev(e: &str) -> bool {
+    matches!(e, "entity.spawned" | "entity.adopted" | "entity.recreated")
+}
+fn owner_ev(e: &str) -> bool {
+    matches!(
+        e,
+        "entity.owner_changed"
+            | "vehicle.handoff.completed"
+            | "ownership.completed"
+            | "ownership.accepted"
+    )
+}
+
+/// Per-detector input declarations (field ids from americasm-diagschema).
+pub const REQUIREMENTS: &[Requirement] = {
+    use americasm_diagschema::f::*;
+    &[
+        Requirement {
+            detector: "ped_position_error",
+            events: ped_body,
+            groups: &[&[POSITION_ERROR, TARGET_POS]],
+        },
+        Requirement {
+            detector: "ped_heading_error",
+            events: ped_body,
+            groups: &[&[HEADING_ERROR]],
+        },
+        Requirement {
+            detector: "ped_frozen",
+            events: ped_body,
+            groups: &[&[NETWORK_SPEED], &[ENGINE_SPEED]],
+        },
+        Requirement {
+            detector: "ped_backstep",
+            events: ped_body,
+            groups: &[&[TARGET_VEL], &[BODY_VEL]],
+        },
+        Requirement {
+            detector: "foot_sliding",
+            events: feet_ev,
+            groups: &[
+                &[LEFT_FOOT_POS, RIGHT_FOOT_POS, FOOT_SLIDE],
+                &[
+                    LEFT_CONTACT,
+                    RIGHT_CONTACT,
+                    LEFT_CONTACT_EST,
+                    RIGHT_CONTACT_EST,
+                    LEFT_CONTACT_PROB,
+                    RIGHT_CONTACT_PROB,
+                    FOOT_SLIDE,
+                ],
+            ],
+        },
+        Requirement {
+            detector: "vehicle_position_error",
+            events: veh_body,
+            groups: &[&[POSITION_ERROR, TARGET_POS]],
+        },
+        Requirement {
+            detector: "seat_mismatch",
+            events: seat_ev,
+            groups: &[&[PROTOCOL_SEAT], &[PHYSICAL_SEAT]],
+        },
+        Requirement {
+            detector: "duplicate_entity",
+            events: life_ev,
+            groups: &[&[INSTANCE], &[GENERATION]],
+        },
+        Requirement {
+            detector: "authority_conflict",
+            events: owner_ev,
+            groups: &[&[OWNERSHIP_EPOCH], &[OWNER_ID]],
+        },
+    ]
+};
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Coverage {
+    pub detector: &'static str,
+    /// PASS (inputs present), MISSING_DATA (rows exist but inputs do not) or
+    /// `NOT_APPLICABLE` (no rows of that kind in the run).
+    pub status: &'static str,
+    pub rows: usize,
+    pub rows_with_inputs: usize,
+    /// Field ids of the groups that were never satisfied.
+    pub missing: Vec<&'static str>,
+}
+
+pub fn coverage(b: &Bundle) -> Vec<Coverage> {
+    REQUIREMENTS
+        .iter()
+        .map(|req| {
+            let rows: Vec<&Record> = b
+                .records
+                .iter()
+                .filter(|r| (req.events)(&r.event))
+                .collect();
+            let ok = |r: &Record, g: &[americasm_diagschema::Field]| {
+                g.iter().any(|f| {
+                    f.spellings
+                        .iter()
+                        .any(|k| r.fields.get(*k).is_some_and(|v| !v.is_null()))
+                })
+            };
+            let with = rows
+                .iter()
+                .filter(|r| req.groups.iter().all(|g| ok(r, g)))
+                .count();
+            let missing: Vec<&'static str> = req
+                .groups
+                .iter()
+                .filter(|g| !rows.iter().any(|r| ok(r, g)))
+                .map(|g| g[0].id)
+                .collect();
+            Coverage {
+                detector: req.detector,
+                status: if rows.is_empty() {
+                    "NOT_APPLICABLE"
+                } else if with == 0 {
+                    "MISSING_DATA"
+                } else {
+                    "PASS"
+                },
+                rows: rows.len(),
+                rows_with_inputs: with,
+                missing,
+            }
+        })
+        .collect()
 }

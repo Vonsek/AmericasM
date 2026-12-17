@@ -9,7 +9,7 @@ am-diag report  <run> [-o report.html] [--embed-mb 40]
 am-diag diff    <reference-run> <candidate-run> [--entity player:2] [--json] [--force]
 am-diag replay  <run> [--entity player:2] [--out decisions.jsonl] [--compare decisions.jsonl] [--json]
 am-diag detectors [--json]
-am-diag synth   <out-dir> [--quality good|bad] [--seconds 12] [--seed 1]
+am-diag synth   <out-dir> [--quality good|bad] [--seconds 12] [--seed 1] [--fault none|server|decode|interp]
 ```
 
 Exit codes: `0` ok, `1` bad input, `3` warnings (incidents or script errors, nothing serious),
@@ -20,7 +20,9 @@ regression, or `replay` found a divergence).
 
 * **summary**: verdict, run validity (were both clients really in the world?), every incident,
   per-entity numbers (position/heading error, corrections, foot slide, failed actions, latency
-  of every pipeline stage), performance and script errors. `--json` is the stable agent format.
+  of every pipeline stage), performance and script errors. `--json` is the stable agent format. Every incident also gets a
+  root-cause record (`incident_records`): the first pipeline stage that went wrong, confirmed
+  findings kept apart from hypotheses, where to look in code and a regression test. See AGENTS.md.
 * **report**: one HTML file (default `<run>/report.html`) that opens offline. Click an incident
   to zoom to ±5 s; move the mouse over any chart and every chart, plus the screenshots from each
   client nearest that moment, follow the same cursor. Per entity it shows target vs physical

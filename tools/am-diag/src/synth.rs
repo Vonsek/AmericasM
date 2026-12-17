@@ -128,7 +128,20 @@ fn wrap(a: f64) -> f64 {
     a
 }
 
-pub fn write(root: &Path, q: Quality, seconds: f64, seed: u64) -> Result<()> {
+/// Stage at which `--fault` shifts player 2 by 0.8 m during 4.9-5.8 s (inside the frozen
+/// window of a bad run), so the walk has a known first divergent stage to find.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Fault {
+    None,
+    /// Stage 9: the server accepts a different position than it received.
+    Server,
+    /// Stage 12: the receiver decodes a different position than was published.
+    Decode,
+    /// Stage 15: the rendered target is off from the network truth.
+    Interp,
+}
+
+pub fn write_with(root: &Path, q: Quality, seconds: f64, seed: u64, fault: Fault) -> Result<()> {
     let bad = q == Quality::Bad;
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     fs::create_dir_all(root)?;
@@ -223,7 +236,23 @@ pub fn write(root: &Path, q: Quality, seconds: f64, seed: u64) -> Result<()> {
         let seq = f as u32 + 1;
         let src = json!({"source_tick": (t * 1000.0) as u64, "sequence": seq, "pos": pos, "vel": vel, "speed_mps": spd, "yaw_rad": yaw});
         let e2 = merge(ent(2), src.clone());
-        a.emit("timeline", "sync.local.sample", tu, f, e2.clone());
+        let in_fault = (4.9..5.8).contains(&t);
+        let shifted = |v: &Value| {
+            let mut v = v.clone();
+            v["pos"] = json!([pos[0] + 0.8, pos[1], pos[2]]);
+            v
+        };
+        // Like the real recorder: the sample is taken before seq is stamped (seq 0), and
+        // receiver rows from compact snapshots carry the server tick in `sequence`.
+        let tick = f + 5000;
+        let e2rx = merge(e2.clone(), json!({"sequence": tick}));
+        a.emit(
+            "timeline",
+            "sync.local.sample",
+            tu,
+            f,
+            merge(e2.clone(), json!({"sequence": 0})),
+        );
         a.emit("timeline", "sync.local.publish", tu + 300, f, e2.clone());
         let jitter = (rng.noise(4000.0)) as i64
             + if bad && (5.0..5.2).contains(&t) {
@@ -237,35 +266,54 @@ pub fn write(root: &Path, q: Quality, seconds: f64, seed: u64) -> Result<()> {
             "sync.server.receive",
             rs,
             f,
-            merge(e2.clone(), json!({"server_tick": f, "from": 2})),
+            merge(e2.clone(), json!({"server_tick": tick, "from": 2})),
         );
+        let e2 = if in_fault && fault == Fault::Server {
+            shifted(&e2)
+        } else {
+            e2
+        };
+        let e2rx = if in_fault && fault == Fault::Server {
+            shifted(&e2rx)
+        } else {
+            e2rx
+        };
         srv.emit(
             "timeline",
             "sync.server.accept",
             rs + 150,
             f,
-            merge(e2.clone(), json!({"server_tick": f})),
+            merge(e2.clone(), json!({"server_tick": tick})),
         );
+
         srv.emit(
             "timeline",
             "sync.server.publish",
             rs + 400,
             f,
-            merge(e2.clone(), json!({"server_tick": f, "observer": 3})),
+            merge(e2.clone(), json!({"server_tick": tick, "observer": 3, "server_time_ms": (rs + 400) as f64 / 1000.0})),
         );
         let rr = rs + 400 + lat_b + rng.noise(3000.0) as i64;
+        let e2 = if in_fault && fault == Fault::Decode {
+            shifted(&e2rx)
+        } else {
+            e2rx
+        };
         b.emit("timeline", "sync.remote.receive", rr, f, e2.clone());
-        b.emit("replay", "snap", rr, f, merge(e2.clone(), json!({"recv_ms": rr / 1000, "server_time_ms": (rs + 400) / 1000, "server_tick": f})));
+        b.emit("replay", "snap", rr, f, merge(e2.clone(), json!({"recv_ms": rr / 1000, "server_time_ms": (rs + 400) / 1000, "server_tick": tick})));
         let st = state_from(e2.as_object().unwrap(), 2);
         rp.push_snapshot_with_server_time(st, (rr / 1000) as u64, ((rs + 400) / 1000) as u64);
 
         // Receiver render: server time estimate minus 100 ms.
         let render_t = ((tu + lat_a) / 1000 - 100).max(0) as u64;
         let interp = rp.sample_rendered(render_t);
-        let target = interp
+        let mut target = interp
             .as_ref()
             .map(|s| [s.pos[0] as f64, s.pos[1] as f64, s.pos[2] as f64])
             .unwrap_or(pos);
+        if in_fault && fault == Fault::Interp {
+            target[0] += 0.8;
+        }
         let target_yaw = interp.as_ref().map(|s| s.heading as f64).unwrap_or(yaw);
         b.emit(
             "replay",

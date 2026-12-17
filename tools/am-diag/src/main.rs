@@ -3,8 +3,10 @@
 #![forbid(unsafe_code)]
 
 mod bundle;
+mod chain;
 mod detect;
 mod diff;
+mod incident;
 mod metrics;
 mod replay;
 mod report;
@@ -37,7 +39,7 @@ enum Command {
         /// Only report this entity, e.g. player:2.
         #[arg(long)]
         entity: Option<String>,
-        /// Also write <run>/incidents.jsonl with merged recorder + offline incidents.
+        /// Also write <run>/am-diag-incidents.jsonl (am-diag.incident/1 records).
         #[arg(long)]
         write_incidents: bool,
     },
@@ -93,6 +95,9 @@ enum Command {
         /// Make the receiver's copy go wrong (freeze, snaps, failed vault, foot slide).
         #[arg(long, default_value = "bad")]
         quality: synth::Quality,
+        /// Inject a known fault at one chain stage (test fixtures for stage attribution).
+        #[arg(long, default_value = "none")]
+        fault: synth::Fault,
         #[arg(long, default_value_t = 12.0)]
         seconds: f64,
         #[arg(long, default_value_t = 1)]
@@ -123,11 +128,12 @@ fn run() -> Result<ExitCode> {
             let s = summary::build(&b, &th, entity.as_deref());
             if write_incidents {
                 let mut out = String::new();
-                for i in &s.incidents {
+                for i in &s.incident_records {
                     out.push_str(&serde_json::to_string(i)?);
                     out.push('\n');
                 }
-                std::fs::write(run.join("incidents.jsonl"), out)?;
+                // Not incidents.jsonl: the loader reads that as recorder incidents.
+                std::fs::write(run.join("am-diag-incidents.jsonl"), out)?;
             }
             if json {
                 println!("{}", serde_json::to_string_pretty(&s)?);
@@ -207,8 +213,9 @@ fn run() -> Result<ExitCode> {
             quality,
             seconds,
             seed,
+            fault,
         } => {
-            synth::write(&out, quality, seconds, seed)?;
+            synth::write_with(&out, quality, seconds, seed, fault)?;
             println!("{}", out.display());
             Ok(ExitCode::SUCCESS)
         }

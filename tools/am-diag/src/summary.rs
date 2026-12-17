@@ -80,6 +80,11 @@ pub struct Summary {
     pub replay_inputs: bool,
     /// One line per problem, most important first. Meant to be pasted into an agent prompt.
     pub headlines: Vec<String>,
+    /// Per detector: were its declared inputs recorded? A silent detector whose inputs are
+    /// MISSING_DATA proves nothing.
+    pub detector_coverage: Vec<crate::detect::Coverage>,
+    /// Full incident records (`am-diag.incident/1`) with stage attribution and root cause.
+    pub incident_records: Vec<crate::incident::IncidentRecord>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -89,7 +94,6 @@ pub struct ScriptError {
     pub resource: String,
     pub message: String,
 }
-
 
 fn validity(b: &Bundle) -> Validity {
     let mut reasons = Vec::new();
@@ -236,7 +240,26 @@ pub fn build(b: &Bundle, th: &Thresholds, only_entity: Option<&str>) -> Summary 
         }
     }
 
-    let checks = checks(b, &incidents, &entities, &validity, &perf);
+    let mut checks = checks(b, &incidents, &entities, &validity, &perf);
+    let coverage = crate::detect::coverage(b);
+    let blind: Vec<String> = coverage
+        .iter()
+        .filter(|c| c.status == "MISSING_DATA")
+        .map(|c| format!("{} (needs {})", c.detector, c.missing.join(", ")))
+        .collect();
+    if !blind.is_empty() {
+        checks.push(check(
+            "detector_inputs",
+            Verdict::MissingData,
+            0,
+            format!("detectors without their inputs: {}", blind.join("; ")),
+        ));
+    }
+    let incident_records: Vec<crate::incident::IncidentRecord> = incidents
+        .iter()
+        .filter(|i| only_entity.is_none_or(|o| i.entity.as_deref() == Some(o)))
+        .map(|i| crate::incident::build_record(b, i))
+        .collect();
     let result = Verdict::all(checks.iter().map(|c| Verdict::parse(c.status).unwrap()));
     let verdict = match result {
         Verdict::Pass => "ok",
@@ -347,6 +370,8 @@ pub fn build(b: &Bundle, th: &Thresholds, only_entity: Option<&str>) -> Summary 
         captures: b.captures.len(),
         replay_inputs: crate::replay::input_files(&b.root).is_ok_and(|f| !f.is_empty()),
         headlines,
+        detector_coverage: coverage,
+        incident_records,
     }
 }
 
@@ -375,14 +400,21 @@ fn checks(
 ) -> Vec<Check> {
     let mut out = Vec::new();
     let of = |dets: &[&str]| -> (usize, usize) {
-        let hits = incidents.iter().filter(|i| dets.contains(&i.detector.as_str()));
+        let hits = incidents
+            .iter()
+            .filter(|i| dets.contains(&i.detector.as_str()));
         let (c, e): (Vec<&Incident>, Vec<&Incident>) = hits.partition(|i| confirmed(i));
         (c.len(), e.len())
     };
 
     // Session.
     if b.records.is_empty() {
-        out.push(check("session", Verdict::InvalidSession, 0, "no records in the bundle"));
+        out.push(check(
+            "session",
+            Verdict::InvalidSession,
+            0,
+            "no records in the bundle",
+        ));
         return out;
     }
     match validity.status.as_str() {
@@ -464,7 +496,11 @@ fn checks(
             "observers",
             Verdict::Pass,
             body_obs.len(),
-            format!("{} observer(s) of {} participants", body_obs.len(), b.participants.len()),
+            format!(
+                "{} observer(s) of {} participants",
+                body_obs.len(),
+                b.participants.len()
+            ),
         ));
     }
 
@@ -473,13 +509,33 @@ fn checks(
         .iter()
         .filter_map(|e| e.position_error_m.as_ref().map(|s| s.n))
         .sum();
-    let (pc, pe) = of(&["ped_position_error", "vehicle_position_error", "ped_frozen", "ped_heading_error"]);
+    let (pc, pe) = of(&[
+        "ped_position_error",
+        "vehicle_position_error",
+        "ped_frozen",
+        "ped_heading_error",
+    ]);
     out.push(if pc > 0 {
-        check("position_sync", Verdict::Fail, pos_n, format!("{pc} incident(s)"))
+        check(
+            "position_sync",
+            Verdict::Fail,
+            pos_n,
+            format!("{pc} incident(s)"),
+        )
     } else if pos_n == 0 {
-        check("position_sync", Verdict::MissingData, 0, "no body vs target position recorded")
+        check(
+            "position_sync",
+            Verdict::MissingData,
+            0,
+            "no body vs target position recorded",
+        )
     } else if pe > 0 {
-        check("position_sync", Verdict::Inconclusive, pos_n, format!("{pe} incident(s) on estimated evidence"))
+        check(
+            "position_sync",
+            Verdict::Inconclusive,
+            pos_n,
+            format!("{pe} incident(s) on estimated evidence"),
+        )
     } else {
         check("position_sync", Verdict::Pass, pos_n, "within limits")
     });
@@ -493,7 +549,12 @@ fn checks(
             .count();
         let estimated = peds
             .iter()
-            .filter(|e| matches!(e.foot_contact_source.as_deref(), Some("estimate" | "reported")))
+            .filter(|e| {
+                matches!(
+                    e.foot_contact_source.as_deref(),
+                    Some("estimate" | "reported")
+                )
+            })
             .count();
         let no_contact: usize = peds.iter().map(|e| e.foot_samples_without_contact).sum();
         out.push(if fc > 0 {
@@ -534,45 +595,114 @@ fn checks(
             .count();
         let (bc, _) = of(&["ped_backstep"]);
         out.push(if bc > 0 {
-            check("backstep", Verdict::Fail, dir_n, format!("{bc} backward-motion span(s)"))
+            check(
+                "backstep",
+                Verdict::Fail,
+                dir_n,
+                format!("{bc} backward-motion span(s)"),
+            )
         } else if dir_n == 0 {
-            check("backstep", Verdict::MissingData, 0, "no target and body velocity vectors on the same body row")
+            check(
+                "backstep",
+                Verdict::MissingData,
+                0,
+                "no target and body velocity vectors on the same body row",
+            )
         } else {
-            check("backstep", Verdict::Pass, dir_n, "body moves with the target")
+            check(
+                "backstep",
+                Verdict::Pass,
+                dir_n,
+                "body moves with the target",
+            )
         });
     }
 
     if !vehs.is_empty() {
         let n: usize = vehs.iter().map(|e| e.body_samples).sum();
-        let speed = vehs.iter().filter(|e| e.engine_vs_network_speed_mps.is_some()).count();
+        let speed = vehs
+            .iter()
+            .filter(|e| e.engine_vs_network_speed_mps.is_some())
+            .count();
         let (vc, _) = of(&["vehicle_position_error", "seat_mismatch"]);
         out.push(if vc > 0 {
-            check("vehicle_sync", Verdict::Fail, n, format!("{vc} incident(s)"))
+            check(
+                "vehicle_sync",
+                Verdict::Fail,
+                n,
+                format!("{vc} incident(s)"),
+            )
         } else if n == 0 {
-            check("vehicle_sync", Verdict::MissingData, 0, "vehicles seen but no body samples")
+            check(
+                "vehicle_sync",
+                Verdict::MissingData,
+                0,
+                "vehicles seen but no body samples",
+            )
         } else if speed < vehs.len() {
-            check("vehicle_sync", Verdict::Inconclusive, n, "target and body speed missing for some vehicles")
+            check(
+                "vehicle_sync",
+                Verdict::Inconclusive,
+                n,
+                "target and body speed missing for some vehicles",
+            )
         } else {
             check("vehicle_sync", Verdict::Pass, n, "within limits")
         });
     }
 
     // Lifecycle.
-    let life_n = b.records.iter().filter(|r| r.event.starts_with("entity.")).count();
-    let (lc, _) = of(&["duplicate_entity", "ghost_entity", "authority_conflict", "stale_state", "scope_leak", "recovery_mismatch"]);
+    let life_n = b
+        .records
+        .iter()
+        .filter(|r| r.event.starts_with("entity."))
+        .count();
+    let (lc, _) = of(&[
+        "duplicate_entity",
+        "ghost_entity",
+        "authority_conflict",
+        "stale_state",
+        "scope_leak",
+        "recovery_mismatch",
+    ]);
     out.push(if lc > 0 {
-        check("lifecycle", Verdict::Fail, life_n, format!("{lc} incident(s)"))
+        check(
+            "lifecycle",
+            Verdict::Fail,
+            life_n,
+            format!("{lc} incident(s)"),
+        )
     } else if life_n == 0 {
-        check("lifecycle", Verdict::MissingData, 0, "no entity lifecycle events recorded")
+        check(
+            "lifecycle",
+            Verdict::MissingData,
+            0,
+            "no entity lifecycle events recorded",
+        )
     } else {
-        check("lifecycle", Verdict::Pass, life_n, "no duplicate, ghost or stale entity")
+        check(
+            "lifecycle",
+            Verdict::Pass,
+            life_n,
+            "no duplicate, ghost or stale entity",
+        )
     });
 
     // Everything else the detectors and the recorder found.
     let covered = [
-        "ped_position_error", "vehicle_position_error", "ped_frozen", "ped_heading_error",
-        "foot_sliding", "ped_backstep", "seat_mismatch", "duplicate_entity", "ghost_entity",
-        "authority_conflict", "stale_state", "scope_leak", "recovery_mismatch",
+        "ped_position_error",
+        "vehicle_position_error",
+        "ped_frozen",
+        "ped_heading_error",
+        "foot_sliding",
+        "ped_backstep",
+        "seat_mismatch",
+        "duplicate_entity",
+        "ghost_entity",
+        "authority_conflict",
+        "stale_state",
+        "scope_leak",
+        "recovery_mismatch",
     ];
     let other: Vec<&Incident> = incidents
         .iter()
@@ -583,12 +713,27 @@ fn checks(
         let mut names: Vec<&str> = other.iter().map(|i| i.detector.as_str()).collect();
         names.sort_unstable();
         names.dedup();
-        out.push(check("other_detectors", Verdict::Fail, oc, names.join(", ")));
+        out.push(check(
+            "other_detectors",
+            Verdict::Fail,
+            oc,
+            names.join(", "),
+        ));
     } else if !other.is_empty() {
-        out.push(check("other_detectors", Verdict::Inconclusive, other.len(), "estimated evidence only"));
+        out.push(check(
+            "other_detectors",
+            Verdict::Inconclusive,
+            other.len(),
+            "estimated evidence only",
+        ));
     }
     if !b.crashes.is_empty() {
-        out.push(check("crashes", Verdict::Fail, b.crashes.len(), "crash dump(s) in the bundle"));
+        out.push(check(
+            "crashes",
+            Verdict::Fail,
+            b.crashes.len(),
+            "crash dump(s) in the bundle",
+        ));
     }
     let dropped: i64 = perf.dropped_records.values().sum();
     if dropped > 0 {

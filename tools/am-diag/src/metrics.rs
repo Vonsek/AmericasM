@@ -7,24 +7,11 @@ use serde::Serialize;
 
 use crate::bundle::{Bundle, Record};
 
-/// The nine pipeline stages, in order, from Codex's spec.
-pub const STAGES: [&str; 9] = [
-    "sync.local.sample",
-    "sync.local.publish",
-    "sync.server.receive",
-    "sync.server.accept",
-    "sync.server.publish",
-    "sync.remote.receive",
-    "sync.remote.interpolate",
-    "sync.remote.apply",
-    "sync.remote.body",
-];
-
-pub fn stage_index(event: &str) -> Option<usize> {
-    if event == "interp" {
-        return Some(6);
-    }
-    STAGES.iter().position(|s| *s == event)
+/// Whether an event evidences any stage of the shared chain (`americasm_diagschema::STAGES`).
+pub fn is_stage_event(event: &str) -> bool {
+    americasm_diagschema::STAGES
+        .iter()
+        .any(|s| s.events.contains(&event))
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -199,11 +186,6 @@ pub fn is_soft_correction(r: &Record) -> bool {
     }
     (r.event == "sync.remote.correction" || r.event == "sync.vehicle.correction")
         && !is_hard_correction(r)
-}
-
-fn corr_key(r: &Record) -> Option<i64> {
-    // Agreed join key across processes: entity + sequence.
-    r.i64("sequence").or_else(|| r.i64("source_tick"))
 }
 
 /// Foot drift while planted, per contact span. Returns (spans' drift values, source label,
@@ -383,48 +365,20 @@ pub fn entity_metrics(b: &Bundle, entity: &str) -> EntityMetrics {
     m.actions_total = m.actions_by_type.values().map(|t| t.total).sum();
     m.actions_failed = m.actions_by_type.values().map(|t| t.failed).sum();
 
-    // Pipeline latency.
-    let mut by_key: BTreeMap<i64, [Option<i64>; 9]> = BTreeMap::new();
-    let mut seen = [false; 9];
-    for r in &recs {
-        let Some(si) = stage_index(&r.event) else {
-            continue;
-        };
-        seen[si] = true;
-        let Some(k) = corr_key(r) else { continue };
-        let slot = &mut by_key.entry(k).or_insert([None; 9])[si];
-        if slot.is_none() {
-            *slot = Some(r.t_us);
-        }
-    }
-    m.missing_stages = STAGES
-        .iter()
-        .zip(seen)
-        .filter(|(_, s)| !s)
-        .map(|(n, _)| n.to_string())
-        .collect();
-    for i in 0..8 {
-        let lat: Vec<f64> = by_key
-            .values()
-            .filter_map(|s| Some((s[i + 1]? - s[i]?) as f64 / 1000.0))
-            .collect();
-        if let Some(ms) = Stats::of(&lat) {
+    // Pipeline latency along real chains (sender seq -> server publish bridge -> server tick).
+    let (hops, e2e) = crate::chain::hop_latencies(b, entity);
+    for (label, v) in hops {
+        let (from, to) = label.split_once(" -> ").unwrap_or((&label, ""));
+        if let Some(ms) = Stats::of(&v) {
             m.pipeline_latency.push(StageLatency {
-                from: STAGES[i].into(),
-                to: STAGES[i + 1].into(),
+                from: from.into(),
+                to: to.into(),
                 ms,
             });
         }
     }
-    m.end_to_end_ms = Stats::of(
-        &by_key
-            .values()
-            .filter_map(|s| {
-                let first = s.iter().flatten().next()?;
-                Some((s[8]? - first) as f64 / 1000.0)
-            })
-            .collect::<Vec<_>>(),
-    );
+    m.end_to_end_ms = Stats::of(&e2e);
+    m.missing_stages = crate::chain::missing_stages(b, entity);
     m
 }
 
@@ -440,7 +394,7 @@ pub fn action_vertical_mismatch(r: &Record) -> Option<f64> {
 pub fn tracked_entities(b: &Bundle) -> Vec<String> {
     let mut set = BTreeSet::new();
     for r in &b.records {
-        if (is_body_event(&r.event) || stage_index(&r.event).is_some())
+        if (is_body_event(&r.event) || is_stage_event(&r.event))
             && let Some(e) = r.entity()
         {
             set.insert(e);

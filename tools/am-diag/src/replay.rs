@@ -193,7 +193,9 @@ pub fn run(
         let (mut rows, _) = read_jsonl(path)?;
         // No `render` events (recorder without the proto hook): fall back to the per-tick
         // interpolation records of the same process, when they carry the render time.
-        if !rows.iter().any(|r| r.get("event").and_then(Value::as_str) == Some("render"))
+        if !rows
+            .iter()
+            .any(|r| r.get("event").and_then(Value::as_str) == Some("render"))
             && let Some(dir) = path.parent()
         {
             let mut found = 0;

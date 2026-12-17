@@ -50,6 +50,10 @@ pre{white-space:pre-wrap;margin:0;color:var(--mute)}
 .ent{border-top:1px solid var(--line);padding-top:10px;margin-top:10px}
 .pill{display:inline-block;border:1px solid var(--line);border-radius:10px;padding:0 7px;margin:0 4px 4px 0;font-size:11px;color:var(--mute)}
 .scroll{max-height:340px;overflow:auto}
+.rc{border-top:1px solid var(--line);padding:10px 0}.rc:first-child{border-top:0}.rc.hl{outline:2px solid var(--acc);outline-offset:4px}
+.strip{display:flex;gap:3px;flex-wrap:wrap;margin:8px 0}.stg{border:1px solid var(--line);border-radius:3px;padding:3px 6px;font-size:11px;min-width:64px}
+.stg b{display:block;font-weight:600}.st-ok{border-color:var(--ok)}.st-divergent{border-color:var(--bad);background:#2a1513}.st-missing{border-style:dashed;color:var(--mute)}.st-first{box-shadow:0 0 0 2px var(--bad)}
+.rcg{display:grid;grid-template-columns:1fr 1fr;gap:12px}.rcg ul{margin:4px 0;padding-left:18px}code{color:var(--text);background:#0f1216;padding:1px 4px;border-radius:3px}
 </style>
 </head>
 <body>
@@ -64,6 +68,7 @@ pre{white-space:pre-wrap;margin:0;color:var(--mute)}
 <main>
 <section><h2>What went wrong</h2><ul class="head" id="headlines"></ul><div class="grid" id="kpis" style="margin-top:10px"></div></section>
 <section><h2>Incidents (click to zoom ±5 s)</h2><div class="scroll"><table id="inc"></table></div></section>
+<section><h2>Root cause per incident: first stage that went wrong</h2><div id="rcs"></div></section>
 <section><h2>Screenshots at cursor</h2><div class="cols" id="atcursor"></div></section>
 <section id="entsec"><h2>Entities: sender → server → receiver → engine command → body</h2><div id="ents"></div></section>
 <section><h2>Performance</h2><div id="perf"></div></section>
@@ -103,7 +108,25 @@ $('inc').innerHTML='<tr><th>Time</th><th>Detector</th><th>Where</th><th>Entity</
  (S.incidents.map((i,n)=>`<tr class="click" data-n="${n}"><td class="num">${f(i.start_s)} s</td><td class="${P0.has(i.detector)?'sev-fail':'sev-warn'}">${esc(i.detector)}</td><td>${esc(i.participant)}</td><td>${esc(i.entity)}</td><td class="num">${f(i.value)}</td><td class="num">${f(i.threshold)}</td><td>${esc(i.details)} <span class="mute">(${f(i.duration_ms,0)} ms)</span></td><td class="mute">${esc(i.source)}</td></tr>`).join('')||'<tr><td colspan=8 class="mute">None</td></tr>');
 $('inc').addEventListener('click',ev=>{const tr=ev.target.closest('tr[data-n]');if(!tr)return;const i=S.incidents[+tr.dataset.n];
   setWindow(i.start_s-5,i.start_s+i.duration_ms/1000+5);setCursor(i.start_s);
+  document.querySelectorAll('.rc.hl').forEach(e=>e.classList.remove('hl'));const rn=rcFor(i);if(rn>=0)$('rc-'+rn).classList.add('hl');
   if(i.entity){const el=document.getElementById('ent-'+i.entity);if(el)el.scrollIntoView({behavior:'smooth'});}});
+
+
+// ---------- root cause cards ----------
+const R=S.incident_records||[];
+const pct=v=>v==null?'–':Math.round(v*100)+'%';
+$('rcs').innerHTML=R.map((r,n)=>{const fd=r.first_divergent_stage, rc=r.suspected_root_cause||{confirmed:[],hypotheses:[]};
+ const strip=(r.per_stage||[]).map(s=>`<div class="stg st-${esc(s.status)}${fd&&fd.index===s.index?' st-first':''}" title="${esc(s.name)} · ${esc(s.corr)} via ${esc(s.basis)}"><b>${s.index} ${esc(s.name)}</b>${s.error_m!=null?f(s.error_m)+(r.detector==='ped_heading_error'?'°':' m'):esc(s.status)}${s.latency_ms!=null?' · '+f(s.latency_ms,0)+' ms':''}</div>`).join('')
+  +(r.missing_stages||[]).filter(m=>!(r.per_stage||[]).some(s=>s.index===m)).map(m=>`<div class="stg st-missing"><b>${m}</b>missing</div>`).join('');
+ const li=(a,empty)=>a.length?'<ul>'+a.map(x=>`<li>${x.stage!=null?'stage '+x.stage+' · ':''}${esc(x.claim)} <span class="mute">(${esc(x.rule)}, ${pct(x.confidence)})</span></li>`).join('')+'</ul>':`<div class="mute">${empty}</div>`;
+ const rep=r.recommended_regression_test||{};
+ return `<div class="rc" id="rc-${n}"><div><span class="badge b-${r.attribution==='FAIL'?'fail':r.attribution==='PASS'?'ok':'warn'}">${esc(r.attribution)}</span> <b>${esc(r.detector)}</b> · ${esc(r.affected_entity)} · ${f(r.start_s)} s · ${f(r.duration_ms,0)} ms · <span class="mute">${esc(r.category)} · ${esc(r.severity)} · ${esc(r.incident_id)}</span></div>
+ <div style="margin-top:4px">${fd?`First divergent stage: <b>${fd.index} ${esc(fd.name)}</b> (${esc(fd.category)}, join ${esc(fd.corr)})`:'<span class="mute">No divergent stage found</span>'}${r.last_verified_stage?` · last good: ${r.last_verified_stage.index} ${esc(r.last_verified_stage.name)}`:''}${r.absorbed&&r.absorbed.length?` · healed before render: ${r.absorbed.join(', ')}`:''}</div>
+ <div class="strip">${strip}</div>
+ <div class="rcg"><div><h3>Confirmed</h3>${li(rc.confirmed,'Nothing confirmed. The chain has gaps or weak joins.')}<h3>Hypotheses</h3>${li(rc.hypotheses,'None')}</div>
+ <div><h3>Where to look</h3><div>${r.source_file?`<code>${esc(r.source_file)}</code> ${esc(r.source_function||'')}`:'<span class="mute">unknown</span>'}</div>
+ <h3>Regression test</h3><div><code>${esc(rep.command||'')}</code></div><div class="mute">${esc(rep.assertion||'')}</div></div></div></div>`;}).join('')||'<div class="mute">No incidents.</div>';
+const rcFor=i=>R.findIndex(r=>r.detector===i.detector&&Math.abs(r.start_s-i.start_s)<0.002&&(r.affected_entity||'')===(i.entity||''));
 
 // ---------- chart ----------
 function chart(parent,{title,unit,series,spans=[],marks=[],thresh=null,lanes=null,h=150}){
@@ -134,7 +157,7 @@ function chart(parent,{title,unit,series,spans=[],marks=[],thresh=null,lanes=nul
       let drawn=0;
       for(const row of lanes.rows){const pts=[];row.s.forEach((t,i)=>{if(t!=null&&t>=W[0]-1&&t<=W[1]+1)pts.push([x(t),T+ih*(i+.5)/lanes.names.length]);});
         if(pts.length<2)continue; if(++drawn>400)break;
-        s+=`<polyline fill="none" stroke="var(--c0)" stroke-opacity=".55" stroke-width="1.2" points="${pts.map(p=>p.join(',')).join(' ')}"><title>seq ${row.seq}</title></polyline>`;
+        s+=`<polyline fill="none" stroke="var(--c0)" stroke-opacity=".55" stroke-width="1.2" points="${pts.map(p=>p.join(',')).join(' ')}"><title>${esc(row.seq)}</title></polyline>`;
         for(const p of pts) s+=`<circle cx="${p[0]}" cy="${p[1]}" r="1.8" fill="var(--c0)"/>`;}
       if(!drawn) s+=`<text x="${L+10}" y="${T+20}" fill="#8b94a3" font-size="12">Zoom in (window ≤ 10 s) or no correlated stages in this window.</text>`;
     } else for(const [k,pts] of Object.entries(series)){
@@ -171,7 +194,7 @@ const markerLines=()=>D.markers.map(m=>({t:m.t,title:m.p+': '+m.name,c:'#c678dd'
 for(const e of D.entities){
   const m=S.entities.find(x=>x.entity===e.id)||{};
   const div=document.createElement('div');div.className='ent';div.id='ent-'+e.id;
-  const lat=(m.pipeline_latency||[]).map(l=>`<tr><td>${esc(l.from.replace('sync.',''))} → ${esc(l.to.replace('sync.',''))}</td><td class="num">${f(l.ms.p50,1)}</td><td class="num">${f(l.ms.p95,1)}</td><td class="num">${f(l.ms.max,1)}</td></tr>`).join('');
+  const lat=(m.pipeline_latency||[]).map(l=>`<tr><td>${esc(l.from)} → ${esc(l.to)}</td><td class="num">${f(l.ms.p50,1)}</td><td class="num">${f(l.ms.p95,1)}</td><td class="num">${f(l.ms.max,1)}</td></tr>`).join('');
   const reasons=Object.entries(m.correction_reasons||{}).map(([k,v])=>`<span class="pill">${esc(k)} ×${v}</span>`).join('');
   const acts=e.actions.map(a=>`<tr><td>${esc(a.p)}</td><td>${esc(a.type)} #${esc(a.id)}</td><td class="${a.outcome==='ok'?'':'sev-fail'}">${esc(a.outcome)}${a.vertical_mismatch_m!=null?' ('+f(a.vertical_mismatch_m)+' m vertical)':''}</td><td class="mute">${a.steps.map(s=>f(s[0])+' '+s[1]).join(' → ')}</td></tr>`).join('');
   div.innerHTML=`<h3>${esc(e.id)} <span class="mute">observed by ${esc((m.observers||[]).join(', ')||'–')} · ${m.body_samples||0} body samples</span></h3>
@@ -197,7 +220,7 @@ for(const e of D.entities){
     chart(div,{title:'Speed: network target vs engine body',unit:'m/s',series:ss,spans:sp,marks:e.native_gaps.map(t=>({t,c:'#56c2c9',title:'task accepted, not executing'}))});}
   if(Object.keys(e.target_z).length){const ss={};for(const [k,v] of Object.entries(e.target_z))ss[k+' target z']=v;for(const [k,v] of Object.entries(e.body_z))ss[k+' body z']=v;
     chart(div,{title:'Height: target vs body (vaults, climbs, ledges)',unit:'m',series:ss,spans:sp.concat(e.actions.map(a=>({a:a.steps[0][0],b:a.steps[a.steps.length-1][0],c:a.outcome==='ok'?'#3fb37f':'#e05a4f',title:a.type+' '+a.outcome}))),marks:mk});}
-  if(e.pipeline.length) chart(div,{title:'Pipeline per sequence (each line is one sample travelling through the stages)',series:{},lanes:{names:D.stages.map(s=>s.replace('sync.','')),rows:e.pipeline},h:220,marks:mk});
+  if(e.pipeline.length) chart(div,{title:'Pipeline per sequence (each line is one sample travelling through the stages)',series:{},lanes:{names:D.stages,rows:e.pipeline},h:220,marks:mk});
   const tb=document.createElement('div');tb.className='cols';
   tb.innerHTML=`<div><h3>Stage latency (ms)</h3><table><tr><th>Stage</th><th class="num">p50</th><th class="num">p95</th><th class="num">max</th></tr>${lat||'<tr><td colspan=4 class="mute">No correlated stages</td></tr>'}</table></div>
    <div><h3>Actions</h3><table><tr><th>Where</th><th>Action</th><th>Outcome</th><th>Lifecycle (s)</th></tr>${acts||'<tr><td colspan=4 class="mute">None</td></tr>'}</table>
