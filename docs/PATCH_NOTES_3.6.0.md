@@ -20,4 +20,5 @@
 
 ## Thanks
 
-Thanks to Dom-in and LeonardoFangueiro for their pull requests in this release.
+- @Dom-in for entity delete and release natives for client scripts (#238).
+- @LeonardoFangueiro for the car model refresh, voice, launcher update check, MySQL, webhook, persistent task and test fixes (#240-#248).
