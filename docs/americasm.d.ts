@@ -2660,7 +2660,7 @@ declare function GetAspectRatio(physical: boolean): number;
 /**
  * [client] Calls any game native by its 64-bit hash on the game's script thread and returns its first result as an integer (also for handles and booleans as 0/1). Arguments: integers, floats, booleans, strings, vectors ({x, y, z}, two slots) and PointerValue*() out-arguments, whose values come back after the result. Errors for an unknown hash.
  * @param hash Native hash, as an integer or "0x..." text.
- * @param args The native's arguments (at most 24).
+ * @param args Up to 24 arguments passed to the native, excluding the hash.
  */
 declare function InvokeNative(hash: number | string, ...args: any[]): [number, any];
 

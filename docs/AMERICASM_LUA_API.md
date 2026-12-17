@@ -2088,7 +2088,7 @@ Calls any game native by its 64-bit hash on the game's script thread and returns
 | Parameter | Type | Description |
 |---|---|---|
 | `hash` | `integer|string` | Native hash, as an integer or "0x..." text. |
-| `...` | `any` | The native's arguments (at most 24). |
+| `...` | `any` | Up to 24 arguments passed to the native, excluding the hash. |
 
 ```lua
 local hour = InvokeNative('0x47dc2440b1e9ddce')
@@ -2143,7 +2143,7 @@ InvokeNative, with the result read as a pointer to text (nil when unreadable).
 | `...` | `any` | The native's arguments, as for InvokeNative (at most 24). |
 
 ```lua
-local name = InvokeNativeString(hash, ...)
+local name = InvokeNativeString(hash, entity)
 ```
 
 ### `UiPromptSetText(prompt: integer, text: string) -> boolean` (`client`)

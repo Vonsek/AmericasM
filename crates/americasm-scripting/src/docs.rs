@@ -4726,7 +4726,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
             ApiParamDoc {
                 name: "...",
                 lua_type: "any",
-                description: "The native's arguments (at most 24).",
+                description: "Up to 24 arguments passed to the native, excluding the hash.",
             },
         ],
         returns: "integer, ...",
@@ -4810,7 +4810,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
             },
         ],
         returns: "string?, ...",
-        example: "local name = InvokeNativeString(hash, ...)",
+        example: "local name = InvokeNativeString(hash, entity)",
     },
     ApiDocEntry {
         name: "UiPromptSetText",

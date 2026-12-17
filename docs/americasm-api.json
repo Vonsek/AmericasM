@@ -8539,7 +8539,7 @@
           "type": "integer|string"
         },
         {
-          "description": "The native's arguments (at most 24).",
+          "description": "Up to 24 arguments passed to the native, excluding the hash.",
           "name": "...",
           "optional": false,
           "type": "any"
@@ -8688,7 +8688,7 @@
     {
       "aliases": [],
       "category": "Natives",
-      "example": "local name = InvokeNativeString(hash, ...)",
+      "example": "local name = InvokeNativeString(hash, entity)",
       "name": "InvokeNativeString",
       "overloads": [],
       "params": [
