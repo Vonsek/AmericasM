@@ -30,6 +30,14 @@ pub const NOTICE_FILENAME: &str = "crash-notice.txt";
 pub const STATS_FILENAME: &str = "session-stats.txt";
 /// Written by the client into the data folder when it stops on a problem it understands.
 pub const LAST_ERROR_FILENAME: &str = "last-error.txt";
+/// Written by the client into the data folder when the game dies (`crash_dump.rs`).
+pub const DUMP_FILENAME: &str = "last-crash.dmp";
+/// Folder in the launcher's app folder where crash dumps are kept until sent or replaced.
+pub const DUMPS_DIR: &str = "crash-dumps";
+/// Crash dumps kept on the PC.
+pub const MAX_KEPT_DUMPS: usize = 3;
+/// Largest dump that goes out with "Send this crash" (a bigger one stays on the PC).
+pub const MAX_SENT_DUMP_BYTES: u64 = 300 * 1024;
 /// Written by the client into the data folder: the title build it is running on.
 pub const TITLE_BUILD_FILENAME: &str = "title-build.txt";
 /// Schema of the session counts report.
@@ -101,6 +109,8 @@ pub struct CrashNotice {
     pub signature: String,
     pub kind: String,
     pub error_text: String,
+    /// The local crash dump of this crash, when the client wrote one.
+    pub dump_path: String,
     /// The crash log the notice was made from (for "Send this crash").
     pub crash_log: String,
     pub sent: bool,
@@ -209,6 +219,7 @@ impl CrashNotice {
             ("signature", &self.signature),
             ("kind", &self.kind),
             ("error_text", &self.error_text),
+            ("dump_path", &self.dump_path),
             ("sent", if self.sent { "1" } else { "0" }),
         ]);
         s.push_str("crash_log=\n");
@@ -226,6 +237,7 @@ impl CrashNotice {
             signature: kv_get(head, "signature").unwrap_or("").to_owned(),
             kind: kv_get(head, "kind").unwrap_or("").to_owned(),
             error_text: kv_get(head, "error_text").unwrap_or("").to_owned(),
+            dump_path: kv_get(head, "dump_path").unwrap_or("").to_owned(),
             crash_log: log.to_owned(),
             sent: kv_get(head, "sent") == Some("1"),
         })
@@ -305,6 +317,9 @@ pub fn finish_previous(app_dir: &Path, is_running: &dyn Fn(u32) -> bool) -> Opti
                 .as_ref()
                 .map(|e| e.text.clone())
                 .unwrap_or_default(),
+            dump_path: keep_dump(app_dir, &result)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
             crash_log: if result.crash.is_some() {
                 crash_tail(&result.start.data_mp_dir.join(crate::ASI_CRASH_LOG_FILENAME))
             } else {
@@ -315,6 +330,76 @@ pub fn finish_previous(app_dir: &Path, is_running: &dyn Fn(u32) -> bool) -> Opti
         let _ = write_atomic(&app_dir.join(NOTICE_FILENAME), &notice.to_text());
     }
     Some(result)
+}
+
+/// Moves the client's dump of this session's crash into the launcher's folder, keeping the
+/// newest [`MAX_KEPT_DUMPS`]. A dump without a crash report of this session is deleted.
+fn keep_dump(app_dir: &Path, r: &SessionResult) -> Option<PathBuf> {
+    let src = r.start.data_mp_dir.join(DUMP_FILENAME);
+    let fresh = mtime_unix(&src)
+        .is_some_and(|t| t >= r.start.started_unix.saturating_sub(CLOCK_SLACK_SECS));
+    if !fresh || r.crash.is_none() {
+        let _ = fs::remove_file(&src);
+        return None;
+    }
+    let dir = app_dir.join(DUMPS_DIR);
+    fs::create_dir_all(&dir).ok()?;
+    let dst = dir.join(format!("crash-{}.dmp", r.start.started_unix));
+    if fs::rename(&src, &dst).is_err() {
+        fs::copy(&src, &dst).ok()?;
+        let _ = fs::remove_file(&src);
+    }
+    let mut all: Vec<(u64, PathBuf)> = fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "dmp"))
+        .map(|p| (mtime_unix(&p).unwrap_or(0), p))
+        .collect();
+    all.sort();
+    while all.len() > MAX_KEPT_DUMPS {
+        let _ = fs::remove_file(all.remove(0).1);
+    }
+    Some(dst)
+}
+
+/// The notice's dump, when it exists and is small enough to send.
+pub fn dump_to_send(n: &CrashNotice) -> Option<Vec<u8>> {
+    if n.dump_path.is_empty() {
+        return None;
+    }
+    let p = Path::new(&n.dump_path);
+    let meta = fs::symlink_metadata(p).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SENT_DUMP_BYTES {
+        return None;
+    }
+    let bytes = fs::read(p).ok()?;
+    // A minidump starts with "MDMP".
+    bytes.starts_with(b"MDMP").then_some(bytes)
+}
+
+/// Standard base64 (RFC 4648, with padding).
+pub fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if c.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 /// The last 200 lines of a crash log (raw; anonymised when sent).
@@ -619,6 +704,7 @@ mod tests {
         assert_eq!(n.crash_id, c.crash_id);
         assert_eq!(n.stage_words(), "while playing");
         assert!(n.crash_log.contains("UNHANDLED"));
+        assert!(n.dump_path.is_empty(), "no dump written");
         assert!(!n.sent);
         mark_notice_sent(&app);
         assert!(load_notice(&app).unwrap().sent);
@@ -675,6 +761,51 @@ mod tests {
         assert_eq!(r.error.as_ref().unwrap().code, "signatures_missing");
         assert!(load_notice(&app).unwrap().error_text.contains("Repair"));
         assert!(!s.data_mp_dir.join(LAST_ERROR_FILENAME).exists());
+    }
+
+    #[test]
+    fn crash_dump_is_kept_locally_and_only_small_ones_are_sent() {
+        let app = tmp("dump");
+        let s = start(&app, 11);
+        fs::create_dir_all(&s.data_mp_dir).unwrap();
+        begin(&app, &s, &|_| false);
+        fs::write(s.data_mp_dir.join("boot-state.txt"), "stage=in_world\n").unwrap();
+        fs::write(s.data_mp_dir.join("asi-crash.log"), CRASH).unwrap();
+        let mut dmp = b"MDMP".to_vec();
+        dmp.extend_from_slice(&[7u8; 100]);
+        fs::write(s.data_mp_dir.join(DUMP_FILENAME), &dmp).unwrap();
+        finish_previous(&app, &|_| false).unwrap();
+        let n = load_notice(&app).unwrap();
+        assert!(n.dump_path.contains(DUMPS_DIR), "{}", n.dump_path);
+        assert!(!s.data_mp_dir.join(DUMP_FILENAME).exists(), "moved out of data-mp");
+        assert_eq!(dump_to_send(&n).unwrap(), dmp);
+        // Too big or not a minidump: stays on the PC.
+        fs::write(&n.dump_path, vec![b'M'; (MAX_SENT_DUMP_BYTES + 1) as usize]).unwrap();
+        assert!(dump_to_send(&n).is_none());
+        fs::write(&n.dump_path, b"junk").unwrap();
+        assert!(dump_to_send(&n).is_none());
+    }
+
+    #[test]
+    fn dump_without_a_crash_report_is_deleted() {
+        let app = tmp("dump2");
+        let s = start(&app, 12);
+        fs::create_dir_all(&s.data_mp_dir).unwrap();
+        begin(&app, &s, &|_| false);
+        fs::write(s.data_mp_dir.join("boot-state.txt"), "stage=in_world\n").unwrap();
+        fs::write(s.data_mp_dir.join(DUMP_FILENAME), b"MDMPxx").unwrap();
+        finish_previous(&app, &|_| false).unwrap();
+        assert!(load_notice(&app).unwrap().dump_path.is_empty());
+        assert!(!s.data_mp_dir.join(DUMP_FILENAME).exists());
+    }
+
+    #[test]
+    fn base64_matches_rfc4648() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
     }
 
     #[test]

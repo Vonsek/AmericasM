@@ -32,6 +32,17 @@ A session is **abnormal** when the client got past loading and never wrote `clea
 crash, a hang the player killed, a power cut), or when a fatal crash report was written during
 it. A first-chance exception the game survived is not a crash on its own.
 
+## Crash dumps
+
+When the game dies, the client also writes a small crash dump (`crash_dump.rs`,
+`<data-mp>\last-crash.dmp`): the module list without folder paths, every thread's registers,
+and only the crashed thread's stack with every value that isn't a pointer zeroed. No heap or
+other memory, so no names, chat or other text. The launcher moves it to
+`<app>\crash-dumps\` (newest 3 kept) and sends it **only** when the player presses
+**Send this crash**, and only when it is 300 KB or smaller. Automatic bug reports never carry a
+dump. On the server it is stored with the report and never posted to GitHub. Open it with
+WinDbg or Visual Studio next to the matching `americasm.pdb` and the title's symbol database.
+
 ## Crash signature and crash ID
 
 The signature is the first stack frame that is not Windows or the C runtime, normalised so it is

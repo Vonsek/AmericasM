@@ -1244,6 +1244,23 @@ pub fn send_crash_now(
         &utc_ts(SystemTime::now()),
     )
     .ok_or_else(|| "nothing to send".to_owned())?;
+    // The small crash dump goes only with this report, and only when the report still fits.
+    let json = match crate::session_health::dump_to_send(notice) {
+        Some(dump) => {
+            let with = format!(
+                "{},\"dump\":{{\"format\":\"minidump\",\"bytes\":{},\"base64\":{}}}}}",
+                &json[..json.len() - 1],
+                dump.len(),
+                json_str(&crate::session_health::base64(&dump))
+            );
+            if with.len() <= MAX_REPORT_BYTES {
+                with
+            } else {
+                json
+            }
+        }
+        None => json,
+    };
     send(&json)
 }
 
@@ -1463,6 +1480,19 @@ mod tests {
         let sent = std::cell::RefCell::new(String::new());
         send_crash_now(&notice, &[], &|j| {
             *sent.borrow_mut() = j.to_owned();
+            Ok(())
+        })
+        .unwrap();
+        assert!(sent.borrow().contains("\"dump\":null") || !sent.borrow().contains("\"dump\""));
+        // With a small local dump it goes along, base64, still valid JSON-shaped.
+        let dump = d.join("crash.dmp");
+        fs::write(&dump, b"MDMP1234").unwrap();
+        let with_dump = crate::session_health::CrashNotice {
+            dump_path: dump.to_string_lossy().into_owned(),
+            ..notice.clone()
+        };
+        send_crash_now(&with_dump, &[], &|j| {
+            assert!(j.ends_with(",\"dump\":{\"format\":\"minidump\",\"bytes\":8,\"base64\":\"TURNUDEyMzQ=\"}}"), "{j}");
             Ok(())
         })
         .unwrap();

@@ -696,6 +696,7 @@ pub fn install_veh_crash_handler(data_mp_dir: &Path) -> PathBuf {
         install_unhandled_filter();
     }
     install_panic_hook();
+    crate::crash_dump::prepare(data_mp_dir);
 
     log_path
 }
@@ -1475,6 +1476,8 @@ unsafe extern "system" fn unhandled_filter(
             let rec = unsafe { &*rec_ptr };
             let ctx = unsafe { ctx_ptr.as_ref() };
             unsafe { write_full_report(rec, ctx, b"UNHANDLED process terminating") };
+            // A small local dump the player can choose to send (see `crash_dump`).
+            unsafe { crate::crash_dump::write_dump(info.cast()) };
             leave_report_section();
         }
     }
