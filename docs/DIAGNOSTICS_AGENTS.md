@@ -40,9 +40,19 @@ the newest kit with the gh login and installs it). If the launcher is not instal
 
 - Start with `summary.json` of each process: record counts per stream and event, errors and
   drops. It is rewritten every 10 s, so it is valid while the game runs.
-- `<tools_dir>\am-diag.exe summary <run folder>`: machine summary of the whole run;
-  `report <run folder>` writes `report.html`; `diff <runA> <runB>` compares two runs;
-  `replay` and `synth` as `--help` describes. Prefer these over reading raw jsonl.
+- `am-diag.exe` in `<tools_dir>` (prefer it over reading raw jsonl):
+
+  | Command | Output / exit code |
+  |---|---|
+  | `summary <run> [--json] [--entity player:2] [--write-incidents]` | schema `am-diag.summary/1`; exit 0 ok, 3 warn, 4 fail |
+  | `report <run> [-o file]` | HTML, default `<run>\report.html` |
+  | `diff <ref> <cand> [--entity ...] [--json] [--force]` | schema `am-diag.diff/1`; exit 4 on regression |
+  | `replay <run> [--entity ...] [--out ...] [--compare] [--json]` | schema `am-diag.replay/1` |
+  | `synth <out-dir> [--quality good\|bad] [--seconds 12] [--seed 1]` | a synthetic run, to test your tooling |
+  | `detectors [--json]` | the problems `summary` looks for |
+
+  Typical loop: run the test, `am-diag summary <run> --json`, act on exit 3/4, and
+  `am-diag diff <last good run> <run> --json` after a change.
 - `& $setup diag report --json` gives the newest run's report path.
 - Raw records: one JSON object per line, envelope `event`, `mono_us`, `utc_us`, `rec`
   (gaps in `rec` = dropped records), see DIAG_SCHEMA.md.
