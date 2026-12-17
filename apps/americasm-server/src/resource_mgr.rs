@@ -765,6 +765,20 @@ impl ResourceManager {
     }
 
     /// Validate without advancing the floor for a group that may still fail to start.
+    /// Refuses a resource whose `/server:<min>` dependency this server does not meet.
+    fn check_platform_constraints(&self, bundle: &ResourceBundle) -> Result<(), ScriptError> {
+        let Ok(server) = Semver::parse(env!("CARGO_PKG_VERSION")) else {
+            return Ok(());
+        };
+        match bundle.manifest.resource.platform_mismatch(server, None) {
+            Some(message) => Err(ScriptError::Runtime {
+                resource: bundle.name().to_owned(),
+                message,
+            }),
+            None => Ok(()),
+        }
+    }
+
     fn check_version_floor(&self, name: &str, version: &str) -> Result<(), ScriptError> {
         if !self.require_signed_resources {
             return Ok(());
@@ -1059,6 +1073,7 @@ impl ResourceManager {
             self.check_db_namespace_unique(rname)?;
             self.verify_bundle_signature(bundle, rname)?;
             self.check_version_floor(rname, &bundle.manifest.resource.version)?;
+            self.check_platform_constraints(bundle)?;
             detect_resource_runtime(bundle, &self.node_resources)?;
         }
 

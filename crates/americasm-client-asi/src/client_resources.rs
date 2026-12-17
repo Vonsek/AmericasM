@@ -3432,6 +3432,7 @@ fn run_sync_job(
                         description: decl.resource.description,
                         dependencies: decl.resource.dependencies,
                         provides: decl.resource.provides,
+                        platform: decl.resource.platform,
                     },
                     capabilities: decl.capabilities,
                     imports: ImportsManifest {
@@ -3474,6 +3475,7 @@ fn run_sync_job(
                         description: String::new(),
                         dependencies: Vec::new(),
                         provides: Vec::new(),
+                        platform: Vec::new(),
                     },
                     capabilities: CapabilitiesManifest::default(),
                     imports: ImportsManifest {
