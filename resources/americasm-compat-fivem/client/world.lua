@@ -48,6 +48,19 @@ local function u32(v)
     return n & 0xFFFFFFFF
 end
 
+--- A door model: a name becomes the game's 64-bit model key (GetModelKey); a number is kept
+--- whole (this game's model keys are 64-bit, not GTA V's 32-bit name hashes).
+local function modelKey(v)
+    if type(v) == "string" then
+        if type(GetModelKey) == "function" then
+            local k = GetModelKey(v)
+            return (k ~= nil and k ~= 0) and k or nil
+        end
+        return u32(v)
+    end
+    return math.tointeger(tonumber(v))
+end
+
 local function vec(x, y, z)
     if type(x) == "table" or type(x) == "userdata" then
         return tonumber(x.x) or 0.0, tonumber(x.y) or 0.0, tonumber(x.z) or 0.0
@@ -65,6 +78,7 @@ Compat.DOOR_NATIVE = {
     setOpenRatio = 0xD86113579EC79365,        -- (key, ratio, bool, int)
     setStateWords = 0x395269F19E3F424E,       -- (key, layer, mask, value, reset mask)
     isLocked = 0xDD4AA653EA2F8271,            -- (key) -> bool
+    isClosed = 0xEEBA5EB63ACE1175,            -- (key) -> bool
 }
 --- The state bit that locks a door (record word +52; live-checked 2026-12-17).
 Compat.DOOR_LOCK_BIT = 0x80000
@@ -75,6 +89,7 @@ Compat.DOOR_FIND_RADIUS = 1.5
 
 local function gameNatives()
     return type(InvokeNative) == "function" and type(InvokeNativeHandle) == "function"
+        and type(InvokeNativeBool) == "function"
 end
 
 --- The engine key of the door object of `door.model` at its position, or nil when that door is
@@ -115,19 +130,34 @@ function Compat.ApplyDoor(door)
     elseif door.state == Compat.DOOR_FORCE_OPEN_THIS_FRAME then
         ratio = 1.0
     end
-    -- Lock or unlock first: the engine refuses to move a locked door.
-    if locked then
-        pcall(InvokeNative, Compat.DOOR_NATIVE.setStateWords, door.key, false,
-            Compat.DOOR_LOCK_BIT, Compat.DOOR_LOCK_BIT, 0)
-    elseif door.wasLocked then
-        pcall(InvokeNative, Compat.DOOR_NATIVE.setStateWords, door.key, false,
-            Compat.DOOR_LOCK_BIT, 0, 0)
+    -- The engine refuses to move a locked door: unlock, move, then lock (seen live: a door
+    -- locked while open stayed open).
+    local words = Compat.DOOR_NATIVE.setStateWords
+    local bit = Compat.DOOR_LOCK_BIT
+    if door.wasLocked or locked then
+        pcall(InvokeNative, words, door.key, false, bit, 0, 0)
     end
     if locked or ratio ~= 0.0 or door.state >= Compat.DOOR_FORCE_UNLOCKED_THIS_FRAME then
         pcall(InvokeNative, Compat.DOOR_NATIVE.setOpenRatio, door.key, ratio, false, 0)
     end
+    -- A lock stops the swing, so an open door is locked once it has closed (the door thread).
+    door.lockPending = locked
+    Compat.LockIfClosed(door)
     door.wasLocked = locked
     return true
+end
+
+--- Locks a door waiting for its lock once the game reports it closed.
+function Compat.LockIfClosed(door)
+    if not door.lockPending or door.key == nil or not gameNatives() then
+        return
+    end
+    local ok, closed = pcall(InvokeNativeBool, Compat.DOOR_NATIVE.isClosed, door.key)
+    if ok and closed then
+        local bit = Compat.DOOR_LOCK_BIT
+        pcall(InvokeNative, Compat.DOOR_NATIVE.setStateWords, door.key, false, bit, bit, 0)
+        door.lockPending = false
+    end
 end
 
 local doorThreadStarted = false
@@ -151,6 +181,8 @@ local function startDoorThread()
                         door.key = nil -- streamed out: bind again when back
                     elseif door.key == nil then
                         Compat.ApplyDoor(door)
+                    elseif door.lockPending then
+                        Compat.LockIfClosed(door)
                     end
                 end
             end
@@ -159,7 +191,7 @@ local function startDoorThread()
 end
 
 function Compat.AddDoorToSystem(doorHash, model, x, y, z)
-    local hash, m = u32(doorHash), u32(model)
+    local hash, m = u32(doorHash), modelKey(model)
     if hash == nil or m == nil then
         return
     end
@@ -293,7 +325,7 @@ end
 --- `DoorSystemFindExistingDoor(x, y, z, model)` -> found, doorHash.
 function Compat.DoorSystemFindExistingDoor(x, y, z, model)
     local px, py, pz = vec(x, y, z)
-    local m = u32(model)
+    local m = model ~= nil and modelKey(model) or nil
     local r2 = Compat.DOOR_MATCH_RADIUS * Compat.DOOR_MATCH_RADIUS
     for hash, door in pairs(doors) do
         local dx, dy, dz = door.x - px, door.y - py, door.z - pz
@@ -324,9 +356,9 @@ local function closestDoorHash(model, x, y, z)
     if found then
         return hash
     end
-    local m = u32(model) or 0
+    local m = modelKey(model) or 0
     local px, py, pz = vec(x, y, z)
-    hash = u32(string.format("amdoor_%08x_%d_%d_%d", m, math.floor(px * 10), math.floor(py * 10), math.floor(pz * 10)))
+    hash = u32(string.format("amdoor_%x_%d_%d_%d", m, math.floor(px * 10), math.floor(py * 10), math.floor(pz * 10)))
     Compat.AddDoorToSystem(hash, m, px, py, pz)
     return hash
 end
