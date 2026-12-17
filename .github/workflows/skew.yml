@@ -20,13 +20,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
       - name: Pick refs
         id: refs
+        env:
+          INPUT_REFS: ${{ github.event.inputs.refs }}
         run: |
-          refs="${{ github.event.inputs.refs }}"
+          refs="$(printf '%s' "$INPUT_REFS" | tr -cd 'A-Za-z0-9._/ -')"
           if [ -z "$refs" ]; then
             refs="$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 2 | tac | tr '\n' ' ') HEAD"
           fi
