@@ -45,7 +45,7 @@ example "This server needs AmericasM 4.0.0 or newer".
 | --- | --- | --- |
 | Windows 10 and 11, x64 | Supported | Tested in game |
 | larp, vodka | Supported | Tested in game |
-| Kelvaroq 0.3.1, Yotikz 2.13 | Launcher profiles | Need an in-game check before "supported" |
+| Kelvaroq 0.3.1, Yotikz 2.13 | Launcher profiles, untested in game | Built-in profiles; not run in game yet |
 | Other PortWatch hosts | Launcher fixtures | See [PORTWATCH_HOSTS.md](PORTWATCH_HOSTS.md) |
 | A host release with catalog advice | Warned before Play | The launcher shows the reason (e.g. a broken mod loader) |
 | Game build 1.0.2.1 | Supported | The only build known today |
