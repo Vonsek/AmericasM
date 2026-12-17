@@ -173,12 +173,12 @@ pub fn note_present(entered: Instant) {
         ms
     };
     if let Some(ms) = ms {
-        dr::emit_full("frames", "present", |r| {
-            r.num("ms", f64::from(ms));
+        dr::emit_full("frames", "frame.present", |r| {
+            r.num("frame_ms", f64::from(ms));
         });
         if f64::from(ms) >= HITCH_MS {
-            dr::emit("perf", "hitch_render", |r| {
-                r.num("ms", f64::from(ms));
+            dr::emit("perf", "frame.hitch", |r| {
+                r.str("thread", "render").num("frame_ms", f64::from(ms));
             });
         }
     }
@@ -205,12 +205,12 @@ pub fn note_tick(entered: Instant, cost: Duration) {
         gap
     };
     let cost_ms = cost.as_secs_f64() * 1000.0;
-    dr::emit_full("frames", "tick", |r| {
+    dr::emit_full("frames", "frame.tick", |r| {
         r.num("gap_ms", gap.map_or(0.0, f64::from)).num("cost_ms", cost_ms);
     });
     if gap.is_some_and(|g| f64::from(g) >= HITCH_MS) || cost_ms >= 16.0 {
-        dr::emit("perf", "hitch_main", |r| {
-            r.num("gap_ms", gap.map_or(0.0, f64::from)).num("our_cost_ms", cost_ms);
+        dr::emit("perf", "frame.hitch", |r| {
+            r.str("thread", "main").num("frame_ms", gap.map_or(0.0, f64::from)).num("our_cost_ms", cost_ms);
         });
     }
 }
@@ -258,7 +258,7 @@ pub fn net_events(events: &[americasm_proto::ClientEvent]) {
                     e.0 += 1;
                     e.1 += payload.len() as u64;
                 }
-                dr::emit_full("transport", "net_event_in", |r| {
+                dr::emit_full("transport", "net.event_in", |r| {
                     r.uint("from", u64::from(sender_id.raw()))
                         .str("name", name)
                         .uint("bytes", payload.len() as u64);
@@ -270,18 +270,18 @@ pub fn net_events(events: &[americasm_proto::ClientEvent]) {
                     e.0 += 1;
                     e.1 += *count as u64;
                 }
-                dr::emit_full("transport", "snapshot", |r| {
+                dr::emit_full("transport", "net.snapshot", |r| {
                     r.uint("server_tick", u64::from(*server_tick)).uint("count", *count as u64);
                 });
             }
             E::Chat { sender_id, message, .. } => {
-                dr::emit("transport", "chat", |r| {
+                dr::emit("transport", "net.chat", |r| {
                     r.uint("from", u64::from(sender_id.raw())).uint("chars", message.chars().count() as u64);
                 });
             }
             other => {
                 // Connected, Disconnected, joins, leaves, model changes: rare, always recorded.
-                let name = dr::variant_name(other);
+                let name = format!("net.{}", dr::variant_name(other));
                 dr::emit("transport", &name, |r| {
                     r.debug("detail", other);
                 });
@@ -296,8 +296,8 @@ pub fn life_events(events: &[americasm_proto::client::LifeEvent]) {
         return;
     }
     for ev in events {
-        let name = format!("life_{}", dr::variant_name(ev));
-        dr::emit("sync", &name, |r| {
+        let name = format!("life.{}", dr::variant_name(ev));
+        dr::emit("entities", &name, |r| {
             r.debug("detail", ev);
         });
     }
@@ -327,14 +327,14 @@ pub fn local_state_sent(state: &americasm_proto::PlayerState) {
     if let Ok(mut l) = LAST_SENT.lock() {
         *l = Some((Instant::now(), state.clone()));
     }
-    dr::emit_full("sync", "local_tx", |r| {
+    dr::emit_full("transport", "net.local_tx", |r| {
         put_player_state(r, state);
     });
 }
 
 /// The local vehicle state that went to the server.
 pub fn local_vehicle_sent(state: &americasm_proto::VehicleState, tick_ms: u32) {
-    dr::emit_full("sync", "local_veh_tx", |r| {
+    dr::emit_full("transport", "net.local_veh_tx", |r| {
         r.uint("tick_ms", u64::from(tick_ms));
         put_vehicle_state(r, state);
     });
@@ -396,23 +396,34 @@ fn fmt_f(v: f32) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// A script error or watchdog stop (every one, before the console's repeat filter).
-pub fn script_error(err: &dyn std::fmt::Debug, quarantined: &[String]) {
+pub fn script_error(err: &americasm_scripting::ScriptError, quarantined: &[String]) {
+    use americasm_scripting::ScriptError as E;
     if !dr::enabled() {
         return;
     }
     if let Ok(mut c) = COUNTERS.lock() {
         c.script_errors += 1;
     }
-    let name = format!("error_{}", dr::variant_name(err));
-    dr::emit_error("scripts", &name, |r| {
-        r.debug("detail", err).strs("quarantined", quarantined.iter().map(String::as_str));
+    let resource = match err {
+        E::Runtime { resource, .. } | E::WatchdogTimeout { resource, .. } | E::ExportNotFound { resource, .. } => {
+            resource.as_str()
+        }
+        E::ResourceNotLoaded(r) => r.as_str(),
+        _ => "",
+    };
+    dr::emit_error("scripts", "script.error", |r| {
+        r.str("resource", resource)
+            .str("message", &err.to_string())
+            .str("kind", &dr::variant_name(err))
+            .debug("detail", err)
+            .strs("quarantined", quarantined.iter().map(String::as_str));
     });
 }
 
 /// A `print` or log line from a script.
 pub fn script_print(resource: &str, text: &str) {
-    dr::emit("scripts", "print", |r| {
-        r.str("res", resource).str("msg", text);
+    dr::emit("scripts", "script.print", |r| {
+        r.str("resource", resource).str("message", text);
     });
 }
 
@@ -424,14 +435,14 @@ pub fn script_event_in(sender: u16, name: &str, bytes: usize) {
     if let Ok(mut c) = COUNTERS.lock() {
         count(&mut c.script_in, name, bytes);
     }
-    dr::emit_full("scripts", "event_in", |r| {
+    dr::emit_full("scripts", "script.event_in", |r| {
         r.uint("from", u64::from(sender)).str("name", name).uint("bytes", bytes as u64);
     });
 }
 
 /// A client-local event fired at every client resource.
 pub fn script_event_local(name: &str) {
-    dr::emit_full("scripts", "event_local", |r| {
+    dr::emit_full("scripts", "script.event_local", |r| {
         r.str("name", name);
     });
 }
@@ -444,15 +455,15 @@ pub fn script_event_out(name: &str, bytes: usize) {
     if let Ok(mut c) = COUNTERS.lock() {
         count(&mut c.script_out, name, bytes);
     }
-    dr::emit_full("scripts", "event_out", |r| {
+    dr::emit_full("scripts", "script.event_out", |r| {
         r.str("name", name).uint("bytes", bytes as u64);
     });
 }
 
 /// A JS → Lua NUI callback.
 pub fn nui_callback(resource: &str, callback: &str, bytes: usize) {
-    dr::emit_full("nui", "callback", |r| {
-        r.str("res", resource).str("cb", callback).uint("bytes", bytes as u64);
+    dr::emit_full("nui", "nui.callback", |r| {
+        r.str("resource", resource).str("callback", callback).uint("bytes", bytes as u64);
     });
 }
 
@@ -462,8 +473,8 @@ pub const NUI_DIAG_CALLBACK: &str = americasm_nui::DIAG_JS_CALLBACK;
 
 /// A JavaScript error, rejection or `console.error` reported by a page.
 pub fn nui_js_error(resource: &str, payload_json: &str) {
-    dr::emit_error("nui", "js_error", |r| {
-        r.str("res", resource).raw("detail", payload_json);
+    dr::emit_error("nui", "nui.js_error", |r| {
+        r.str("resource", resource).raw("detail", payload_json);
     });
 }
 
@@ -507,8 +518,9 @@ pub fn sample_perf(fps: u32) {
         Ok(mut t) => (t.present.take(), t.tick_gap.take(), t.tick_cost.take()),
         Err(_) => return,
     };
-    dr::emit("perf", "sample", |r| {
-        r.uint("fps", u64::from(fps));
+    let frame_ms = if present.n > 0 { present.sum / present.n as f64 } else { 0.0 };
+    dr::emit("perf", "frame.stats", |r| {
+        r.uint("fps", u64::from(fps)).num("frame_ms", frame_ms);
         put_times(r, "render_frame", present);
         put_times(r, "main_tick_gap", gap);
         put_times(r, "our_tick_cost", cost);
@@ -530,7 +542,7 @@ fn watch_crash_logs() {
         if len > *seen {
             let grew = len - *seen;
             *seen = len;
-            dr::emit_error("crashes", "crash_log_grew", |r| {
+            dr::emit_error("crashes", "crash.log_grew", |r| {
                 r.str("path", &path.to_string_lossy()).uint("bytes_added", grew);
             });
             let name = format!("asi-crash-{}.log", dr::unix_ms());
@@ -553,6 +565,7 @@ mod mem {
             let mut pmc: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
             pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
             if K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut pmc).cast(), pmc.cb) != 0 {
+                r.num("ram_mb", pmc.PrivateUsage as f64 / MIB);
                 r.obj("ram", |o| {
                     o.num("working_set_mib", pmc.WorkingSetSize as f64 / MIB)
                         .num("private_mib", pmc.PrivateUsage as f64 / MIB)
@@ -620,6 +633,8 @@ mod mem {
                 gpus.push((name, local, nonlocal));
             }
         }
+        let used: u64 = gpus.iter().map(|(_, l, _)| l.CurrentUsage).sum();
+        r.num("vram_mb", used as f64 / MIB);
         r.objs("vram", gpus.iter(), |o, (name, l, nl)| {
             o.str("gpu", name)
                 .num("used_mib", l.CurrentUsage as f64 / MIB)

@@ -1,0 +1,2 @@
+{"event":"start","mono_us":5,"utc_us":1797514068604529,"rec":0,"frame_id":0,"client_id":"client-B","role":"client","run_id":"sample-run","tag":"client-B","level":"full"}
+{"event":"finish","mono_us":6117535,"utc_us":1797514074722062,"rec":726,"frame_id":180,"client_id":"client-B","lines":726,"dropped":0,"bytes":297104}

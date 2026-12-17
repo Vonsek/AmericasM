@@ -2469,7 +2469,7 @@ impl ClientResourceManager {
                 crate::diag_probes::script_print(res, text);
             }
             if let Some(focus) = &flush.nui_focus {
-                crate::diag_probes::emit_full("nui", "focus_grant", |r| {
+                crate::diag_probes::emit_full("nui", "nui.focus_grant", |r| {
                     r.debug("focus", focus);
                 });
             }

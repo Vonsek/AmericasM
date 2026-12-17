@@ -45,7 +45,7 @@ pub mod streams {
     /// Online detector incidents.
     pub const INCIDENTS: &str = "incidents";
     /// Clock samples for cross-process alignment.
-    pub const CLOCK: &str = "clock";
+    pub const CLOCK: &str = "clock-sync";
 }
 
 /// What kind of entity a record is about.
@@ -109,17 +109,17 @@ impl Ent {
     }
 
     fn put(&self, r: &mut Rec) {
-        r.str("ent", &self.key()).str("kind", self.kind.as_str()).uint("net_id", u64::from(self.net_id));
-        opt_u(r, "gen", self.generation);
-        opt_u(r, "owner", self.owner);
-        opt_u(r, "bucket", self.bucket);
-        opt_u(r, "epoch", self.epoch);
+        r.str("entity", &self.key()).str("entity_type", self.kind.as_str()).uint("net_id", u64::from(self.net_id));
+        opt_u(r, "generation", self.generation);
+        opt_u(r, "owner_id", self.owner);
+        opt_u(r, "routing_bucket", self.bucket);
+        opt_u(r, "ownership_epoch", self.epoch);
         if let Some(m) = self.model {
-            r.str("model", &format!("{m:#x}"));
+            r.str("model_hash", &format!("{m:#x}"));
         }
-        opt_u(r, "inst", self.instance);
+        opt_u(r, "instance_id", self.instance);
         if let Some(v) = self.entity_valid {
-            r.bool("valid", v);
+            r.bool("entity_valid", v);
         }
         if let Some(v) = self.streamed_in {
             r.bool("streamed_in", v);
@@ -142,12 +142,12 @@ pub struct Src {
 
 impl Src {
     fn put(&self, r: &mut Rec) {
-        opt_u(r, "src_tick", self.source_tick);
-        opt_u(r, "seq", self.seq);
-        opt_u(r, "snapshot", self.snapshot);
+        opt_u(r, "source_tick", self.source_tick);
+        opt_u(r, "sequence", self.seq);
+        opt_u(r, "snapshot_id", self.snapshot);
         opt_u(r, "server_tick", self.server_tick);
         if let Some(v) = self.server_ms {
-            r.uint("server_ms", v);
+            r.uint("server_time_ms", v);
         }
     }
 }

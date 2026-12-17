@@ -7,7 +7,8 @@
 //! ```text
 //! <AMERICASM_DIAG_DIR>/<run id>/<tag>/
 //!     manifest.json     who, build, settings, start time, where crash files go
-//!     <stream>.jsonl    one JSON object per line: {"t":unix_ms,"us":mono_us,"seq":n,"ev":"..",..}
+//!     <stream>.jsonl    one JSON object per line: {"event":"..","mono_us":..,"utc_us":..,"rec":n,
+//!                       "frame_id":..,"client_id":"<tag>",..fields} (docs/DIAG_SCHEMA.md)
 //!     summary.json      counts per stream/event, errors, drops; rewritten every 10 s and at exit
 //!     files/            copies of crash logs, dumps and other attached files
 //! ```
@@ -164,6 +165,13 @@ pub fn counters() -> (u64, u64, u64) {
         DROPPED.load(Ordering::Relaxed),
         BYTES.load(Ordering::Relaxed),
     )
+}
+
+/// Microseconds since the Unix epoch.
+pub fn unix_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as u64)
 }
 
 /// Milliseconds since the Unix epoch.
@@ -442,17 +450,20 @@ fn emit_slow(stream: &'static str, ev: &str, force_err: bool, fill: impl FnOnce(
         return;
     }
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut buf = String::with_capacity(160);
-    buf.push_str("{\"t\":");
-    buf.push_str(&unix_ms().to_string());
-    buf.push_str(",\"us\":");
-    buf.push_str(&(state.epoch.elapsed().as_micros() as u64).to_string());
-    buf.push_str(",\"seq\":");
-    buf.push_str(&seq.to_string());
-    buf.push_str(",\"f\":");
-    buf.push_str(&sync::frame().to_string());
-    buf.push_str(",\"ev\":");
+    let mut buf = String::with_capacity(200);
+    // Envelope (docs/DIAG_SCHEMA.md): event, mono_us, utc_us, rec, frame_id, client_id.
+    buf.push_str("{\"event\":");
     json::push_str_lit(&mut buf, ev);
+    buf.push_str(",\"mono_us\":");
+    buf.push_str(&(state.epoch.elapsed().as_micros() as u64).to_string());
+    buf.push_str(",\"utc_us\":");
+    buf.push_str(&unix_us().to_string());
+    buf.push_str(",\"rec\":");
+    buf.push_str(&seq.to_string());
+    buf.push_str(",\"frame_id\":");
+    buf.push_str(&sync::frame().to_string());
+    buf.push_str(",\"client_id\":");
+    json::push_str_lit(&mut buf, &state.info.tag);
     let mut rec = Rec::new(buf);
     fill(&mut rec);
     let mut line = rec.buf;
@@ -545,11 +556,12 @@ struct Summary {
 
 const MAX_SUMMARY_ERRORS: usize = 200;
 
+/// `utc_us` of a recorded line, in ms.
 fn line_t(line: &str) -> u64 {
-    line.strip_prefix("{\"t\":")
-        .and_then(|r| r.split(',').next())
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(0)
+    line.find("\"utc_us\":")
+        .and_then(|i| line[i + 9..].split(',').next())
+        .and_then(|n| n.parse::<u64>().ok())
+        .map_or(0, |us| us / 1000)
 }
 
 fn writer_loop(rx: Receiver<Msg>, dir: PathBuf, cap: u64, info: RunInfo) {
@@ -595,7 +607,7 @@ fn writer_loop(rx: Receiver<Msg>, dir: PathBuf, cap: u64, info: RunInfo) {
                 if total + line.len() as u64 > cap {
                     if !capped {
                         capped = true;
-                        let note = format!("{{\"t\":{},\"ev\":\"disk_cap_reached\",\"cap_bytes\":{cap}}}\n", unix_ms());
+                        let note = format!("{{\"event\":\"disk_cap_reached\",\"utc_us\":{},\"cap_bytes\":{cap}}}\n", unix_us());
                         let _ = fs::write(dir.join("CAPPED.json"), note);
                     }
                     DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -621,8 +633,8 @@ fn writer_loop(rx: Receiver<Msg>, dir: PathBuf, cap: u64, info: RunInfo) {
                 let dst = dir.join("files").join(&name);
                 let ok = fs::copy(&src, &dst).is_ok();
                 let line = format!(
-                    "{{\"t\":{},\"ev\":\"attach\",\"src\":{},\"name\":{},\"ok\":{ok}}}\n",
-                    unix_ms(),
+                    "{{\"event\":\"attach\",\"utc_us\":{},\"src\":{},\"name\":{},\"ok\":{ok}}}\n",
+                    unix_us(),
                     json_lit(&src.to_string_lossy()),
                     json_lit(&name)
                 );
@@ -690,7 +702,7 @@ fn write_summary(dir: &Path, info: &RunInfo, s: &Summary, finished: bool) {
         }
     });
     r.objs("events", s.counts.iter(), |o, ((stream, ev), c)| {
-        o.str("stream", stream).str("ev", ev).uint("n", c.n).uint("first_t", c.first_t).uint("last_t", c.last_t);
+        o.str("stream", stream).str("event", ev).uint("n", c.n).uint("first_t", c.first_t).uint("last_t", c.last_t);
     });
     let errs: Vec<&str> = s.errors.iter().map(String::as_str).collect();
     r.raw("last_errors", &format!("[{}]", errs.join(",")));
@@ -798,7 +810,7 @@ mod tests {
         });
         finish(Duration::from_secs(5));
         let sync = fs::read_to_string(dir.join("sync.jsonl")).unwrap();
-        assert!(sync.contains("\"ev\":\"tp\",\"pos\":[1,2,3]}"), "{sync}");
+        assert!(sync.contains("\"event\":\"tp\"") && sync.contains("\"client_id\":\"A\",\"pos\":[1,2,3]}"), "{sync}");
         assert!(!dir.join("skipme.jsonl").exists());
         let summary = fs::read_to_string(dir.join("summary.json")).unwrap();
         assert!(summary.contains("\"finished\":true"), "{summary}");

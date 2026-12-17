@@ -1,0 +1,3 @@
+{"event":"state","mono_us":23,"utc_us":1797514068607695,"rec":1,"frame_id":0,"client_id":"client-A","in_creator":false,"world_ready":true,"bucket":0,"loading":false}
+{"event":"marker","mono_us":36,"utc_us":1797514068607708,"rec":2,"frame_id":0,"client_id":"client-A","name":"walk_east"}
+{"event":"marker","mono_us":3084629,"utc_us":1797514071692308,"rec":183,"frame_id":91,"client_id":"client-A","name":"pivot_180"}

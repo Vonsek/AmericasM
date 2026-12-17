@@ -1,0 +1,1 @@
+{"event":"script.error","mono_us":3409928,"utc_us":1797514072014451,"rec":409,"frame_id":101,"client_id":"client-B","resource":"sample-resource","message":"attempt to index a nil value"}

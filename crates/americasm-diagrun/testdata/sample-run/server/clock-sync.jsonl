@@ -1,0 +1,6 @@
+{"event":"clock","mono_us":70,"utc_us":1797514068603380,"rec":5,"frame_id":1,"client_id":"server","server_time_ms":0,"rtt_ms":0}
+{"event":"clock","mono_us":1057052,"utc_us":1797514069660363,"rec":96,"frame_id":31,"client_id":"server","server_time_ms":990,"rtt_ms":0}
+{"event":"clock","mono_us":2065799,"utc_us":1797514070669110,"rec":187,"frame_id":61,"client_id":"server","server_time_ms":1980,"rtt_ms":0}
+{"event":"clock","mono_us":3072870,"utc_us":1797514071676181,"rec":278,"frame_id":91,"client_id":"server","server_time_ms":2970,"rtt_ms":0}
+{"event":"clock","mono_us":4081648,"utc_us":1797514072684959,"rec":369,"frame_id":121,"client_id":"server","server_time_ms":3960,"rtt_ms":0}
+{"event":"clock","mono_us":5089329,"utc_us":1797514073692640,"rec":460,"frame_id":151,"client_id":"server","server_time_ms":4950,"rtt_ms":0}

@@ -1,0 +1,1 @@
+{"run_id":"sample-run","tag":"server","role":"server","pid":6708,"level":"full","started_unix_ms":1797514068598,"started_utc":"2026-12-17T13:27:48.598Z","sample_ms":1000,"max_mb":64,"hud":0,"skip_streams":[],"os":"linux","arch":"x86_64","diagrun_version":"3.3.0","env":{},"note":"synthetic sample bundle (examples/sample_run.rs)","synthetic":true}

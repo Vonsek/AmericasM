@@ -30,8 +30,12 @@ pub(super) fn tick_net(rt: &mut AsiRuntime, now: Instant) {
     let t = &rt.transport;
     let clock = t.render_clock();
     let (backlog_msgs, backlog_bytes) = t.script_event_backlog();
-    dr::emit("transport", "sample", |r| {
-        r.debug("status", &t.status())
+    let (rx_bps, tx_bps) = rates(now, t.rx_wire_bytes(), t.tx_wire_bytes());
+    dr::emit("transport", "net.stats", |r| {
+        r.str("channel", "all")
+            .num("rx_bytes_per_s", rx_bps)
+            .num("tx_bytes_per_s", tx_bps)
+            .debug("status", &t.status())
             .opt_str("player_id", t.local_player_id().map(|p| p.raw().to_string()).as_deref())
             .uint("rtt_ms", u64::from(t.rtt_ms()))
             .num("loss_pct", f64::from(t.packet_loss_pct()))
@@ -59,11 +63,19 @@ pub(super) fn tick_net(rt: &mut AsiRuntime, now: Instant) {
             .uint("shared_npcs", t.shared_npcs().len() as u64);
         diag_probes::flush_counters(r);
     });
+    if let Some(est) = t.estimated_server_time_ms() {
+        let rtt = t.rtt_ms();
+        dr::emit(dr::sync::streams::CLOCK, "clock", |r| {
+            r.uint("server_time_ms_est", est)
+                .uint("rtt_ms", u64::from(rtt))
+                .num("uncertainty_ms", f64::from(rtt) / 2.0);
+        });
+    }
     diag_probes::sample_perf(crate::overlay_d3d12::current_fps());
 
     let (synced, total) = rt.resources.sync_progress();
     let metrics = rt.resources.resource_metrics_snapshot();
-    dr::emit("scripts", "resources", |r| {
+    dr::emit("scripts", "script.resources", |r| {
         r.uint("synced", synced as u64)
             .uint("total", total as u64)
             .bool("syncing", rt.resources.is_syncing())
@@ -81,7 +93,7 @@ pub(super) fn tick_net(rt: &mut AsiRuntime, now: Instant) {
 
     let nui = rt.resources.nui();
     let frames = nui.mounted_frames();
-    dr::emit("nui", "sample", |r| {
+    dr::emit("nui", "nui.state", |r| {
         r.debug("backend", &nui.backend_mode())
             .debug("focus", &nui.focus())
             .opt_str("focus_owner", nui.focus_owner())
@@ -93,12 +105,30 @@ pub(super) fn tick_net(rt: &mut AsiRuntime, now: Instant) {
     });
 }
 
+static LAST_TOTALS: Mutex<Option<(Instant, u64, u64)>> = Mutex::new(None);
+
+/// Received and sent bytes per second since the previous sample.
+fn rates(now: Instant, rx: u64, tx: u64) -> (f64, f64) {
+    let Ok(mut last) = LAST_TOTALS.lock() else {
+        return (0.0, 0.0);
+    };
+    let out = match *last {
+        Some((at, prx, ptx)) => {
+            let secs = now.saturating_duration_since(at).as_secs_f64().max(1e-3);
+            (rx.saturating_sub(prx) as f64 / secs, tx.saturating_sub(ptx) as f64 / secs)
+        }
+        None => (0.0, 0.0),
+    };
+    *last = Some((now, rx, tx));
+    out
+}
+
 /// In-world sample: local player, remote players, vehicles, world sync counters.
 pub(super) fn tick(rt: &mut AsiRuntime, local: Option<&PlayerState>, now: Instant) {
     if !due(&WORLD_GATE, now) {
         return;
     }
-    dr::emit("sync", "local", |r| {
+    dr::emit("sync", "sync.snapshot.local", |r| {
         r.bool("world_ready", rt.world_ready)
             .bool("entered_world", rt.entered_world_notified)
             .bool("downed", rt.local_downed)
@@ -112,7 +142,7 @@ pub(super) fn tick(rt: &mut AsiRuntime, local: Option<&PlayerState>, now: Instan
     let t = &rt.transport;
     let est = t.estimated_server_time_ms();
     let peers: Vec<_> = t.remote_players().values().collect();
-    dr::emit("sync", "remote_players", |r| {
+    dr::emit("sync", "sync.snapshot.remote_players", |r| {
         r.objs("peers", peers.iter(), |o, p| {
             o.uint("id", u64::from(p.player_id.raw()))
                 .str("nick", &p.nickname)
@@ -132,7 +162,7 @@ pub(super) fn tick(rt: &mut AsiRuntime, local: Option<&PlayerState>, now: Instan
     });
 
     let vehicles: Vec<_> = t.vehicles().iter().collect();
-    dr::emit("sync", "vehicles", |r| {
+    dr::emit("sync", "sync.snapshot.vehicles", |r| {
         r.objs("veh", vehicles.iter(), |o, (id, v)| {
             diag_probes::put_vehicle_state(o, v);
             if let Some(epoch) = t.entity_owner_epoch(**id) {
@@ -147,7 +177,7 @@ pub(super) fn tick(rt: &mut AsiRuntime, local: Option<&PlayerState>, now: Instan
 
     let ws = &rt.world_sync;
     let (tracked_peds, tracked_vehs) = ws.tracked_counts();
-    dr::emit("sync", "world", |r| {
+    dr::emit("sync", "sync.snapshot.world", |r| {
         r.uint("active_peds", ws.active_ped_count() as u64)
             .uint("active_vehicles", ws.active_vehicle_count() as u64)
             .uint("active_props", ws.active_prop_count() as u64)
