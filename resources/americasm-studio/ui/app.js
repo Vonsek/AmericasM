@@ -8,6 +8,9 @@
   let state = null; // the open scene, or null on the start page
   let focused = false;
   let tab = "add";
+  let armed = null; // { kind, model, label } placed with the next click in the world
+  let flying = false; // the free camera is on
+  let panelOpen = false;
 
   function byId(id) {
     return document.getElementById(id);
@@ -67,6 +70,8 @@
     byId("home").classList.remove("hidden");
     byId("editor").classList.add("hidden");
     byId("title").textContent = "";
+    armed = null;
+    updateViewport();
     const list = byId("scene-list");
     clear(list);
     const scenes = (data && Array.isArray(data.scenes)) ? data.scenes : [];
@@ -134,7 +139,7 @@
         b.appendChild(el("span", "name", it.label));
         b.appendChild(el("span", "meta", it.group || ""));
         b.addEventListener("click", function () {
-          act("place", kind, it.model);
+          arm(kind, it.model, it.label);
         });
         box.appendChild(b);
       });
@@ -218,6 +223,7 @@
     renderPoints("cp-list", s.checkpoints, "cp", "Checkpoint");
     byId("dirty").textContent = s.dirty ? "Not saved" : s.scene.published ? "Live for everyone" : "Saved";
     byId("publish").textContent = s.scene.published ? "Take down" : "Publish";
+    updateViewport();
   }
 
   function nudge(right, forward, up, turn) {
@@ -230,20 +236,174 @@
 
   // ---- Focus and messages ----------------------------------------------------------------
 
+  // ---- The world behind the panel ---------------------------------------------------------
+
+  function updateViewport() {
+    const on = panelOpen && focused && state !== null;
+    byId("viewport").classList.toggle("hidden", !on);
+    byId("viewport").classList.toggle("armed", !!armed);
+    byId("freecam").classList.toggle("hidden", state === null);
+    byId("freecam").classList.toggle("on", flying);
+    byId("cam-hint").classList.toggle("hidden", !(flying && on));
+    byId("place-hint").classList.toggle("hidden", !(armed && on));
+  }
+
+  function arm(kind, model, label) {
+    armed = { kind: kind, model: model, label: label };
+    byId("place-text").textContent = "Click where the " + label + " goes. Shift-click places more.";
+    post("arm", { kind: kind, model: model });
+    updateViewport();
+  }
+
+  function disarm() {
+    if (!armed) return;
+    armed = null;
+    post("arm", {});
+    updateViewport();
+  }
+
+  let noticeTimer = null;
+  function notice(text) {
+    const n = byId("notice");
+    n.textContent = text;
+    n.classList.remove("hidden");
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(function () {
+      n.classList.add("hidden");
+    }, 4000);
+  }
+
+  // Keys that fly the free camera. The page has the keyboard while it has focus, so it sends
+  // what is held whenever that changes.
+  const held = {};
+  let lastKeys = "";
+  function sendCamKeys() {
+    const v = {
+      forward: (held.w ? 1 : 0) - (held.s ? 1 : 0),
+      right: (held.d ? 1 : 0) - (held.a ? 1 : 0),
+      up: (held[" "] ? 1 : 0) - (held.c ? 1 : 0),
+      fast: !!held.shift,
+    };
+    const key = JSON.stringify(v);
+    if (key === lastKeys) return;
+    lastKeys = key;
+    post("camKeys", v);
+  }
+
+  function setFlying(on) {
+    flying = on;
+    if (!on) {
+      Object.keys(held).forEach(function (k) {
+        held[k] = false;
+      });
+      lastKeys = "";
+    }
+    updateViewport();
+  }
+
+  function wireViewport() {
+    const vp = byId("viewport");
+    let leftDown = false;
+    let rightDown = false;
+    let lastMove = 0;
+    let lookX = 0;
+    let lookY = 0;
+    let lookTimer = null;
+    function mouse(phase, ev) {
+      post("mouse", { phase: phase, x: ev.clientX, y: ev.clientY, w: window.innerWidth, h: window.innerHeight, shift: ev.shiftKey });
+    }
+    function flushLook() {
+      lookTimer = null;
+      if (lookX === 0 && lookY === 0) return;
+      post("camLook", { dx: lookX, dy: lookY });
+      lookX = 0;
+      lookY = 0;
+    }
+    vp.addEventListener("contextmenu", function (ev) {
+      ev.preventDefault();
+    });
+    vp.addEventListener("mousedown", function (ev) {
+      ev.preventDefault();
+      if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+      if (ev.button === 0) {
+        leftDown = true;
+        mouse("down", ev);
+      } else if (ev.button === 2 && flying) {
+        rightDown = true;
+        vp.classList.add("looking");
+      }
+    });
+    vp.addEventListener("mousemove", function (ev) {
+      if (rightDown) {
+        lookX += ev.movementX || 0;
+        lookY += ev.movementY || 0;
+        if (!lookTimer) lookTimer = setTimeout(flushLook, 40);
+        return;
+      }
+      if (!leftDown && !armed) return;
+      const now = Date.now();
+      if (now - lastMove < 60) return;
+      lastMove = now;
+      mouse("move", ev);
+    });
+    window.addEventListener("mouseup", function (ev) {
+      if (ev.button === 0 && leftDown) {
+        leftDown = false;
+        mouse("up", ev);
+        if (armed && !ev.shiftKey) {
+          armed = null;
+          updateViewport();
+        }
+      } else if (ev.button === 2 && rightDown) {
+        rightDown = false;
+        vp.classList.remove("looking");
+        flushLook();
+      }
+    });
+    byId("place-front").addEventListener("click", function () {
+      if (!armed) return;
+      act("place", armed.kind, armed.model);
+      disarm();
+    });
+    byId("place-cancel").addEventListener("click", disarm);
+    byId("freecam").addEventListener("click", function () {
+      post("freecam", { on: !flying });
+    });
+  }
+
   function setFocus(on) {
     focused = on;
     byId("panel").classList.toggle("walking", !on);
     byId("walk-hint").classList.toggle("hidden", on || byId("panel").classList.contains("hidden"));
+    if (!on) {
+      armed = null;
+      setFlying(false);
+    }
+    updateViewport();
   }
 
   function handleMessage(msg) {
     if (!msg || typeof msg !== "object") return;
     if (msg.action === "open") {
+      panelOpen = true;
       byId("panel").classList.remove("hidden");
+      updateViewport();
     } else if (msg.action === "close") {
+      panelOpen = false;
       byId("panel").classList.add("hidden");
       byId("walk-hint").classList.add("hidden");
       state = null;
+      armed = null;
+      setFlying(false);
+    } else if (msg.action === "freecam") {
+      setFlying(msg.on === true);
+    } else if (msg.action === "armed") {
+      if (!msg.model) {
+        armed = null;
+        updateViewport();
+      }
+    } else if (msg.action === "notice" && typeof msg.text === "string") {
+      notice(msg.text);
     } else if (msg.action === "focus") {
       setFocus(msg.focus === true);
     } else if (msg.action === "home") {
@@ -254,6 +414,7 @@
   }
 
   function wire() {
+    wireViewport();
     byId("walk").addEventListener("click", function () {
       post("walk", {});
     });
@@ -272,7 +433,7 @@
     byId("search").addEventListener("input", renderCatalogue);
     byId("add-model").addEventListener("click", function () {
       const m = byId("model").value.trim();
-      if (/^[A-Za-z0-9_.\-]{2,64}$/.test(m)) act("place", "prop", m);
+      if (/^[A-Za-z0-9_.\-]{2,64}$/.test(m)) arm("prop", m, m);
     });
     document.querySelectorAll("[data-nudge]").forEach(function (b) {
       b.addEventListener("click", function () {
@@ -330,8 +491,30 @@
           document.activeElement.blur();
           return;
         }
+        if (armed) {
+          disarm();
+          return;
+        }
+        if (flying) {
+          post("freecam", { on: false });
+          return;
+        }
         post("hide", {});
         return;
+      }
+      if (!typing && state && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        const k = ev.key.toLowerCase();
+        if (k === "f" && !ev.repeat) {
+          ev.preventDefault();
+          post("freecam", { on: !flying });
+          return;
+        }
+        if (flying && (k === "w" || k === "a" || k === "s" || k === "d" || k === "c" || k === " " || k === "shift")) {
+          ev.preventDefault();
+          held[k] = true;
+          sendCamKeys();
+          return;
+        }
       }
       if (ev.key === "Insert") {
         ev.preventDefault();
@@ -365,6 +548,20 @@
       }
     });
   }
+
+  document.addEventListener("keyup", function (ev) {
+    const k = ev.key.toLowerCase();
+    if (held[k]) {
+      held[k] = false;
+      sendCamKeys();
+    }
+  });
+  window.addEventListener("blur", function () {
+    Object.keys(held).forEach(function (k) {
+      held[k] = false;
+    });
+    sendCamKeys();
+  });
 
   window.addEventListener("message", function (event) {
     if (event.origin !== window.location.origin && event.origin !== ORIGIN) return;

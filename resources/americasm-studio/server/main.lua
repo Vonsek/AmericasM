@@ -394,6 +394,63 @@ function actions.place(pid, kind, model)
     sendState(pid, i)
 end
 
+-- Mouse placement: how far from the player a point picked with the mouse may be.
+local function inReach(pid, x, y, z)
+    if not (finite(x) and finite(y) and finite(z)) then
+        return false
+    end
+    local px, py, pz = GetPlayerCoords(pid)
+    if not finite(px) then
+        return false
+    end
+    local dx, dy, dz = x - px, y - py, z - pz
+    return dx * dx + dy * dy + dz * dz <= cfg.mouseReach * cfg.mouseReach
+end
+
+-- A new object where the mouse points (x, y, z is the ground or surface under the cursor).
+function actions.placeAt(pid, kind, model, x, y, z, h)
+    local s = sessions[pid]
+    x, y, z, h = tonumber(x), tonumber(y), tonumber(z), tonumber(h) or 0.0
+    if s == nil or not Storage.validModel(model) or not finite(h) then
+        return
+    end
+    if not inReach(pid, x, y, z) then
+        return tell(pid, "That spot is too far from you (" .. math.floor(cfg.mouseReach) .. " m at most).", "error")
+    end
+    if #s.scene.objects >= cfg.maxObjectsPerScene then
+        return tell(pid, "This scene is full (" .. cfg.maxObjectsPerScene .. " objects).", "error")
+    end
+    local t = kind == "vehicle" and "v" or "p"
+    local o = { t = t, m = model, x = x, y = y, z = t == "v" and z + 0.3 or z, h = h % 360 }
+    local i = #s.scene.objects + 1
+    s.scene.objects[i] = o
+    s.drafts[i] = spawn(o, s.bucket)
+    s.dirty = true
+    if s.drafts[i] == nil then
+        tell(pid, "'" .. model .. "' did not appear. The model may not exist in this game.", "warning")
+    end
+    sendState(pid, i)
+end
+
+-- Moves an object to where the mouse dropped it (the surface point; cars stand a bit above).
+function actions.put(pid, i, x, y, z, h)
+    local s = sessions[pid]
+    i = tonumber(i)
+    local o = s and i and s.scene.objects[i]
+    x, y, z = tonumber(x), tonumber(y), tonumber(z)
+    h = tonumber(h) or (o and o.h) or 0.0
+    if o == nil or not finite(h) then
+        return
+    end
+    if not inReach(pid, x, y, z) then
+        return tell(pid, "That spot is too far from you (" .. math.floor(cfg.mouseReach) .. " m at most).", "error")
+    end
+    o.x, o.y, o.z, o.h = x, y, o.t == "v" and z + 0.3 or z, h % 360
+    s.dirty = true
+    refresh(s, i)
+    sendState(pid, i)
+end
+
 function actions.select(pid, i)
     local s = sessions[pid]
     i = tonumber(i)
@@ -614,7 +671,7 @@ function actions.delete(pid, id)
     sendHome(pid)
 end
 
-RegisterNetEvent("studio:act", function(action, a, b, c, d, e)
+RegisterNetEvent("studio:act", function(action, a, b, c, d, e, f)
     local pid = pidOf(source)
     if pid == nil or type(action) ~= "string" or actions[action] == nil then
         return
@@ -625,7 +682,7 @@ RegisterNetEvent("studio:act", function(action, a, b, c, d, e)
     if not allowed(pid) then
         return tell(pid, "You need the " .. cfg.ace .. " permission to build.", "error")
     end
-    actions[action](pid, a, b, c, d, e)
+    actions[action](pid, a, b, c, d, e, f)
 end)
 
 RegisterCommand("studio", function(src)

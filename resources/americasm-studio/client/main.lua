@@ -55,9 +55,12 @@ local function show()
     setFocus(true)
 end
 
+local stopWorldTools -- set below: free camera off, markers away
+
 local function hide()
     open = false
     lastState = nil
+    stopWorldTools()
     clearBlips()
     nui({ action = "close" })
     setFocus(false)
@@ -163,7 +166,7 @@ if type(RegisterNUICallback) == "function" then
     RegisterNUICallback("act", function(data, cb)
         if type(data) == "table" and type(data.action) == "string" and ACTIONS[data.action] then
             local a = type(data.args) == "table" and data.args or {}
-            TriggerServerEvent("studio:act", data.action, a[1], a[2], a[3], a[4], a[5])
+            TriggerServerEvent("studio:act", data.action, a[1], a[2], a[3], a[4], a[5], a[6])
             -- Walk to the spot first: these use where you stand.
             if data.action == "addGrid" or data.action == "addCheckpoint" or data.action == "bring" or data.action == "place" then
                 setFocus(true)
@@ -174,6 +177,7 @@ if type(RegisterNUICallback) == "function" then
         end
     end)
     RegisterNUICallback("walk", function(_data, cb)
+        stopWorldTools()
         setFocus(false)
         if type(cb) == "function" then
             cb({ ok = true })
@@ -192,8 +196,250 @@ if type(RegisterNUICallback) == "function" then
     end)
 end
 
+------------------------------------------------------------------------------------------------
+-- Free camera and the mouse in the world
+------------------------------------------------------------------------------------------------
+-- The panel keeps the mouse. Clicks outside the panel land on the page behind it, which sends
+-- them here: a picked catalogue item is placed where you click, a click near an object selects
+-- it, and dragging it moves it. With the free camera (F) WASD flies and the right mouse button
+-- looks around; the page sends those keys too, because a focused page keeps them from the game.
+
+local cfg = StudioConfig
+local MOUSE_LOOK = 0.0035 -- radians per pixel the mouse moves with the right button held
+local PICK_RADIUS = 2.5 -- metres from the clicked point to an object to select it
+local camMove = { forward = 0.0, right = 0.0, up = 0.0, fast = false }
+local camLook = { yaw = 0.0, pitch = 0.0 }
+local armed = nil -- { kind, model, label } placed with the next click
+local drag = nil -- { index, hit, moved }
+local marks = {} -- name -> { handle, key }
+local flying = false
+
+local function num(v, d)
+    v = tonumber(v)
+    if v == nil or v ~= v or v == math.huge or v == -math.huge then
+        return d
+    end
+    return v
+end
+
+local function mark(name, p, kind, size, r, g, b)
+    local m = marks[name]
+    if p == nil then
+        if m and type(RemoveWorldMarker) == "function" then
+            pcall(RemoveWorldMarker, m.handle)
+        end
+        marks[name] = nil
+        return
+    end
+    local key = string.format("%.1f|%.1f|%.1f", p.x, p.y, p.z)
+    if m and m.key == key then
+        return
+    end
+    mark(name, nil)
+    if type(RegisterWorldMarker) ~= "function" then
+        return
+    end
+    local ok, handle = pcall(RegisterWorldMarker, {
+        x = p.x, y = p.y, z = p.z, kind = kind, drawDist = 150.0,
+        scale = { x = size, y = size, z = 0.6 },
+        color = { r = r, g = g, b = b, a = 200 },
+    })
+    if ok and handle and handle ~= 0 then
+        marks[name] = { handle = handle, key = key }
+    end
+end
+
+local function playerPos()
+    if type(GetEntityCoords) ~= "function" or type(PlayerPedId) ~= "function" then
+        return nil
+    end
+    local ok, c = pcall(GetEntityCoords, PlayerPedId())
+    if not ok or c == nil then
+        return nil
+    end
+    return { x = num(c.x or c[1], 0.0), y = num(c.y or c[2], 0.0), z = num(c.z or c[3], 0.0) }
+end
+
+local function showSelected()
+    local o = lastState and lastState.selected and lastState.objects and lastState.objects[lastState.selected]
+    if o and drag == nil then
+        mark("selected", { x = o.x, y = o.y, z = o.z + 0.05 }, 0, 1.4, 91, 142, 28)
+    elseif drag == nil then
+        mark("selected", nil)
+    end
+end
+
+local function setFlying(on)
+    if on and not flying then
+        flying = StudioView.startFree()
+        if not flying then
+            nui({ action = "notice", text = "The free camera is not available in this game build." })
+        end
+    elseif not on and flying then
+        StudioView.stopFree()
+        flying = false
+    end
+    camMove = { forward = 0.0, right = 0.0, up = 0.0, fast = false }
+    nui({ action = "freecam", on = flying })
+end
+
+stopWorldTools = function()
+    setFlying(false)
+    armed, drag = nil, nil
+    for name in pairs(marks) do
+        mark(name, nil)
+    end
+end
+
+-- The camera moves on the script tick (20 times a second).
+CreateThread(function()
+    local last = GetGameTimer()
+    while true do
+        Wait(0)
+        local now = GetGameTimer()
+        local dt = math.min(0.25, math.max(0.0, (now - last) / 1000.0))
+        last = now
+        if flying then
+            local look = { yaw = camLook.yaw, pitch = camLook.pitch }
+            camLook.yaw, camLook.pitch = 0.0, 0.0
+            local speed = cfg.freeCamSpeed * (camMove.fast and cfg.fastFactor or 1.0)
+            StudioView.fly(camMove, look, dt, speed, playerPos(), cfg.freeCamRange)
+        end
+        if open then
+            showSelected()
+        end
+    end
+end)
+
+-- Index of the scene object nearest to a world point, within PICK_RADIUS.
+local function objectNear(p)
+    if lastState == nil or type(lastState.objects) ~= "table" then
+        return nil
+    end
+    local best, bestD = nil, PICK_RADIUS * PICK_RADIUS
+    for i, o in ipairs(lastState.objects) do
+        local dx, dy, dz = o.x - p.x, o.y - p.y, (o.z - p.z) * 0.5
+        local d = dx * dx + dy * dy + dz * dz
+        if d < bestD then
+            best, bestD = i, d
+        end
+    end
+    return best
+end
+
+local function pickAt(data)
+    local w, h = num(data.w, 0), num(data.h, 0)
+    if w <= 0 or h <= 0 then
+        return nil
+    end
+    local nx = num(data.x, w / 2) / w * 2.0 - 1.0
+    local ny = 1.0 - num(data.y, h / 2) / h * 2.0
+    return StudioView.pick(nx, ny, w / h, cfg.mouseReach + cfg.freeCamRange)
+end
+
+local function act(action, ...)
+    TriggerServerEvent("studio:act", action, ...)
+end
+
+local function onMouse(data)
+    if lastState == nil then
+        return
+    end
+    local phase = data.phase
+    local hit = pickAt(data)
+    if phase == "down" then
+        if armed then
+            return
+        end
+        local i = hit and objectNear(hit)
+        if i then
+            drag = { index = i, hit = hit, moved = false }
+            if lastState.selected ~= i then
+                act("select", i)
+            end
+        end
+    elseif phase == "move" then
+        if drag and hit then
+            drag.hit, drag.moved = hit, true
+            mark("selected", nil)
+            mark("drop", { x = hit.x, y = hit.y, z = hit.z + 0.05 }, 0, 1.4, 220, 226, 232)
+        elseif armed and hit then
+            mark("drop", { x = hit.x, y = hit.y, z = hit.z + 0.05 }, 0, 1.0, 91, 142, 28)
+        end
+    elseif phase == "up" then
+        mark("drop", nil)
+        if armed then
+            local a = armed
+            if hit then
+                act("placeAt", a.kind, a.model, hit.x, hit.y, hit.z, StudioView.headingDegrees())
+            else
+                act("place", a.kind, a.model)
+                nui({ action = "notice", text = "No ground under the mouse: placed in front of you." })
+            end
+            if not data.shift then
+                armed = nil
+                nui({ action = "armed", model = nil })
+            end
+        elseif drag then
+            local d = drag
+            drag = nil
+            if d.moved and d.hit then
+                local o = lastState.objects[d.index]
+                act("put", d.index, d.hit.x, d.hit.y, d.hit.z, o and o.h or 0.0)
+            end
+        end
+    end
+end
+
+if type(RegisterNUICallback) == "function" then
+    local function reply(cb)
+        if type(cb) == "function" then
+            cb({ ok = true })
+        end
+    end
+    RegisterNUICallback("freecam", function(data, cb)
+        setFlying(type(data) == "table" and data.on == true)
+        reply(cb)
+    end)
+    RegisterNUICallback("camKeys", function(data, cb)
+        if type(data) == "table" then
+            camMove.forward = math.max(-1.0, math.min(1.0, num(data.forward, 0.0)))
+            camMove.right = math.max(-1.0, math.min(1.0, num(data.right, 0.0)))
+            camMove.up = math.max(-1.0, math.min(1.0, num(data.up, 0.0)))
+            camMove.fast = data.fast == true
+        end
+        reply(cb)
+    end)
+    RegisterNUICallback("camLook", function(data, cb)
+        if type(data) == "table" and flying then
+            -- Mouse right turns right (the game's yaw grows to the left), mouse up looks up.
+            camLook.yaw = camLook.yaw - num(data.dx, 0.0) * MOUSE_LOOK
+            camLook.pitch = camLook.pitch - num(data.dy, 0.0) * MOUSE_LOOK
+        end
+        reply(cb)
+    end)
+    RegisterNUICallback("arm", function(data, cb)
+        if type(data) == "table" and type(data.model) == "string" then
+            armed = { kind = data.kind == "vehicle" and "vehicle" or "prop", model = data.model }
+        else
+            armed = nil
+            mark("drop", nil)
+        end
+        reply(cb)
+    end)
+    RegisterNUICallback("mouse", function(data, cb)
+        if type(data) == "table" then
+            onMouse(data)
+        end
+        reply(cb)
+    end)
+end
+
 RegisterCommand("+studiofocus", function()
     if open then
+        if focus then
+            stopWorldTools()
+        end
         setFocus(not focus)
     end
 end)
@@ -202,6 +448,7 @@ RegisterKeyMapping("+studiofocus", "Studio: switch between the panel and walking
 
 AddEventHandler("onResourceStop", function(name)
     if name == "americasm-studio" then
+        stopWorldTools()
         clearBlips()
         if focus then
             setFocus(false)

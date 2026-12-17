@@ -113,3 +113,13 @@ p { margin: 0; line-height: 1.4; }
 
 .walk-hint { position: fixed; left: 50%; bottom: 2rem; transform: translateX(-50%); background: rgba(18, 22, 28, 0.86); border: 1px solid var(--line-strong); border-radius: var(--radius-sm); padding: 0.45rem 0.9rem; font-size: 0.95rem; }
 .keycap { display: inline-block; min-width: 1.6rem; padding: 0.1rem 0.45rem; border: 1px solid var(--line-strong); border-bottom-width: 2px; border-radius: 0.35rem; background: var(--surface-3); color: var(--text); font-size: 0.85rem; text-align: center; margin-right: 0.3rem; }
+
+/* The world behind the panel: mouse placement. */
+.viewport { position: fixed; inset: 0; cursor: default; }
+.viewport.armed { cursor: crosshair; }
+.viewport.looking { cursor: none; }
+.btn.on { background: var(--brand); border-color: var(--brand); color: var(--ink); }
+.place-hint, .cam-hint, .notice { position: fixed; left: 50%; transform: translateX(-50%); background: rgba(18, 22, 28, 0.9); border: 1px solid var(--line-strong); border-radius: var(--radius-sm); padding: 0.45rem 0.9rem; font-size: 0.95rem; display: flex; align-items: center; gap: 0.6rem; }
+.place-hint { bottom: 2rem; border-color: var(--brand); }
+.cam-hint { bottom: 5.2rem; color: var(--muted); }
+.notice { top: 1.6rem; border-color: var(--amber); }

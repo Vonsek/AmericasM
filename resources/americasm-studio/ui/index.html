@@ -7,11 +7,15 @@
   <link rel="stylesheet" href="https://americasm-nui.local/americasm-studio/ui/style.css">
 </head>
 <body>
+  <!-- Clicks outside the panel go to the world: place, select and drag objects. -->
+  <div id="viewport" class="viewport hidden" aria-hidden="true"></div>
+
   <aside id="panel" class="panel hidden" aria-label="Studio">
     <header class="top">
       <span class="brand">Studio</span>
       <span id="title" class="title"></span>
       <span class="spacer"></span>
+      <button id="freecam" class="btn small hidden" type="button" title="Fly the camera: WASD, Space up, C down, Shift fast, right mouse button looks (F)">Free camera</button>
       <button id="walk" class="btn small" type="button" title="Hand the mouse back so you can walk (Insert)">Walk</button>
     </header>
 
@@ -45,7 +49,7 @@
           <input id="model" class="input" type="text" maxlength="64" placeholder="Model name">
           <button id="add-model" class="btn" type="button">Add prop</button>
         </div>
-        <p class="muted small">New things appear 3 m in front of you. Walk (Insert) to place them somewhere else.</p>
+        <p class="muted small">Pick something, then click in the world where it goes. Drag an object to move it. Free camera (F) flies over the spot.</p>
       </div>
 
       <div class="tab-body hidden" data-body="objects">
@@ -117,6 +121,13 @@
   </aside>
 
   <div id="walk-hint" class="walk-hint hidden"><span class="keycap">Insert</span> back to Studio</div>
+  <div id="place-hint" class="place-hint hidden">
+    <span id="place-text"></span>
+    <button id="place-front" class="btn small" type="button">In front of me</button>
+    <button id="place-cancel" class="btn small ghost" type="button">Cancel</button>
+  </div>
+  <div id="cam-hint" class="cam-hint hidden"><span class="keycap">W A S D</span> fly <span class="keycap">Space</span> up <span class="keycap">C</span> down <span class="keycap">Shift</span> fast <span class="keycap">Right mouse</span> look <span class="keycap">F</span> off</div>
+  <div id="notice" class="notice hidden" role="status" aria-live="polite"></div>
 
   <script src="https://americasm-nui.local/americasm-lib/ui/theme.js"></script>
   <script src="https://americasm-nui.local/americasm-studio/ui/app.js"></script>
