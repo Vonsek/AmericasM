@@ -4839,6 +4839,52 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "local name = InvokeNativeString(hash, ...)",
     },
     ApiDocEntry {
+        name: "InvokeNativeHandle",
+        category: "Natives",
+        side: "client",
+        summary: "InvokeNative, with the result read as a 16-byte entity handle (a table). Pass the handle to other natives as an argument, or to PointerValueHandle.",
+        params: &[
+            ApiParamDoc {
+                name: "hash",
+                lua_type: "integer|string",
+                description: "Native hash.",
+            },
+            ApiParamDoc {
+                name: "...",
+                lua_type: "any",
+                description: "The native's arguments, as for InvokeNative (at most 24).",
+            },
+        ],
+        returns: "table, ...",
+        example: "local prop = InvokeNativeHandle(hash, model, x, y, z)",
+    },
+    ApiDocEntry {
+        name: "GetVehicleNativeHandle",
+        category: "Natives",
+        side: "client",
+        summary: "The game's entity handle of a synced vehicle, by its network id, for passing to InvokeNative* (for example the gear natives). Nil when this client has no such vehicle.",
+        params: &[ApiParamDoc {
+            name: "netId",
+            lua_type: "integer",
+            description: "The vehicle's network id.",
+        }],
+        returns: "table?",
+        example: "local veh = GetVehicleNativeHandle(netId)\nif veh then print(GetVehicleGear(veh)) end",
+    },
+    ApiDocEntry {
+        name: "GetPlayerPedNativeHandle",
+        category: "Natives",
+        side: "client",
+        summary: "The game's entity handle of a player's character, by the player's server id, for passing to InvokeNative*. Nil when that player's character isn't in this client's world.",
+        params: &[ApiParamDoc {
+            name: "playerId",
+            lua_type: "integer",
+            description: "The player's server id.",
+        }],
+        returns: "table?",
+        example: "local ped = GetPlayerPedNativeHandle(playerId)",
+    },
+    ApiDocEntry {
         name: "UiPromptSetText",
         category: "Natives",
         side: "client",

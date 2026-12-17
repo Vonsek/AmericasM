@@ -2018,6 +2018,22 @@ function InvokeNativeVector(hash, ...) end
 ---@return string?, ...
 function InvokeNativeString(hash, ...) end
 
+--- [client] InvokeNative, with the result read as a 16-byte entity handle (a table). Pass the handle to other natives as an argument, or to PointerValueHandle.
+---@param hash integer|string Native hash.
+---@param ... any The native's arguments, as for InvokeNative (at most 24).
+---@return table, ...
+function InvokeNativeHandle(hash, ...) end
+
+--- [client] The game's entity handle of a synced vehicle, by its network id, for passing to InvokeNative* (for example the gear natives). Nil when this client has no such vehicle.
+---@param netId integer The vehicle's network id.
+---@return table?
+function GetVehicleNativeHandle(netId) end
+
+--- [client] The game's entity handle of a player's character, by the player's server id, for passing to InvokeNative*. Nil when that player's character isn't in this client's world.
+---@param playerId integer The player's server id.
+---@return table?
+function GetPlayerPedNativeHandle(playerId) end
+
 --- [client] Sets the label of one of the game's own interaction prompts (made with UiPromptRegisterBegin; set its button, mode and type with the UiPrompt natives, then UiPromptRegisterEnd). Up to 120 bytes, control characters dropped. True when set. Prompts a resource made are deleted when it stops.
 ---@param prompt integer Prompt handle from UiPromptRegisterBegin.
 ---@param text string The label shown next to the button.

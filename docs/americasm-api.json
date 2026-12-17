@@ -1,7 +1,7 @@
 {
   "counts": {
     "events": 27,
-    "functions": 270,
+    "functions": 274,
     "natives": 2124,
     "nodeGlobals": 10,
     "pageGlobals": 1,
@@ -5022,6 +5022,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Answers HTTP requests to `http://<server>:<game port>/<resource>/...` (and the asset port) with `handler(req, res)`. `req` has `method`, `path` (after the resource name, with the query string), `headers`, `address`, `body` and `setDataHandler(cb)`. `res` has `writeHead(status, headers)`, `write(data)` and `send(data)`; `send` may come later, for example from a timer. A request body may be 64 KiB and an answer 1 MiB; a request not answered within 10 s gets 504, and a handler error 500. Calling it again replaces the handler; it goes away when the resource stops. Lua and Node."
     },
@@ -5318,6 +5322,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Decides from a client script whether the server's loading screen page waits for ShutdownLoadingScreenNui() (`true`) or closes on its own once the player is in the world (`false`), whatever its manifest's `loadscreen_manual_shutdown` says. A waiting page still closes two minutes after the player is in the world. Call it while the page is up, for example when the script starts."
     },
@@ -9667,6 +9674,109 @@
       ],
       "side": "client",
       "summary": "InvokeNative, with the result read as a pointer to text (nil when unreadable)."
+    },
+    {
+      "aliases": [],
+      "category": "Natives",
+      "example": "local prop = InvokeNativeHandle(hash, model, x, y, z)",
+      "name": "InvokeNativeHandle",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Native hash.",
+          "name": "hash",
+          "optional": false,
+          "type": "integer|string"
+        },
+        {
+          "description": "The native's arguments, as for InvokeNative (at most 24).",
+          "name": "...",
+          "optional": false,
+          "type": "any"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "table",
+          "variadic": false
+        },
+        {
+          "description": "",
+          "name": "...",
+          "optional": true,
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "returns": "table, ...",
+      "runtimes": [
+        "lua"
+      ],
+      "side": "client",
+      "summary": "InvokeNative, with the result read as a 16-byte entity handle (a table). Pass the handle to other natives as an argument, or to PointerValueHandle."
+    },
+    {
+      "aliases": [],
+      "category": "Natives",
+      "example": "local veh = GetVehicleNativeHandle(netId)\nif veh then print(GetVehicleGear(veh)) end",
+      "name": "GetVehicleNativeHandle",
+      "overloads": [],
+      "params": [
+        {
+          "description": "The vehicle's network id.",
+          "name": "netId",
+          "optional": false,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": true,
+          "type": "table",
+          "variadic": false
+        }
+      ],
+      "returns": "table?",
+      "runtimes": [
+        "lua"
+      ],
+      "side": "client",
+      "summary": "The game's entity handle of a synced vehicle, by its network id, for passing to InvokeNative* (for example the gear natives). Nil when this client has no such vehicle."
+    },
+    {
+      "aliases": [],
+      "category": "Natives",
+      "example": "local ped = GetPlayerPedNativeHandle(playerId)",
+      "name": "GetPlayerPedNativeHandle",
+      "overloads": [],
+      "params": [
+        {
+          "description": "The player's server id.",
+          "name": "playerId",
+          "optional": false,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": true,
+          "type": "table",
+          "variadic": false
+        }
+      ],
+      "returns": "table?",
+      "runtimes": [
+        "lua"
+      ],
+      "side": "client",
+      "summary": "The game's entity handle of a player's character, by the player's server id, for passing to InvokeNative*. Nil when that player's character isn't in this client's world."
     },
     {
       "aliases": [],
