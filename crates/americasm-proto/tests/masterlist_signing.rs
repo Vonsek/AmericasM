@@ -257,3 +257,34 @@ fn locale_tags_are_normalized_and_lists_are_refused() {
         ServerLocale::default()
     );
 }
+
+#[test]
+fn unlisted_is_signed_sent_and_checked() {
+    let hb = SignedHeartbeat::sign_listing(
+        &identity(),
+        "Harbor RP",
+        "203.0.113.10:30120",
+        ServerProfile::High,
+        3,
+        64,
+        vec!["rp".into()],
+        true,
+        meta(),
+        ServerPrivacy::default(),
+        ServerLocale::default(),
+        true,
+        TS,
+    );
+    assert_ne!(hb.signature_hex, GOLDEN_META, "unlisted is in the digest");
+    let json = hb.to_json();
+    assert!(json.contains(r#""unlisted":true"#), "{json}");
+    let parsed = SignedHeartbeat::parse_json(&json).unwrap();
+    assert!(parsed.unlisted);
+    parsed.verify(TS).unwrap();
+    // Dropping the flag after signing (to get listed) breaks the signature.
+    let mut listed = parsed.clone();
+    listed.unlisted = false;
+    assert!(listed.verify(TS).is_err());
+    // A listed heartbeat keeps the old bytes and never says unlisted.
+    assert!(!heartbeat_with_locale("").to_json().contains("unlisted"));
+}

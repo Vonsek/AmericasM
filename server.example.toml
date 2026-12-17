@@ -44,7 +44,8 @@ tags = ["freeroam", "rp", "cross-play"]
 
 [visibility]
 # Server directory visibility:
-#   "private"            -> Unlisted (Direct Connect / LAN only)
+#   "private"            -> Not listed. Friends join with your address or your join code
+#                           (set join_code = false to keep the server fully offline)
 #   "public"             -> Listed on https://americasm.tech (open join)
 #   "public-whitelisted" -> Listed on https://americasm.tech (whitelist required)
 visibility = "public"

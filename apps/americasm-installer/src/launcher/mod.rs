@@ -508,6 +508,8 @@ pub struct State {
     pub direct: TextBox,
     /// The Host page (make and run a server on this PC).
     pub host: host::HostState,
+    /// A typed join code is being looked up on the server list.
+    code_lookup: bool,
     pub focus: Option<Id>,
     pub focus_visible: bool,
     pub caret_on: bool,
@@ -691,6 +693,7 @@ impl State {
             search: TextBox::default(),
             direct: TextBox::new(&direct_initial),
             host: host::HostState::default(),
+            code_lookup: false,
             focus: None,
             focus_visible: false,
             caret_on: true,
@@ -2089,6 +2092,10 @@ impl State {
             return;
         };
         let raw = raw.trim().to_owned();
+        if let Some(code) = americasm_installer::hub::catalog::join_code_of(&raw) {
+            self.connect_code(code);
+            return;
+        }
         if americasm_installer::hub::catalog::is_directory_join_link(&raw) {
             if !self.shell_open("open", &raw) {
                 self.toast("Couldn't open the server join page.", ToastKind::Error);

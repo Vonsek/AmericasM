@@ -107,13 +107,13 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
                     s.name(),
                     s.folder.display().to_string(),
                     s.ends.game_port,
-                    s.live,
+                    s.live.clone(),
                     s.starting.is_some(),
                 )
             };
             let rr = R::new(x, y, w, 150.0);
             row_card(g, rr);
-            let (status, c) = match (live, starting) {
+            let (status, c) = match (&live, starting) {
                 (Some(l), _) => (
                     format!(
                         "Running · {} of {} players · {}",
@@ -149,8 +149,24 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
                     c,
                 );
             }
+            // Running: how friends join (address and join code). Stopped: where it lives.
+            let second = match &live {
+                Some(l) => {
+                    let addr = l
+                        .public_address
+                        .clone()
+                        .or_else(|| l.lan_address.clone().map(|a| format!("{a} (your Wi-Fi)")))
+                        .unwrap_or_else(|| format!("port {port}"));
+                    let code = l
+                        .join_code
+                        .clone()
+                        .unwrap_or_else(|| "code: waiting for the server list".to_owned());
+                    format!("Address {addr}  ·  Join code {code}")
+                }
+                None => format!("{folder}  ·  port {port}"),
+            };
             g.text(
-                &format!("{folder}  ·  port {port}"),
+                &second,
                 R::new(rr.x + 22.0, rr.y + 68.0, rr.w - 44.0, 20.0),
                 left(T::new(12.5, Weight::Regular).mono()),
                 TEXT_3,

@@ -403,7 +403,8 @@ tags = ["freeroam", "rp", "cross-play"]
 
 [visibility]
 # Server directory visibility:
-#   "private"            -> Unlisted (Direct Connect / LAN only)
+#   "private"            -> Not listed. Friends join with your address or your join code
+#                           (set join_code = false to keep the server fully offline)
 #   "public"             -> Listed on https://americasm.tech (open join)
 #   "public-whitelisted" -> Listed on https://americasm.tech (whitelist required)
 visibility = "public"
@@ -899,8 +900,13 @@ pub fn render_server_toml_from_config(cfg: &ServerConfig) -> String {
     }
 
     let mut visibility_extras = String::new();
-    if let Some(url) = &cfg.masterlist_url {
+    // A code-only private server gets its list URL from `visibility`; writing it out would
+    // turn the server public on the next start.
+    if let Some(url) = cfg.masterlist_url.as_ref().filter(|_| !cfg.unlisted) {
         visibility_extras.push_str(&format!("masterlist_url = \"{}\"\n", escape_toml_str(url)));
+    }
+    if !cfg.join_code {
+        visibility_extras.push_str("join_code = false\n");
     }
     if let Some(ep) = &cfg.public_endpoint {
         visibility_extras.push_str(&format!("public_endpoint = \"{}\"\n", escape_toml_str(ep)));
@@ -1546,6 +1552,7 @@ pub(crate) const KNOWN_SERVER_TOML_KEYS: &[&str] = &[
     "max_connecting_queue",
     "connecting_timeout_ms",
     "visibility",
+    "join_code",
     "whitelist_enabled",
     "whitelist_only",
     "whitelisted",
@@ -1861,6 +1868,7 @@ pub(crate) fn validate_typed_toml_value(
         | "whitelist_only"
         | "whitelisted"
         | "whitelist_enabled"
+        | "join_code"
         | "enable_anticheat"
         | "anticheat"
         | "rcon_allow_remote"
@@ -2764,6 +2772,11 @@ pub struct ServerConfig {
     /// `sv_privacy`: ask the masterlist to keep this server's `ip:port` off public pages and
     /// publish a join link instead.
     pub privacy: bool,
+    /// `join_code` (default on): a private server still tells the server list it exists,
+    /// unlisted, so friends can join with its short code. `false` keeps it fully offline.
+    pub join_code: bool,
+    /// Set from `visibility = "private"` + `join_code`: heartbeats are signed unlisted.
+    pub unlisted: bool,
     /// `sv_privacy_player`: player names leave this server only when the owner set it to
     /// `false`. Unset or `true` reports every player as `"Player"`.
     pub privacy_player: Option<bool>,
@@ -3025,6 +3038,8 @@ impl Default for ServerConfig {
             website: None,
             discord: None,
             privacy: true,
+            join_code: true,
+            unlisted: false,
             privacy_player: None,
             privacy_join_epoch: 0,
             ensured_resources: Vec::new(),
@@ -3508,6 +3523,11 @@ impl ServerConfig {
                         st.saw_whitelist = true;
                     }
                 }
+                "join_code" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.join_code = b;
+                    }
+                }
                 "whitelist_ids" | "whitelist" => {
                     cfg.whitelist_ids = parse_string_list(val)
                         .into_iter()
@@ -3916,7 +3936,11 @@ impl ServerConfig {
             match cfg.visibility {
                 ServerVisibility::Private => {
                     if !st.saw_masterlist_url {
-                        cfg.masterlist_url = None;
+                        // Off every list; with a join code the server list still knows it.
+                        cfg.unlisted = cfg.join_code;
+                        cfg.masterlist_url = cfg
+                            .join_code
+                            .then(|| DEFAULT_PUBLIC_MASTERLIST_URL.to_owned());
                     }
                 }
                 ServerVisibility::Public => {
@@ -4701,8 +4725,25 @@ mod tests {
     fn visibility_modes_map_masterlist_and_whitelist_with_explicit_overrides() {
         let priv_cfg = ServerConfig::parse_toml("visibility = \"private\"\n");
         assert_eq!(priv_cfg.visibility, ServerVisibility::Private);
-        assert_eq!(priv_cfg.masterlist_url, None);
+        // Code-only: the list knows the server (unlisted) so friends can use its join code.
+        assert!(priv_cfg.unlisted);
+        assert_eq!(
+            priv_cfg.masterlist_url.as_deref(),
+            Some(DEFAULT_PUBLIC_MASTERLIST_URL)
+        );
         assert!(!priv_cfg.whitelist_only);
+        let offline =
+            ServerConfig::parse_toml("visibility = \"private\"\njoin_code = false\n");
+        assert_eq!(offline.masterlist_url, None);
+        assert!(!offline.unlisted);
+        let pub_like = ServerConfig::parse_toml("visibility = \"public\"\n");
+        assert!(!pub_like.unlisted);
+        // Saving the config again (panel) keeps it private and code-only.
+        let again = ServerConfig::parse_toml(&render_server_toml_from_config(&priv_cfg));
+        assert_eq!(again.visibility, ServerVisibility::Private);
+        assert!(again.unlisted, "a saved private server must not turn public");
+        let again = ServerConfig::parse_toml(&render_server_toml_from_config(&offline));
+        assert_eq!(again.masterlist_url, None);
 
         let pub_cfg = ServerConfig::parse_toml("visibility = \"public\"\n");
         assert_eq!(pub_cfg.visibility, ServerVisibility::Public);

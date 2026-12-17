@@ -239,6 +239,11 @@ fn take_lap_us(lap: &mut Instant) -> u64 {
     us
 }
 
+/// `"text"` (escaped) or `null`.
+fn json_opt_str(v: Option<&str>) -> String {
+    v.map_or_else(|| "null".to_owned(), |v| format!("\"{}\"", escape_json_str(v)))
+}
+
 fn capacity_json(gauges: &[(&'static str, usize, usize)]) -> String {
     let items: Vec<String> = gauges
         .iter()
@@ -3302,6 +3307,8 @@ pub struct Server {
     server_info: crate::masterlist::ServerInfoScheduler,
     /// The join link the masterlist returned for `sv_privacy`, printed once per new link.
     masterlist_join_url: Option<String>,
+    /// The short join code (`AM-ABCD-EFGH`) the server list gave this server.
+    masterlist_join_code: Option<String>,
     /// When the masterlist last answered a heartbeat with a 2xx status.
     masterlist_last_accepted: Option<Instant>,
     /// The last masterlist delivery failure (connect, unsupported URL, non-2xx status).
@@ -4447,6 +4454,7 @@ impl Server {
             server_info_clock: Default::default(),
             server_info: Default::default(),
             masterlist_join_url: None,
+            masterlist_join_code: None,
             last_heartbeat_sent: None,
             heartbeat_early: false,
             heartbeat_v2_seq: 0,
@@ -6912,7 +6920,7 @@ impl Server {
                 (
                     200,
                     format!(
-                        r#"{{"name":"{}","profile":"{}","players":{},"bots":{},"max_players":{},"tick_rate_hz":{},"server_tick":{},"uptime_secs":{},"active_bans":{},"running_resources":{},"whitelist_only":{},"whitelist_count":{},"capacity":{}}}"#,
+                        r#"{{"name":"{}","profile":"{}","players":{},"bots":{},"max_players":{},"tick_rate_hz":{},"server_tick":{},"uptime_secs":{},"active_bans":{},"running_resources":{},"whitelist_only":{},"whitelist_count":{},"capacity":{},"join_code":{},"public_address":{},"server_list":{}}}"#,
                         escape_json_str(&s.name),
                         s.server_profile,
                         s.real_players,
@@ -6926,6 +6934,9 @@ impl Server {
                         self.config.whitelist_only,
                         self.whitelist.len(),
                         capacity_json(&self.capacity_gauges()),
+                        json_opt_str(self.masterlist_join_code.as_deref()),
+                        json_opt_str(self.public_join_address().as_deref()),
+                        self.heartbeat_tx.is_some(),
                     ),
                 )
             }
@@ -8897,7 +8908,7 @@ impl Server {
             .find(|(k, _)| k.eq_ignore_ascii_case("locale"))
             .map(|(_, v)| v);
         let (locale, _) = crate::config::server_locale_from(locale_setting.as_deref());
-        SignedHeartbeat::sign_with_locale(
+        SignedHeartbeat::sign_listing(
             &self.server_identity,
             self.config.name.clone(),
             endpoint,
@@ -8909,6 +8920,7 @@ impl Server {
             self.config.server_metadata(),
             self.config.server_privacy(),
             locale,
+            self.config.unlisted,
             self.heartbeat_clock.next(BanList::now_unix_secs()),
         )
     }
@@ -8944,6 +8956,32 @@ impl Server {
         )
     }
 
+    /// The short join code the server list returned, if any.
+    pub fn masterlist_join_code(&self) -> Option<&str> {
+        self.masterlist_join_code.as_deref()
+    }
+
+    /// The `ip:port` players outside this network use: `public_endpoint`, else the address the
+    /// last reach test saw with the game port.
+    fn public_join_address(&self) -> Option<String> {
+        if let Some(ep) = self.config.public_endpoint.as_deref().filter(|e| !e.is_empty()) {
+            return Some(ep.to_owned());
+        }
+        let port = self
+            .config
+            .bind
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(30120);
+        let r = self.reach_check.lock().ok()?;
+        match &r.result {
+            Some(Ok((ip, _, _))) if ip.contains(':') => Some(format!("[{ip}]:{port}")),
+            Some(Ok((ip, _, _))) => Some(format!("{ip}:{port}")),
+            _ => None,
+        }
+    }
+
     /// The join link the masterlist returned for `sv_privacy`, if any.
     pub fn masterlist_join_url(&self) -> Option<&str> {
         self.masterlist_join_url.as_deref()
@@ -8968,6 +9006,12 @@ impl Server {
                     {
                         tracing::info!("server list join link (sv_privacy): {url}");
                         self.masterlist_join_url = Some(url);
+                    }
+                    if let Some(code) = resp.join_code()
+                        && self.masterlist_join_code.as_deref() != Some(code.as_str())
+                    {
+                        tracing::info!("join code: {code} (players type it in Direct Connect)");
+                        self.masterlist_join_code = Some(code);
                     }
                 }
                 MasterlistOutcome::Heartbeat(Err(err)) => self.masterlist_last_error = Some(err),
@@ -9153,6 +9197,8 @@ impl Server {
             game_port: port_of(&self.config.bind).unwrap_or(30120),
             assets_port: self.config.asset_http_bind.as_deref().and_then(port_of),
             listing,
+            unlisted: self.config.unlisted,
+            join_code: self.masterlist_join_code.clone(),
             reach,
             database: self.db.is_some(),
             newest_backup,

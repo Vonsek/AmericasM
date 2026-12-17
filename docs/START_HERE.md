@@ -29,9 +29,11 @@ Then, on your server's card in the launcher:
 
 - **Join my server** starts the game and connects you.
 - **Control panel** opens the server's control panel in your web browser, already signed in. There you change settings, switch scripts on and off, and see players. The panel only works from this PC.
-- **Invite friends** copies your address for friends on the same Wi-Fi or network.
+- **Invite friends** copies your join code and your address, ready to paste in a chat.
 - **Allow through firewall** adds a Windows Firewall rule so friends on your network can reach the server. Windows asks you first.
 - **Edit config** opens the server's config file (`server.cfg`) in Notepad. Every setting is explained in it.
+
+**Join code.** While the server runs, its card shows its address and a join code such as `AM-K7QP-3XWD`. Friends type either one in the launcher's Direct Connect. The code stays the same between restarts. Public servers and private ones both get a code; a private server is still kept off the server list. To keep a private server completely offline (no code), put `join_code = false` under `[visibility]` in `server.toml`. A code finds your server, it doesn't open your router: friends over the internet still need the ports below.
 
 **Friends over the internet.** Your router must send UDP port `30120` and TCP port `30122` to your PC ("port forwarding", see your router's manual). Some internet providers share one address between many homes (called CGNAT): then port forwarding can't work, and a VPS is the way to host.
 

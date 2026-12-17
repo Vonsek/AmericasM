@@ -54,6 +54,51 @@ pub fn is_directory_join_link(raw: &str) -> bool {
     })
 }
 
+/// Reads a join code as players type it (`AM-ABCD-EFGH`, `am abcd efgh`, `AM-ABCDEFGH`) and
+/// returns it as the server list shows it, or `None` when `raw` isn't one. A code always starts
+/// with `AM` and has a separator, so a host name can never be taken for one.
+pub fn join_code_of(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let prefixed = raw
+        .get(..3)
+        .is_some_and(|p| p.eq_ignore_ascii_case("am-") || p.eq_ignore_ascii_case("am "));
+    if raw.len() > 16 || !prefixed {
+        return None;
+    }
+    let rest: String = raw[3..]
+        .chars()
+        .filter(|c| !matches!(c, '-' | ' '))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    (rest.len() == 8 && rest.bytes().all(|b| b"abcdefghijkmnpqrstuvwxyz23456789".contains(&b)))
+        .then(|| {
+            let up = rest.to_ascii_uppercase();
+            format!("AM-{}-{}", &up[..4], &up[4..])
+        })
+}
+
+/// Where the launcher asks the official server list what a join code points to.
+pub fn join_code_url(code: &str) -> String {
+    format!("https://americasm.tech/v1/code/{code}")
+}
+
+/// Server name and `host:port` from the list's answer to [`join_code_url`].
+pub fn parse_join_code_answer(body: &str) -> Option<(String, String)> {
+    let field = |key: &str| -> Option<String> {
+        let i = body.find(&format!("\"{key}\":\""))? + key.len() + 4;
+        let end = body[i..].find('"')?;
+        Some(body[i..i + end].to_owned())
+    };
+    let endpoint = field("connect_url")?
+        .strip_prefix("americasm://connect/")?
+        .to_owned();
+    if endpoint.is_empty() || endpoint.len() > 128 || endpoint.contains('\\') {
+        return None;
+    }
+    let name = label(&field("name").unwrap_or_default());
+    Some((name, endpoint))
+}
+
 pub(super) fn directory_listings(body: &str) -> Result<Vec<ServerListing>, String> {
     americasm_proto::parse_server_listings_with_links(body, |url| {
         is_directory_join_link(url).then(|| url.to_owned())
@@ -476,6 +521,37 @@ mod tests {
         assert_eq!(rows[0].players, Some((2, 64)));
         assert_eq!(rows[0].ping_ms, None);
         assert_ne!(rows[0].online, Some(true));
+    }
+
+    #[test]
+    fn join_codes_are_read_the_way_players_type_them() {
+        let typed_ways = [
+            "AM-K7QP-3XWD",
+            "am-k7qp-3xwd",
+            "AM K7QP 3XWD",
+            "AM-K7QP3XWD",
+            " am-k7qp-3xwd ",
+        ];
+        for typed in typed_ways {
+            assert_eq!(join_code_of(typed).as_deref(), Some("AM-K7QP-3XWD"), "{typed}");
+        }
+        let not_codes = [
+            "amk7qp3xwd",
+            "play.example.com:30120",
+            "AM-K7QP-3XW0",
+            "AM-K7QP",
+            "am-host.example.com",
+        ];
+        for not_code in not_codes {
+            assert_eq!(join_code_of(not_code), None, "{not_code}");
+        }
+        let body = r#"{"name":"Friends Only","players":2,"max_players":16,"connect_url":"americasm://connect/203.0.113.8:30120"}"#;
+        assert_eq!(
+            parse_join_code_answer(body),
+            Some(("Friends Only".to_owned(), "203.0.113.8:30120".to_owned()))
+        );
+        assert_eq!(parse_join_code_answer(r#"{"error":"unknown_join_code"}"#), None);
+        assert_eq!(join_code_url("AM-K7QP-3XWD"), "https://americasm.tech/v1/code/AM-K7QP-3XWD");
     }
 
     #[test]

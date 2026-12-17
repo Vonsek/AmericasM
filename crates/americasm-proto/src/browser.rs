@@ -232,6 +232,8 @@ pub struct SignedHeartbeat {
     pub join_id_epoch: u32,
     /// `sets locale`: one BCP 47 tag, empty when not set.
     pub locale: String,
+    /// Kept off every public list: the masterlist only hands out a join code for it.
+    pub unlisted: bool,
     pub signature_hex: String,
 }
 
@@ -382,6 +384,41 @@ impl SignedHeartbeat {
         locale: ServerLocale,
         timestamp_unix: u64,
     ) -> Self {
+        Self::sign_listing(
+            identity,
+            name,
+            endpoint,
+            profile,
+            players,
+            max_players,
+            tags,
+            whitelisted,
+            metadata,
+            privacy,
+            locale,
+            false,
+            timestamp_unix,
+        )
+    }
+
+    /// Like [`Self::sign_with_locale`], and `unlisted` keeps the server off every public list
+    /// (players join it with its code). With `unlisted = false` the digest is unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_listing(
+        identity: &PlayerIdentity,
+        name: impl Into<String>,
+        endpoint: impl Into<String>,
+        profile: ServerProfile,
+        players: u16,
+        max_players: u16,
+        tags: Vec<String>,
+        whitelisted: bool,
+        metadata: ServerMetadata,
+        privacy: ServerPrivacy,
+        locale: ServerLocale,
+        unlisted: bool,
+        timestamp_unix: u64,
+    ) -> Self {
         let pubkey = identity.verifying_key_bytes();
         let server_id = identity.id().as_str().to_owned();
         let ed25519_pub_hex = encode_hex(&pubkey);
@@ -400,6 +437,7 @@ impl SignedHeartbeat {
             &metadata,
             privacy,
             &locale,
+            unlisted,
             timestamp_unix,
         );
         let sig = identity.sign(&digest);
@@ -423,6 +461,7 @@ impl SignedHeartbeat {
             privacy_players: privacy.hide_player_names,
             join_id_epoch: privacy.join_id_epoch,
             locale: locale.tag,
+            unlisted,
             signature_hex: encode_hex(&sig),
         }
     }
@@ -488,6 +527,7 @@ impl SignedHeartbeat {
             &metadata,
             self.privacy_settings(),
             &self.locale_settings(),
+            self.unlisted,
             self.timestamp_unix,
         );
         if !verify_ed25519_strict(&pubkey, &digest, &sig) {
@@ -584,6 +624,9 @@ impl SignedHeartbeat {
             out.push_str(",\"locale\":");
             push_json_str(&mut out, &self.locale);
         }
+        if self.unlisted {
+            out.push_str(",\"unlisted\":true");
+        }
         push_kv_str(&mut out, "signature_hex", &self.signature_hex, false);
         out.push('}');
         out
@@ -613,6 +656,7 @@ impl SignedHeartbeat {
         let mut privacy_players = false;
         let mut join_id_epoch = 0u32;
         let mut locale = String::new();
+        let mut unlisted = false;
         let mut signature_hex = String::new();
 
         p.skip_ws();
@@ -655,6 +699,7 @@ impl SignedHeartbeat {
                             .map_err(|_| "join_id_epoch exceeds u32::MAX".to_owned())?;
                     }
                     "locale" => locale = p.read_string()?,
+                    "unlisted" => unlisted = p.read_bool()?,
                     "signature_hex" => signature_hex = p.read_string()?,
                     _ => p.skip_value()?,
                 }
@@ -687,6 +732,7 @@ impl SignedHeartbeat {
             privacy_players,
             join_id_epoch,
             locale,
+            unlisted,
             signature_hex,
         })
     }
@@ -1289,6 +1335,7 @@ fn heartbeat_digest(
     metadata: &ServerMetadata,
     privacy: ServerPrivacy,
     locale: &ServerLocale,
+    unlisted: bool,
     timestamp_unix: u64,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
@@ -1345,6 +1392,10 @@ fn heartbeat_digest(
         h.update(b"LMP2-masterlist-locale-v1");
         h.update(&(locale.tag.len() as u16).to_le_bytes());
         h.update(locale.tag.as_bytes());
+    }
+    // Code-only servers sign one more section; listed ones keep the digest above.
+    if unlisted {
+        h.update(b"LMP2-masterlist-unlisted-v1");
     }
     *h.finalize().as_bytes()
 }

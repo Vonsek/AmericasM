@@ -50,6 +50,8 @@ pub enum HostEvent {
     Step(Step),
     Made(Result<PathBuf, String>),
     Status(Vec<(PathBuf, Option<LiveStatus>)>),
+    /// What the server list said a typed join code points to: name and `host:port`.
+    Code(Result<(String, String), String>),
 }
 
 pub struct HostState {
@@ -104,7 +106,7 @@ impl HostState {
             let prev = old.iter().find(|s| s.folder == folder);
             self.servers.push(HostedServer {
                 ends: server_host::read_endpoints(&folder),
-                live: prev.and_then(|p| p.live),
+                live: prev.and_then(|p| p.live.clone()),
                 starting: prev.and_then(|p| p.starting),
                 folder,
             });
@@ -253,7 +255,12 @@ impl State {
                     .map(|(folder, ends)| {
                         let live = ends
                             .panel
-                            .and_then(|panel| server_host::query_status(&folder, panel));
+                            .and_then(|panel| server_host::query_status(&folder, panel))
+                            .map(|mut l| {
+                                l.lan_address = server_host::lan_ip()
+                                    .map(|ip| format!("{ip}:{}", ends.game_port));
+                                l
+                            });
                         (folder, live)
                     })
                     .collect();
@@ -290,6 +297,21 @@ impl State {
                 HostEvent::Made(Err(e)) => {
                     self.host.step = None;
                     self.host.error = Some(e);
+                }
+                HostEvent::Code(Ok((name, endpoint))) => {
+                    self.code_lookup = false;
+                    let shown = if name.is_empty() {
+                        endpoint.clone()
+                    } else {
+                        name
+                    };
+                    self.toast(format!("Joining {shown}"), ToastKind::Info);
+                    self.connect(&endpoint);
+                    return;
+                }
+                HostEvent::Code(Err(e)) => {
+                    self.code_lookup = false;
+                    self.toast(e, ToastKind::Error);
                 }
                 HostEvent::Status(list) => {
                     self.host.polling = false;
@@ -373,16 +395,82 @@ impl State {
         }
     }
 
+    /// Asks the server list where a join code points (worker thread), then connects.
+    pub(super) fn connect_code(&mut self, code: String) {
+        if self.code_lookup {
+            return;
+        }
+        self.code_lookup = true;
+        self.toast(format!("Looking up {code}..."), ToastKind::Info);
+        let tx = self.host.tx.clone();
+        let notify = self.host_notifier();
+        let spawned = std::thread::Builder::new()
+            .name("join-code".to_owned())
+            .spawn(move || {
+                let answer = https_get_bytes(
+                    &americasm_installer::hub::catalog::join_code_url(&code),
+                    americasm_installer::hub::news::NEWS_ALLOWED_HOSTS,
+                    "application/json",
+                    4096,
+                    Duration::from_secs(10),
+                );
+                let result = match answer {
+                    Ok(body) => americasm_installer::hub::catalog::parse_join_code_answer(
+                        &String::from_utf8_lossy(&body),
+                    )
+                    .ok_or_else(|| {
+                        format!(
+                            "No server is online with the code {code}. Check it with your friend."
+                        )
+                    }),
+                    Err(e) if e.to_string().contains("429") => {
+                        Err("Too many tries. Wait a minute and try again.".to_owned())
+                    }
+                    Err(e) if e.to_string().contains("404") => Err(format!(
+                        "No server is online with the code {code}. Check it with your friend."
+                    )),
+                    Err(_) => Err(
+                        "Couldn't reach the server list. Check your internet connection."
+                            .to_owned(),
+                    ),
+                };
+                let _ = tx.send(HostEvent::Code(result));
+                notify();
+            });
+        if spawned.is_err() {
+            self.code_lookup = false;
+        }
+    }
+
     pub(super) fn host_invite(&mut self, i: usize) {
-        let Some(port) = self.host.servers.get(i).map(|s| s.ends.game_port) else {
+        let Some((port, live)) = self
+            .host
+            .servers
+            .get(i)
+            .map(|s| (s.ends.game_port, s.live.clone()))
+        else {
             return;
         };
-        match server_host::lan_ip() {
-            Some(ip) => {
-                let addr = format!("{ip}:{port}");
-                self.copy(&addr, "Your server's address for friends on your network");
+        let code = live.as_ref().and_then(|l| l.join_code.clone());
+        let public = live.as_ref().and_then(|l| l.public_address.clone());
+        let lan = server_host::lan_ip().map(|ip| format!("{ip}:{port}"));
+        // Both the code and the address, so a friend can use either in Direct Connect.
+        let mut parts = Vec::new();
+        if let Some(c) = &code {
+            parts.push(format!("code {c}"));
+        }
+        if let Some(a) = public.as_ref().or(lan.as_ref()) {
+            parts.push(format!("address {a}"));
+        }
+        match parts.is_empty() {
+            false => {
+                let text = format!(
+                    "Join my AmericasM server: in Direct Connect type {}",
+                    parts.join(" or ")
+                );
+                self.copy(&text, "Invite with your join code and address");
             }
-            None => self.toast(
+            true => self.toast(
                 format!(
                     "Couldn't find this PC's network address. Friends use Direct Connect with your IP and port {port}."
                 ),

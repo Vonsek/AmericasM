@@ -416,6 +416,13 @@ fn api_call(folder: &Path, panel: SocketAddr, method: &str, path: &str) -> Optio
     Some((code, body))
 }
 
+/// A string without escapes after `"key":` in a small JSON body (`null` gives `None`).
+fn json_plain_str(body: &str, key: &str) -> Option<String> {
+    let i = body.find(&format!("\"{key}\":\""))? + key.len() + 4;
+    let end = body[i..].find('"')?;
+    Some(body[i..i + end].to_owned())
+}
+
 /// A whole number after `"key":` in a small JSON body.
 fn json_num(body: &str, key: &str) -> Option<u64> {
     let i = body.find(&format!("\"{key}\":"))? + key.len() + 3;
@@ -429,11 +436,17 @@ fn json_num(body: &str, key: &str) -> Option<u64> {
 }
 
 /// What a running server says about itself.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LiveStatus {
     pub players: u32,
     pub max_players: u32,
     pub uptime_secs: u64,
+    /// `AM-ABCD-EFGH` once the server list answered.
+    pub join_code: Option<String>,
+    /// `ip:port` from `public_endpoint` or the last reach test.
+    pub public_address: Option<String>,
+    /// This PC's home-network `ip:port`, for friends on the same Wi-Fi.
+    pub lan_address: Option<String>,
 }
 
 /// Players online and uptime, or `None` when the server doesn't answer (not running yet).
@@ -446,6 +459,14 @@ pub fn query_status(folder: &Path, panel: SocketAddr) -> Option<LiveStatus> {
         players: u32::try_from(json_num(&body, "players")?).ok()?,
         max_players: u32::try_from(json_num(&body, "max_players")?).ok()?,
         uptime_secs: json_num(&body, "uptime_secs").unwrap_or(0),
+        join_code: json_plain_str(&body, "join_code")
+            .and_then(|c| crate::hub::catalog::join_code_of(&c)),
+        public_address: json_plain_str(&body, "public_address").filter(|a| {
+            a.len() <= 64
+                && a.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ".:[]-".contains(c))
+        }),
+        lan_address: None,
     })
 }
 

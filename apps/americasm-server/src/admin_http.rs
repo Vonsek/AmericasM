@@ -5344,6 +5344,8 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
           <div class="kpi"><div class="kpi-l">Tick Health</div><div id="k-tick" class="kpi-v">25 Hz · 0 us</div></div>
           <div class="kpi"><div class="kpi-l">Resources</div><div id="k-res" class="kpi-v">0</div></div>
           <div class="kpi"><div class="kpi-l">Entities</div><div id="k-ent" class="kpi-v">0</div></div>
+          <div class="kpi" title="Players type this in Direct Connect"><div class="kpi-l">Address</div><div id="k-addr" class="kpi-v mono sel">Run the reach test</div></div>
+          <div class="kpi" title="Players can type this in Direct Connect instead of the address"><div class="kpi-l">Join code</div><div id="k-code" class="kpi-v mono sel">Waiting for the server list</div></div>
         </div>
 
         <section class="card" id="health-card">
@@ -5668,6 +5670,7 @@ h2 { font-size: 15px; font-weight: 700; margin-bottom: 8px; }
 .msg.err { color: #FCA5A5; margin-top: 0; }
 .card { background-color: #1B222C; border: 1px solid #2E3A4B; padding: 16px; }
 .card-h { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
+.sel { user-select: all; }
 .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
 .kpi { background-color: #1B222C; border: 1px solid #2E3A4B; padding: 14px; }
 .kpi-l { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: #8B99AD; }
@@ -6163,6 +6166,9 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     el("srv-sub").textContent = String(st.data.name || "AmericasM Server") + " · " + String(st.data.profile || "high");
     el("k-players").textContent = String(st.data.players || 0) + " / " + String(st.data.max_players || 64);
     el("k-res").textContent = String(st.data.running_resources || 0);
+    el("k-addr").textContent = st.data.public_address ? String(st.data.public_address) : "Run the reach test";
+    el("k-code").textContent = st.data.join_code ? String(st.data.join_code)
+      : (st.data.server_list === false ? "Off (no server list)" : "Waiting for the server list");
     if (healthTick++ % 8 === 0) { loadHealth(); }
     if (rm.ok && rm.data) {
       el("k-tick").textContent = String(rm.data.tick_rate_hz || 25) + " Hz · " + Number(rm.data.tick_ema_us || 0).toFixed(1) + " us";

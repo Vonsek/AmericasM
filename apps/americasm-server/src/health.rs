@@ -70,6 +70,10 @@ pub struct HealthInputs {
     pub game_port: u16,
     pub assets_port: Option<u16>,
     pub listing: Listing,
+    /// `visibility = "private"` with a join code: the list knows the server but never shows it.
+    pub unlisted: bool,
+    /// The short code from the server list (`AM-ABCD-EFGH`), once it answered.
+    pub join_code: Option<String>,
     pub reach: Reach,
     pub database: bool,
     /// Name and age (seconds) of the newest backup, if any.
@@ -212,6 +216,12 @@ pub fn lines(i: &HealthInputs) -> Vec<Line> {
             "Waiting for the server list to answer",
             None,
         ),
+        Listing::Accepted { secs_ago } if *secs_ago <= 180 && i.unlisted => line(
+            "listing",
+            Level::Ok,
+            "Not on the public server list (private)",
+            Some("Friends join with your join code or your address. To be listed, choose Public in Setup.".to_owned()),
+        ),
         Listing::Accepted { secs_ago } if *secs_ago <= 180 => line(
             "listing",
             Level::Ok,
@@ -239,6 +249,15 @@ pub fn lines(i: &HealthInputs) -> Vec<Line> {
             )),
         ),
     });
+
+    if let Some(code) = &i.join_code {
+        out.push(line(
+            "join_code",
+            Level::Ok,
+            format!("Join code: {code}"),
+            Some("Players type it in Direct Connect instead of your address.".to_owned()),
+        ));
+    }
 
     out.push(if i.database {
         line(
@@ -377,6 +396,8 @@ mod tests {
             game_port: 30120,
             assets_port: Some(30122),
             listing: Listing::Accepted { secs_ago: 20 },
+            unlisted: false,
+            join_code: None,
             reach: Reach::NotTested,
             database: true,
             newest_backup: Some(("2026-12-17.sqlite".to_owned(), 3600)),
@@ -399,6 +420,21 @@ mod tests {
         assert_eq!(find(&l, "listing").level, Level::Ok);
         assert_eq!(find(&l, "backup").level, Level::Ok);
         assert!(to_json(&l).starts_with(r#"{"overall":"ok""#));
+    }
+
+    #[test]
+    fn a_code_only_server_says_private_and_shows_its_code() {
+        let mut i = base();
+        i.unlisted = true;
+        i.join_code = Some("AM-K7QP-3XWD".into());
+        let l = lines(&i);
+        assert!(
+            find(&l, "listing")
+                .title
+                .contains("Not on the public server list")
+        );
+        assert_eq!(find(&l, "join_code").title, "Join code: AM-K7QP-3XWD");
+        assert!(!lines(&base()).iter().any(|x| x.key == "join_code"));
     }
 
     #[test]

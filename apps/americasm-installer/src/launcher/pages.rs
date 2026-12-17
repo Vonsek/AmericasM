@@ -3642,7 +3642,17 @@ fn direct(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     let vy = field.bottom() + 12.0;
     let mut matched_entry: Option<HubServerEntry> = None;
     let (msg, c, ic) = if raw.is_empty() {
-        ("Example: play.example.com:30120".to_owned(), TEXT_3, None)
+        (
+            "Example: play.example.com:30120, or a join code like AM-K7QP-3XWD".to_owned(),
+            TEXT_3,
+            None,
+        )
+    } else if let Some(code) = americasm_installer::hub::catalog::join_code_of(&raw) {
+        (
+            format!("Join code {code}: press Connect to find the server"),
+            OK,
+            Some(Icon::Check),
+        )
     } else {
         match sanitize_direct_connect_addr(&raw) {
             Ok(t) => {
@@ -3655,7 +3665,7 @@ fn direct(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
                 )
             }
             Err(_) => (
-                "That address doesn't look right. Use host:port.".to_owned(),
+                "That doesn't look right. Use host:port or a join code (AM-XXXX-XXXX).".to_owned(),
                 DANGER,
                 Some(Icon::Alert),
             ),

@@ -89,6 +89,11 @@ impl MasterlistResponse {
         json_string_field(&self.body, "join_url").filter(|u| u.starts_with("https://"))
     }
 
+    /// The short `"join_code"` (`AM-ABCD-EFGH`) the masterlist gives every server.
+    pub fn join_code(&self) -> Option<String> {
+        json_string_field(&self.body, "join_code").filter(|c| is_join_code(c))
+    }
+
     /// The body shortened for a log line.
     pub fn body_for_log(&self) -> String {
         let body = self.body.trim();
@@ -98,6 +103,18 @@ impl MasterlistResponse {
         }
         body[..end].to_owned()
     }
+}
+
+/// `AM-` + 4 + `-` + 4 characters from the code alphabet (no 0/1/l/o), as the list sends it.
+pub fn is_join_code(code: &str) -> bool {
+    let b = code.as_bytes();
+    b.len() == 12
+        && code.starts_with("AM-")
+        && b[7] == b'-'
+        && b[3..7]
+            .iter()
+            .chain(&b[8..])
+            .all(|c| matches!(c, b'A'..=b'Z' | b'2'..=b'9') && !matches!(c, b'L' | b'O'))
 }
 
 /// Parses a complete `HTTP/1.x` response (the connection was closed by the masterlist).
@@ -462,6 +479,22 @@ mod tests {
         assert!(parse_http_response(b"garbage").is_err());
         assert_eq!(resp(200, r#"{"status":"ok"}"#).join_url(), None);
         assert_eq!(resp(200, r#"{"join_url":"javascript:x"}"#).join_url(), None);
+    }
+
+    #[test]
+    fn join_code_is_read_and_checked() {
+        let r = resp(200, r#"{"status":"ok","join_code":"AM-K7QP-3XWD"}"#);
+        assert_eq!(r.join_code().as_deref(), Some("AM-K7QP-3XWD"));
+        for bad in [
+            "AM-K7QP3XWD",
+            "am-k7qp-3xwd",
+            "AM-K7QP-3XW0",
+            "AM-<b>-1234",
+            "",
+        ] {
+            let body = format!(r#"{{"join_code":"{bad}"}}"#);
+            assert_eq!(resp(200, &body).join_code(), None, "{bad}");
+        }
     }
 
     #[test]
