@@ -5563,6 +5563,7 @@ GlobalState.empty_ok = IsPrincipalAceAllowed("", "fivem.test")
 GlobalState.look_ok = SetPlayerAppearance(3, { model = "mp_m_freemode_01", top = 4, hair = 2, eyebrows = 1, bogus = 9 })
 GlobalState.look_empty = SetPlayerAppearance(3, { top = -1 })
 GlobalState.look_bad_player = SetPlayerAppearance(0, { top = 1 })
+GlobalState.look_settings = SetPlayerAppearance(4, { outfit = 7, settings = { [0] = 250, [3] = false, ["300"] = 2, [2] = 1.5 } })
 RegisterNetEvent("test:owners")
 AddEventHandler("test:owners", function()
     GlobalState.owner_vehicle = NetworkGetEntityOwner(77)
@@ -5588,7 +5589,9 @@ end)
     let patches: Vec<_> = ops
         .iter()
         .filter_map(|op| match op {
-            ServerWorldOp::SetPlayerAppearance { target_id, patch } => Some((*target_id, *patch)),
+            ServerWorldOp::SetPlayerAppearance { target_id, patch } => {
+                Some((*target_id, patch.clone()))
+            }
             _ => None,
         })
         .collect();
@@ -5602,6 +5605,14 @@ end)
                 hair_style: Some(2),
                 eyebrows: Some(1),
                 top: Some(4),
+                ..AppearancePatch::default()
+            }
+        ), (
+            PlayerId(4),
+            AppearancePatch {
+                outfit: Some(7),
+                // 1.5 is not a whole number, so it is skipped; false removes key 3.
+                settings: vec![(0, Some(250)), (3, None), (300, Some(2))],
                 ..AppearancePatch::default()
             }
         )]

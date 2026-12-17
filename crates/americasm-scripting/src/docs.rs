@@ -567,6 +567,19 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "local name = GetPlayerCharacterName(source)",
     },
     ApiDocEntry {
+        name: "GetPlayerAppearance",
+        category: "Players",
+        side: "shared",
+        summary: "Returns a player's saved look in the fields SetPlayerAppearance takes (model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories, hat, glasses, undershirt, outfit, settings) plus firstName and lastName, or nil before the character exists.",
+        params: &[ApiParamDoc {
+            name: "playerId",
+            lua_type: "integer",
+            description: "Connected player ID (`1..=65535`).",
+        }],
+        returns: "table?",
+        example: "local look = GetPlayerAppearance(source)\nSetPlayerAppearance(source, { top = look.top + 1 })",
+    },
+    ApiDocEntry {
         name: "GetPlayerCoords",
         category: "Players",
         side: "shared",
@@ -1977,7 +1990,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
             ApiParamDoc {
                 name: "patch",
                 lua_type: "table",
-                description: "Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories.",
+                description: "Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories, hat, glasses, undershirt, outfit, and settings = { [key] = value | false } (Creator settings: keys 0-255 body controls in thousandths -500..1500, keys 256-511 picks 0..65535; false removes a key; at most 48). A patch with an invalid setting is refused as a whole.",
             },
         ],
         returns: "boolean",

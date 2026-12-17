@@ -200,6 +200,12 @@ declare function GetNumResourceMetadata(this: void, resource: string, key: strin
 declare function GetPlayerCharacterName(this: void, playerId: number): string | undefined;
 
 /**
+ * Returns a player's saved look in the fields SetPlayerAppearance takes (model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories, hat, glasses, undershirt, outfit, settings) plus firstName and lastName, or nil before the character exists.
+ * @param playerId - Connected player ID (`1..=65535`).
+ */
+declare function GetPlayerAppearance(this: void, playerId: number): Record<string, any> | undefined;
+
+/**
  * Returns a player's latest world position as (x, y, z), or the local player's coords when playerId is omitted on client.
  * @param playerId - Optional PlayerId (defaults to the local player on client).
  */

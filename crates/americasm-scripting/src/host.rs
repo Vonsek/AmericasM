@@ -756,7 +756,7 @@ impl Default for SpawnVehicleOpts {
 ///
 /// `None` keeps the current value. Wardrobe values are slot indices where `0` means none and
 /// `n` is the n-th item of that slot for the character's body type.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AppearancePatch {
     pub ped_model: Option<u64>,
     pub hair_style: Option<u16>,
@@ -770,6 +770,12 @@ pub struct AppearancePatch {
     pub hat: Option<u16>,
     pub glasses: Option<u16>,
     pub undershirt: Option<u16>,
+    /// A game character's outfit hash (0 = its default outfit).
+    pub outfit: Option<u32>,
+    /// 4.0 Creator settings by key: `Some(v)` sets the key, `None` removes it. Keys and value
+    /// ranges are those of `americasm_proto::AppearanceSetting`; a patch that would leave an
+    /// invalid list is refused as a whole.
+    pub settings: Vec<(u16, Option<i32>)>,
 }
 
 impl AppearancePatch {

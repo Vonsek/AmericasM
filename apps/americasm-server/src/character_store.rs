@@ -459,6 +459,21 @@ impl CharacterStore {
             };
         };
         let before = rec.appearance.clone();
+        let settings = if patch.settings.is_empty() {
+            None
+        } else {
+            match merge_appearance_settings(&before.settings, &patch.settings) {
+                Some(list) => Some(list),
+                None => {
+                    return CharacterResult {
+                        accepted: false,
+                        locked: rec.locked,
+                        appearance: Some(before),
+                        reason: "appearance settings out of range or too many".to_owned(),
+                    };
+                }
+            }
+        };
         let app = &mut rec.appearance;
         if let Some(v) = patch.ped_model.filter(|m| *m != 0) {
             // An outfit belongs to one model: a new model starts in its own default outfit.
@@ -500,6 +515,12 @@ impl CharacterStore {
         }
         if let Some(v) = patch.undershirt {
             app.undershirt = v;
+        }
+        if let Some(v) = patch.outfit {
+            app.outfit = v;
+        }
+        if let Some(list) = settings {
+            app.settings = list;
         }
         let updated = app.clone();
         let locked = rec.locked;
@@ -959,6 +980,30 @@ fn unquote_json(s: &str) -> String {
     }
 }
 
+/// Applies a script's settings change (`Some` sets, `None` removes) to `current`. `None` when
+/// the result is not a valid list (unknown key, value out of range, more than the maximum).
+fn merge_appearance_settings(
+    current: &[americasm_proto::AppearanceSetting],
+    change: &[(u16, Option<i32>)],
+) -> Option<Vec<americasm_proto::AppearanceSetting>> {
+    let mut map: BTreeMap<u16, i32> = current.iter().map(|s| (s.key, s.value)).collect();
+    for (key, value) in change {
+        match value {
+            Some(v) => {
+                map.insert(*key, *v);
+            }
+            None => {
+                map.remove(key);
+            }
+        }
+    }
+    let list: Vec<_> = map
+        .into_iter()
+        .map(|(key, value)| americasm_proto::AppearanceSetting { key, value })
+        .collect();
+    americasm_proto::AppearanceSetting::list_is_valid(&list).then_some(list)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1186,6 +1231,51 @@ mod tests {
             req.appearance.settings
         );
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn script_patch_merges_settings_and_outfit_and_refuses_bad_lists() {
+        use americasm_proto::AppearanceSetting;
+        let mut store = CharacterStore::new();
+        let mut req = sample_request();
+        req.appearance.settings = vec![
+            AppearanceSetting { key: 1, value: 200 },
+            AppearanceSetting { key: 300, value: 4 },
+        ];
+        assert!(store.create_character("cta:s", &req).accepted);
+
+        let res = store.apply_script_appearance(
+            "cta:s",
+            &AppearancePatch {
+                outfit: Some(0xABCD),
+                settings: vec![(1, None), (2, Some(-500)), (300, Some(9))],
+                ..Default::default()
+            },
+        );
+        assert!(res.accepted, "{}", res.reason);
+        let app = store.get("cta:s").expect("record").appearance.clone();
+        assert_eq!(app.outfit, 0xABCD);
+        assert_eq!(
+            app.settings,
+            vec![
+                AppearanceSetting { key: 2, value: -500 },
+                AppearanceSetting { key: 300, value: 9 },
+            ]
+        );
+
+        // Out of range body value, and an unknown key: refused, nothing changes.
+        for bad in [(5, Some(1501)), (600, Some(1))] {
+            let res = store.apply_script_appearance(
+                "cta:s",
+                &AppearancePatch {
+                    hair_style: Some(7),
+                    settings: vec![bad],
+                    ..Default::default()
+                },
+            );
+            assert!(!res.accepted);
+            assert_eq!(store.get("cta:s").expect("record").appearance, app);
+        }
     }
 
     fn sample_request() -> CharacterCreateRequest {

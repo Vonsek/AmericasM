@@ -109,6 +109,82 @@ interface AmericasmExports_americasm_admin_menu {
   IsNoclipActive(src: number): boolean;
 }
 
+/** Appearance API for any server: read and change a player's saved look (model, clothes, hair, body shape), a shop browser with try-on and prices (OpenCreator), and illenium-appearance / fivem-appearance exports. (v1.0.0) */
+interface AmericasmExports_americasm_appearance {
+  /** Checks a shop change against mode, gender, categories and allowed values; returns the clean patch or nil and why. */
+  CheckChange(change: Record<string, any>, opts: Record<string, any>): [Record<string, any> | null, string | null];
+  /** Whether the player may change their look from client scripts (convar appearance_client_changes, ACE americasm.appearance). */
+  ClientChangesAllowed(src: number): boolean;
+  /** Closes an open shop browser; without save the old look comes back. */
+  CloseCreator(src: number, save?: boolean): boolean;
+  /** Internal: reads EncodeUndo text. */
+  DecodeUndo(text: string): Record<string, any> | null;
+  /** Internal: the text form of a try-on undo. */
+  EncodeUndo(patch: Record<string, any>): string;
+  /** A SetPlayerAppearance patch from an illenium-appearance appearance. */
+  FromIllenium(appearance: Record<string, any>): Record<string, any> | null;
+  /** The saved look: model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories, hat, glasses, undershirt, outfit, settings, firstName, lastName, plus gender and body for the Creator's bodies. */
+  GetPlayerAppearance(src: number): Record<string, any> | null;
+  /** True while the player has the shop browser open. */
+  IsCreatorOpen(src: number): boolean;
+  /** Opens the shop browser. opts: mode (clothing, barber, surgeon, full), categories, prices, allowed, free, title, zone {x, y, z, radius}. cb(result) gets { ok, price, changed, reason, appearance }. */
+  OpenCreator(src: number, opts?: Record<string, any>, cb?: (...args: any[]) => any): [boolean, any];
+  /** Price of the changes between two looks, and the changed keys. */
+  PriceOf(before: Record<string, any>, after: Record<string, any>, prices: any): [number, string[]];
+  /** Changes and saves the look; takes the GetPlayerAppearance fields or an illenium-appearance appearance. */
+  SetPlayerAppearance(src: number, look: Record<string, any>): boolean;
+  /** A look in the illenium-appearance format (components, props, hair, headOverlays ...). */
+  ToIllenium(look: Record<string, any>): Record<string, any> | null;
+  /** The whole look in the illenium-appearance format. */
+  getPedAppearance(ped?: number): Record<string, any> | null;
+  /** GTA V style components 0-11 from the saved look. */
+  getPedComponents(ped?: number): Record<string, any>;
+  /** All face features 0 (the game's bodies have none). */
+  getPedFaceFeatures(ped?: number): Record<string, any>;
+  /** { style, color, highlight, texture }. */
+  getPedHair(ped?: number): Record<string, any>;
+  /** Neutral head blend (the game's bodies have none). */
+  getPedHeadBlend(ped?: number): Record<string, any>;
+  /** Overlays by name; beard and eyebrows from the look. */
+  getPedHeadOverlays(ped?: number): Record<string, any>;
+  /** Model key of the local player (or a player by server id). */
+  getPedModel(ped?: number): string | null;
+  /** GTA V style props 0, 1, 2, 6, 7 (hat and glasses from the look). */
+  getPedProps(ped?: number): Record<string, any>;
+  /** Always empty. */
+  getPedTattoos(ped?: number): Record<string, any>;
+  /** illenium-appearance name: the look in that format. */
+  getPlayerAppearance(src: number): Record<string, any> | null;
+  /** Same as setPlayerAppearance for the local ped. */
+  setPedAppearance(ped: number, appearance: Record<string, any>): boolean;
+  /** Changes one component (2 hair, 4 pants, 6 shoes, 7 accessory, 8 undershirt, 11 top). */
+  setPedComponent(ped: number, component: Record<string, any>): boolean;
+  /** Changes several components. */
+  setPedComponents(ped: number, components: Record<string, any>): boolean;
+  /** Not available (returns false). */
+  setPedEyeColor(ped: number, color: number): boolean;
+  /** Not available (returns false). */
+  setPedFaceFeatures(ped: number, features: Record<string, any>): boolean;
+  /** Changes hair style and colour. */
+  setPedHair(ped: number, hair: Record<string, any>): boolean;
+  /** Not available (returns false). */
+  setPedHeadBlend(ped: number, blend: Record<string, any>): boolean;
+  /** Changes beard and eyebrows; other overlays have no effect. */
+  setPedHeadOverlays(ped: number, overlays: Record<string, any>): boolean;
+  /** Changes one prop (0 hat, 1 glasses). */
+  setPedProp(ped: number, prop: Record<string, any>): boolean;
+  /** Changes several props. */
+  setPedProps(ped: number, props: Record<string, any>): boolean;
+  /** Not available (returns false). */
+  setPedTattoos(ped: number, tattoos: Record<string, any>): boolean;
+  /** illenium-appearance name of SetPlayerAppearance. */
+  setPlayerAppearance(src: number, appearance: Record<string, any>): boolean;
+  /** Switches to one of the Creator's player bodies. */
+  setPlayerModel(model: string): boolean;
+  /** Opens the browser for free changes when the server allows them; cb(appearance) or cb(nil) when cancelled or refused. */
+  startPlayerCustomization(cb: (...args: any[]) => any, config?: Record<string, any>): boolean;
+}
+
 /** First-join character creator (name, ped, appearance) in a private routing bucket, with one-time starter grants and an appearance lock after creation (v2.0.0) */
 interface AmericasmExports_americasm_character_creator {
   /** Begins a solo-bucket character creation session for an unlocked player. */
@@ -133,6 +209,18 @@ interface AmericasmExports_americasm_chat {
   getChatHistoryCount(): number;
   /** Sends a sanitized system chat message to a player or -1 (broadcast). */
   sendSystemMessage(target: number, message: string): boolean;
+}
+
+/** Clothing stores, barbers and cosmetic surgeons: walk in, try pieces on, pay for what you keep. Uses the server's [shop_zones] plus its own shops; prices in shared/config.lua. (v1.0.0) */
+interface AmericasmExports_americasm_clothing {
+  /** Adds a shop { id, kind = clothing|barber|surgeon, name, x, y, z, radius } until the resource restarts (players who join later see it). */
+  AddShop(shop: Record<string, any>): boolean;
+  /** Opens a shop for a player standing in it. */
+  EnterShop(src: number, shopId: string): [boolean, string | null];
+  /** Paid shop visits since the resource started. */
+  GetPurchaseCount(): number;
+  /** Shops: { id, kind, name, x, y, z, radius }. */
+  GetShops(): Record<string, any>[];
 }
 
 /** Opt-in clean-room FiveM-style compatibility layer: json, vector3, promise, Citizen.Await, player/entity natives, OneSync-style entity shims, ExecuteCommand ACE/convars, and a NUI fetch() bridge. Converted fxmanifest.lua resources import it automatically. (v3.1.0) */
@@ -1063,8 +1151,10 @@ interface AmericasmExportsTable {
   call(resource: string, name: string, ...args: any[]): any;
   "americasm-admin": AmericasmExports_americasm_admin;
   "americasm-admin-menu": AmericasmExports_americasm_admin_menu;
+  "americasm-appearance": AmericasmExports_americasm_appearance;
   "americasm-character-creator": AmericasmExports_americasm_character_creator;
   "americasm-chat": AmericasmExports_americasm_chat;
+  "americasm-clothing": AmericasmExports_americasm_clothing;
   "americasm-compat-fivem": AmericasmExports_americasm_compat_fivem;
   "americasm-compat-framework": AmericasmExports_americasm_compat_framework;
   "americasm-death-respawn": AmericasmExports_americasm_death_respawn;
@@ -1301,6 +1391,12 @@ declare function GetPlayerIdentifierByType(playerId: number, type: string): stri
  * @param playerId Connected player ID (`1..=65535`).
  */
 declare function GetPlayerCharacterName(playerId: number): string | null;
+
+/**
+ * [shared] Returns a player's saved look in the fields SetPlayerAppearance takes (model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories, hat, glasses, undershirt, outfit, settings) plus firstName and lastName, or nil before the character exists.
+ * @param playerId Connected player ID (`1..=65535`).
+ */
+declare function GetPlayerAppearance(playerId: number): Record<string, any> | null;
 
 /**
  * [shared] Returns a player's latest world position as (x, y, z), or the local player's coords when playerId is omitted on client.
@@ -1881,7 +1977,7 @@ declare function NetworkGetEntityOwner(entity: number): number;
 /**
  * [server] Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item).
  * @param src Player id.
- * @param patch Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories.
+ * @param patch Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories, hat, glasses, undershirt, outfit, and settings = { [key] = value | false } (Creator settings: keys 0-255 body controls in thousandths -500..1500, keys 256-511 picks 0..65535; false removes a key; at most 48). A patch with an invalid setting is refused as a whole.
  */
 declare function SetPlayerAppearance(src: number, patch: Record<string, any>): boolean;
 

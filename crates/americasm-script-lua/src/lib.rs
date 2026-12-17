@@ -4551,6 +4551,42 @@ impl LuaScriptRuntime {
                 })?,
             )?;
         }
+        // `GetPlayerAppearance(playerId)` -> the saved look as a `SetPlayerAppearance` table
+        // (plus firstName/lastName), or nil before the character exists.
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetPlayerAppearance",
+                lua.create_function(move |lua, raw: Value| {
+                    let Ok(pid) = parse_lua_player_id(raw) else {
+                        return Ok(Value::Nil);
+                    };
+                    let json = {
+                        let br = bridge.lock_recover();
+                        match br.get_bag(BagTarget::Player(pid), "character:appearance") {
+                            Some(BagValue::Str(json)) => json.clone(),
+                            _ => return Ok(Value::Nil),
+                        }
+                    };
+                    let Some(fields) = appearance_bag_fields(&json) else {
+                        return Ok(Value::Nil);
+                    };
+                    let tbl = lua.create_table()?;
+                    for (k, v) in fields.values {
+                        tbl.set(k, v)?;
+                    }
+                    tbl.set("model", fields.model)?;
+                    tbl.set("firstName", fields.first)?;
+                    tbl.set("lastName", fields.last)?;
+                    let settings = lua.create_table()?;
+                    for s in fields.settings {
+                        settings.set(i64::from(s.key), i64::from(s.value))?;
+                    }
+                    tbl.set("settings", settings)?;
+                    Ok(Value::Table(tbl))
+                })?,
+            )?;
+        }
         // `GetLocalPlayerServerId()` -> this client's server player id (nil before join).
         {
             let bridge = self.bridge.clone();
@@ -10552,6 +10588,70 @@ pub fn resolve_rage9_model_alias(name: &str) -> &str {
     }
 }
 
+/// A `character:appearance` bag in the names `SetPlayerAppearance` takes.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct AppearanceBagFields {
+    pub first: String,
+    pub last: String,
+    /// `"0x"` + 16 hex digits, the form `SetPlayerAppearance` reads back.
+    pub model: String,
+    pub values: Vec<(&'static str, i64)>,
+    pub settings: Vec<americasm_proto::AppearanceSetting>,
+}
+
+/// Reads the bag JSON written by `CharacterAppearance::to_state_bag_json`. The eyebrow item rides
+/// in the top's second number (see the client wardrobe packing).
+pub(crate) fn appearance_bag_fields(json: &str) -> Option<AppearanceBagFields> {
+    let ScriptValue::Map(map) = ScriptValue::from_json(json).ok()? else {
+        return None;
+    };
+    let text = |k: &str| match map.get(k) {
+        Some(ScriptValue::Str(s)) => s.clone(),
+        _ => String::new(),
+    };
+    let int = |v: Option<&ScriptValue>| -> i64 {
+        match v {
+            Some(ScriptValue::Int(i)) => *i,
+            Some(ScriptValue::Float(f)) if f.is_finite() => *f as i64,
+            _ => 0,
+        }
+    };
+    let pair = |k: &str, i: usize| -> i64 {
+        match map.get(k) {
+            Some(ScriptValue::Array(a)) => int(a.get(i)),
+            other if i == 0 => int(other),
+            _ => 0,
+        }
+    };
+    let model = text("model");
+    if model.is_empty() {
+        return None;
+    }
+    let values = vec![
+        ("hair", pair("hair", 0)),
+        ("hairColor", pair("hair", 1)),
+        ("beard", int(map.get("beard"))),
+        ("eyebrows", pair("top", 1)),
+        ("top", pair("top", 0)),
+        ("pants", pair("pants", 0)),
+        ("shoes", pair("shoes", 0)),
+        ("accessories", pair("acc", 0)),
+        ("hat", int(map.get("hat"))),
+        ("glasses", int(map.get("glasses"))),
+        ("undershirt", int(map.get("under"))),
+        ("outfit", int(map.get("outfit"))),
+    ];
+    let settings =
+        americasm_proto::AppearanceSetting::list_from_text(&text("set")).unwrap_or_default();
+    Some(AppearanceBagFields {
+        first: text("first"),
+        last: text("last"),
+        model,
+        values,
+        settings,
+    })
+}
+
 /// Parses a `SetPlayerAppearance` table. Wardrobe values are slot indices (`0` = none); negative,
 /// NaN and non-number values are ignored.
 fn parse_lua_appearance_patch(t: &Table) -> AppearancePatch {
@@ -10580,7 +10680,48 @@ fn parse_lua_appearance_patch(t: &Table) -> AppearancePatch {
         hat: slot16("hat"),
         glasses: slot16("glasses"),
         undershirt: slot16("undershirt"),
+        outfit: num("outfit").map(|v| v.min(f64::from(u32::MAX)) as u32),
+        settings: parse_lua_appearance_settings(t),
     }
+}
+
+/// Reads `settings = { [key] = value | false }` from a `SetPlayerAppearance` table. `false`
+/// removes the key. Keys outside 0..=65535 and values that are not whole numbers are skipped
+/// here; the server checks the ranges of the keys that remain.
+fn parse_lua_appearance_settings(t: &Table) -> Vec<(u16, Option<i32>)> {
+    let Ok(Value::Table(list)) = t.get::<Value>("settings") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (k, v) in list.pairs::<Value, Value>().flatten() {
+        let key = match k {
+            Value::Integer(i) => u16::try_from(i).ok(),
+            Value::Number(n) if n.is_finite() && n.fract() == 0.0 => u16::try_from(n as i64).ok(),
+            Value::String(s) => s.to_str().ok().and_then(|s| s.trim().parse::<u16>().ok()),
+            _ => None,
+        };
+        let Some(key) = key else { continue };
+        let value = match v {
+            Value::Boolean(false) => None,
+            Value::Integer(i) => match i32::try_from(i) {
+                Ok(v) => Some(v),
+                Err(_) => continue,
+            },
+            Value::Number(n)
+                if n.is_finite() && n.fract() == 0.0 && n.abs() <= f64::from(i32::MAX) =>
+            {
+                Some(n as i32)
+            }
+            _ => continue,
+        };
+        out.push((key, value));
+        if out.len() > 64 {
+            break;
+        }
+    }
+    out.sort_by_key(|(k, _)| *k);
+    out.dedup_by_key(|(k, _)| *k);
+    out
 }
 
 fn parse_lua_hash_u64(v: Value) -> Option<u64> {
@@ -11284,5 +11425,69 @@ mod queue_event_tests {
             args: Vec::new(),
         }));
         assert_eq!(br.dropped_events, 1);
+    }
+}
+
+#[cfg(test)]
+mod appearance_bag_tests {
+    use super::*;
+
+    #[test]
+    fn bag_fields_use_set_player_appearance_names() {
+        let app = americasm_proto::CharacterAppearance {
+            first_name: "Casey".to_owned(),
+            last_name: "Lane".to_owned(),
+            ped_model: 0x1234,
+            hair_style: 3,
+            hair_color: 2,
+            beard_style: 5,
+            top_drawable: 40,
+            top_texture: 6,
+            pants_drawable: 7,
+            shoes_drawable: 8,
+            accessories_drawable: 9,
+            hat: 10,
+            glasses: 11,
+            undershirt: 12,
+            outfit: 13,
+            settings: vec![
+                americasm_proto::AppearanceSetting {
+                    key: 1,
+                    value: -500,
+                },
+                americasm_proto::AppearanceSetting { key: 300, value: 4 },
+            ],
+            ..Default::default()
+        };
+        let f = appearance_bag_fields(&app.to_state_bag_json()).expect("fields");
+        assert_eq!(f.first, "Casey");
+        assert_eq!(f.last, "Lane");
+        assert_eq!(f.model, "0x0000000000001234");
+        assert_eq!(parse_lua_hash_u64_text(&f.model), Some(0x1234));
+        let get = |k: &str| f.values.iter().find(|(n, _)| *n == k).map(|(_, v)| *v);
+        for (k, v) in [
+            ("hair", 3),
+            ("hairColor", 2),
+            ("beard", 5),
+            ("eyebrows", 6),
+            ("top", 40),
+            ("pants", 7),
+            ("shoes", 8),
+            ("accessories", 9),
+            ("hat", 10),
+            ("glasses", 11),
+            ("undershirt", 12),
+            ("outfit", 13),
+        ] {
+            assert_eq!(get(k), Some(v), "{k}");
+        }
+        assert_eq!(f.settings, app.settings);
+        assert!(appearance_bag_fields("{\"first\":\"x\"}").is_none());
+        assert!(appearance_bag_fields("not json").is_none());
+    }
+
+    fn parse_lua_hash_u64_text(s: &str) -> Option<u64> {
+        let lua = mlua::Lua::new();
+        parse_lua_hash_u64(Value::String(lua.create_string(s).ok()?))
     }
 }

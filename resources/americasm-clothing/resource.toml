@@ -1,0 +1,23 @@
+[resource]
+api_version = 2
+name = "americasm-clothing"
+version = "1.0.0"
+author = "AmericasM Core"
+description = "Clothing stores, barbers and cosmetic surgeons: walk in, try pieces on, pay for what you keep. Uses the server's [shop_zones] plus its own shops; prices in shared/config.lua."
+dependencies = ["americasm-lib", "americasm-appearance"]
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
+
+[scripts]
+shared = ["shared/config.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "GetShops", params = [], returns = "table[]", description = "Shops: { id, kind, name, x, y, z, radius }." },
+    { name = "AddShop", params = ["shop: table"], returns = "boolean", description = "Adds a shop { id, kind = clothing|barber|surgeon, name, x, y, z, radius } until the resource restarts (players who join later see it)." },
+    { name = "EnterShop", params = ["src: integer", "shopId: string"], returns = "boolean, string?", description = "Opens a shop for a player standing in it." },
+    { name = "GetPurchaseCount", params = [], returns = "integer", description = "Paid shop visits since the resource started." },
+]
