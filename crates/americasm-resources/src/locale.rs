@@ -58,7 +58,9 @@ pub enum LocaleError {
     },
     #[error("duplicate translation key '{key}' in '{path}'")]
     DuplicateKey { path: String, key: String },
-    #[error("duplicate locale catalog for '{locale}': '{first_path}' conflicts with '{second_path}'")]
+    #[error(
+        "duplicate locale catalog for '{locale}': '{first_path}' conflicts with '{second_path}'"
+    )]
     DuplicateLocaleCatalog {
         locale: String,
         first_path: String,
@@ -147,7 +149,10 @@ pub fn build_fallback_chain(
 }
 
 /// Splits an optionally namespaced translation key (`"my-shop:checkout.total"` or `"checkout.total"`).
-pub fn split_namespaced_key<'a>(default_namespace: &'a str, raw_key: &'a str) -> (&'a str, &'a str) {
+pub fn split_namespaced_key<'a>(
+    default_namespace: &'a str,
+    raw_key: &'a str,
+) -> (&'a str, &'a str) {
     if let Some((ns, key)) = raw_key.split_once(':')
         && !ns.is_empty()
         && !key.is_empty()
@@ -319,9 +324,8 @@ pub fn extract_placeholders(template: &str) -> ParsedPlaceholders {
                     let spec = canonical_printf_spec(chars[j]);
                     if let Some(position) = pos_num {
                         if position == 0 {
-                            syntax_errors.push(format!(
-                                "printf positional index must be >= 1 at char {i}"
-                            ));
+                            syntax_errors
+                                .push(format!("printf positional index must be >= 1 at char {i}"));
                         } else {
                             placeholders.push(Placeholder::PrintfPositional { position, spec });
                         }
@@ -358,7 +362,10 @@ fn is_valid_placeholder_ident(s: &str) -> bool {
 }
 
 fn is_printf_spec(c: char) -> bool {
-    matches!(c, 's' | 'd' | 'i' | 'u' | 'f' | 'e' | 'E' | 'g' | 'G' | 'x' | 'X' | 'o' | 'c' | 'q')
+    matches!(
+        c,
+        's' | 'd' | 'i' | 'u' | 'f' | 'e' | 'E' | 'g' | 'G' | 'x' | 'X' | 'o' | 'c' | 'q'
+    )
 }
 
 fn canonical_printf_spec(c: char) -> char {
@@ -686,7 +693,11 @@ impl LocaleCatalog {
     pub fn to_pretty_json(&self) -> String {
         let mut out = String::from("{\n");
         for (idx, (k, v)) in self.entries.iter().enumerate() {
-            let comma = if idx + 1 < self.entries.len() { "," } else { "" };
+            let comma = if idx + 1 < self.entries.len() {
+                ","
+            } else {
+                ""
+            };
             out.push_str(&format!(
                 "  \"{}\": \"{}\"{comma}\n",
                 escape_json_str(k),
@@ -894,7 +905,8 @@ impl LocaleRegistry {
         let (ns, local_key) = split_namespaced_key(calling_namespace, raw_key);
         let set = self.namespaces.get(ns)?;
         let preferred = self.get_player_locale(player_key);
-        let norm_pref = normalize_locale_tag(preferred).unwrap_or_else(|_| set.default_locale.clone());
+        let norm_pref =
+            normalize_locale_tag(preferred).unwrap_or_else(|_| set.default_locale.clone());
         let (resolved_locale, template) = set.resolve(&norm_pref, local_key)?;
         let text = format_translation(template, named, positional);
         Some(TranslationResult {
@@ -1049,8 +1061,8 @@ pub fn extract_keys_from_source(
             if bytes[i..].starts_with(callee.as_bytes()) {
                 // Ensure identifier boundary before callee (also allow `window.` / `globalThis.`
                 // before `lib.locale.*` or `AmericasMLocale.*`).
-                let allow_global_prefix = callee.starts_with("lib.locale.")
-                    || callee.starts_with("AmericasMLocale.");
+                let allow_global_prefix =
+                    callee.starts_with("lib.locale.") || callee.starts_with("AmericasMLocale.");
                 let prev_ok = i == 0
                     || !is_ident_char(bytes[i - 1])
                     || (allow_global_prefix
@@ -1091,11 +1103,15 @@ pub fn extract_keys_from_source(
                                 } else {
                                     (None, raw_key)
                                 };
-                                report.keys.entry(final_key).or_default().push(KeyReference {
-                                    file: rel_file.to_owned(),
-                                    line,
-                                    namespace: explicit_ns,
-                                });
+                                report
+                                    .keys
+                                    .entry(final_key)
+                                    .or_default()
+                                    .push(KeyReference {
+                                        file: rel_file.to_owned(),
+                                        line,
+                                        namespace: explicit_ns,
+                                    });
                             }
                         }
                         CallArgKind::Dynamic(snippet) => {
@@ -1197,7 +1213,11 @@ enum CallArgKind {
     Missing,
 }
 
-fn extract_nth_call_arg(after_open_paren: &str, target_arg_idx: usize, is_lua: bool) -> CallArgKind {
+fn extract_nth_call_arg(
+    after_open_paren: &str,
+    target_arg_idx: usize,
+    is_lua: bool,
+) -> CallArgKind {
     let bytes = after_open_paren.as_bytes();
     let mut i = 0usize;
     let mut arg_idx = 0usize;
@@ -1358,8 +1378,7 @@ fn is_preceded_by_function_keyword(prefix: &[u8]) -> bool {
         return false;
     }
     let kw_start = end - b"function".len();
-    &prefix[kw_start..end] == b"function"
-        && (kw_start == 0 || !is_ident_char(prefix[kw_start - 1]))
+    &prefix[kw_start..end] == b"function" && (kw_start == 0 || !is_ident_char(prefix[kw_start - 1]))
 }
 
 fn strip_lua_comments_preserving_lines(src: &str) -> String {
@@ -1804,9 +1823,7 @@ pub fn validate_resource_i18n(
     // 2. Check statically extracted keys exist in base catalog.
     for (key, refs) in &own_extracted {
         if !base_cat.entries.contains_key(*key) {
-            let loc = refs
-                .first()
-                .map(|r| format!("{}:{}", r.file, r.line));
+            let loc = refs.first().map(|r| format!("{}:{}", r.file, r.line));
             diagnostics.push(I18nDiagnostic {
                 severity: I18nSeverity::Error,
                 kind: I18nDiagnosticKind::MissingInBase,
@@ -1844,7 +1861,9 @@ pub fn validate_resource_i18n(
                         message: format!("missing translation for key '{key}' in locale '{lang}'"),
                     });
                 }
-                Some(target_text) if target_text.trim().is_empty() && !base_text.trim().is_empty() => {
+                Some(target_text)
+                    if target_text.trim().is_empty() && !base_text.trim().is_empty() =>
+                {
                     diagnostics.push(I18nDiagnostic {
                         severity: I18nSeverity::Warning,
                         kind: I18nDiagnosticKind::EmptyTranslation,
@@ -1970,7 +1989,11 @@ impl TranslatorTemplate {
                 .iter()
                 .map(|r| format!(r#""{}""#, escape_json_str(r)))
                 .collect();
-            let comma = if idx + 1 < self.entries.len() { "," } else { "" };
+            let comma = if idx + 1 < self.entries.len() {
+                ","
+            } else {
+                ""
+            };
             out.push_str(&format!(
                 "    \"{}\": {{\n      \"source_text\": \"{}\",\n      \"translation\": \"{}\",\n      \"placeholders\": [{}],\n      \"references\": [{}]\n    }}{comma}\n",
                 escape_json_str(&e.key),
@@ -2011,14 +2034,8 @@ pub fn generate_translator_template(
     let set = ResourceLocaleSet::load_from_resource_dir(resource_name, resource_dir)?;
     let extraction = scan_resource_sources(resource_dir)?;
 
-    let base_entries = set
-        .catalogs
-        .get(&norm_base)
-        .map(|c| &c.entries);
-    let target_entries = set
-        .catalogs
-        .get(&norm_target)
-        .map(|c| &c.entries);
+    let base_entries = set.catalogs.get(&norm_base).map(|c| &c.entries);
+    let target_entries = set.catalogs.get(&norm_target).map(|c| &c.entries);
 
     let mut all_keys = BTreeSet::new();
     if let Some(base) = base_entries {
@@ -2199,9 +2216,7 @@ impl<'a> JsonCatalogParser<'a> {
                 Some(b'"') => {
                     let val = self.parse_string()?;
                     if out.contains_key(&full_key)
-                        || out
-                            .keys()
-                            .any(|k| k.starts_with(&format!("{full_key}.")))
+                        || out.keys().any(|k| k.starts_with(&format!("{full_key}.")))
                     {
                         return Err(LocaleError::DuplicateKey {
                             path: self.path_label.to_owned(),
@@ -2373,11 +2388,19 @@ mod tests {
         );
         // Missing named placeholder caught.
         let issues = validate_placeholder_parity("Hello {player}", "Olá amigo");
-        assert!(issues.iter().any(|m| m.contains("missing named placeholder")));
+        assert!(
+            issues
+                .iter()
+                .any(|m| m.contains("missing named placeholder"))
+        );
 
         // Printf type mismatch caught.
         let issues = validate_placeholder_parity("Balance: %d", "Saldo: %s");
-        assert!(issues.iter().any(|m| m.contains("printf placeholder mismatch")));
+        assert!(
+            issues
+                .iter()
+                .any(|m| m.contains("printf placeholder mismatch"))
+        );
 
         // Malformed unclosed brace caught.
         let issues = validate_placeholder_parity("Hello {player}", "Olá {player");
@@ -2394,7 +2417,10 @@ mod tests {
             &named,
             &pos,
         );
-        assert_eq!(out, "Welcome José 日本語! Slot 3 in Harbor City (100% ready, {ok})");
+        assert_eq!(
+            out,
+            "Welcome José 日本語! Slot 3 in Harbor City (100% ready, {ok})"
+        );
     }
 
     #[test]
@@ -2406,7 +2432,10 @@ mod tests {
             }
         }"#;
         let cat = LocaleCatalog::from_json_str("pt-BR", json, "locales/pt-BR.json").unwrap();
-        assert_eq!(cat.entries.get("shop.greeting").unwrap(), "Bem-vindo, {name}! 😀");
+        assert_eq!(
+            cat.entries.get("shop.greeting").unwrap(),
+            "Bem-vindo, {name}! 😀"
+        );
         assert_eq!(cat.entries.get("shop.price").unwrap(), "Preço: R$%s");
 
         let dup = r#"{"a": {"b": "1"}, "a.b": "2"}"#;
@@ -2436,14 +2465,18 @@ mod tests {
         assert!(!rep.keys.contains_key("block.commented"));
         assert_eq!(rep.keys["shop.welcome"][0].line, 6);
         assert_eq!(rep.keys["shop.paid"][0].line, 7);
-        assert_eq!(rep.keys["shared.ok"][0].namespace.as_deref(), Some("other-res"));
+        assert_eq!(
+            rep.keys["shared.ok"][0].namespace.as_deref(),
+            Some("other-res")
+        );
         assert_eq!(rep.keys["legacy.item"][0].line, 10);
         assert_eq!(rep.dynamic_sites.len(), 1);
         assert_eq!(rep.dynamic_sites[0].line, 9);
     }
 
     #[test]
-    fn extractor_handles_utf8_bom_multibyte_comments_long_strings_js_templates_and_americasm_locale() {
+    fn extractor_handles_utf8_bom_multibyte_comments_long_strings_js_templates_and_americasm_locale()
+     {
         let lua = "\u{feff}--[[ Tradução Português / 日本語 🎉 ]]\n\
             local doc = [[ lib.locale.t(\"inside.long.string\") -- Olá ]]\n\
             local doc2 = [=[ lib.locale.t(\"inside.eq.long\") ]=]\n\
@@ -2474,8 +2507,12 @@ mod tests {
 
         let mut shop = ResourceLocaleSet::new("my-shop").unwrap();
         shop.insert_catalog(
-            LocaleCatalog::from_json_str("en", r#"{"title":"Shop","only_en":"English item"}"#, "en.json")
-                .unwrap(),
+            LocaleCatalog::from_json_str(
+                "en",
+                r#"{"title":"Shop","only_en":"English item"}"#,
+                "en.json",
+            )
+            .unwrap(),
         );
         shop.insert_catalog(
             LocaleCatalog::from_json_str("pt", r#"{"title":"Loja"}"#, "pt.json").unwrap(),
@@ -2512,7 +2549,13 @@ mod tests {
 
         // Cross-namespace call `my-shop:only_en` falls back all the way to `en`
         let r3 = reg
-            .translate_for_player("cta:player1", "my-jobs", "my-shop:only_en", &empty_named, &[])
+            .translate_for_player(
+                "cta:player1",
+                "my-jobs",
+                "my-shop:only_en",
+                &empty_named,
+                &[],
+            )
             .unwrap();
         assert_eq!(r3.text, "English item");
         assert_eq!(r3.resolved_locale, "en");

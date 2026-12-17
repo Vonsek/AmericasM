@@ -1363,7 +1363,9 @@ impl AdminHttpServer {
         }
 
         // One-click panel sign-in: trade the printed one-time code for a session cookie.
-        if let Some(resp) = self.handle_panel_session_route(method, path, body_str, header_str, limit_ip, now) {
+        if let Some(resp) =
+            self.handle_panel_session_route(method, path, body_str, header_str, limit_ip, now)
+        {
             return resp;
         }
 
@@ -1398,10 +1400,9 @@ impl AdminHttpServer {
             }
             let addr = self.local_addr;
             return match self.issue_panel_login_code(now) {
-                Some(code) => build_json_response(
-                    200,
-                    &format!(r#"{{"link":"http://{addr}/?code={code}"}}"#),
-                ),
+                Some(code) => {
+                    build_json_response(200, &format!(r#"{{"link":"http://{addr}/?code={code}"}}"#))
+                }
                 None => build_json_response(
                     409,
                     r#"{"error":"the control panel only signs in from 127.0.0.1"}"#,
@@ -1463,9 +1464,15 @@ impl AdminHttpServer {
                     .and_then(|q| parse_query_usize(q, "limit"))
                     .unwrap_or(100)
                     .clamp(1, 256);
-                let before = query.and_then(|q| parse_query_u64(q, "before")).unwrap_or(0);
-                let level = query.and_then(|q| parse_query_str(q, "level")).unwrap_or_default();
-                let target = query.and_then(|q| parse_query_str(q, "target")).unwrap_or_default();
+                let before = query
+                    .and_then(|q| parse_query_u64(q, "before"))
+                    .unwrap_or(0);
+                let level = query
+                    .and_then(|q| parse_query_str(q, "level"))
+                    .unwrap_or_default();
+                let target = query
+                    .and_then(|q| parse_query_str(q, "target"))
+                    .unwrap_or_default();
                 AdminApiRequest::Logs {
                     since,
                     before,
@@ -1550,12 +1557,10 @@ impl AdminHttpServer {
                     .clamp(1, 256);
                 AdminApiRequest::Audit { limit }
             }
-            ("GET" | "POST", "/v1/schedule" | "/v1/supervisor") => {
-                AdminApiRequest::Maintenance {
-                    supervisor: path == "/v1/supervisor",
-                    body: (method == "POST").then(|| body_str.to_owned()),
-                }
-            }
+            ("GET" | "POST", "/v1/schedule" | "/v1/supervisor") => AdminApiRequest::Maintenance {
+                supervisor: path == "/v1/supervisor",
+                body: (method == "POST").then(|| body_str.to_owned()),
+            },
             ("GET", "/v1/players/history") => {
                 let query = query.unwrap_or_default();
                 let mut search = String::new();
@@ -1825,8 +1830,13 @@ impl AdminHttpServer {
                 r#"{"error":"one-click sign-in is only available when the panel listens on 127.0.0.1"}"#,
             ));
         };
-        if extract_header(header_str, crate::panel_session::PANEL_HEADER).map(str::trim) != Some("1") {
-            return Some(build_json_response(400, r#"{"error":"missing panel header"}"#));
+        if extract_header(header_str, crate::panel_session::PANEL_HEADER).map(str::trim)
+            != Some("1")
+        {
+            return Some(build_json_response(
+                400,
+                r#"{"error":"missing panel header"}"#,
+            ));
         }
         if path == "/v1/panel/logout" {
             if let Some(tok) = crate::panel_session::cookie_from_headers(header_str) {
@@ -1861,10 +1871,13 @@ impl AdminHttpServer {
         let canonical_ip = crate::bans::canonicalize_ip(ip);
         let trusted_origin =
             canonical_ip.is_loopback() || self.trusted_proxies.contains(&canonical_ip);
-        let delegation_ok = self.webpanel_delegation_hash.as_ref().is_some_and(|expected| {
-            extract_header(header_str, "x-americasm-delegation-token")
-                .is_some_and(|tok| verify_token_hash_ct(expected, tok))
-        });
+        let delegation_ok = self
+            .webpanel_delegation_hash
+            .as_ref()
+            .is_some_and(|expected| {
+                extract_header(header_str, "x-americasm-delegation-token")
+                    .is_some_and(|tok| verify_token_hash_ct(expected, tok))
+            });
         let trusted_webpanel = trusted_origin
             && delegation_ok
             && extract_header(header_str, "x-americasm-interface")
@@ -1885,11 +1898,7 @@ impl AdminHttpServer {
         let required_perm = extract_header(header_str, "x-americasm-required-perm")
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let ace_guard = self
-            .features
-            .ace
-            .as_ref()
-            .and_then(|a| a.lock().ok());
+        let ace_guard = self.features.ace.as_ref().and_then(|a| a.lock().ok());
         let mgr = self
             .features
             .temp_permissions
@@ -1972,7 +1981,8 @@ impl AdminHttpServer {
                             store.config().discord_webhook_url.as_deref(),
                             outcome.discord_event.as_ref(),
                         ) {
-                            let _ = dispatch_discord_webhook(&self.features.webhook_handle, url, ev);
+                            let _ =
+                                dispatch_discord_webhook(&self.features.webhook_handle, url, ev);
                         }
                         (201, encode_submit_response(&outcome.record))
                     }
@@ -2118,24 +2128,27 @@ impl AdminHttpServer {
                 let now_unix = self.features.now_unix();
                 let approvals = Arc::clone(&self.features.approvals);
                 let mut resp_slot: Option<(u16, String)> = None;
-                let exec_res = approvals.execute_approved(&proposal_id, &actor, &spec, now_unix, || {
-                    let Some((st, resp)) = self.execute_feature_admin_route_inner(
-                        method, path, query, body_str, header_str,
-                    ) else {
-                        return Err("feature route not found".to_owned());
-                    };
-                    let ok = (200..300).contains(&st);
-                    resp_slot = Some((st, resp.clone()));
-                    if ok {
-                        Ok(format!("HTTP {st}"))
-                    } else {
-                        Err(format!("HTTP {st}: {resp}"))
-                    }
-                });
+                let exec_res =
+                    approvals.execute_approved(&proposal_id, &actor, &spec, now_unix, || {
+                        let Some((st, resp)) = self.execute_feature_admin_route_inner(
+                            method, path, query, body_str, header_str,
+                        ) else {
+                            return Err("feature route not found".to_owned());
+                        };
+                        let ok = (200..300).contains(&st);
+                        resp_slot = Some((st, resp.clone()));
+                        if ok {
+                            Ok(format!("HTTP {st}"))
+                        } else {
+                            Err(format!("HTTP {st}: {resp}"))
+                        }
+                    });
                 return Some(match exec_res {
                     Ok(_) => resp_slot.unwrap_or((200, r#"{"ok":true}"#.to_owned())),
-                    Err(ApprovalError::ExecutionFailed(_)) => resp_slot
-                        .unwrap_or((500, r#"{"error":"approved feature mutation failed"}"#.to_owned())),
+                    Err(ApprovalError::ExecutionFailed(_)) => resp_slot.unwrap_or((
+                        500,
+                        r#"{"error":"approved feature mutation failed"}"#.to_owned(),
+                    )),
                     Err(e) => (approval_err_status(&e), encode_error_json(&e.to_string())),
                 });
             }
@@ -2484,37 +2497,65 @@ impl AdminHttpServer {
                     .and_then(|q| parse_query_usize(q, "limit"))
                     .unwrap_or(50)
                     .clamp(1, 200);
-                Some(match self.features.webhook_handle.list_deliveries_json(status, limit) {
-                    Ok(json) => (200, json),
-                    Err(err) => (webhook_err_status(&err), encode_error_json(&err.to_string())),
-                })
+                Some(
+                    match self
+                        .features
+                        .webhook_handle
+                        .list_deliveries_json(status, limit)
+                    {
+                        Ok(json) => (200, json),
+                        Err(err) => (
+                            webhook_err_status(&err),
+                            encode_error_json(&err.to_string()),
+                        ),
+                    },
+                )
             }
             ("GET", "/v1/ops/webhooks/detail") => {
                 let Some(id) = query.and_then(|q| parse_query_str(q, "id")) else {
                     return Some((400, r#"{"error":"missing id parameter"}"#.to_owned()));
                 };
-                Some(match self.features.webhook_handle.delivery_detail_json(&id) {
-                    Ok(json) => (200, json),
-                    Err(err) => (webhook_err_status(&err), encode_error_json(&err.to_string())),
-                })
+                Some(
+                    match self.features.webhook_handle.delivery_detail_json(&id) {
+                        Ok(json) => (200, json),
+                        Err(err) => (
+                            webhook_err_status(&err),
+                            encode_error_json(&err.to_string()),
+                        ),
+                    },
+                )
             }
             ("POST", "/v1/ops/webhooks/retry") => {
                 let Some(id) = parse_json_str(body_str, "delivery_id") else {
                     return Some((400, r#"{"error":"missing delivery_id"}"#.to_owned()));
                 };
                 let extend_ttl = parse_json_u64(body_str, "extend_ttl_secs");
-                Some(match self.features.webhook_handle.manual_retry(&id, extend_ttl) {
-                    Ok(view) => (200, format!(r#"{{"ok":true,"delivery":{}}}"#, view.to_json())),
-                    Err(err) => (webhook_err_status(&err), encode_error_json(&err.to_string())),
-                })
+                Some(
+                    match self.features.webhook_handle.manual_retry(&id, extend_ttl) {
+                        Ok(view) => (
+                            200,
+                            format!(r#"{{"ok":true,"delivery":{}}}"#, view.to_json()),
+                        ),
+                        Err(err) => (
+                            webhook_err_status(&err),
+                            encode_error_json(&err.to_string()),
+                        ),
+                    },
+                )
             }
             ("POST", "/v1/ops/webhooks/cancel") => {
                 let Some(id) = parse_json_str(body_str, "delivery_id") else {
                     return Some((400, r#"{"error":"missing delivery_id"}"#.to_owned()));
                 };
                 Some(match self.features.webhook_handle.cancel_delivery(&id) {
-                    Ok(view) => (200, format!(r#"{{"ok":true,"delivery":{}}}"#, view.to_json())),
-                    Err(err) => (webhook_err_status(&err), encode_error_json(&err.to_string())),
+                    Ok(view) => (
+                        200,
+                        format!(r#"{{"ok":true,"delivery":{}}}"#, view.to_json()),
+                    ),
+                    Err(err) => (
+                        webhook_err_status(&err),
+                        encode_error_json(&err.to_string()),
+                    ),
                 })
             }
             _ => None,
@@ -2591,9 +2632,10 @@ impl AdminHttpServer {
                 });
         match exec_res {
             Ok(_) => response_slot.unwrap_or((200, r#"{"ok":true}"#.to_owned())),
-            Err(ApprovalError::ExecutionFailed(_)) => {
-                response_slot.unwrap_or((500, r#"{"error":"approved action execution failed"}"#.to_owned()))
-            }
+            Err(ApprovalError::ExecutionFailed(_)) => response_slot.unwrap_or((
+                500,
+                r#"{"error":"approved action execution failed"}"#.to_owned(),
+            )),
             Err(e) => (approval_err_status(&e), encode_error_json(&e.to_string())),
         }
     }
@@ -2647,7 +2689,11 @@ impl AdminHttpServer {
                 }
                 if let Some(raw_actions) = parse_json_str(body_str, "required_actions") {
                     let mut set = BTreeSet::new();
-                    for item in raw_actions.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    for item in raw_actions
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         match SensitiveAction::parse(item) {
                             Ok(a) => {
                                 set.insert(a);
@@ -2659,7 +2705,11 @@ impl AdminHttpServer {
                 }
                 if let Some(raw_ifaces) = parse_json_str(body_str, "enforced_interfaces") {
                     let mut set = BTreeSet::new();
-                    for item in raw_ifaces.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    for item in raw_ifaces
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         match AdminInterface::parse(item) {
                             Ok(i) => {
                                 set.insert(i);
@@ -2754,7 +2804,8 @@ impl AdminHttpServer {
                         ),
                     ));
                 }
-                let Some(target) = parse_json_str(body_str, "target").filter(|t| !t.trim().is_empty())
+                let Some(target) =
+                    parse_json_str(body_str, "target").filter(|t| !t.trim().is_empty())
                 else {
                     return Some((400, encode_error_json("missing valid target")));
                 };
@@ -2770,11 +2821,12 @@ impl AdminHttpServer {
                         ),
                     ));
                 }
-                let spec = match ApprovalProposalSpec::new(action.clone(), target.clone(), params, reason)
-                {
-                    Ok(s) => s,
-                    Err(e) => return Some((400, encode_error_json(&e.to_string()))),
-                };
+                let spec =
+                    match ApprovalProposalSpec::new(action.clone(), target.clone(), params, reason)
+                    {
+                        Ok(s) => s,
+                        Err(e) => return Some((400, encode_error_json(&e.to_string()))),
+                    };
                 let mut mgr = self.features.approvals.lock();
                 if actor.role_level < action.min_actor_role() {
                     return Some((
@@ -2838,7 +2890,10 @@ impl AdminHttpServer {
                     now_unix,
                 );
                 Some(match res {
-                    Ok(prop) => (200, format!(r#"{{"ok":true,"proposal":{}}}"#, prop.to_json())),
+                    Ok(prop) => (
+                        200,
+                        format!(r#"{{"ok":true,"proposal":{}}}"#, prop.to_json()),
+                    ),
                     Err(e) => (approval_err_status(&e), encode_error_json(&e.to_string())),
                 })
             }
@@ -2859,7 +2914,10 @@ impl AdminHttpServer {
                     now_unix,
                 );
                 Some(match res {
-                    Ok(prop) => (200, format!(r#"{{"ok":true,"proposal":{}}}"#, prop.to_json())),
+                    Ok(prop) => (
+                        200,
+                        format!(r#"{{"ok":true,"proposal":{}}}"#, prop.to_json()),
+                    ),
                     Err(e) => (approval_err_status(&e), encode_error_json(&e.to_string())),
                 })
             }
@@ -2871,8 +2929,8 @@ impl AdminHttpServer {
                 let Some(proposal_id) = parse_json_str(body_str, "proposal_id") else {
                     return Some((400, encode_error_json("missing proposal_id")));
                 };
-                let reason = parse_json_str(body_str, "reason")
-                    .unwrap_or_else(|| "Cancelled".to_owned());
+                let reason =
+                    parse_json_str(body_str, "reason").unwrap_or_else(|| "Cancelled".to_owned());
                 let res = self.features.approvals.lock().cancel_proposal(
                     &proposal_id,
                     &actor,
@@ -2880,7 +2938,10 @@ impl AdminHttpServer {
                     now_unix,
                 );
                 Some(match res {
-                    Ok(prop) => (200, format!(r#"{{"ok":true,"proposal":{}}}"#, prop.to_json())),
+                    Ok(prop) => (
+                        200,
+                        format!(r#"{{"ok":true,"proposal":{}}}"#, prop.to_json()),
+                    ),
                     Err(e) => (approval_err_status(&e), encode_error_json(&e.to_string())),
                 })
             }
@@ -2899,7 +2960,9 @@ impl AdminHttpServer {
                             let n = p.approvals.len();
                             (p, n)
                         }
-                        None => return Some((404, encode_error_json("approval proposal not found"))),
+                        None => {
+                            return Some((404, encode_error_json("approval proposal not found")));
+                        }
                     }
                 };
                 if existing.spec.action.min_actor_role() >= 4 && perm_role < 4 {
@@ -2939,11 +3002,12 @@ impl AdminHttpServer {
                     Ok(s) => s,
                     Err(e) => return Some((400, encode_error_json(&e.to_string()))),
                 };
-                let res = self
-                    .features
-                    .approvals
-                    .lock()
-                    .amend_proposal(&proposal_id, &actor, new_spec, now_unix);
+                let res = self.features.approvals.lock().amend_proposal(
+                    &proposal_id,
+                    &actor,
+                    new_spec,
+                    now_unix,
+                );
                 Some(match res {
                     Ok(prop) => (
                         200,
@@ -2967,14 +3031,18 @@ impl AdminHttpServer {
                 let Some(expected_hash_hex) = parse_json_str(body_str, "proposal_hash") else {
                     return Some((
                         400,
-                        encode_error_json("proposal_hash is required to execute an approved proposal"),
+                        encode_error_json(
+                            "proposal_hash is required to execute an approved proposal",
+                        ),
                     ));
                 };
                 let existing = {
                     let mgr = self.features.approvals.lock();
                     match mgr.get_proposal(&proposal_id, now_unix) {
                         Some(p) => p,
-                        None => return Some((404, encode_error_json("approval proposal not found"))),
+                        None => {
+                            return Some((404, encode_error_json("approval proposal not found")));
+                        }
                     }
                 };
                 if existing.spec.action.min_actor_role() >= 4 && perm_role < 4 {
@@ -2993,7 +3061,11 @@ impl AdminHttpServer {
                 }
                 // Policy weakening execution: apply atomically on ApprovalManager.
                 if existing.spec.action == SensitiveAction::ModifyApprovalPolicy
-                    && let Some(next_pol) = self.features.pending_policy_updates.get(&proposal_id).cloned()
+                    && let Some(next_pol) = self
+                        .features
+                        .pending_policy_updates
+                        .get(&proposal_id)
+                        .cloned()
                 {
                     let res = self.features.approvals.lock().apply_approved_policy_update(
                         &proposal_id,
@@ -3026,13 +3098,10 @@ impl AdminHttpServer {
 
                 let approvals = Arc::clone(&self.features.approvals);
                 let spec = existing.spec.clone();
-                let exec_res = approvals.execute_approved(
-                    &proposal_id,
-                    &actor,
-                    &spec,
-                    now_unix,
-                    || execute_server_approved_spec(&actor, &spec, self, header_str, handler),
-                );
+                let exec_res =
+                    approvals.execute_approved(&proposal_id, &actor, &spec, now_unix, || {
+                        execute_server_approved_spec(&actor, &spec, self, header_str, handler)
+                    });
                 Some(match exec_res {
                     Ok(receipt) => {
                         let prop = self
@@ -3083,7 +3152,12 @@ impl AdminHttpServer {
                     ));
                 }
                 let mgr = self.features.approvals.lock();
-                let items: Vec<String> = mgr.audit_history().iter().rev().map(|e| e.to_json()).collect();
+                let items: Vec<String> = mgr
+                    .audit_history()
+                    .iter()
+                    .rev()
+                    .map(|e| e.to_json())
+                    .collect();
                 Some((200, format!("[{}]", items.join(","))))
             }
 
@@ -3122,22 +3196,35 @@ impl AdminHttpServer {
                         encode_error_json("forbidden: explicit X-AmericasM-Actor header required"),
                     ));
                 };
-                let Some(grantee) = parse_json_str(body_str, "grantee").filter(|s| !s.trim().is_empty())
+                let Some(grantee) =
+                    parse_json_str(body_str, "grantee").filter(|s| !s.trim().is_empty())
                 else {
                     return Some((400, encode_error_json("missing grantee")));
                 };
-                let kind_raw = parse_json_str(body_str, "kind").unwrap_or_else(|| "role".to_owned());
-                let Some(val_raw) = parse_json_str(body_str, "value").filter(|s| !s.trim().is_empty())
+                let kind_raw =
+                    parse_json_str(body_str, "kind").unwrap_or_else(|| "role".to_owned());
+                let Some(val_raw) =
+                    parse_json_str(body_str, "value").filter(|s| !s.trim().is_empty())
                 else {
                     return Some((400, encode_error_json("missing grant value")));
                 };
                 let kind = match kind_raw.trim().to_ascii_lowercase().as_str() {
                     "role" => match TempStaffRole::parse(&val_raw) {
                         Ok(r) => TempGrantKind::Role(r),
-                        Err(e) => return Some((temp_perm_err_status(&e), encode_error_json(&e.to_string()))),
+                        Err(e) => {
+                            return Some((
+                                temp_perm_err_status(&e),
+                                encode_error_json(&e.to_string()),
+                            ));
+                        }
                     },
                     "permission" | "perm" => TempGrantKind::Permission(val_raw),
-                    _ => return Some((400, encode_error_json("kind must be 'role' or 'permission'"))),
+                    _ => {
+                        return Some((
+                            400,
+                            encode_error_json("kind must be 'role' or 'permission'"),
+                        ));
+                    }
                 };
                 let granter = if perm_role < 3 {
                     return Some((
@@ -3168,7 +3255,12 @@ impl AdminHttpServer {
                     }
                     match GranterAuthority::permanent(&actor_name, perm_role, perm_set) {
                         Ok(g) => g,
-                        Err(e) => return Some((temp_perm_err_status(&e), encode_error_json(&e.to_string()))),
+                        Err(e) => {
+                            return Some((
+                                temp_perm_err_status(&e),
+                                encode_error_json(&e.to_string()),
+                            ));
+                        }
                     }
                 };
                 let Some(starts_at) = parse_json_u64(body_str, "starts_at_unix_secs") else {
@@ -3246,13 +3338,15 @@ impl AdminHttpServer {
                     std::collections::BTreeSet::new(),
                 ) {
                     Ok(g) => g,
-                    Err(e) => return Some((temp_perm_err_status(&e), encode_error_json(&e.to_string()))),
+                    Err(e) => {
+                        return Some((temp_perm_err_status(&e), encode_error_json(&e.to_string())));
+                    }
                 };
                 let Some(grant_id) = parse_json_str(body_str, "grant_id") else {
                     return Some((400, encode_error_json("missing grant_id")));
                 };
-                let reason = parse_json_str(body_str, "reason")
-                    .unwrap_or_else(|| "Revoked".to_owned());
+                let reason =
+                    parse_json_str(body_str, "reason").unwrap_or_else(|| "Revoked".to_owned());
                 let mut mgr = self
                     .features
                     .temp_permissions
@@ -3282,7 +3376,8 @@ impl AdminHttpServer {
                     .and_then(|s| parse_role_level(&s))
                     .or_else(|| parse_json_u64(body_str, "required_role").map(|n| n.min(4) as u8))
                     .unwrap_or(1);
-                let perm_name = parse_json_str(body_str, "permission").filter(|s| !s.trim().is_empty());
+                let perm_name =
+                    parse_json_str(body_str, "permission").filter(|s| !s.trim().is_empty());
                 let ace_guard = self.features.ace.as_ref().and_then(|a| a.lock().ok());
                 let mgr = self
                     .features
@@ -3295,11 +3390,17 @@ impl AdminHttpServer {
                         .is_some_and(|e| mgr.is_explicitly_denied(&subject, e, p))
                 });
                 let eff_role = mgr.effective_role_at(&subject, perm_role, now_unix);
-                let role_allowed =
-                    !explicitly_denied && mgr.check_role_at(&subject, perm_role, req_role, now_unix);
+                let role_allowed = !explicitly_denied
+                    && mgr.check_role_at(&subject, perm_role, req_role, now_unix);
                 let perm_allowed = !explicitly_denied
                     && perm_name.as_deref().is_some_and(|p| {
-                        mgr.check_permission_at(&subject, perm_role, ace_guard.as_deref(), p, now_unix)
+                        mgr.check_permission_at(
+                            &subject,
+                            perm_role,
+                            ace_guard.as_deref(),
+                            p,
+                            now_unix,
+                        )
                     });
                 let allowed = !explicitly_denied && (role_allowed || perm_allowed);
                 Some((
@@ -3331,7 +3432,12 @@ impl AdminHttpServer {
                     .temp_permissions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let items: Vec<String> = mgr.audit_history().iter().rev().map(|e| e.to_json()).collect();
+                let items: Vec<String> = mgr
+                    .audit_history()
+                    .iter()
+                    .rev()
+                    .map(|e| e.to_json())
+                    .collect();
                 Some((200, format!("[{}]", items.join(","))))
             }
             _ => None,
@@ -3365,7 +3471,12 @@ where
             .ok()
             .filter(|&id| id > 0)
             .map(PlayerId)
-            .ok_or_else(|| format!("missing valid numeric player_id for target '{}'", spec.target))
+            .ok_or_else(|| {
+                format!(
+                    "missing valid numeric player_id for target '{}'",
+                    spec.target
+                )
+            })
     };
 
     let run_req = |req: AdminApiRequest, label: &str, h: &mut F| -> Result<String, String> {
@@ -3452,17 +3563,17 @@ where
                 .cloned()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| spec.target.clone());
-            run_req(
-                AdminApiRequest::Console { command },
-                "/v1/console",
-                handler,
-            )
+            run_req(AdminApiRequest::Console { command }, "/v1/console", handler)
         }
         SensitiveAction::ModifyWhitelist => {
             if let Some(route) = spec.params.get("route")
                 && route.starts_with("/v1/whitelist/applications/")
             {
-                let payload = spec.params.get("payload").map(String::as_str).unwrap_or("{}");
+                let payload = spec
+                    .params
+                    .get("payload")
+                    .map(String::as_str)
+                    .unwrap_or("{}");
                 let (st, resp) = server
                     .execute_feature_admin_route_inner("POST", route, None, payload, header_str)
                     .ok_or_else(|| format!("unknown whitelist route '{route}'"))?;
@@ -3477,7 +3588,11 @@ where
                     .params
                     .get("whitelist_only")
                     .and_then(|v| v.parse::<bool>().ok()),
-                add: spec.params.get("add").cloned().filter(|s| !s.trim().is_empty()),
+                add: spec
+                    .params
+                    .get("add")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty()),
                 remove: spec
                     .params
                     .get("remove")
@@ -3485,9 +3600,15 @@ where
                     .filter(|s| !s.trim().is_empty()),
             };
             if patch.is_empty() {
-                return Err("modify_whitelist proposal requires whitelist_only, add, or remove".to_owned());
+                return Err(
+                    "modify_whitelist proposal requires whitelist_only, add, or remove".to_owned(),
+                );
             }
-            run_req(AdminApiRequest::SetWhitelist { patch }, "/v1/whitelist", handler)
+            run_req(
+                AdminApiRequest::SetWhitelist { patch },
+                "/v1/whitelist",
+                handler,
+            )
         }
         SensitiveAction::ModifyServerPolicy => {
             if let Some(weather) = spec.params.get("weather") {
@@ -3502,8 +3623,13 @@ where
                 );
             }
             if let Some(route) = spec.params.get("route") {
-                let payload = spec.params.get("payload").map(String::as_str).unwrap_or("{}");
-                if route.starts_with("/v1/rules/") || route.starts_with("/v1/ops/resource-config/") {
+                let payload = spec
+                    .params
+                    .get("payload")
+                    .map(String::as_str)
+                    .unwrap_or("{}");
+                if route.starts_with("/v1/rules/") || route.starts_with("/v1/ops/resource-config/")
+                {
                     let (st, resp) = server
                         .execute_feature_admin_route_inner("POST", route, None, payload, header_str)
                         .ok_or_else(|| format!("unknown policy route '{route}'"))?;
@@ -3514,7 +3640,10 @@ where
                     };
                 }
             }
-            Err("modify_server_policy proposal requires weather or supported route+payload".to_owned())
+            Err(
+                "modify_server_policy proposal requires weather or supported route+payload"
+                    .to_owned(),
+            )
         }
         SensitiveAction::TriggerBackup => run_req(AdminApiRequest::Backup, "/v1/backup", handler),
         SensitiveAction::ScheduleRestart => {
@@ -3724,7 +3853,8 @@ fn parse_flat_json_params(body_str: &str) -> BTreeMap<String, String> {
             }
         } else {
             let start = i;
-            while i < bytes.len() && !matches!(bytes[i], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n') {
+            while i < bytes.len() && !matches!(bytes[i], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
+            {
                 i += 1;
             }
             let val = inner[start..i].trim().to_owned();
@@ -3882,12 +4012,21 @@ fn switches_patch_digest_hex(p: &SwitchesPatch) -> String {
         ("disable_sp_autosave", p.disable_sp_autosave),
         ("disable_character_switch", p.disable_character_switch),
         ("disable_story_phone_sms", p.disable_story_phone_sms),
-        ("disable_mission_markers_blips", p.disable_mission_markers_blips),
+        (
+            "disable_mission_markers_blips",
+            p.disable_mission_markers_blips,
+        ),
         ("disable_sp_random_events", p.disable_sp_random_events),
         ("disable_sp_criminal_profile", p.disable_sp_criminal_profile),
         ("disable_sp_story_hud", p.disable_sp_story_hud),
-        ("disable_pause_on_menu_or_focus", p.disable_pause_on_menu_or_focus),
-        ("disable_slowmo_special_ability", p.disable_slowmo_special_ability),
+        (
+            "disable_pause_on_menu_or_focus",
+            p.disable_pause_on_menu_or_focus,
+        ),
+        (
+            "disable_slowmo_special_ability",
+            p.disable_slowmo_special_ability,
+        ),
         ("disable_wanted", p.disable_wanted),
         ("disable_sp_economy", p.disable_sp_economy),
         ("disable_sp_shops_garages", p.disable_sp_shops_garages),
@@ -3895,7 +4034,10 @@ fn switches_patch_digest_hex(p: &SwitchesPatch) -> String {
         ("server_controls_respawn", p.server_controls_respawn),
         ("disable_achievements", p.disable_achievements),
         ("block_platform_online", p.block_platform_online),
-        ("server_controls_time_weather", p.server_controls_time_weather),
+        (
+            "server_controls_time_weather",
+            p.server_controls_time_weather,
+        ),
         ("server_controls_population", p.server_controls_population),
         ("disable_highlight_mode", p.disable_highlight_mode),
         ("disable_alarm_highlight", p.disable_alarm_highlight),
@@ -3977,9 +4119,7 @@ fn sensitive_action_for_request(
     let mut params = BTreeMap::new();
     match req {
         AdminApiRequest::Ban {
-            player_id,
-            minutes,
-            ..
+            player_id, minutes, ..
         } if minutes.is_none()
             || minutes.is_some_and(|m| u64::from(m) >= LONG_BAN_APPROVAL_THRESHOLD_MINUTES) =>
         {
@@ -4023,12 +4163,20 @@ fn sensitive_action_for_request(
             if let Some(ref rem) = patch.remove {
                 params.insert("remove".to_owned(), rem.clone());
             }
-            Some((SensitiveAction::ModifyWhitelist, "whitelist".to_owned(), params))
+            Some((
+                SensitiveAction::ModifyWhitelist,
+                "whitelist".to_owned(),
+                params,
+            ))
         }
         AdminApiRequest::SetSwitches { patch } => {
             params.insert("operation".to_owned(), "set_switches".to_owned());
             params.insert("patch_blake3".to_owned(), switches_patch_digest_hex(patch));
-            Some((SensitiveAction::ModifyServerPolicy, "server".to_owned(), params))
+            Some((
+                SensitiveAction::ModifyServerPolicy,
+                "server".to_owned(),
+                params,
+            ))
         }
         AdminApiRequest::SetWorldPolicy { patch } => {
             params.insert("operation".to_owned(), "set_world_policy".to_owned());
@@ -4062,12 +4210,23 @@ fn sensitive_action_for_request(
             if let Some(ref w) = patch.weather {
                 params.insert("weather".to_owned(), w.clone());
             }
-            Some((SensitiveAction::ModifyServerPolicy, "server".to_owned(), params))
+            Some((
+                SensitiveAction::ModifyServerPolicy,
+                "server".to_owned(),
+                params,
+            ))
         }
         AdminApiRequest::SetLoadingScreen { patch } => {
             params.insert("operation".to_owned(), "set_loading_screen".to_owned());
-            params.insert("patch_blake3".to_owned(), loading_screen_patch_digest_hex(patch));
-            Some((SensitiveAction::ModifyServerPolicy, "server".to_owned(), params))
+            params.insert(
+                "patch_blake3".to_owned(),
+                loading_screen_patch_digest_hex(patch),
+            );
+            Some((
+                SensitiveAction::ModifyServerPolicy,
+                "server".to_owned(),
+                params,
+            ))
         }
         AdminApiRequest::SaveSetup { patch } => {
             params.insert("operation".to_owned(), "save_setup".to_owned());
@@ -4089,17 +4248,29 @@ fn sensitive_action_for_request(
             if let Some(ref v) = patch.onesync_population_mode {
                 params.insert("onesync_population_mode".to_owned(), v.clone());
             }
-            Some((SensitiveAction::ModifyServerPolicy, "server".to_owned(), params))
+            Some((
+                SensitiveAction::ModifyServerPolicy,
+                "server".to_owned(),
+                params,
+            ))
         }
         AdminApiRequest::StageStarter(mode) => {
             params.insert("operation".to_owned(), "stage_starter".to_owned());
             params.insert("starter".to_owned(), format!("{mode:?}"));
-            Some((SensitiveAction::ModifyServerPolicy, "server".to_owned(), params))
+            Some((
+                SensitiveAction::ModifyServerPolicy,
+                "server".to_owned(),
+                params,
+            ))
         }
         AdminApiRequest::ApplyRecipe(recipe) => {
             params.insert("operation".to_owned(), "apply_recipe".to_owned());
             params.insert("recipe".to_owned(), recipe.id().to_owned());
-            Some((SensitiveAction::ModifyServerPolicy, "server".to_owned(), params))
+            Some((
+                SensitiveAction::ModifyServerPolicy,
+                "server".to_owned(),
+                params,
+            ))
         }
         AdminApiRequest::Backup => {
             Some((SensitiveAction::TriggerBackup, "sqlite".to_owned(), params))
@@ -4109,16 +4280,30 @@ fn sensitive_action_for_request(
             body: Some(payload),
         } => {
             params.insert("operation".to_owned(), "schedule".to_owned());
-            params.insert("payload_blake3".to_owned(), canonical_payload_digest_hex(payload));
-            Some((SensitiveAction::ScheduleRestart, "server".to_owned(), params))
+            params.insert(
+                "payload_blake3".to_owned(),
+                canonical_payload_digest_hex(payload),
+            );
+            Some((
+                SensitiveAction::ScheduleRestart,
+                "server".to_owned(),
+                params,
+            ))
         }
         AdminApiRequest::Maintenance {
             supervisor: true,
             body: Some(payload),
         } => {
             params.insert("operation".to_owned(), "supervisor".to_owned());
-            params.insert("payload_blake3".to_owned(), canonical_payload_digest_hex(payload));
-            Some((SensitiveAction::ModifyServerPolicy, "server".to_owned(), params))
+            params.insert(
+                "payload_blake3".to_owned(),
+                canonical_payload_digest_hex(payload),
+            );
+            Some((
+                SensitiveAction::ModifyServerPolicy,
+                "server".to_owned(),
+                params,
+            ))
         }
         _ => None,
     }
@@ -4251,10 +4436,7 @@ fn extract_top_level_json_object(body: &str, field_name: &str) -> Option<String>
 
 fn parse_json_u64(body: &str, key: &str) -> Option<u64> {
     let val = find_json_field_value(body, key)?;
-    let end = val
-        .bytes()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
+    let end = val.bytes().take_while(|b| b.is_ascii_digit()).count();
     if end == 0 {
         return None;
     }
@@ -4608,7 +4790,11 @@ fn is_allowed_admin_host(host_header: Option<&str>, local_addr: SocketAddr) -> b
 }
 
 impl AdminHttpServer {
-    fn check_admin_host(&self, host_header: Option<&str>, peer_ip: IpAddr) -> Result<(), &'static str> {
+    fn check_admin_host(
+        &self,
+        host_header: Option<&str>,
+        peer_ip: IpAddr,
+    ) -> Result<(), &'static str> {
         if is_allowed_admin_host(host_header, self.local_addr) {
             return Ok(());
         }
@@ -4623,7 +4809,9 @@ impl AdminHttpServer {
         if !self.allowed_origins.is_empty() && !self.trusted_proxies.contains(&peer_ip) {
             return Err("peer IP is not in AMERICASM_ADMIN_TRUSTED_PROXIES for remote Host header");
         }
-        Err("Host header is not permitted for this bind address; use loopback or configure AMERICASM_ADMIN_ALLOWED_ORIGINS + AMERICASM_ADMIN_TRUSTED_PROXIES")
+        Err(
+            "Host header is not permitted for this bind address; use loopback or configure AMERICASM_ADMIN_ALLOWED_ORIGINS + AMERICASM_ADMIN_TRUSTED_PROXIES",
+        )
     }
 
     fn check_admin_origin(
@@ -4663,7 +4851,11 @@ impl AdminHttpServer {
             }
             return Ok(());
         }
-        if !self.allowed_origins.iter().any(|allowed| allowed == &parsed) {
+        if !self
+            .allowed_origins
+            .iter()
+            .any(|allowed| allowed == &parsed)
+        {
             return Err(if self.local_addr.ip().is_loopback() {
                 "origin is not listed in AMERICASM_ADMIN_ALLOWED_ORIGINS (use loopback or configure an explicit https:// origin)"
             } else {
@@ -4673,7 +4865,9 @@ impl AdminHttpServer {
         if let Some(proto) = forwarded_proto.map(str::trim).filter(|s| !s.is_empty())
             && !proto.eq_ignore_ascii_case("https")
         {
-            return Err("reverse proxy sent non-https X-Forwarded-Proto; terminate TLS before forwarding");
+            return Err(
+                "reverse proxy sent non-https X-Forwarded-Proto; terminate TLS before forwarding",
+            );
         }
         if !self.trusted_proxies.is_empty() && !self.trusted_proxies.contains(&peer_ip) {
             return Err("request peer is not listed in AMERICASM_ADMIN_TRUSTED_PROXIES");
@@ -6870,7 +7064,9 @@ mod tests {
         use super::AdminHttpServer;
         let mut http = AdminHttpServer::bind_web_panel("127.0.0.1:0", "test-admin").unwrap();
         let now = std::time::Instant::now();
-        let code = http.issue_panel_login_code(now).expect("loopback panel issues codes");
+        let code = http
+            .issue_panel_login_code(now)
+            .expect("loopback panel issues codes");
         let addr = http.local_addr();
         let mut send = |req: String| {
             let resp = http.process_request(
@@ -6891,8 +7087,14 @@ mod tests {
             )
         };
         let status = |cookie: &str, header: bool| {
-            let h = if header { "X-AmericasM-Panel: 1\r\n" } else { "" };
-            format!("GET /v1/status HTTP/1.1\r\nHost: {addr}\r\n{h}Cookie: am_panel={cookie}\r\n\r\n")
+            let h = if header {
+                "X-AmericasM-Panel: 1\r\n"
+            } else {
+                ""
+            };
+            format!(
+                "GET /v1/status HTTP/1.1\r\nHost: {addr}\r\n{h}Cookie: am_panel={cookie}\r\n\r\n"
+            )
         };
         // No header: refused before the code is looked at (and the code stays valid).
         let no_header = format!(
@@ -6908,7 +7110,10 @@ mod tests {
             .expect("cookie set")
             .to_owned();
         assert!(ok.contains("HttpOnly; SameSite=Strict"));
-        assert!(send(login(&code)).starts_with("HTTP/1.1 401"), "replay refused");
+        assert!(
+            send(login(&code)).starts_with("HTTP/1.1 401"),
+            "replay refused"
+        );
         assert!(send(status(&cookie, true)).starts_with("HTTP/1.1 200"));
         assert!(
             send(status(&cookie, false)).starts_with("HTTP/1.1 401"),
@@ -6946,22 +7151,33 @@ mod tests {
         assert!(send("Authorization: Bearer nope\r\n").starts_with("HTTP/1.1 401"));
         let ok = send("Authorization: Bearer test-admin\r\n");
         assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
-        assert!(ok.contains(&format!(r#""link":"http://{addr}/?code="#)), "{ok}");
+        assert!(
+            ok.contains(&format!(r#""link":"http://{addr}/?code="#)),
+            "{ok}"
+        );
     }
 
     #[test]
     fn panel_sign_in_off_when_not_loopback_or_api_only() {
         use super::AdminHttpServer;
         let mut api = AdminHttpServer::bind("127.0.0.1:0", "test-admin").unwrap();
-        assert!(api.issue_panel_login_code(std::time::Instant::now()).is_none());
+        assert!(
+            api.issue_panel_login_code(std::time::Instant::now())
+                .is_none()
+        );
         let mut open = AdminHttpServer::bind_web_panel("0.0.0.0:0", "test-admin").unwrap();
-        assert!(open.issue_panel_login_code(std::time::Instant::now()).is_none());
+        assert!(
+            open.issue_panel_login_code(std::time::Instant::now())
+                .is_none()
+        );
     }
 
     #[test]
     fn setup_wizard_uses_plain_words_outside_advanced() {
         let html = super::BUILTIN_SETUP_HTML;
-        let start = html.find("<details id=\"advanced\"").expect("advanced section");
+        let start = html
+            .find("<details id=\"advanced\"")
+            .expect("advanced section");
         let end = html[start..].find("</details>").expect("advanced end") + start;
         let outside = format!("{}{}", &html[..start], &html[end..]);
         // Advanced mode shows every setting by its engine name on purpose.
@@ -6969,22 +7185,36 @@ mod tests {
         let easy = outside.find("<div id=\"easy-mode\"").expect("easy mode");
         assert!(adv < easy);
         let outside = format!("{}{}", &outside[..adv], &outside[easy..]);
-        for word in ["OneSync", "onesync", "bind", "UDP", "TCP", "tick", "LMP", "toml"] {
+        for word in [
+            "OneSync", "onesync", "bind", "UDP", "TCP", "tick", "LMP", "toml",
+        ] {
             // Element ids and attribute values are not shown to people.
             let shown: String = outside
                 .split('<')
                 .filter_map(|part| part.split_once('>').map(|(_, text)| text))
                 .collect();
-            assert!(!shown.contains(word), "engine word {word} shown outside Advanced");
+            assert!(
+                !shown.contains(word),
+                "engine word {word} shown outside Advanced"
+            );
         }
-        for step in ["What is your server called?", "What kind of server?", "Who can join?", "Check and save"] {
+        for step in [
+            "What is your server called?",
+            "What kind of server?",
+            "Who can join?",
+            "Check and save",
+        ] {
             assert!(html.contains(step), "missing step {step}");
         }
         for kind in ["Freeroam", "Roleplay", "Game modes", "Empty"] {
             assert!(html.contains(&format!("<strong>{kind}</strong>")));
         }
         assert!(html.contains("64 is fine for most servers."));
-        for choice in ["id=\"mode-easy\"", "id=\"mode-advanced\"", "id=\"raw-text\""] {
+        for choice in [
+            "id=\"mode-easy\"",
+            "id=\"mode-advanced\"",
+            "id=\"raw-text\"",
+        ] {
             assert!(html.contains(choice), "missing {choice}");
         }
     }
@@ -7457,7 +7687,10 @@ mod tests {
             "panel.example.com",
             "Origin: https://panel.example.com\r\nX-Forwarded-Proto: https\r\n",
         );
-        assert_eq!(st_https, 200, "configured HTTPS origin via trusted proxy must succeed");
+        assert_eq!(
+            st_https, 200,
+            "configured HTTPS origin via trusted proxy must succeed"
+        );
 
         let (st_https_443, _) = post(
             &mut srv,
@@ -7472,7 +7705,10 @@ mod tests {
             &addr.to_string(),
             "Origin: http://insecure.example.com\r\n",
         );
-        assert_eq!(st_http_pub, 403, "plaintext public origin must be denied: {body_http_pub}");
+        assert_eq!(
+            st_http_pub, 403,
+            "plaintext public origin must be denied: {body_http_pub}"
+        );
 
         // Wrong origin remains denied with diagnostic hint
         let (st_evil, body_evil) = post(
@@ -7481,7 +7717,10 @@ mod tests {
             "Origin: https://evil.example.com\r\n",
         );
         assert_eq!(st_evil, 403);
-        assert!(body_evil.contains("forbidden origin") && body_evil.contains("hint"), "{body_evil}");
+        assert!(
+            body_evil.contains("forbidden origin") && body_evil.contains("hint"),
+            "{body_evil}"
+        );
 
         // Downgraded X-Forwarded-Proto: http from proxy is denied
         let (st_downgrade, body_down) = post(
@@ -7489,7 +7728,10 @@ mod tests {
             "panel.example.com",
             "Origin: https://panel.example.com\r\nX-Forwarded-Proto: http\r\n",
         );
-        assert_eq!(st_downgrade, 403, "http X-Forwarded-Proto must be denied: {body_down}");
+        assert_eq!(
+            st_downgrade, 403,
+            "http X-Forwarded-Proto must be denied: {body_down}"
+        );
         assert!(body_down.contains("hint"), "{body_down}");
 
         // Loopback origin continues to work
@@ -7576,14 +7818,17 @@ mod tests {
             "MyServer.LAN:80",
             "Origin: http://myserver.lan\r\n",
         );
-        assert_eq!(st_http80, 200, "http default :80 normalization must match: {body_http80}");
-
-        let (st_https443, body_https443) = post(
-            &mut srv,
-            "panel.lan",
-            "Origin: https://PANEL.LAN:443\r\n",
+        assert_eq!(
+            st_http80, 200,
+            "http default :80 normalization must match: {body_http80}"
         );
-        assert_eq!(st_https443, 200, "https default :443 normalization must match: {body_https443}");
+
+        let (st_https443, body_https443) =
+            post(&mut srv, "panel.lan", "Origin: https://PANEL.LAN:443\r\n");
+        assert_eq!(
+            st_https443, 200,
+            "https default :443 normalization must match: {body_https443}"
+        );
 
         let (st_v6, body_v6) = post(
             &mut srv,
@@ -7598,22 +7843,31 @@ mod tests {
             "10.0.0.157:40120",
             "Origin: https://evil.attacker.com\r\n",
         );
-        assert_eq!(st_evil, 403, "cross-origin evil Origin must be blocked: {body_evil}");
-        assert!(body_evil.contains("forbidden origin") && body_evil.contains("same-origin"), "{body_evil}");
+        assert_eq!(
+            st_evil, 403,
+            "cross-origin evil Origin must be blocked: {body_evil}"
+        );
+        assert!(
+            body_evil.contains("forbidden origin") && body_evil.contains("same-origin"),
+            "{body_evil}"
+        );
 
         let (st_port_mismatch, body_port) = post(
             &mut srv,
             "10.0.0.157:40120",
             "Origin: http://10.0.0.157:9999\r\n",
         );
-        assert_eq!(st_port_mismatch, 403, "cross-port same-host Origin must be blocked: {body_port}");
-
-        let (st_scheme_port, body_sp) = post(
-            &mut srv,
-            "10.0.0.157:80",
-            "Origin: https://10.0.0.157\r\n",
+        assert_eq!(
+            st_port_mismatch, 403,
+            "cross-port same-host Origin must be blocked: {body_port}"
         );
-        assert_eq!(st_scheme_port, 403, "https default port must not match Host :80: {body_sp}");
+
+        let (st_scheme_port, body_sp) =
+            post(&mut srv, "10.0.0.157:80", "Origin: https://10.0.0.157\r\n");
+        assert_eq!(
+            st_scheme_port, 403,
+            "https default port must not match Host :80: {body_sp}"
+        );
 
         let (st_null, _) = post(&mut srv, "10.0.0.157:40120", "Origin: null\r\n");
         assert_eq!(st_null, 403, "opaque null Origin must be blocked");
@@ -7623,7 +7877,10 @@ mod tests {
             "10.0.0.157:40120",
             "Origin: http://10.0.0.157:40120\r\nOrigin: https://evil.attacker.com\r\n",
         );
-        assert_eq!(st_dup, 400, "duplicate Origin header must be rejected: {body_dup}");
+        assert_eq!(
+            st_dup, 400,
+            "duplicate Origin header must be rejected: {body_dup}"
+        );
 
         // 4. Loopback bind MUST remain strictly loopback-only (never accept non-loopback Origin
         //    even if Origin matches Host).

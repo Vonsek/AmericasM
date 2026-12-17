@@ -77,7 +77,10 @@ impl PresentationTarget {
     #[inline]
     pub fn pinned_bucket(&self) -> Option<u32> {
         match self {
-            Self::Bucket(b) | Self::BucketPlayers { routing_bucket: b, .. } => Some(*b),
+            Self::Bucket(b)
+            | Self::BucketPlayers {
+                routing_bucket: b, ..
+            } => Some(*b),
             Self::All | Self::Players(_) => None,
         }
     }
@@ -366,7 +369,9 @@ impl PresentationScheduler {
 
     /// Inspects an active event's current authoritative spec, if present.
     pub fn get_spec(&self, event_id: u64) -> Option<PresentationEventSpec> {
-        self.events.get(&event_id).map(ManagedPresentation::to_wire_spec)
+        self.events
+            .get(&event_id)
+            .map(ManagedPresentation::to_wire_spec)
     }
 
     /// Queries the authoritative `(media_pos_ms, paused, completed)` of `event_id` at `server_now_ms`.
@@ -449,10 +454,7 @@ impl PresentationScheduler {
         };
         spec.validate()?;
 
-        self.next_event_id = self
-            .next_event_id
-            .max(event_id.wrapping_add(1))
-            .max(1);
+        self.next_event_id = self.next_event_id.max(event_id.wrapping_add(1)).max(1);
 
         let managed = ManagedPresentation {
             event_id,
@@ -616,7 +618,11 @@ impl PresentationScheduler {
     ) -> Result<Vec<PresentationDelivery>, PresentationSchedulerError> {
         {
             let ev = self.get_owned_mut(requester, event_id)?;
-            if requester != "*" && !ev.control_caps.contains(PresentationControlCaps::CAN_CANCEL) {
+            if requester != "*"
+                && !ev
+                    .control_caps
+                    .contains(PresentationControlCaps::CAN_CANCEL)
+            {
                 return Err(PresentationSchedulerError::UnsupportedOperation {
                     event_id,
                     op: "cancel",
@@ -1011,7 +1017,10 @@ impl PresentationScheduler {
 
     fn remove_event(&mut self, event_id: u64) -> Option<ManagedPresentation> {
         let removed = self.events.remove(&event_id)?;
-        if let Some(count) = self.resource_counts.get_mut(removed.owner_resource.as_str()) {
+        if let Some(count) = self
+            .resource_counts
+            .get_mut(removed.owner_resource.as_str())
+        {
             *count = count.saturating_sub(1);
             if *count == 0 {
                 self.resource_counts.remove(removed.owner_resource.as_str());
@@ -1061,7 +1070,10 @@ mod tests {
         }
     }
 
-    fn countdown_req(start_server_ms: u64, target: PresentationTarget) -> SchedulePresentationRequest {
+    fn countdown_req(
+        start_server_ms: u64,
+        target: PresentationTarget,
+    ) -> SchedulePresentationRequest {
         SchedulePresentationRequest {
             start_server_ms,
             duration_ms: 5_000,
@@ -1082,13 +1094,13 @@ mod tests {
     #[test]
     fn bucket_targeting_and_legacy_capability_gating() {
         let mut sched = PresentationScheduler::new();
-        let peers = [
-            capable_peer(1, 0),
-            capable_peer(2, 7),
-            legacy_peer(3, 7),
-        ];
+        let peers = [capable_peer(1, 0), capable_peer(2, 7), legacy_peer(3, 7)];
         let (id, deliveries) = sched
-            .schedule("cinematic_core", countdown_req(10_000, PresentationTarget::Bucket(7)), &peers)
+            .schedule(
+                "cinematic_core",
+                countdown_req(10_000, PresentationTarget::Bucket(7)),
+                &peers,
+            )
             .unwrap();
         assert_eq!(id, 1);
         // Only player 2 (bucket 7 + CAP_PRESENTATION_SYNC) receives it; player 1 is bucket 0, player 3 is legacy.
@@ -1101,7 +1113,11 @@ mod tests {
         let mut sched = PresentationScheduler::new();
         let peers = [capable_peer(1, 0)];
         let (id, _) = sched
-            .schedule("res_a", countdown_req(1_000, PresentationTarget::All), &peers)
+            .schedule(
+                "res_a",
+                countdown_req(1_000, PresentationTarget::All),
+                &peers,
+            )
             .unwrap();
 
         // Another resource cannot pause it.
@@ -1180,7 +1196,11 @@ mod tests {
             )
             .unwrap();
         let (bucket_id, _) = sched
-            .schedule("res_a", countdown_req(1_000, PresentationTarget::Bucket(5)), &peers)
+            .schedule(
+                "res_a",
+                countdown_req(1_000, PresentationTarget::Bucket(5)),
+                &peers,
+            )
             .unwrap();
 
         // Player 1 disconnects -> solo_id auto-cancels, bucket_id stays alive.

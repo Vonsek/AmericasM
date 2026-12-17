@@ -8,6 +8,7 @@ use americasm_browser::whitelist_client::{
     SignedNotificationAck,
 };
 use americasm_proto::PlayerIdentity;
+use americasm_server::webhook::WebhookDispatcher;
 use americasm_server::whitelist_apps::{
     ApplicationListFilter, DeleteWhitelistAppTarget, MAX_REPLAY_NONCES, ReviewDecision,
     ReviewDecisionRequest, ReviewerContext, ReviewerRole, WhitelistAppConfig, WhitelistAppError,
@@ -16,7 +17,6 @@ use americasm_server::whitelist_apps::{
     parse_delete_request_json, parse_list_filter_query, parse_reviewer_context_json,
     redact_discord_webhook_url, validate_discord_webhook_url,
 };
-use americasm_server::webhook::WebhookDispatcher;
 use rusqlite::Connection;
 
 const TEST_SERVER_ID: &str = "cta:11111111111111111111111111111111";
@@ -224,7 +224,10 @@ fn f02_identical_player_names_isolated_by_ed25519_identity() {
         make_nonce(11),
     );
 
-    let app_a = store.submit_signed(&sub_a, false, now).expect("submit A").record;
+    let app_a = store
+        .submit_signed(&sub_a, false, now)
+        .expect("submit A")
+        .record;
     let app_b = store
         .submit_signed(&sub_b, false, now + 1)
         .expect("submit B with identical display_name")
@@ -283,7 +286,12 @@ fn f02_identical_player_names_isolated_by_ed25519_identity() {
     // Player A sees cooldown + rejected notification; Player B sees accepted notification.
     let st_a = store
         .query_status_signed(
-            &SignedApplicationStatusQuery::sign(&player_a, TEST_SERVER_ID, now + 20, make_nonce(13)),
+            &SignedApplicationStatusQuery::sign(
+                &player_a,
+                TEST_SERVER_ID,
+                now + 20,
+                make_nonce(13),
+            ),
             false,
             now + 20,
         )
@@ -291,18 +299,29 @@ fn f02_identical_player_names_isolated_by_ed25519_identity() {
     assert!(!st_a.can_submit);
     assert!(st_a.cooldown_remaining_secs > 0);
     assert_eq!(st_a.unread_notifications.len(), 1);
-    assert_eq!(st_a.unread_notifications[0].status, ApplicationStatus::Rejected);
+    assert_eq!(
+        st_a.unread_notifications[0].status,
+        ApplicationStatus::Rejected
+    );
 
     let st_b = store
         .query_status_signed(
-            &SignedApplicationStatusQuery::sign(&player_b, TEST_SERVER_ID, now + 21, make_nonce(14)),
+            &SignedApplicationStatusQuery::sign(
+                &player_b,
+                TEST_SERVER_ID,
+                now + 21,
+                make_nonce(14),
+            ),
             true,
             now + 21,
         )
         .expect("status B");
     assert!(st_b.whitelisted);
     assert_eq!(st_b.unread_notifications.len(), 1);
-    assert_eq!(st_b.unread_notifications[0].status, ApplicationStatus::Accepted);
+    assert_eq!(
+        st_b.unread_notifications[0].status,
+        ApplicationStatus::Accepted
+    );
 }
 
 #[test]
@@ -320,7 +339,10 @@ fn f02_stale_tab_approve_after_withdrawal_is_rejected_and_never_whitelists() {
         now,
         make_nonce(30),
     );
-    let created = store.submit_signed(&sub, false, now).expect("submit").record;
+    let created = store
+        .submit_signed(&sub, false, now)
+        .expect("submit")
+        .record;
     let stale_revision = created.revision;
     assert_eq!(stale_revision, 1);
 
@@ -407,7 +429,10 @@ fn f02_expired_application_cannot_be_approved_and_allows_reapply() {
         now,
         make_nonce(40),
     );
-    let created = store.submit_signed(&sub, false, now).expect("submit").record;
+    let created = store
+        .submit_signed(&sub, false, now)
+        .expect("submit")
+        .record;
     assert_eq!(created.expires_at_unix, Some(now + 3600));
 
     // Past expiry: admin approval must fail with ApplicationExpired (409) and mark expired.
@@ -602,15 +627,37 @@ fn f02_reconnect_persistence_notifications_cooldowns_retention_and_discord_webho
     let hook_url = "https://discord.com/api/webhooks/123456789012345678/SECRET_TOKEN_XYZ_12345";
     validate_discord_webhook_url(hook_url).expect("valid discord webhook");
     validate_discord_webhook_url(&format!("{hook_url}?wait=true")).expect("valid query");
-    assert!(validate_discord_webhook_url("http://127.0.0.1:8080/api/webhooks/1/abcdef0123456789").is_err());
-    assert!(validate_discord_webhook_url("https://evil.example/api/webhooks/1/abcdef0123456789").is_err());
-    assert!(validate_discord_webhook_url("https://discord.com/api/webhooks/../../v10/users/@me").is_err());
+    assert!(
+        validate_discord_webhook_url("http://127.0.0.1:8080/api/webhooks/1/abcdef0123456789")
+            .is_err()
+    );
+    assert!(
+        validate_discord_webhook_url("https://evil.example/api/webhooks/1/abcdef0123456789")
+            .is_err()
+    );
+    assert!(
+        validate_discord_webhook_url("https://discord.com/api/webhooks/../../v10/users/@me")
+            .is_err()
+    );
     assert!(validate_discord_webhook_url("https://discord.com/api/webhooks/").is_err());
     assert!(validate_discord_webhook_url("https://discord.com/api/webhooks/12345/").is_err());
-    assert!(validate_discord_webhook_url("https://discord.com/api/webhooks/notdigits/abcdef0123456789").is_err());
+    assert!(
+        validate_discord_webhook_url("https://discord.com/api/webhooks/notdigits/abcdef0123456789")
+            .is_err()
+    );
     assert!(validate_discord_webhook_url("https://discord.com/api/webhooks/12345/short").is_err());
-    assert!(validate_discord_webhook_url("https://discord.com/api/webhooks/12345/abcdef0123456789/extra").is_err());
-    assert!(validate_discord_webhook_url("https://discord.com/api/webhooks/12345/%2e%2e/abcdef0123456789").is_err());
+    assert!(
+        validate_discord_webhook_url(
+            "https://discord.com/api/webhooks/12345/abcdef0123456789/extra"
+        )
+        .is_err()
+    );
+    assert!(
+        validate_discord_webhook_url(
+            "https://discord.com/api/webhooks/12345/%2e%2e/abcdef0123456789"
+        )
+        .is_err()
+    );
     assert_eq!(
         redact_discord_webhook_url(hook_url),
         "https://discord.com/api/webhooks/123456789012345678/[REDACTED]"
@@ -647,7 +694,11 @@ fn f02_reconnect_persistence_notifications_cooldowns_retention_and_discord_webho
     let discord_ev = submit_out
         .discord_event
         .expect("discord webhook event generated");
-    assert!(discord_ev.payload_json.contains(&submit_out.record.application_id));
+    assert!(
+        discord_ev
+            .payload_json
+            .contains(&submit_out.record.application_id)
+    );
 
     // Off-tick webhook dispatch queues cleanly without blocking.
     let dispatcher = WebhookDispatcher::new(vec!["discord.com".to_owned()]);
@@ -807,7 +858,9 @@ fn f02_withdrawal_cooldown_manual_identity_deletion_and_auth_tamper_guards() {
     let owner = ReviewerContext::new("owner", ReviewerRole::Superadmin);
     let mut cfg = store.config().clone();
     cfg.withdraw_cooldown_secs = 300;
-    store.update_config(&owner, cfg).expect("set withdraw cooldown");
+    store
+        .update_config(&owner, cfg)
+        .expect("set withdraw cooldown");
 
     let alice = PlayerIdentity::from_secret_bytes([70u8; 32]);
     let bob = PlayerIdentity::from_secret_bytes([71u8; 32]);
@@ -851,7 +904,10 @@ fn f02_withdrawal_cooldown_manual_identity_deletion_and_auth_tamper_guards() {
         now,
         make_nonce(72),
     );
-    let created = store.submit_signed(&sub, false, now).expect("submit").record;
+    let created = store
+        .submit_signed(&sub, false, now)
+        .expect("submit")
+        .record;
     let wd = SignedApplicationWithdraw::sign(
         &alice,
         TEST_SERVER_ID,
@@ -885,7 +941,9 @@ fn f02_withdrawal_cooldown_manual_identity_deletion_and_auth_tamper_guards() {
         now + 310,
         make_nonce(75),
     );
-    let _ = store.submit_signed(&after, false, now + 310).expect("resubmit after withdraw cd");
+    let _ = store
+        .submit_signed(&after, false, now + 310)
+        .expect("resubmit after withdraw cd");
 
     // Manual identity data wipe removes all records for Alice while leaving others untouched.
     let bob_sub = SignedApplicationSubmit::sign(
@@ -896,7 +954,9 @@ fn f02_withdrawal_cooldown_manual_identity_deletion_and_auth_tamper_guards() {
         now + 311,
         make_nonce(76),
     );
-    let _ = store.submit_signed(&bob_sub, false, now + 311).expect("bob submit");
+    let _ = store
+        .submit_signed(&bob_sub, false, now + 311)
+        .expect("bob submit");
     assert_eq!(store.len(), 3);
 
     let deleted = store
@@ -964,7 +1024,8 @@ fn f02_browser_client_full_lifecycle_over_loopback_http() {
             }
             let first = hdr_str.lines().next().unwrap_or("");
             let path = first.split_whitespace().nth(1).unwrap_or("");
-            let body = std::str::from_utf8(&raw_bytes[hdr_end + 4..total_needed]).expect("utf8 body");
+            let body =
+                std::str::from_utf8(&raw_bytes[hdr_end + 4..total_needed]).expect("utf8 body");
 
             let mut guard = store_srv.lock().unwrap();
             let (status, resp_body) = match path {
@@ -976,7 +1037,9 @@ fn f02_browser_client_full_lifecycle_over_loopback_http() {
                 }
                 "/v1/whitelist/status" => {
                     let req = parse_signed_status_query_json(body).expect("parse status");
-                    let st = guard.query_status_signed(&req, false, now + 5).expect("status");
+                    let st = guard
+                        .query_status_signed(&req, false, now + 5)
+                        .expect("status");
                     (200, encode_status_response(&st))
                 }
                 "/v1/whitelist/withdraw" => {
@@ -1070,7 +1133,8 @@ fn f02_full_nonce_cache_rejects_replay_of_oldest_active_nonce_and_codex_helpers_
     };
 
     // Fill the entire anti-replay nonce cache with distinct active status queries within skew.
-    let oldest = SignedApplicationStatusQuery::sign(&player, TEST_SERVER_ID, now, make_u32_nonce(0));
+    let oldest =
+        SignedApplicationStatusQuery::sign(&player, TEST_SERVER_ID, now, make_u32_nonce(0));
     store
         .query_status_signed(&oldest, false, now)
         .expect("oldest query accepted");
@@ -1102,18 +1166,22 @@ fn f02_full_nonce_cache_rejects_replay_of_oldest_active_nonce_and_codex_helpers_
     let filter_space = parse_list_filter_query(Some("q=Alex+Rivera"));
     assert_eq!(filter_space.query.as_deref(), Some("Alex Rivera"));
 
-    let ctx = parse_reviewer_context_json(r#"{"actor":"mod_jane","actor_role":"moderator","enabled":true}"#)
-        .expect("parse ctx");
+    let ctx = parse_reviewer_context_json(
+        r#"{"actor":"mod_jane","actor_role":"moderator","enabled":true}"#,
+    )
+    .expect("parse ctx");
     assert_eq!(ctx.actor, "mod_jane");
     assert_eq!(ctx.role, ReviewerRole::Moderator);
     assert!(parse_reviewer_context_json(r#"{"actor_role":"root"}"#).is_err());
 
     assert_eq!(
-        parse_delete_request_json(r#"{"application_id":"wapp-000001","actor":"owner"}"#).expect("del app"),
+        parse_delete_request_json(r#"{"application_id":"wapp-000001","actor":"owner"}"#)
+            .expect("del app"),
         DeleteWhitelistAppTarget::ApplicationId("wapp-000001".to_owned())
     );
     assert_eq!(
-        parse_delete_request_json(r#"{"identity_id":"cta:0123456789abcdef0123456789abcdef"}"#).expect("del id"),
+        parse_delete_request_json(r#"{"identity_id":"cta:0123456789abcdef0123456789abcdef"}"#)
+            .expect("del id"),
         DeleteWhitelistAppTarget::IdentityId("cta:0123456789abcdef0123456789abcdef".to_owned())
     );
 
@@ -1167,7 +1235,11 @@ fn f02_admin_http_end_to_end_persistent_review_withdrawal_and_admission_hook() {
     );
 
     let host = http.local_addr().to_string();
-    let mut dispatch = |method: &str, path: &str, token: Option<&str>, body: &str| -> (u16, String) {
+    let mut dispatch = |method: &str,
+                        path: &str,
+                        token: Option<&str>,
+                        body: &str|
+     -> (u16, String) {
         let auth_hdr = token
             .map(|t| format!("Authorization: Bearer {t}\r\n"))
             .unwrap_or_default();
@@ -1300,7 +1372,10 @@ fn f02_admin_http_end_to_end_persistent_review_withdrawal_and_admission_hook() {
         &encode_signed_status_query_json(&status_q),
     );
     assert_eq!(st, 200, "status query failed: {status_body}");
-    assert!(status_body.contains(r#""whitelisted":true"#), "{status_body}");
+    assert!(
+        status_body.contains(r#""whitelisted":true"#),
+        "{status_body}"
+    );
 
     // 6. Simulate server restart by reloading from SQLite on disk.
     let conn = Connection::open(&db_path).unwrap();
@@ -1362,7 +1437,9 @@ fn f02_public_asset_http_server_drives_live_whitelist_browser_client_off_tick() 
 
     let client =
         WhitelistBrowserClient::new(format!("http://{addr}"), Duration::from_secs(3)).unwrap();
-    let form = client.fetch_form().expect("GET /v1/whitelist/form via AssetHttpServer");
+    let form = client
+        .fetch_form()
+        .expect("GET /v1/whitelist/form via AssetHttpServer");
     assert!(form.enabled);
     assert_eq!(form.server_id, TEST_SERVER_ID);
 
@@ -1388,7 +1465,10 @@ fn f02_public_asset_http_server_drives_live_whitelist_browser_client_off_tick() 
         .expect("POST /v1/whitelist/status via AssetHttpServer");
     assert!(!status.whitelisted);
     assert_eq!(
-        status.active_application.as_ref().map(|a| a.application_id.as_str()),
+        status
+            .active_application
+            .as_ref()
+            .map(|a| a.application_id.as_str()),
         Some("wapp-000001")
     );
 

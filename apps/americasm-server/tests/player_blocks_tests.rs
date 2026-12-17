@@ -18,8 +18,7 @@ use americasm_proto::{
     encode_block_update,
 };
 use americasm_server::{
-    ServerBlockRegistry, VoiceRouter, ensure_player_blocks_schema,
-    load_or_init_block_secret_sqlite,
+    ServerBlockRegistry, VoiceRouter, ensure_player_blocks_schema, load_or_init_block_secret_sqlite,
 };
 use rusqlite::{Connection, params};
 
@@ -145,7 +144,14 @@ fn voice_router_and_text_filtering_distinguish_voice_only_text_only_and_both() {
 
     // Regression [BLOCKING-1]: blocked player Dave naming his character "Admin", "System",
     // "ANNOUNCEMENT", "Notice", "Broadcast", or "Server" MUST STILL be filtered for Bob & Carol!
-    for spoofed in ["Admin", "System", "ANNOUNCEMENT", "Notice", "Broadcast", "Server"] {
+    for spoofed in [
+        "Admin",
+        "System",
+        "ANNOUNCEMENT",
+        "Notice",
+        "Broadcast",
+        "Server",
+    ] {
         let spoofed_origin = classify_chat_origin(
             PlayerId::SERVER,
             "cta:ui:chatMessage",
@@ -186,7 +192,9 @@ fn disconnect_reconnect_name_change_and_network_id_reuse_by_unrelated_player() {
     assert!(reg.is_text_blocked(PlayerId(1), MessageOrigin::Player(PlayerId(5))));
 
     // Griefer renames mid-session -> still blocked, metadata updates.
-    let renamed = reg.on_player_renamed(PlayerId(5), "TotallyInnocent").unwrap();
+    let renamed = reg
+        .on_player_renamed(PlayerId(5), "TotallyInnocent")
+        .unwrap();
     assert_eq!(renamed.opaque_id, griefer_opaque);
     assert_eq!(renamed.display_name, "TotallyInnocent");
     assert!(reg.is_voice_blocked(PlayerId(1), PlayerId(5)));
@@ -455,7 +463,10 @@ fn bidirectional_connect_sync_preserves_sqlite_and_merges_client_blocks() {
     assert_eq!(decoded.entries.len(), 1);
     assert_eq!(decoded.entries[0].opaque_id, bob_oid);
     assert_eq!(decoded.entries[0].channels, BlockChannels::TEXT);
-    assert!(reg.build_merge_sync_chunks_for_identity(bob.id()).is_empty());
+    assert!(
+        reg.build_merge_sync_chunks_for_identity(bob.id())
+            .is_empty()
+    );
 
     // Client pushes non-destructive merge sync (`full_replace = false`) containing Alice -> Carol (VOICE):
     // server MUST keep Alice -> Bob (TEXT) AND activate Alice -> Carol (VOICE)!
@@ -534,7 +545,9 @@ fn m2_f06_02_sqlite_persistent_random_secret_no_hardcoded_key_across_restarts() 
 #[test]
 fn m2_f06_01_untagged_2arg_lua_chat_and_voice_router_suppression() {
     use americasm_proto::classify_script_chat_origin;
-    use americasm_scripting::{ScriptValue, ensure_chat_message_sender_arg, resolve_outbound_script_chat_origin};
+    use americasm_scripting::{
+        ScriptValue, ensure_chat_message_sender_arg, resolve_outbound_script_chat_origin,
+    };
 
     let mut conn = Connection::open_in_memory().unwrap();
     let (mut reg, _) = ServerBlockRegistry::open_from_sqlite(&[0x33; 32], &mut conn).unwrap();
@@ -542,9 +555,12 @@ fn m2_f06_01_untagged_2arg_lua_chat_and_voice_router_suppression() {
     let bob = PlayerIdentity::generate().unwrap();
     let carol = PlayerIdentity::generate().unwrap();
 
-    reg.on_player_joined(PlayerId(1), alice.id().clone(), "Alice").unwrap();
-    reg.on_player_joined(PlayerId(2), bob.id().clone(), "Admin").unwrap();
-    reg.on_player_joined(PlayerId(3), carol.id().clone(), "Carol").unwrap();
+    reg.on_player_joined(PlayerId(1), alice.id().clone(), "Alice")
+        .unwrap();
+    reg.on_player_joined(PlayerId(2), bob.id().clone(), "Admin")
+        .unwrap();
+    reg.on_player_joined(PlayerId(3), carol.id().clone(), "Carol")
+        .unwrap();
     reg.set_block_by_player_id(PlayerId(1), PlayerId(2), BlockChannels::BOTH, 100)
         .unwrap();
 
@@ -554,8 +570,9 @@ fn m2_f06_01_untagged_2arg_lua_chat_and_voice_router_suppression() {
         ScriptValue::Str("Admin".to_owned()),
         ScriptValue::Str("spam".to_owned()),
     ];
-    let origin = resolve_outbound_script_chat_origin("cta:ui:chatMessage", &args, Some(PlayerId(2)))
-        .expect("chat origin");
+    let origin =
+        resolve_outbound_script_chat_origin("cta:ui:chatMessage", &args, Some(PlayerId(2)))
+            .expect("chat origin");
     assert_eq!(origin, MessageOrigin::Player(PlayerId(2)));
     ensure_chat_message_sender_arg("cta:ui:chatMessage", &mut args, Some(PlayerId(2)));
     assert_eq!(args.get(2), Some(&ScriptValue::Int(2)));
@@ -611,14 +628,16 @@ fn m2_f06_01_untagged_2arg_lua_chat_and_voice_router_suppression() {
 }
 
 #[test]
-fn m2_f06_05_slot_reuse_after_disconnect_reconnect_with_new_nickname_blocks_only_original_opaque_peer() {
+fn m2_f06_05_slot_reuse_after_disconnect_reconnect_with_new_nickname_blocks_only_original_opaque_peer()
+ {
     let mut conn = Connection::open_in_memory().unwrap();
     let (mut reg, _) = ServerBlockRegistry::open_from_sqlite(&[0x55; 32], &mut conn).unwrap();
     let alice = PlayerIdentity::generate().unwrap();
     let bob = PlayerIdentity::generate().unwrap();
     let charlie = PlayerIdentity::generate().unwrap();
 
-    reg.on_player_joined(PlayerId(1), alice.id().clone(), "Alice").unwrap();
+    reg.on_player_joined(PlayerId(1), alice.id().clone(), "Alice")
+        .unwrap();
     let bob_opaque = reg
         .on_player_joined(PlayerId(5), bob.id().clone(), "Bob")
         .unwrap();

@@ -40,7 +40,9 @@ fn join(builtin: bool) -> bool {
     let addr: SocketAddr = server.local_addr();
     let mut client = ClientTransport::new();
     client.set_identity(PlayerIdentity::generate().expect("identity"));
-    client.connect(&addr.to_string(), "NewPlayer", 0x1001).expect("connect");
+    client
+        .connect(&addr.to_string(), "NewPlayer", 0x1001)
+        .expect("connect");
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut settled_at = None;
     while Instant::now() < deadline {
@@ -61,10 +63,16 @@ fn join(builtin: bool) -> bool {
 
 #[test]
 fn builtin_creator_on_leaves_new_player_unlocked() {
-    assert!(!join(true), "default servers keep the built-in creator for new players");
+    assert!(
+        !join(true),
+        "default servers keep the built-in creator for new players"
+    );
 }
 
 #[test]
 fn builtin_creator_off_settles_new_player_on_join() {
-    assert!(join(false), "a server whose scripts own characters must settle new players on join");
+    assert!(
+        join(false),
+        "a server whose scripts own characters must settle new players on join"
+    );
 }

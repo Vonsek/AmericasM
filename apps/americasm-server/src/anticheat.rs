@@ -447,32 +447,132 @@ pub struct VehicleSpeedEnvelopeEntry {
 /// archetype hash (unknown/custom vehicles fall back safely to [`MovementMode::GroundVehicle`]).
 pub const VEHICLE_SPEED_ENVELOPE_TABLE: &[VehicleSpeedEnvelopeEntry] = &[
     // Ambient transit / rail
-    VehicleSpeedEnvelopeEntry { archetype_key: RAGE9_TRANSIT_TAXI_KEY, name: "taxi", class: VehicleSpeedClass::Transit },
-    VehicleSpeedEnvelopeEntry { archetype_key: RAGE9_TRANSIT_CABBY_KEY, name: "cabby", class: VehicleSpeedClass::Transit },
-    VehicleSpeedEnvelopeEntry { archetype_key: RAGE9_TRANSIT_BUS_KEY, name: "bus", class: VehicleSpeedClass::Transit },
-    VehicleSpeedEnvelopeEntry { archetype_key: RAGE9_TRANSIT_AIRBUS_KEY, name: "airbus", class: VehicleSpeedClass::Transit },
-    VehicleSpeedEnvelopeEntry { archetype_key: RAGE9_TRANSIT_COACH_KEY, name: "coach", class: VehicleSpeedClass::Transit },
-    VehicleSpeedEnvelopeEntry { archetype_key: RAGE9_TRANSIT_TOURBUS_KEY, name: "tourbus", class: VehicleSpeedClass::Transit },
-    VehicleSpeedEnvelopeEntry { archetype_key: RAGE9_TRANSIT_RENTALBUS_KEY, name: "rentalbus", class: VehicleSpeedClass::Transit },
-    VehicleSpeedEnvelopeEntry { archetype_key: RAGE9_TRANSIT_CABLECAR_KEY, name: "cablecar", class: VehicleSpeedClass::Transit },
-    VehicleSpeedEnvelopeEntry { archetype_key: RAGE9_TRANSIT_FREIGHT_KEY, name: "freight", class: VehicleSpeedClass::Transit },
-    VehicleSpeedEnvelopeEntry { archetype_key: RAGE9_TRANSIT_METROTRAIN_KEY, name: "metrotrain", class: VehicleSpeedClass::Transit },
-    VehicleSpeedEnvelopeEntry { archetype_key: RAGE9_TRANSIT_TRAM_KEY, name: "tram", class: VehicleSpeedClass::Transit },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: RAGE9_TRANSIT_TAXI_KEY,
+        name: "taxi",
+        class: VehicleSpeedClass::Transit,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: RAGE9_TRANSIT_CABBY_KEY,
+        name: "cabby",
+        class: VehicleSpeedClass::Transit,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: RAGE9_TRANSIT_BUS_KEY,
+        name: "bus",
+        class: VehicleSpeedClass::Transit,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: RAGE9_TRANSIT_AIRBUS_KEY,
+        name: "airbus",
+        class: VehicleSpeedClass::Transit,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: RAGE9_TRANSIT_COACH_KEY,
+        name: "coach",
+        class: VehicleSpeedClass::Transit,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: RAGE9_TRANSIT_TOURBUS_KEY,
+        name: "tourbus",
+        class: VehicleSpeedClass::Transit,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: RAGE9_TRANSIT_RENTALBUS_KEY,
+        name: "rentalbus",
+        class: VehicleSpeedClass::Transit,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: RAGE9_TRANSIT_CABLECAR_KEY,
+        name: "cablecar",
+        class: VehicleSpeedClass::Transit,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: RAGE9_TRANSIT_FREIGHT_KEY,
+        name: "freight",
+        class: VehicleSpeedClass::Transit,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: RAGE9_TRANSIT_METROTRAIN_KEY,
+        name: "metrotrain",
+        class: VehicleSpeedClass::Transit,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: RAGE9_TRANSIT_TRAM_KEY,
+        name: "tram",
+        class: VehicleSpeedClass::Transit,
+    },
     // Curated RAGE9 vehicles
-    VehicleSpeedEnvelopeEntry { archetype_key: rage9_archetype_hash("stockade"), name: "stockade", class: VehicleSpeedClass::Utility },
-    VehicleSpeedEnvelopeEntry { archetype_key: rage9_archetype_hash("granger"), name: "granger", class: VehicleSpeedClass::Offroad },
-    VehicleSpeedEnvelopeEntry { archetype_key: rage9_archetype_hash("sultan"), name: "sultan", class: VehicleSpeedClass::Sedan },
-    VehicleSpeedEnvelopeEntry { archetype_key: rage9_archetype_hash("buffalo"), name: "buffalo", class: VehicleSpeedClass::Muscle },
-    VehicleSpeedEnvelopeEntry { archetype_key: rage9_archetype_hash("dominator"), name: "dominator", class: VehicleSpeedClass::Muscle },
-    VehicleSpeedEnvelopeEntry { archetype_key: rage9_archetype_hash("police"), name: "police", class: VehicleSpeedClass::Emergency },
-    VehicleSpeedEnvelopeEntry { archetype_key: rage9_archetype_hash("cruiser"), name: "cruiser", class: VehicleSpeedClass::Emergency },
-    VehicleSpeedEnvelopeEntry { archetype_key: rage9_archetype_hash("ambulance"), name: "ambulance", class: VehicleSpeedClass::Emergency },
-    VehicleSpeedEnvelopeEntry { archetype_key: rage9_archetype_hash("sanchez"), name: "sanchez", class: VehicleSpeedClass::Motorcycle },
-    VehicleSpeedEnvelopeEntry { archetype_key: rage9_archetype_hash("comet"), name: "comet", class: VehicleSpeedClass::Sports },
-    VehicleSpeedEnvelopeEntry { archetype_key: rage9_archetype_hash("coquette"), name: "coquette", class: VehicleSpeedClass::Sports },
-    VehicleSpeedEnvelopeEntry { archetype_key: rage9_archetype_hash("cheetah"), name: "cheetah", class: VehicleSpeedClass::Supercar },
-    VehicleSpeedEnvelopeEntry { archetype_key: rage9_archetype_hash("infernus"), name: "infernus", class: VehicleSpeedClass::Supercar },
-    VehicleSpeedEnvelopeEntry { archetype_key: rage9_archetype_hash("tempesta"), name: "tempesta", class: VehicleSpeedClass::Supercar },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: rage9_archetype_hash("stockade"),
+        name: "stockade",
+        class: VehicleSpeedClass::Utility,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: rage9_archetype_hash("granger"),
+        name: "granger",
+        class: VehicleSpeedClass::Offroad,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: rage9_archetype_hash("sultan"),
+        name: "sultan",
+        class: VehicleSpeedClass::Sedan,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: rage9_archetype_hash("buffalo"),
+        name: "buffalo",
+        class: VehicleSpeedClass::Muscle,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: rage9_archetype_hash("dominator"),
+        name: "dominator",
+        class: VehicleSpeedClass::Muscle,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: rage9_archetype_hash("police"),
+        name: "police",
+        class: VehicleSpeedClass::Emergency,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: rage9_archetype_hash("cruiser"),
+        name: "cruiser",
+        class: VehicleSpeedClass::Emergency,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: rage9_archetype_hash("ambulance"),
+        name: "ambulance",
+        class: VehicleSpeedClass::Emergency,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: rage9_archetype_hash("sanchez"),
+        name: "sanchez",
+        class: VehicleSpeedClass::Motorcycle,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: rage9_archetype_hash("comet"),
+        name: "comet",
+        class: VehicleSpeedClass::Sports,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: rage9_archetype_hash("coquette"),
+        name: "coquette",
+        class: VehicleSpeedClass::Sports,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: rage9_archetype_hash("cheetah"),
+        name: "cheetah",
+        class: VehicleSpeedClass::Supercar,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: rage9_archetype_hash("infernus"),
+        name: "infernus",
+        class: VehicleSpeedClass::Supercar,
+    },
+    VehicleSpeedEnvelopeEntry {
+        archetype_key: rage9_archetype_hash("tempesta"),
+        name: "tempesta",
+        class: VehicleSpeedClass::Supercar,
+    },
 ];
 
 /// Looks up the [`VehicleSpeedClass`] for a RAGE9 64-bit vehicle archetype key.
@@ -791,7 +891,9 @@ impl AntiCheatEngine {
     pub fn mark_snapback_noncompliant(&mut self, player_id: PlayerId, now: Instant) {
         let sample_at = now.checked_sub(self.receive_lag).unwrap_or(now);
         if let Some(track) = self.players.get_mut(&player_id)
-            && track.snapback_anchor.is_some_and(|(_, until)| sample_at < until)
+            && track
+                .snapback_anchor
+                .is_some_and(|(_, until)| sample_at < until)
         {
             track.snapback_noncompliant = true;
         }
@@ -994,7 +1096,8 @@ impl AntiCheatEngine {
                 let dy = f64::from(pos[1]) - f64::from(a[1]);
                 let dz = f64::from(pos[2]) - f64::from(a[2]);
                 dx * dx + dy * dy + dz * dz
-                    <= f64::from(STALE_PRE_TELEPORT_RADIUS_M) * f64::from(STALE_PRE_TELEPORT_RADIUS_M)
+                    <= f64::from(STALE_PRE_TELEPORT_RADIUS_M)
+                        * f64::from(STALE_PRE_TELEPORT_RADIUS_M)
             };
             let stale = track
                 .teleport_tokens
@@ -1008,8 +1111,9 @@ impl AntiCheatEngine {
                 let tdy = f64::from(pos[1]) - f64::from(tok.target_pos[1]);
                 let tdz = f64::from(pos[2]) - f64::from(tok.target_pos[2]);
                 let dist_sq = tdx * tdx + tdy * tdy + tdz * tdz;
-                dist_sq <= f64::from(TELEPORT_TOKEN_ACCEPT_RADIUS_M)
-                    * f64::from(TELEPORT_TOKEN_ACCEPT_RADIUS_M)
+                dist_sq
+                    <= f64::from(TELEPORT_TOKEN_ACCEPT_RADIUS_M)
+                        * f64::from(TELEPORT_TOKEN_ACCEPT_RADIUS_M)
             });
             if let Some(idx) = matched_idx {
                 track.teleport_tokens.drain(..=idx);
@@ -1117,7 +1221,8 @@ impl AntiCheatEngine {
             next_win_path_m += step_horiz_m;
             let win_dt = now.saturating_duration_since(win_at).as_secs_f32();
             let net_horiz_m = (f64::from(pos[0]) - f64::from(win_pos[0]))
-                .hypot(f64::from(pos[1]) - f64::from(win_pos[1])) as f32;
+                .hypot(f64::from(pos[1]) - f64::from(win_pos[1]))
+                as f32;
             let net_dz = pos[2] - win_pos[2];
 
             // Only allow horizontal speed to raise the road-slope climb allowance when backed by
@@ -2005,8 +2110,15 @@ mod tests {
         let x = sprint(&mut ac, pid, 0.0, 20, t0);
         let t_back = t0 + Duration::from_millis(1_000 + 2_500);
         let full = 16.0 * 2.5 + 12.0 - 0.5;
-        ac.validate_movement(pid, [x + full, 0.0, 10.0], MovementMode::OnFoot, 40, false, t_back)
-            .expect("one packet may cover the silence");
+        ac.validate_movement(
+            pid,
+            [x + full, 0.0, 10.0],
+            MovementMode::OnFoot,
+            40,
+            false,
+            t_back,
+        )
+        .expect("one packet may cover the silence");
         ac.validate_movement(
             pid,
             [x + full + 20.0, 0.0, 10.0],
@@ -2020,8 +2132,15 @@ mod tests {
         // Credit left by a small step expires after CATCHUP_WINDOW.
         let mut ac = AntiCheatEngine::default();
         let x = sprint(&mut ac, pid, 0.0, 20, t0);
-        ac.validate_movement(pid, [x + 0.45, 0.0, 10.0], MovementMode::OnFoot, 40, false, t_back)
-            .expect("first state after the silence");
+        ac.validate_movement(
+            pid,
+            [x + 0.45, 0.0, 10.0],
+            MovementMode::OnFoot,
+            40,
+            false,
+            t_back,
+        )
+        .expect("first state after the silence");
         let late = t_back + CATCHUP_WINDOW + Duration::from_millis(100);
         let finding = ac
             .validate_movement(
@@ -2038,11 +2157,25 @@ mod tests {
         // The credit is spent once: two jumps that together exceed it are caught.
         let mut ac = AntiCheatEngine::default();
         let x = sprint(&mut ac, pid, 0.0, 20, t0);
-        ac.validate_movement(pid, [x + 0.45, 0.0, 10.0], MovementMode::OnFoot, 40, false, t_back)
-            .expect("first state after the silence");
+        ac.validate_movement(
+            pid,
+            [x + 0.45, 0.0, 10.0],
+            MovementMode::OnFoot,
+            40,
+            false,
+            t_back,
+        )
+        .expect("first state after the silence");
         let t1 = t_back + Duration::from_millis(20);
-        ac.validate_movement(pid, [x + 40.0, 0.0, 10.0], MovementMode::OnFoot, 40, false, t1)
-            .expect("rest of the burst within the credit");
+        ac.validate_movement(
+            pid,
+            [x + 40.0, 0.0, 10.0],
+            MovementMode::OnFoot,
+            40,
+            false,
+            t1,
+        )
+        .expect("rest of the burst within the credit");
         ac.validate_movement(
             pid,
             [x + 40.0 + 30.0, 0.0, 10.0],
@@ -2080,8 +2213,15 @@ mod tests {
             .expect("arrival at the teleport target");
         // Stale samples never moved the anchor: a real jump later is still caught.
         let t_cheat = t_tp + DEFAULT_TELEPORT_GRACE + Duration::from_millis(200);
-        ac.validate_movement(pid, [-4_352.0, 3_477.2, 66.7], MovementMode::OnFoot, 80, false, t_cheat)
-            .expect_err("a 1,000 m jump after the teleport is flagged");
+        ac.validate_movement(
+            pid,
+            [-4_352.0, 3_477.2, 66.7],
+            MovementMode::OnFoot,
+            80,
+            false,
+            t_cheat,
+        )
+        .expect_err("a 1,000 m jump after the teleport is flagged");
     }
 
     #[test]
@@ -2270,10 +2410,28 @@ mod tests {
         let pos_a = [1_000.0, 0.0, 20.0];
         let pos_b = [2_500.0, -500.0, 35.0];
         let pos_c = [-1_800.0, 3_200.0, 80.0];
-        ac.issue_teleport_token(pid, pos_a, t0 + Duration::from_millis(50), Duration::from_secs(5));
-        ac.issue_teleport_token(pid, pos_b, t0 + Duration::from_millis(100), Duration::from_secs(5));
-        ac.issue_teleport_token(pid, pos_c, t0 + Duration::from_millis(150), Duration::from_secs(5));
-        assert_eq!(ac.pending_teleport_tokens(pid, t0 + Duration::from_millis(200)), 3);
+        ac.issue_teleport_token(
+            pid,
+            pos_a,
+            t0 + Duration::from_millis(50),
+            Duration::from_secs(5),
+        );
+        ac.issue_teleport_token(
+            pid,
+            pos_b,
+            t0 + Duration::from_millis(100),
+            Duration::from_secs(5),
+        );
+        ac.issue_teleport_token(
+            pid,
+            pos_c,
+            t0 + Duration::from_millis(150),
+            Duration::from_secs(5),
+        );
+        assert_eq!(
+            ac.pending_teleport_tokens(pid, t0 + Duration::from_millis(200)),
+            3
+        );
 
         // Arrive within 30 m of A (offset 20 m), then within 30 m of B (offset 15 m), then C.
         assert!(
@@ -2287,7 +2445,10 @@ mod tests {
             )
             .is_ok()
         );
-        assert_eq!(ac.pending_teleport_tokens(pid, t0 + Duration::from_millis(2_000)), 2);
+        assert_eq!(
+            ac.pending_teleport_tokens(pid, t0 + Duration::from_millis(2_000)),
+            2
+        );
 
         assert!(
             ac.validate_movement(
@@ -2300,7 +2461,10 @@ mod tests {
             )
             .is_ok()
         );
-        assert_eq!(ac.pending_teleport_tokens(pid, t0 + Duration::from_millis(2_500)), 1);
+        assert_eq!(
+            ac.pending_teleport_tokens(pid, t0 + Duration::from_millis(2_500)),
+            1
+        );
 
         assert!(
             ac.validate_movement(
@@ -2313,7 +2477,10 @@ mod tests {
             )
             .is_ok()
         );
-        assert_eq!(ac.pending_teleport_tokens(pid, t0 + Duration::from_millis(3_000)), 0);
+        assert_eq!(
+            ac.pending_teleport_tokens(pid, t0 + Duration::from_millis(3_000)),
+            0
+        );
 
         // Unauthorized warp after all tokens consumed & grace expired -> caught with Snapback!
         let err = ac
@@ -2661,7 +2828,9 @@ mod tests {
         assert!(is_ambient_transit_vehicle_model(RAGE9_TRANSIT_TRAM_KEY));
         assert!(!is_ambient_transit_vehicle_model(0xC703_DB5F));
         assert!(!is_ambient_transit_vehicle_model(0xD577_C962));
-        assert!(!is_ambient_transit_vehicle_model(rage9_archetype_hash("sultan")));
+        assert!(!is_ambient_transit_vehicle_model(rage9_archetype_hash(
+            "sultan"
+        )));
     }
 
     #[test]
@@ -2698,7 +2867,10 @@ mod tests {
 
         assert_eq!(vehicle_speed_class(bus), Some(VehicleSpeedClass::Transit));
         assert_eq!(vehicle_speed_class(sultan), Some(VehicleSpeedClass::Sedan));
-        assert_eq!(vehicle_speed_class(cheetah), Some(VehicleSpeedClass::Supercar));
+        assert_eq!(
+            vehicle_speed_class(cheetah),
+            Some(VehicleSpeedClass::Supercar)
+        );
         assert_eq!(vehicle_speed_class(custom_mod), None);
         assert_eq!(
             vehicle_speed_envelope(custom_mod),
@@ -2772,7 +2944,12 @@ mod tests {
             ac.validate_movement(pid, start, MovementMode::OnFoot, 40, false, t0)
                 .is_ok()
         );
-        ac.issue_teleport_token(pid, authorized_dest, t0 + Duration::from_millis(50), Duration::from_secs(5));
+        ac.issue_teleport_token(
+            pid,
+            authorized_dest,
+            t0 + Duration::from_millis(50),
+            Duration::from_secs(5),
+        );
 
         // Warping to an unrelated coordinate while a TeleportToken is pending MUST be rejected!
         let err = ac

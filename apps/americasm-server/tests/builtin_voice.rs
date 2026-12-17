@@ -7,8 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use americasm_proto::{
-    BagValue, ClientTransport, ConnectionStatus, PlayerId, PlayerIdentity, PlayerState,
-    VoiceFrame, VoiceRange,
+    BagValue, ClientTransport, ConnectionStatus, PlayerId, PlayerIdentity, PlayerState, VoiceFrame,
+    VoiceRange,
 };
 use americasm_server::{
     Server, ServerConfig, VOICE_CALL_BAG_KEY, VOICE_RANGE_BAG_KEY,
@@ -58,7 +58,11 @@ impl Pair {
             && !(a.status() == ConnectionStatus::Connected
                 && b.status() == ConnectionStatus::Connected)
         {
-            pump(&mut server, &mut [&mut a, &mut b], Duration::from_millis(10));
+            pump(
+                &mut server,
+                &mut [&mut a, &mut b],
+                Duration::from_millis(10),
+            );
         }
         assert_eq!(a.status(), ConnectionStatus::Connected);
         assert_eq!(b.status(), ConnectionStatus::Connected);
@@ -229,7 +233,10 @@ fn radio_reaches_channel_members_only_and_stops_on_leave() {
     // B switches to 8: A's channel-7 audio no longer reaches B.
     p.bag(p.b_id, RADIO_BAG, BagValue::Int(8));
     assert!(!p.hears(true, VoiceRange::Normal, 7));
-    assert!(!p.hears(false, VoiceRange::Normal, 7), "B is not on 7 any more");
+    assert!(
+        !p.hears(false, VoiceRange::Normal, 7),
+        "B is not on 7 any more"
+    );
 
     // B back on 7, then leaves the radio (0): delivery stops.
     p.bag(p.b_id, RADIO_BAG, BagValue::Int(7));
@@ -247,12 +254,20 @@ fn phone_calls_reach_call_parties_only_after_answer_and_stop_on_hang_up() {
     assert!(!p.hears(true, VoiceRange::Shout, 0));
 
     // A rings B: nothing flows while it rings.
-    p.bag(p.a_id, VOICE_CALL_BAG_KEY, BagValue::Int(i64::from(p.b_id.0)));
+    p.bag(
+        p.a_id,
+        VOICE_CALL_BAG_KEY,
+        BagValue::Int(i64::from(p.b_id.0)),
+    );
     assert!(!p.hears(true, VoiceRange::Normal, 0), "ringing");
     assert!(!p.hears(false, VoiceRange::Normal, 0), "ringing");
 
     // B answers: both hear each other across distance and routing buckets.
-    p.bag(p.b_id, VOICE_CALL_BAG_KEY, BagValue::Int(i64::from(p.a_id.0)));
+    p.bag(
+        p.b_id,
+        VOICE_CALL_BAG_KEY,
+        BagValue::Int(i64::from(p.a_id.0)),
+    );
     assert!(p.hears(true, VoiceRange::Whisper, 0));
     assert!(p.hears(false, VoiceRange::Whisper, 0));
 
@@ -262,7 +277,11 @@ fn phone_calls_reach_call_parties_only_after_answer_and_stop_on_hang_up() {
     assert!(!p.hears(false, VoiceRange::Normal, 0));
 
     // Answer again, then A hangs up (bag removed).
-    p.bag(p.b_id, VOICE_CALL_BAG_KEY, BagValue::Int(i64::from(p.a_id.0)));
+    p.bag(
+        p.b_id,
+        VOICE_CALL_BAG_KEY,
+        BagValue::Int(i64::from(p.a_id.0)),
+    );
     assert!(p.hears(true, VoiceRange::Normal, 0));
     p.bag(p.a_id, VOICE_CALL_BAG_KEY, BagValue::Null);
     assert!(!p.hears(true, VoiceRange::Normal, 0));

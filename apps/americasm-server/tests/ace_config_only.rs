@@ -91,10 +91,11 @@ fn o01_sqlite_restart_removes_config_admin_and_preserves_independent_and_legacy_
 
         let view = ace.effective_permissions_for_identity("cta:stored_mod", "command.kick");
         assert!(view.allowed);
-        assert!(view
-            .principal_grants
-            .iter()
-            .any(|g| g.parent == "group.mod" && g.origin == AceOrigin::Persistent));
+        assert!(
+            view.principal_grants
+                .iter()
+                .any(|g| g.parent == "group.mod" && g.origin == AceOrigin::Persistent)
+        );
 
         // Persist again to verify stability across consecutive restarts.
         db.enqueue_replace_ace(ace.persistent_principals(), ace.persistent_rules());

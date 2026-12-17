@@ -302,7 +302,11 @@ fn d02_sqlite_lua_transaction_commits_atomically_and_rolls_back_on_error() {
             ],
         )
         .expect("query alice");
-    assert_eq!(rows[0][0].1, DbValue::Int(5), "rollback must preserve qty=5");
+    assert_eq!(
+        rows[0][0].1,
+        DbValue::Int(5),
+        "rollback must preserve qty=5"
+    );
 
     // Step limit > 64 must be rejected before running.
     let too_many: Vec<LuaTxStep> = (0..65)
@@ -316,7 +320,11 @@ fn d02_sqlite_lua_transaction_commits_atomically_and_rolls_back_on_error() {
             query: false,
         })
         .collect();
-    assert!(handle.lua_transaction("americasm-inventory", too_many).is_err());
+    assert!(
+        handle
+            .lua_transaction("americasm-inventory", too_many)
+            .is_err()
+    );
 
     db.shutdown().expect("shutdown");
     cleanup_db(&path);
@@ -547,7 +555,10 @@ fn d01_d05_d06_d07_garage_pending_compensation_row_check_and_bucket_isolation() 
         .expect("GetPendingCompensations");
     assert_eq!(table_str(&pending, "status"), "refund_pending");
     let spent = 100_000 - econ.get(1, "bank");
-    assert!(spent > 0, "bank should have been debited before insert failed");
+    assert!(
+        spent > 0,
+        "bank should have been debited before insert failed"
+    );
 
     // Confirm KVP persisted in real SQLite WAL
     let kvp_val = handle

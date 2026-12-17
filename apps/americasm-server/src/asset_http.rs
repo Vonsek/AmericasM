@@ -773,9 +773,8 @@ impl AssetHttpServer {
                             {
                                 match inspect_public_body_framing(&conn.req_buf[..hdr_end]) {
                                     Ok(Some(content_len)) => {
-                                        let total = hdr_end
-                                            .saturating_add(4)
-                                            .saturating_add(content_len);
+                                        let total =
+                                            hdr_end.saturating_add(4).saturating_add(content_len);
                                         conn.max_req_bytes = total;
                                         conn.expected_total_len = Some(total);
                                         conn.req_buf
@@ -1212,10 +1211,7 @@ fn handle_public_whitelist_job(
                 let candidate_id = req.verify(store.server_id(), now_unix).ok();
                 let already_wl = candidate_id.as_ref().is_some_and(|cid| {
                     let cid = cid.as_str();
-                    backend
-                        .is_whitelisted_hook
-                        .as_ref()
-                        .is_some_and(|f| f(cid))
+                    backend.is_whitelisted_hook.as_ref().is_some_and(|f| f(cid))
                         || store.is_identity_admitted(cid)
                 });
                 match store.submit_signed(&req, already_wl, now_unix) {
@@ -1260,10 +1256,7 @@ fn handle_public_whitelist_job(
                 let candidate_id = req.verify(store.server_id(), now_unix).ok();
                 let is_wl = candidate_id.as_ref().is_some_and(|cid| {
                     let cid = cid.as_str();
-                    backend
-                        .is_whitelisted_hook
-                        .as_ref()
-                        .is_some_and(|f| f(cid))
+                    backend.is_whitelisted_hook.as_ref().is_some_and(|f| f(cid))
                         || store.is_identity_admitted(cid)
                 });
                 match store.query_status_signed(&req, is_wl, now_unix) {
@@ -2110,7 +2103,11 @@ mod tests {
         for secs in [0, 9, 18] {
             thread::sleep(Duration::from_millis(50));
             srv.poll(&catalog, start + Duration::from_secs(secs));
-            assert_eq!(srv.pending_count(), 1, "cut off at {secs} s while still sending");
+            assert_eq!(
+                srv.pending_count(),
+                1,
+                "cut off at {secs} s while still sending"
+            );
         }
         // Silence past the deadline still ends the connection.
         srv.poll(&catalog, start + Duration::from_secs(40));

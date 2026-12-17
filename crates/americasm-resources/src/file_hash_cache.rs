@@ -202,7 +202,10 @@ mod tests {
         move |p: &Path| {
             calls.set(calls.get() + 1);
             let bytes = fs::read(p)?;
-            Ok((blake3::hash(&bytes).to_hex().to_string(), bytes.len() as u64))
+            Ok((
+                blake3::hash(&bytes).to_hex().to_string(),
+                bytes.len() as u64,
+            ))
         }
     }
 

@@ -461,7 +461,6 @@ fn js_caller_of_lua_export_is_not_seen_as_host() {
 
 #[test]
 fn csharp_server_natives_trigger_event_flattens_varargs_for_zero_and_multiple_args() {
-    use std::sync::Arc;
     use americasm_proto::{EventTarget, PlayerId};
     use americasm_resources::ResourceBundle;
     use americasm_script_cs::CsLoader;
@@ -469,6 +468,7 @@ fn csharp_server_natives_trigger_event_flattens_varargs_for_zero_and_multiple_ar
     use americasm_scripting::{
         InMemoryHostApi, OutboundEvent, ScriptEvent, ScriptRuntime, ScriptSide,
     };
+    use std::sync::Arc;
 
     let target_root = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
@@ -612,10 +612,7 @@ exports("getSeen", function() return seen end)
     assert_eq!(seen.get("zero_n"), Some(&ScriptValue::Int(0)));
     assert_eq!(seen.get("two_n"), Some(&ScriptValue::Int(2)));
     assert_eq!(seen.get("two_a"), Some(&ScriptValue::Int(1)));
-    assert_eq!(
-        seen.get("two_b"),
-        Some(&ScriptValue::Str("a".to_owned()))
-    );
+    assert_eq!(seen.get("two_b"), Some(&ScriptValue::Str("a".to_owned())));
 
     let _ = fs::remove_dir_all(&root);
 }

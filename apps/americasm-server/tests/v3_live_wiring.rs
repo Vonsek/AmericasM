@@ -825,7 +825,10 @@ fn v3_entity_spawn_ack_and_ownership_epoch_fencing_live() {
     let new_epoch = peer
         .entity_owner_epoch(veh_id)
         .expect("peer must receive EVENT_LMP3_OWNERSHIP_EPOCH after migration");
-    assert!(new_epoch >= 2, "owner_epoch must increment monotonically: {new_epoch}");
+    assert!(
+        new_epoch >= 2,
+        "owner_epoch must increment monotonically: {new_epoch}"
+    );
 
     // Old owner sends a stale-epoch update -> rejected cleanly and counted!
     let _ = owner.send_vehicle_epoch_update(&VehicleEpochUpdateWire {
@@ -909,7 +912,12 @@ fn v3_vehicle_extended_change_only_relay_and_scope_enter_catchup() {
         rot_quat: [0.0, 0.0, 0.0, 1.0],
         ..VehicleState::default()
     });
-    let _ = step_pair(&mut server, &mut [&mut owner, &mut near_v3, &mut far_v3], 30, 5);
+    let _ = step_pair(
+        &mut server,
+        &mut [&mut owner, &mut near_v3, &mut far_v3],
+        30,
+        5,
+    );
     let veh_id = *near_v3
         .vehicles()
         .keys()
@@ -938,7 +946,12 @@ fn v3_vehicle_extended_change_only_relay_and_scope_enter_catchup() {
     owner
         .send_vehicle_extended_delta(&delta)
         .expect("send veh ext");
-    let _ = step_pair(&mut server, &mut [&mut owner, &mut near_v3, &mut far_v3], 30, 5);
+    let _ = step_pair(
+        &mut server,
+        &mut [&mut owner, &mut near_v3, &mut far_v3],
+        30,
+        5,
+    );
 
     let near_ext = near_v3
         .vehicle_extended(veh_id)
@@ -960,7 +973,12 @@ fn v3_vehicle_extended_change_only_relay_and_scope_enter_catchup() {
         ..VehicleExtendedDelta::default()
     };
     let _ = near_v3.send_vehicle_extended_delta(&spoof);
-    let _ = step_pair(&mut server, &mut [&mut owner, &mut near_v3, &mut far_v3], 20, 5);
+    let _ = step_pair(
+        &mut server,
+        &mut [&mut owner, &mut near_v3, &mut far_v3],
+        20,
+        5,
+    );
     assert_eq!(
         server.vehicle_extended_state(veh_id).unwrap().plate,
         "VICE 86",
@@ -974,7 +992,12 @@ fn v3_vehicle_extended_change_only_relay_and_scope_enter_catchup() {
         seq: 2,
         ..PlayerState::default()
     });
-    let _ = step_pair(&mut server, &mut [&mut owner, &mut near_v3, &mut far_v3], 35, 5);
+    let _ = step_pair(
+        &mut server,
+        &mut [&mut owner, &mut near_v3, &mut far_v3],
+        35,
+        5,
+    );
     let far_ext = far_v3
         .vehicle_extended(veh_id)
         .expect("V3 peer entering scope must lazily receive extended vehicle state");
@@ -1027,7 +1050,11 @@ fn v4_vehicle_deform_relays_from_owner_only_and_catches_up_on_scope_enter() {
         ..VehicleState::default()
     });
     let _ = step_pair(&mut server, &mut [&mut owner, &mut near, &mut far], 30, 5);
-    let veh_id = *near.vehicles().keys().next().expect("near must see vehicle");
+    let veh_id = *near
+        .vehicles()
+        .keys()
+        .next()
+        .expect("near must see vehicle");
 
     let target = FacetTarget::Entity(veh_id);
     let block = |payload: Vec<u8>| FacetDelta {
@@ -1083,7 +1110,9 @@ fn v4_vehicle_deform_relays_from_owner_only_and_catches_up_on_scope_enter() {
 
 #[test]
 fn v4_broken_props_reach_the_bucket_replay_late_and_reset_on_bucket_change() {
-    use americasm_proto::facet::{FACET_WORLD_PROP, FacetDelta, FacetTarget, encode_prop, prop_key};
+    use americasm_proto::facet::{
+        FACET_WORLD_PROP, FacetDelta, FacetTarget, encode_prop, prop_key,
+    };
 
     let tmp = unique_temp_dir("v4_world_prop");
     let cfg = ServerConfig {
@@ -1125,11 +1154,19 @@ fn v4_broken_props_reach_the_bucket_replay_late_and_reset_on_bucket_change() {
     let mut wrong_key = prop(0x1234_5678, [14.0, 3.0, 10.0]);
     wrong_key.target = FacetTarget::World(99);
     breaker
-        .send_facets(vec![fence.clone(), prop(0x9999, [600.0, 0.0, 10.0]), wrong_key])
+        .send_facets(vec![
+            fence.clone(),
+            prop(0x9999, [600.0, 0.0, 10.0]),
+            wrong_key,
+        ])
         .expect("send props");
     let _ = step_pair(&mut server, &mut [&mut breaker, &mut far], 30, 5);
     let seen = far.world_facets(FACET_WORLD_PROP);
-    assert_eq!(seen.len(), 1, "only the nearby, well-keyed break is relayed: {seen:?}");
+    assert_eq!(
+        seen.len(),
+        1,
+        "only the nearby, well-keyed break is relayed: {seen:?}"
+    );
     assert_eq!(seen[0].1, fence.payload.as_slice());
 
     // A late joiner gets the break that happened before it came.
@@ -1141,7 +1178,11 @@ fn v4_broken_props_reach_the_bucket_replay_late_and_reset_on_bucket_change() {
         ..PlayerState::default()
     });
     let _ = step_pair(&mut server, &mut [&mut breaker, &mut far, &mut late], 40, 5);
-    assert_eq!(late.world_facets(FACET_WORLD_PROP).len(), 1, "late joiner catches up");
+    assert_eq!(
+        late.world_facets(FACET_WORLD_PROP).len(),
+        1,
+        "late joiner catches up"
+    );
 
     // Another bucket has its own world: the old breaks are reset.
     assert!(server.set_player_routing_bucket(far_pid, 7));
@@ -1212,7 +1253,10 @@ fn v4_ped_anim_is_self_only_relays_in_scope_and_replays_on_scope_enter() {
     let got = near.facet_subs(target, FACET_PED_ANIM);
     assert_eq!(got.len(), 1, "in-scope peer gets the animation");
     assert_eq!(PedAnim::decode(got[0].1), Some(smoking.clone()));
-    assert!(far.facet_rev(target, FACET_PED_ANIM).is_none(), "out of scope");
+    assert!(
+        far.facet_rev(target, FACET_PED_ANIM).is_none(),
+        "out of scope"
+    );
 
     // Nobody can set or stop another player's animation.
     let _ = near.send_facets(vec![anim(Vec::new())]);
@@ -1231,7 +1275,10 @@ fn v4_ped_anim_is_self_only_relays_in_scope_and_replays_on_scope_enter() {
 
     actor.send_facets(vec![anim(Vec::new())]).expect("stop");
     let _ = step_pair(&mut server, &mut [&mut actor, &mut near, &mut far], 30, 5);
-    assert!(near.facet_subs(target, FACET_PED_ANIM).is_empty(), "stop reaches viewers");
+    assert!(
+        near.facet_subs(target, FACET_PED_ANIM).is_empty(),
+        "stop reaches viewers"
+    );
     assert!(far.facet_subs(target, FACET_PED_ANIM).is_empty());
 
     let _ = fs::remove_dir_all(&tmp);
@@ -1285,12 +1332,13 @@ fn v3_slim_seated_snapshot_hydrates_and_preserves_2_0_crossplay() {
         rot_quat: [0.0, 0.0, 0.0, 1.0],
         ..VehicleState::default()
     });
-    let _ = step_pair(&mut server, &mut [&mut driver, &mut obs_v3, &mut obs_v2], 30, 5);
-    let veh_id = *obs_v3
-        .vehicles()
-        .keys()
-        .next()
-        .expect("vehicle replicated");
+    let _ = step_pair(
+        &mut server,
+        &mut [&mut driver, &mut obs_v3, &mut obs_v2],
+        30,
+        5,
+    );
+    let veh_id = *obs_v3.vehicles().keys().next().expect("vehicle replicated");
 
     // Driver enters the vehicle and drives smoothly.
     let _ = driver.send_local_state(&PlayerState {
@@ -1311,7 +1359,12 @@ fn v3_slim_seated_snapshot_hydrates_and_preserves_2_0_crossplay() {
         rot_quat: [0.0, 0.0, 0.0, 1.0],
         ..VehicleState::default()
     });
-    let _ = step_pair(&mut server, &mut [&mut driver, &mut obs_v3, &mut obs_v2], 30, 5);
+    let _ = step_pair(
+        &mut server,
+        &mut [&mut driver, &mut obs_v3, &mut obs_v2],
+        30,
+        5,
+    );
 
     // Both V3 (slim TAG_COMPACT_STATE_SNAPSHOT_V3 hydrated from vehicles) and V2 (full) see exact seat & model!
     let v3_view = obs_v3
@@ -1354,7 +1407,9 @@ fn v3_graceful_restart_holding_and_signed_priority_reconnect_token_live() {
     let id_a_str = id_a.id().as_str().to_owned();
     let mut client_a = ClientTransport::new();
     client_a.set_identity(id_a.clone());
-    client_a.connect(&addr.to_string(), "PriorityA", 0x1001).expect("connect a");
+    client_a
+        .connect(&addr.to_string(), "PriorityA", 0x1001)
+        .expect("connect a");
     for _ in 0..100 {
         let _ = client_a.poll();
         server.step(Instant::now());
@@ -1669,7 +1724,8 @@ fn p0_2_pre_join_reconnect_priority_token_admits_returning_player_on_full_restar
     let vip_identity = PlayerIdentity::load_or_generate(&vip_identity_path).unwrap();
     let mut vip = ClientTransport::new();
     vip.set_identity(vip_identity.clone());
-    vip.connect(&addr1.to_string(), "VipPlayer", 0x1001).unwrap();
+    vip.connect(&addr1.to_string(), "VipPlayer", 0x1001)
+        .unwrap();
     for _ in 0..80 {
         server1.step(Instant::now());
         let _ = vip.poll();
@@ -1698,7 +1754,10 @@ fn p0_2_pre_join_reconnect_priority_token_admits_returning_player_on_full_restar
         .last_server_restarting()
         .expect("VIP must receive ServerRestarting with signed ReconnectPriorityToken")
         .clone();
-    assert_eq!(notice.priority_token.identity_id, vip_identity.id().as_str());
+    assert_eq!(
+        notice.priority_token.identity_id,
+        vip_identity.id().as_str()
+    );
     vip.disconnect("restarting");
     server1.shutdown();
     drop(server1);
@@ -1714,7 +1773,8 @@ fn p0_2_pre_join_reconnect_priority_token_admits_returning_player_on_full_restar
     let mut vip2 = ClientTransport::new();
     vip2.set_identity(vip_identity);
     vip2.set_reconnect_priority_token(Some(notice.priority_token));
-    vip2.connect(&addr2.to_string(), "VipPlayer", 0x1001).unwrap();
+    vip2.connect(&addr2.to_string(), "VipPlayer", 0x1001)
+        .unwrap();
     for _ in 0..80 {
         server2.step(Instant::now());
         let _ = vip2.poll();

@@ -32,10 +32,7 @@ fn publish(
 ) {
     let target = BagTarget::Player(player);
     // Keep these display values separate from the player:health anticheat input.
-    for (key, value) in [
-        ("ped:health", Some(health)),
-        ("ped:armor", armor),
-    ] {
+    for (key, value) in [("ped:health", Some(health)), ("ped:armor", armor)] {
         let value = value.map_or(BagValue::Null, |v| BagValue::Float(f64::from(v)));
         if let Some(delta) = bags.apply_authoritative_if_changed(target, key, value, true) {
             pending.insert((target, delta.key.clone()), delta);

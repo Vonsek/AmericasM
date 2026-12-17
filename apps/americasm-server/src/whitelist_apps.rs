@@ -302,8 +302,9 @@ pub fn validate_discord_webhook_url(raw: &str) -> Result<(), WhitelistAppError> 
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
-    let parsed = parse_and_validate_webhook_url(trimmed, &allowed)
-        .map_err(|e| WhitelistAppError::InvalidConfig(format!("invalid Discord webhook URL: {e}")))?;
+    let parsed = parse_and_validate_webhook_url(trimmed, &allowed).map_err(|e| {
+        WhitelistAppError::InvalidConfig(format!("invalid Discord webhook URL: {e}"))
+    })?;
     if !parsed.is_https {
         return Err(WhitelistAppError::InvalidConfig(
             "Discord webhook URL must use https://".to_owned(),
@@ -616,7 +617,10 @@ impl fmt::Display for WhitelistAppError {
                 write!(f, "pending application already exists ({application_id})")
             }
             Self::CooldownActive { retry_after_secs } => {
-                write!(f, "submission cooldown active; retry in {retry_after_secs}s")
+                write!(
+                    f,
+                    "submission cooldown active; retry in {retry_after_secs}s"
+                )
             }
             Self::ValidationFailed(msg) => write!(f, "invalid application answers: {msg}"),
             Self::InvalidConfig(msg) => write!(f, "invalid whitelist application config: {msg}"),
@@ -711,9 +715,9 @@ impl WhitelistAppStore {
         if norm.is_empty() {
             return false;
         }
-        self.applications
-            .values()
-            .any(|app| app.identity_id.as_str() == norm && app.status == ApplicationStatus::Accepted)
+        self.applications.values().any(|app| {
+            app.identity_id.as_str() == norm && app.status == ApplicationStatus::Accepted
+        })
     }
 
     /// Server join-admission hook: returns `true` when `identity_id` is either already on the
@@ -769,9 +773,11 @@ impl WhitelistAppStore {
         // Expire any stale pending apps before checking duplicates or cooldowns.
         self.sweep_expired(now_unix);
 
-        if let Some(existing) = self.applications.values().find(|a| {
-            a.identity_id == identity_id && a.status == ApplicationStatus::Pending
-        }) {
+        if let Some(existing) = self
+            .applications
+            .values()
+            .find(|a| a.identity_id == identity_id && a.status == ApplicationStatus::Pending)
+        {
             return Err(WhitelistAppError::DuplicatePending {
                 application_id: existing.application_id.clone(),
             });
@@ -814,13 +820,16 @@ impl WhitelistAppStore {
         };
         self.applications.insert(app_id, record.clone());
 
-        let discord_event = if self.config.discord_webhook_url.is_some()
-            && self.config.notify_discord_on_submit
-        {
-            Some(build_discord_event(&self.server_name, "application_submitted", &record))
-        } else {
-            None
-        };
+        let discord_event =
+            if self.config.discord_webhook_url.is_some() && self.config.notify_discord_on_submit {
+                Some(build_discord_event(
+                    &self.server_name,
+                    "application_submitted",
+                    &record,
+                ))
+            } else {
+                None
+            };
 
         Ok(SubmitOutcome {
             record,
@@ -1737,7 +1746,10 @@ fn validate_answers(
 ) -> Result<Vec<ApplicationAnswer>, WhitelistAppError> {
     let mut by_id: HashMap<&str, &str> = HashMap::new();
     for ans in submitted {
-        if by_id.insert(ans.field_id.as_str(), ans.value.as_str()).is_some() {
+        if by_id
+            .insert(ans.field_id.as_str(), ans.value.as_str())
+            .is_some()
+        {
             return Err(WhitelistAppError::ValidationFailed(format!(
                 "duplicate answer for field '{}'",
                 ans.field_id
@@ -1859,14 +1871,20 @@ fn build_discord_event(
     };
     let title = match event_kind {
         "application_submitted" => format!("New Whitelist Application ({})", record.application_id),
-        "application_accepted" => format!("Whitelist Application Accepted ({})", record.application_id),
-        "application_rejected" => format!("Whitelist Application Rejected ({})", record.application_id),
+        "application_accepted" => {
+            format!("Whitelist Application Accepted ({})", record.application_id)
+        }
+        "application_rejected" => {
+            format!("Whitelist Application Rejected ({})", record.application_id)
+        }
         _ => format!("Whitelist Application Update ({})", record.application_id),
     };
     let mut payload = String::with_capacity(384);
     payload.push_str("{\"embeds\":[{\"title\":");
     push_json_str(&mut payload, &title);
-    payload.push_str(&format!(",\"color\":{color},\"fields\":[{{\"name\":\"Server\",\"value\":"));
+    payload.push_str(&format!(
+        ",\"color\":{color},\"fields\":[{{\"name\":\"Server\",\"value\":"
+    ));
     push_json_str(&mut payload, server_name);
     payload.push_str(",\"inline\":true},{\"name\":\"Applicant\",\"value\":");
     push_json_str(&mut payload, &record.display_name);
@@ -2210,9 +2228,7 @@ fn percent_decode_query_str(raw: &str) -> String {
                 i += 1;
             }
             b'%' if i + 2 < bytes.len() => {
-                if let (Some(hi), Some(lo)) =
-                    (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-                {
+                if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
                     out.push((hi << 4) | lo);
                     i += 3;
                 } else {

@@ -218,7 +218,8 @@ fn provide_resolves_only_unambiguous_missing_names() {
     for name in ["first", "second"] {
         let provider = parse_resource_toml(&format!(
             "[resource]\nname = '{name}'\nversion = '1.0.0'\nprovides = ['legacy']\n"
-        )).unwrap();
+        ))
+        .unwrap();
         manifests.insert(name.to_owned(), provider);
     }
     let target = ["legacy".to_owned()];
@@ -226,25 +227,39 @@ fn provide_resolves_only_unambiguous_missing_names() {
     assert!(error.to_string().contains("multiple providers"), "{error}");
     let real = parse_resource_toml("[resource]\nname = 'legacy'\nversion = '1.0.0'\n").unwrap();
     manifests.insert("legacy".into(), real);
-    assert_eq!(americasm_resources::resolve_start_order(&manifests, &target).unwrap(), target);
+    assert_eq!(
+        americasm_resources::resolve_start_order(&manifests, &target).unwrap(),
+        target
+    );
 }
 
 #[test]
 fn provide_resolves_dependencies_after_manifest_round_trip() {
     let root = unique_temp_dir("provide");
     let provider = root.join("replacement");
-    write(&provider, "fxmanifest.lua", "fx_version 'cerulean'\ngame 'gta5'\nversion '1.0.0'\nprovide 'legacy'\nserver_script 'main.js'");
+    write(
+        &provider,
+        "fxmanifest.lua",
+        "fx_version 'cerulean'\ngame 'gta5'\nversion '1.0.0'\nprovide 'legacy'\nserver_script 'main.js'",
+    );
     write(&provider, "main.js", "");
-    write(&root, "consumer/resource.toml", "[resource]\nname = \"consumer\"\nversion = \"1.0.0\"\ndependencies = [\"legacy\"]\n[scripts]\nserver = [\"main.lua\"]\n");
+    write(
+        &root,
+        "consumer/resource.toml",
+        "[resource]\nname = \"consumer\"\nversion = \"1.0.0\"\ndependencies = [\"legacy\"]\n[scripts]\nserver = [\"main.lua\"]\n",
+    );
     write(&root, "consumer/main.lua", "");
     let mut catalog = ResourceCatalog::new(&root);
     for _ in 0..2 {
         let (_, errors) = catalog.refresh();
         assert!(errors.is_empty(), "{errors:?}");
-        let manifests = catalog.discovered().iter()
+        let manifests = catalog
+            .discovered()
+            .iter()
             .map(|(name, bundle)| (name.clone(), bundle.manifest.clone()))
             .collect();
-        let order = americasm_resources::resolve_start_order(&manifests, &["consumer".into()]).unwrap();
+        let order =
+            americasm_resources::resolve_start_order(&manifests, &["consumer".into()]).unwrap();
         assert_eq!(order, ["replacement", "consumer"]);
     }
     fs::remove_dir_all(root).unwrap();
@@ -566,16 +581,25 @@ fn data_file_types_parse_entries_and_are_reported_not_applied() {
         ["MYCAR", "MYBIKE"]
     );
     assert_eq!(
-        names("CARCOLS_FILE", "<CVehicleModelInfoVarGlobal><Kits><Item><kitName>1000_mycar_modkit</kitName></Item></Kits></CVehicleModelInfoVarGlobal>"),
+        names(
+            "CARCOLS_FILE",
+            "<CVehicleModelInfoVarGlobal><Kits><Item><kitName>1000_mycar_modkit</kitName></Item></Kits></CVehicleModelInfoVarGlobal>"
+        ),
         ["1000_mycar_modkit"]
     );
     assert_eq!(
-        names("VEHICLE_VARIATION_FILE", "<CVehicleModelInfoVariation><variationData><Item><modelName>mycar</modelName><colors/></Item></variationData></CVehicleModelInfoVariation>"),
+        names(
+            "VEHICLE_VARIATION_FILE",
+            "<CVehicleModelInfoVariation><variationData><Item><modelName>mycar</modelName><colors/></Item></variationData></CVehicleModelInfoVariation>"
+        ),
         ["mycar"]
     );
     // Ammo names are skipped; duplicates collapse.
     assert_eq!(
-        names("WEAPONINFO_FILE", "<CWeaponInfoBlob><Infos><Item><Infos><Item type=\"CAmmoInfo\"><Name>AMMO_X</Name></Item></Infos><Infos><Item type=\"CWeaponInfo\"><Name>WEAPON_MYGUN</Name></Item><Item><Name>WEAPON_MYGUN</Name></Item></Infos></Item></Infos></CWeaponInfoBlob>"),
+        names(
+            "WEAPONINFO_FILE",
+            "<CWeaponInfoBlob><Infos><Item><Infos><Item type=\"CAmmoInfo\"><Name>AMMO_X</Name></Item></Infos><Infos><Item type=\"CWeaponInfo\"><Name>WEAPON_MYGUN</Name></Item><Item><Name>WEAPON_MYGUN</Name></Item></Infos></Item></Infos></CWeaponInfoBlob>"
+        ),
         ["WEAPON_MYGUN"]
     );
     assert!(sum("HANDLING_FILE", "not xml").unwrap().names.is_empty());
@@ -587,10 +611,26 @@ fn data_file_types_parse_entries_and_are_reported_not_applied() {
         "fxmanifest.lua",
         "fx_version 'cerulean'\nfiles { 'data/*.meta' }\ndata_file 'HANDLING_FILE' 'data/handling.meta'\ndata_file 'WEAPONINFO_FILE' 'data/weapons.meta'\ndata_file 'CARCOLS_FILE' 'data/carcols.meta'\ndata_file 'VEHICLE_VARIATION_FILE' 'data/carvariations.meta'\n",
     );
-    write(&pack, "data/handling.meta", "<CHandlingDataMgr><handlingName>MYCAR</handlingName></CHandlingDataMgr>");
-    write(&pack, "data/weapons.meta", "<Item><Name>WEAPON_MYGUN</Name></Item>");
-    write(&pack, "data/carcols.meta", "<Kits><Item><kitName>k1</kitName></Item></Kits>");
-    write(&pack, "data/carvariations.meta", "<Item><modelName>mycar</modelName></Item>");
+    write(
+        &pack,
+        "data/handling.meta",
+        "<CHandlingDataMgr><handlingName>MYCAR</handlingName></CHandlingDataMgr>",
+    );
+    write(
+        &pack,
+        "data/weapons.meta",
+        "<Item><Name>WEAPON_MYGUN</Name></Item>",
+    );
+    write(
+        &pack,
+        "data/carcols.meta",
+        "<Kits><Item><kitName>k1</kitName></Item></Kits>",
+    );
+    write(
+        &pack,
+        "data/carvariations.meta",
+        "<Item><modelName>mycar</modelName></Item>",
+    );
     let conv = convert_fxmanifest_dir(&pack, "my-data").unwrap();
     let notes = conv.notes.join("\n");
     for needle in [

@@ -24,7 +24,11 @@ pub(crate) fn resolve_provider<'a, T>(
         return Ok(Some(real));
     }
     let mut matches = resources.iter().filter(|(_, resource)| {
-        manifest(resource).resource.provides.iter().any(|alias| alias == name)
+        manifest(resource)
+            .resource
+            .provides
+            .iter()
+            .any(|alias| alias == name)
     });
     let found = matches.next();
     if matches.next().is_some() {

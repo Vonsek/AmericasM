@@ -126,6 +126,9 @@ impl ResourceBundle {
         root_dir: &Path,
         hash_cache: Option<&FileHashCache>,
     ) -> Result<Self, ResourceError> {
+        if crate::overlay::is_root(root_dir) {
+            return Self::load_from_overlay(root_dir);
+        }
         let manifest_path = root_dir.join("resource.toml");
         let mut manifest = ResourceManifest::load(&manifest_path)?;
         expand_stream_dirs(root_dir, &mut manifest)?;
@@ -172,6 +175,73 @@ impl ResourceBundle {
         index_group(&manifest.stream.assets, FileKind::StreamAsset)?;
         index_group(&["resource.toml".to_owned()], FileKind::Manifest)?;
 
+        Ok(Self {
+            root_dir: root_dir.to_path_buf(),
+            manifest,
+            files,
+            resolved_imports: BTreeMap::new(),
+            compiled: None,
+        })
+    }
+
+    /// Indexes a resource that exists only in memory (a protected resource, see
+    /// [`crate::overlay`]). Same rules as a folder, but every file comes from the overlay.
+    fn load_from_overlay(root_dir: &Path) -> Result<Self, ResourceError> {
+        let files_mem: BTreeMap<String, Vec<u8>> = crate::overlay::files_of(root_dir)
+            .ok_or_else(|| ResourceError::MissingResource(root_dir.display().to_string()))?
+            .into_iter()
+            .collect();
+        let manifest_bytes = files_mem.get("resource.toml").ok_or_else(|| {
+            ResourceError::InvalidManifest("protected resource has no resource.toml".to_owned())
+        })?;
+        if manifest_bytes.len() as u64 > crate::manifest::MAX_MANIFEST_BYTES {
+            return Err(ResourceError::InvalidManifest(
+                "resource.toml of a protected resource is too big".to_owned(),
+            ));
+        }
+        let text = std::str::from_utf8(manifest_bytes).map_err(|_| {
+            ResourceError::InvalidManifest("resource.toml is not valid UTF-8".to_owned())
+        })?;
+        let manifest = crate::manifest::parse_resource_toml(text)?;
+        let mut files: BTreeMap<String, IndexedFile> = BTreeMap::new();
+        let mut index_group = |paths: &[String], kind: FileKind| -> Result<(), ResourceError> {
+            for rel in paths {
+                let norm = crate::manifest::validate_relative_path(rel)?;
+                let bytes = files_mem
+                    .get(&norm)
+                    .ok_or_else(|| ResourceError::UnsafePath(rel.clone()))?;
+                if let Some(existing) = files.get(&norm)
+                    && existing.kind != kind
+                {
+                    return Err(ResourceError::InvalidManifest(format!(
+                        "conflicting FileKind for '{norm}': {:?} vs {:?}",
+                        existing.kind, kind
+                    )));
+                }
+                files.insert(
+                    norm.clone(),
+                    IndexedFile {
+                        rel_path: norm.clone(),
+                        blake3_hex: blake3::hash(bytes).to_hex().to_string(),
+                        size_bytes: bytes.len() as u64,
+                        kind,
+                        disk_path: root_dir.join(&norm),
+                    },
+                );
+            }
+            Ok(())
+        };
+        index_group(&manifest.scripts.shared, FileKind::SharedScript)?;
+        index_group(&manifest.scripts.server, FileKind::ServerScript)?;
+        index_group(&manifest.scripts.client, FileKind::ClientScript)?;
+        index_group(&manifest.nui.files, FileKind::NuiFile)?;
+        if !manifest.stream.assets.is_empty() {
+            return Err(ResourceError::InvalidManifest(
+                "a protected resource cannot have stream assets (the engine opens them by path)"
+                    .to_owned(),
+            ));
+        }
+        index_group(&["resource.toml".to_owned()], FileKind::Manifest)?;
         Ok(Self {
             root_dir: root_dir.to_path_buf(),
             manifest,
@@ -342,9 +412,11 @@ impl ResourceBundle {
                 }
 
                 // Verify live on-disk BLAKE3 matches dependency's indexed hash.
-                let bytes = crate::private_cache::read(&dep_file.disk_path).map_err(|source| ResourceError::Io {
-                    path: dep_file.disk_path.display().to_string(),
-                    source,
+                let bytes = crate::private_cache::read(&dep_file.disk_path).map_err(|source| {
+                    ResourceError::Io {
+                        path: dep_file.disk_path.display().to_string(),
+                        source,
+                    }
                 })?;
                 let actual_hex = blake3::hash(&bytes).to_hex().to_string();
                 if actual_hex != dep_file.blake3_hex || bytes.len() as u64 != dep_file.size_bytes {
@@ -380,10 +452,11 @@ impl ResourceBundle {
         entry: &IndexedFile,
         label: &str,
     ) -> Result<(String, String), ResourceError> {
-        let bytes = crate::private_cache::read(&entry.disk_path).map_err(|source| ResourceError::Io {
-            path: entry.disk_path.display().to_string(),
-            source,
-        })?;
+        let bytes =
+            crate::private_cache::read(&entry.disk_path).map_err(|source| ResourceError::Io {
+                path: entry.disk_path.display().to_string(),
+                source,
+            })?;
         let actual = blake3::hash(&bytes).to_hex().to_string();
         if actual != entry.blake3_hex || bytes.len() as u64 != entry.size_bytes {
             return Err(ResourceError::InvalidImport {
@@ -403,7 +476,11 @@ impl ResourceBundle {
     /// this, so the bytes they execute are the bytes that were indexed and, when signing is
     /// enforced, verified.
     pub fn read_verified_file(&self, rel: &str) -> Result<Vec<u8>, ResourceError> {
-        let (norm, _) = resolve_confined_path(&self.root_dir, rel)?;
+        let norm = if crate::overlay::is_root(&self.root_dir) {
+            crate::manifest::validate_relative_path(rel)?
+        } else {
+            resolve_confined_path(&self.root_dir, rel)?.0
+        };
         let entry = self
             .files
             .get(&norm)
@@ -412,10 +489,11 @@ impl ResourceBundle {
     }
 
     fn read_indexed(&self, entry: &IndexedFile, norm: &str) -> Result<Vec<u8>, ResourceError> {
-        let bytes = crate::private_cache::read(&entry.disk_path).map_err(|source| ResourceError::Io {
-            path: entry.disk_path.display().to_string(),
-            source,
-        })?;
+        let bytes =
+            crate::private_cache::read(&entry.disk_path).map_err(|source| ResourceError::Io {
+                path: entry.disk_path.display().to_string(),
+                source,
+            })?;
         if bytes.len() as u64 != entry.size_bytes
             || blake3::hash(&bytes).to_hex().as_str() != entry.blake3_hex
         {
@@ -455,9 +533,7 @@ impl ResourceBundle {
             .shared
             .iter()
             .chain(self.manifest.scripts.server.iter())
-            .filter(|rel| {
-                !is_assembly(rel) && !self.runs_on_node(rel) && !is_type_declaration(rel)
-            })
+            .filter(|rel| !is_assembly(rel) && !self.runs_on_node(rel) && !is_type_declaration(rel))
         {
             let bytes = self.read_verified_file(rel)?;
             let src = String::from_utf8(bytes).map_err(|_| {
@@ -666,10 +742,7 @@ pub struct ResourceCatalog {
 
 /// Called with a bundle that is about to start, and with every resource on this server by name.
 pub type PrepareBundle = Box<
-    dyn Fn(
-            &mut ResourceBundle,
-            &BTreeMap<String, ResourceBundle>,
-        ) -> Result<(), ResourceError>
+    dyn Fn(&mut ResourceBundle, &BTreeMap<String, ResourceBundle>) -> Result<(), ResourceError>
         + Send,
 >;
 
@@ -935,6 +1008,29 @@ impl ResourceCatalog {
                 }
             }
         }
+        // Protected resources that live only in memory under this folder.
+        for path in crate::overlay::roots() {
+            if !path.starts_with(&self.resources_dir) {
+                continue;
+            }
+            let dir_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match ResourceBundle::load_from_dir_cached(&path, None) {
+                Ok(bundle) if self.discovered.contains_key(bundle.name()) => errors.push((
+                    dir_name,
+                    ResourceError::InvalidManifest(format!(
+                        "duplicate resource name '{}'",
+                        bundle.name()
+                    )),
+                )),
+                Ok(bundle) => {
+                    self.discovered.insert(bundle.name().to_owned(), bundle);
+                }
+                Err(err) => errors.push((dir_name, err)),
+            }
+        }
         self.save_file_hash_cache();
         (self.discovered.len(), errors)
     }
@@ -1041,7 +1137,8 @@ impl ResourceCatalog {
             .map(|b| b.root_dir.clone())
             .ok_or_else(|| ResourceError::MissingResource(name.to_owned()))?;
 
-        let new_bundle = ResourceBundle::load_from_dir_cached(&root_dir, self.hash_cache.as_deref());
+        let new_bundle =
+            ResourceBundle::load_from_dir_cached(&root_dir, self.hash_cache.as_deref());
         self.save_file_hash_cache();
         let mut new_bundle = new_bundle?;
         if new_bundle.name() != name {
@@ -1066,7 +1163,10 @@ impl ResourceCatalog {
                 });
             };
             if provider == name {
-                return Err(ResourceError::DependencyCycle(vec![name.to_owned(), name.to_owned()]));
+                return Err(ResourceError::DependencyCycle(vec![
+                    name.to_owned(),
+                    name.to_owned(),
+                ]));
             }
             let Some(running_dep) = self.running.get(provider) else {
                 return Err(ResourceError::MissingDependency {

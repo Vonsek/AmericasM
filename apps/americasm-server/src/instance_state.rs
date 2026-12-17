@@ -178,17 +178,26 @@ impl fmt::Display for InstanceStateError {
                 "instance variable value ({got_bytes} B) exceeds configured limit ({limit_bytes} B)"
             ),
             Self::BucketCapacityFull { limit } => {
-                write!(f, "instance variable bucket capacity reached ({limit} buckets)")
+                write!(
+                    f,
+                    "instance variable bucket capacity reached ({limit} buckets)"
+                )
             }
             Self::BucketKeyLimitExceeded { bucket, limit } => write!(
                 f,
                 "bucket {bucket} reached per-instance key limit ({limit} keys)"
             ),
             Self::TotalEntryLimitExceeded { limit } => {
-                write!(f, "global instance variable entry cap reached ({limit} entries)")
+                write!(
+                    f,
+                    "global instance variable entry cap reached ({limit} entries)"
+                )
             }
             Self::RateLimited { scope } => {
-                write!(f, "instance variable update rate limit exceeded for {scope}")
+                write!(
+                    f,
+                    "instance variable update rate limit exceeded for {scope}"
+                )
             }
             Self::UnauthorizedClientWrite { key } => write!(
                 f,
@@ -206,10 +215,16 @@ impl fmt::Display for InstanceStateError {
                 "stale or cross-bucket client write rejected (expected bucket={expected_bucket}, gen={expected_generation}, epoch={expected_epoch}; got bucket={got_bucket}, gen={got_generation}, epoch={got_epoch})"
             ),
             Self::UnknownPlayer { player_id } => {
-                write!(f, "player {player_id:?} is not tracked in an active routing bucket")
+                write!(
+                    f,
+                    "player {player_id:?} is not tracked in an active routing bucket"
+                )
             }
             Self::HandlerLimitExceeded { limit } => {
-                write!(f, "maximum server instance variable change handlers ({limit}) exceeded")
+                write!(
+                    f,
+                    "maximum server instance variable change handlers ({limit}) exceeded"
+                )
             }
         }
     }
@@ -585,7 +600,11 @@ impl InstanceStateManager {
         out.append(&mut self.pending_change_events);
     }
 
-    fn validate_key_and_value(&self, key: &str, value: &BagValue) -> Result<(), InstanceStateError> {
+    fn validate_key_and_value(
+        &self,
+        key: &str,
+        value: &BagValue,
+    ) -> Result<(), InstanceStateError> {
         if key.is_empty() || key.len() > self.config.max_key_len {
             return Err(InstanceStateError::InvalidKey {
                 limit: self.config.max_key_len,
@@ -691,16 +710,13 @@ impl InstanceStateManager {
         self.validate_key_and_value(&req.key, &req.value)?;
 
         // Per-player client write rate limit.
-        let allowed = self
-            .players
-            .get_mut(&player_id)
-            .is_some_and(|p| {
-                p.client_limiter.try_consume(
-                    now_ms,
-                    self.config.client_writes_per_sec,
-                    self.config.client_write_burst,
-                )
-            });
+        let allowed = self.players.get_mut(&player_id).is_some_and(|p| {
+            p.client_limiter.try_consume(
+                now_ms,
+                self.config.client_writes_per_sec,
+                self.config.client_write_burst,
+            )
+        });
         if !allowed {
             return Err(InstanceStateError::RateLimited { scope: "client" });
         }
@@ -969,9 +985,9 @@ impl InstanceStateManager {
         now_ms: u64,
     ) -> Result<bool, InstanceStateError> {
         match op {
-            InstanceVarOp::Set { bucket, key, value } => {
-                Ok(self.set_server_var(*bucket, key.clone(), value.clone(), now_ms)?.is_some())
-            }
+            InstanceVarOp::Set { bucket, key, value } => Ok(self
+                .set_server_var(*bucket, key.clone(), value.clone(), now_ms)?
+                .is_some()),
             InstanceVarOp::Remove { bucket, key } => {
                 Ok(self.remove_server_var(*bucket, key, now_ms)?.is_some())
             }
@@ -1129,7 +1145,11 @@ impl InstanceStateManager {
 
     /// Periodic housekeeping pruning empty non-default buckets (respecting `pre_join_grace_secs`
     /// for script-initialized buckets not yet visited by a player).
-    pub fn prune_empty_buckets(&mut self, live_buckets: &BTreeSet<u32>, elapsed_secs: f32) -> usize {
+    pub fn prune_empty_buckets(
+        &mut self,
+        live_buckets: &BTreeSet<u32>,
+        elapsed_secs: f32,
+    ) -> usize {
         let dt = if elapsed_secs.is_finite() && elapsed_secs > 0.0 {
             elapsed_secs
         } else {

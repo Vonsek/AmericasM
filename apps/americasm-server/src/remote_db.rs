@@ -111,7 +111,11 @@ impl Dialect {
 
     /// Type of a text column that is (part of) a key: MySQL can't index unbounded `TEXT`.
     pub fn key_text(self) -> &'static str {
-        if self.is_mysql() { "VARCHAR(255)" } else { "TEXT" }
+        if self.is_mysql() {
+            "VARCHAR(255)"
+        } else {
+            "TEXT"
+        }
     }
 
     pub fn text(self) -> &'static str {
@@ -130,7 +134,11 @@ impl Dialect {
     }
 
     pub fn double(self) -> &'static str {
-        if self.is_mysql() { "DOUBLE" } else { "DOUBLE PRECISION" }
+        if self.is_mysql() {
+            "DOUBLE"
+        } else {
+            "DOUBLE PRECISION"
+        }
     }
 
     /// Ends `CREATE TABLE`: InnoDB (transactions), and a collation that compares text byte by

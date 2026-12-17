@@ -88,21 +88,35 @@ fn a_masterlist_that_says_banned_kicks_the_player_and_blocks_the_next_try() {
     let answer = format!(
         r#"{{"banned":[{{"hash":"{hash}","reason":"aimbot","expires_unix":0,"appeal":"https://americasm.tech/appeal"}}]}}"#
     );
-    let (stop, checks) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let (stop, checks) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+    );
     let url = fake_masterlist(answer, checks.clone(), stop.clone());
     let (mut server, addr) = server_with(url);
 
     // First try: the answer is not known yet, the player gets in and is then kicked.
     let (client, st) = try_connect(&mut server, addr, &seed, 6);
-    assert_ne!(st, ConnectionStatus::Connected, "banned player must be kicked");
+    assert_ne!(
+        st,
+        ConnectionStatus::Connected,
+        "banned player must be kicked"
+    );
     drop(client);
-    assert!(checks.load(Ordering::Relaxed) >= 1, "the server asked the masterlist");
+    assert!(
+        checks.load(Ordering::Relaxed) >= 1,
+        "the server asked the masterlist"
+    );
 
     // Second try: refused at the door from the cache.
     let before = checks.load(Ordering::Relaxed);
     let (_c, st) = try_connect(&mut server, addr, &seed, 2);
     assert_ne!(st, ConnectionStatus::Connected);
-    assert_eq!(checks.load(Ordering::Relaxed), before, "answered from the cache");
+    assert_eq!(
+        checks.load(Ordering::Relaxed),
+        before,
+        "answered from the cache"
+    );
 
     // A different player is not affected.
     let other = [43u8; 32];
@@ -114,7 +128,10 @@ fn a_masterlist_that_says_banned_kicks_the_player_and_blocks_the_next_try() {
 #[test]
 fn nonsense_from_the_masterlist_never_keeps_anyone_out() {
     let seed = [42u8; 32];
-    let (stop, checks) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let (stop, checks) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+    );
     let url = fake_masterlist("<html>oops</html>".to_owned(), checks.clone(), stop.clone());
     let (mut server, addr) = server_with(url);
     let (_c, st) = try_connect(&mut server, addr, &seed, 5);
@@ -145,15 +162,21 @@ fn pure_level_and_the_ban_check_switch_come_from_convars() {
 fn owner_can_switch_the_platform_ban_check_off() {
     let id_seed = [44u8; 32];
     let hash = player_ban_hash(&PlayerIdentity::from_secret_bytes(id_seed).verifying_key_bytes());
-    let answer = format!(
-        r#"{{"banned":[{{"hash":"{hash}","reason":"x","expires_unix":0,"appeal":"a"}}]}}"#
+    let answer =
+        format!(r#"{{"banned":[{{"hash":"{hash}","reason":"x","expires_unix":0,"appeal":"a"}}]}}"#);
+    let (stop, checks) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
     );
-    let (stop, checks) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
     let url = fake_masterlist(answer, checks.clone(), stop.clone());
     let (mut server, addr) = server_with(url);
     server.set_convar("sv_platformBans", "0", false).unwrap();
     let (_c, st) = try_connect(&mut server, addr, &id_seed, 4);
-    assert_eq!(st, ConnectionStatus::Connected, "switched off: the ban list is not used");
+    assert_eq!(
+        st,
+        ConnectionStatus::Connected,
+        "switched off: the ban list is not used"
+    );
     assert_eq!(checks.load(Ordering::Relaxed), 0, "and never asked");
     stop.store(true, Ordering::Relaxed);
 }

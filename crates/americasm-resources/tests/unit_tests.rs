@@ -760,7 +760,9 @@ fn file_cache_skips_unchanged_files_across_restarts() {
     second.set_file_hash_cache(FileHashCache::open(&store));
     second.refresh();
     assert_eq!(second.file_hash_cache().unwrap().counts(), (3, 0));
-    let before = second.discovered()["cached-res"].files["client/a.lua"].blake3_hex.clone();
+    let before = second.discovered()["cached-res"].files["client/a.lua"]
+        .blake3_hex
+        .clone();
 
     // An owner edits one script: only it is hashed again, and the new hash is served.
     fs::write(res_dir.join("client/a.lua"), "print('v22')\n").unwrap();
@@ -768,7 +770,9 @@ fn file_cache_skips_unchanged_files_across_restarts() {
     let mut third = ResourceCatalog::new(&resources);
     third.set_file_hash_cache(FileHashCache::open(&store));
     third.refresh();
-    let after = third.discovered()["cached-res"].files["client/a.lua"].blake3_hex.clone();
+    let after = third.discovered()["cached-res"].files["client/a.lua"]
+        .blake3_hex
+        .clone();
     let counts = third.file_hash_cache().unwrap().counts();
     let _ = fs::remove_dir_all(&root);
     assert_eq!(counts, (2, 1));

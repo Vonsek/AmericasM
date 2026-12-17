@@ -39,7 +39,11 @@ fn unique_temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn connect_client(server: &mut Server, addr: SocketAddr, nick: &str) -> (ClientTransport, PlayerId) {
+fn connect_client(
+    server: &mut Server,
+    addr: SocketAddr,
+    nick: &str,
+) -> (ClientTransport, PlayerId) {
     let mut client = ClientTransport::new();
     client.set_identity(PlayerIdentity::generate().expect("identity"));
     client
@@ -58,7 +62,11 @@ fn connect_client(server: &mut Server, addr: SocketAddr, nick: &str) -> (ClientT
         }
         thread::sleep(Duration::from_millis(2));
     }
-    assert_eq!(client.status(), ConnectionStatus::Connected, "{nick} connect");
+    assert_eq!(
+        client.status(),
+        ConnectionStatus::Connected,
+        "{nick} connect"
+    );
     let pid = client.local_player_id().expect("local player id");
     (client, pid)
 }
@@ -149,9 +157,7 @@ fn count_give_weapon(events: &[ClientEvent], hash: u32) -> usize {
                 americasm_scripting::decode_script_args(payload)
                     .ok()
                     .and_then(|a| match a.first() {
-                        Some(americasm_scripting::ScriptValue::Int(h)) => {
-                            Some((*h as u32) == hash)
-                        }
+                        Some(americasm_scripting::ScriptValue::Int(h)) => Some((*h as u32) == hash),
                         _ => None,
                     })
                     .unwrap_or(false)
@@ -169,9 +175,7 @@ fn count_remove_weapon(events: &[ClientEvent], hash: u32) -> usize {
                 americasm_scripting::decode_script_args(payload)
                     .ok()
                     .and_then(|a| match a.first() {
-                        Some(americasm_scripting::ScriptValue::Int(h)) => {
-                            Some((*h as u32) == hash)
-                        }
+                        Some(americasm_scripting::ScriptValue::Int(h)) => Some((*h as u32) == hash),
                         _ => None,
                     })
                     .unwrap_or(false)
@@ -205,7 +209,12 @@ fn t022_simultaneous_pickup_race_has_single_winner_and_zero_duplicates() {
 
     // Grant pistol to Alice and place all three players within 1.0 m of each other.
     grant_weapon(&mut server, alice_id, DEFAULT_PISTOL_ITEM);
-    place_player(&mut alice, alice_id, [100.0, 200.0, 10.0], DEFAULT_PISTOL_ITEM);
+    place_player(
+        &mut alice,
+        alice_id,
+        [100.0, 200.0, 10.0],
+        DEFAULT_PISTOL_ITEM,
+    );
     place_player(&mut bob, bob_id, [100.8, 200.0, 10.0], 0);
     place_player(&mut carol, carol_id, [99.4, 200.0, 10.0], 0);
     let _ = step_and_drain(
@@ -428,8 +437,18 @@ fn t022_late_joiner_receives_active_ground_drop_list_and_expired_drops_despawn()
     let addr = server.local_addr();
 
     let (mut alice, alice_id) = connect_client(&mut server, addr, "Alice");
-    place_player(&mut alice, alice_id, [50.0, 60.0, 12.0], DEFAULT_PISTOL_ITEM);
-    let _ = step_and_drain(&mut server, &mut [&mut alice], Duration::from_millis(100), None);
+    place_player(
+        &mut alice,
+        alice_id,
+        [50.0, 60.0, 12.0],
+        DEFAULT_PISTOL_ITEM,
+    );
+    let _ = step_and_drain(
+        &mut server,
+        &mut [&mut alice],
+        Duration::from_millis(100),
+        None,
+    );
 
     // Alice drops pistol, then switches to Kozlov KZ-59 rifle and drops it too.
     let r1 = WeaponDropRequest {
@@ -440,11 +459,21 @@ fn t022_late_joiner_receives_active_ground_drop_list_and_expired_drops_despawn()
     alice
         .send_net_event(EVENT_WEAPON_DROP_REQUEST, &r1.encode())
         .unwrap();
-    let evs1 = step_and_drain(&mut server, &mut [&mut alice], Duration::from_millis(120), None);
+    let evs1 = step_and_drain(
+        &mut server,
+        &mut [&mut alice],
+        Duration::from_millis(120),
+        None,
+    );
     let mut spawns = extract_spawns(&evs1[0]);
 
     place_player(&mut alice, alice_id, [50.0, 60.0, 12.0], 0x5DD5_E66D);
-    let _ = step_and_drain(&mut server, &mut [&mut alice], Duration::from_millis(80), None);
+    let _ = step_and_drain(
+        &mut server,
+        &mut [&mut alice],
+        Duration::from_millis(80),
+        None,
+    );
     let r2 = WeaponDropRequest {
         weapon_hash: 0x5DD5_E66D, // Kozlov KZ-59 rifle
         ammo: 90,
@@ -453,7 +482,12 @@ fn t022_late_joiner_receives_active_ground_drop_list_and_expired_drops_despawn()
     alice
         .send_net_event(EVENT_WEAPON_DROP_REQUEST, &r2.encode())
         .unwrap();
-    let evs2 = step_and_drain(&mut server, &mut [&mut alice], Duration::from_millis(120), None);
+    let evs2 = step_and_drain(
+        &mut server,
+        &mut [&mut alice],
+        Duration::from_millis(120),
+        None,
+    );
     spawns.extend(extract_spawns(&evs2[0]));
     assert_eq!(spawns.len(), 2, "two drops must spawn");
 
@@ -512,7 +546,11 @@ fn t022_late_joiner_receives_active_ground_drop_list_and_expired_drops_despawn()
 #[test]
 fn t022_drop_on_death_respects_config_switch() {
     for drop_on_death in [true, false] {
-        let tmp = unique_temp_dir(if drop_on_death { "death_on" } else { "death_off" });
+        let tmp = unique_temp_dir(if drop_on_death {
+            "death_on"
+        } else {
+            "death_off"
+        });
         let mut server = Server::bind(ServerConfig {
             bind: "127.0.0.1:0".to_owned(),
             tick_rate_hz: 50,
@@ -532,7 +570,12 @@ fn t022_drop_on_death_respects_config_switch() {
         let (mut alice, alice_id) = connect_client(&mut server, addr, "Alice");
         let (mut bob, bob_id) = connect_client(&mut server, addr, "Bob");
         grant_weapon(&mut server, alice_id, DEFAULT_PISTOL_ITEM);
-        place_player(&mut alice, alice_id, [30.0, 40.0, 15.0], DEFAULT_PISTOL_ITEM);
+        place_player(
+            &mut alice,
+            alice_id,
+            [30.0, 40.0, 15.0],
+            DEFAULT_PISTOL_ITEM,
+        );
         place_player(&mut bob, bob_id, [32.0, 40.0, 15.0], 0);
         let _ = step_and_drain(
             &mut server,
@@ -682,7 +725,8 @@ end)
         "canceled OnWeaponDrop must NOT revoke weapon"
     );
     assert_eq!(
-        bob.state_bags().get(BagTarget::Global, "last_drop_hook_reason"),
+        bob.state_bags()
+            .get(BagTarget::Global, "last_drop_hook_reason"),
         Some(&BagValue::Str("drop".to_owned()))
     );
 
@@ -800,7 +844,12 @@ fn t022_fix1_drop_rejects_unheld_weapon_and_strips_client_ammo_and_attachments()
     let (mut alice, alice_id) = connect_client(&mut server, addr, "Alice");
     // Alice is holding ONLY DEFAULT_PISTOL_ITEM.
     place_player(&mut alice, alice_id, [10.0, 20.0, 5.0], DEFAULT_PISTOL_ITEM);
-    let _ = step_and_drain(&mut server, &mut [&mut alice], Duration::from_millis(120), None);
+    let _ = step_and_drain(
+        &mut server,
+        &mut [&mut alice],
+        Duration::from_millis(120),
+        None,
+    );
 
     // 1a. Client claims to drop a rifle (0x5DD5_E66D) it is NOT holding -> MUST be rejected.
     let spoofed_hash_req = WeaponDropRequest {
@@ -811,7 +860,12 @@ fn t022_fix1_drop_rejects_unheld_weapon_and_strips_client_ammo_and_attachments()
     alice
         .send_net_event(EVENT_WEAPON_DROP_REQUEST, &spoofed_hash_req.encode())
         .expect("send unheld weapon drop");
-    let evs = step_and_drain(&mut server, &mut [&mut alice], Duration::from_millis(140), None);
+    let evs = step_and_drain(
+        &mut server,
+        &mut [&mut alice],
+        Duration::from_millis(140),
+        None,
+    );
     assert!(
         extract_spawns(&evs[0]).is_empty(),
         "server must reject dropping a weapon hash that does not match latest_state.weapon_hash"
@@ -827,7 +881,12 @@ fn t022_fix1_drop_rejects_unheld_weapon_and_strips_client_ammo_and_attachments()
     alice
         .send_net_event(EVENT_WEAPON_DROP_REQUEST, &inflated_req.encode())
         .expect("send inflated drop");
-    let evs = step_and_drain(&mut server, &mut [&mut alice], Duration::from_millis(160), None);
+    let evs = step_and_drain(
+        &mut server,
+        &mut [&mut alice],
+        Duration::from_millis(160),
+        None,
+    );
     let spawns = extract_spawns(&evs[0]);
     assert_eq!(spawns.len(), 1, "valid held weapon drop should spawn");
     assert!(
@@ -946,7 +1005,12 @@ fn t022_fix3_economy_on_prevents_ammo_minting_on_drop_and_pickup() {
     let (mut alice, alice_id) = connect_client(&mut server, addr, "Alice");
     grant_weapon(&mut server, alice_id, DEFAULT_PISTOL_ITEM);
     place_player(&mut alice, alice_id, [10.0, 20.0, 5.0], DEFAULT_PISTOL_ITEM);
-    let _ = step_and_drain(&mut server, &mut [&mut alice], Duration::from_millis(120), None);
+    let _ = step_and_drain(
+        &mut server,
+        &mut [&mut alice],
+        Duration::from_millis(120),
+        None,
+    );
 
     // Drop owned pistol claiming 9999 ammo -> server must use server-tracked ammo, never 9999.
     let mint_req = WeaponDropRequest {
@@ -957,7 +1021,12 @@ fn t022_fix3_economy_on_prevents_ammo_minting_on_drop_and_pickup() {
     alice
         .send_net_event(EVENT_WEAPON_DROP_REQUEST, &mint_req.encode())
         .unwrap();
-    let evs = step_and_drain(&mut server, &mut [&mut alice], Duration::from_millis(160), None);
+    let evs = step_and_drain(
+        &mut server,
+        &mut [&mut alice],
+        Duration::from_millis(160),
+        None,
+    );
     let spawns = extract_spawns(&evs[0]);
     assert_eq!(spawns.len(), 1);
     let initial_ammo = spawns[0].ammo;
@@ -976,13 +1045,23 @@ fn t022_fix3_economy_on_prevents_ammo_minting_on_drop_and_pickup() {
             .encode(),
         )
         .unwrap();
-    let evs = step_and_drain(&mut server, &mut [&mut alice], Duration::from_millis(160), None);
+    let evs = step_and_drain(
+        &mut server,
+        &mut [&mut alice],
+        Duration::from_millis(160),
+        None,
+    );
     let given = extract_give_weapon_ammo(&evs[0], DEFAULT_PISTOL_ITEM);
     assert_eq!(given, vec![i64::from(initial_ammo)]);
 
     // Re-equip, fire 3 shots (spaced > min fire interval), then drop claiming 9999 ammo again.
     place_player(&mut alice, alice_id, [10.0, 20.0, 5.0], DEFAULT_PISTOL_ITEM);
-    let _ = step_and_drain(&mut server, &mut [&mut alice], Duration::from_millis(80), None);
+    let _ = step_and_drain(
+        &mut server,
+        &mut [&mut alice],
+        Duration::from_millis(80),
+        None,
+    );
     for seq in 1..=3u32 {
         alice
             .send_weapon_fire(&WeaponFireEvent {
@@ -997,13 +1076,23 @@ fn t022_fix3_economy_on_prevents_ammo_minting_on_drop_and_pickup() {
                 headshot: false,
             })
             .unwrap();
-        let _ = step_and_drain(&mut server, &mut [&mut alice], Duration::from_millis(220), None);
+        let _ = step_and_drain(
+            &mut server,
+            &mut [&mut alice],
+            Duration::from_millis(220),
+            None,
+        );
     }
 
     alice
         .send_net_event(EVENT_WEAPON_DROP_REQUEST, &mint_req.encode())
         .unwrap();
-    let evs = step_and_drain(&mut server, &mut [&mut alice], Duration::from_millis(160), None);
+    let evs = step_and_drain(
+        &mut server,
+        &mut [&mut alice],
+        Duration::from_millis(160),
+        None,
+    );
     let spawns2 = extract_spawns(&evs[0]);
     assert_eq!(spawns2.len(), 1);
     assert_eq!(
@@ -1045,7 +1134,12 @@ fn t022_fix4_drop_weapon_on_death_defaults_false_and_preserves_economy_weapon() 
     let (mut alice, alice_id) = connect_client(&mut server, addr, "Alice");
     let (mut bob, bob_id) = connect_client(&mut server, addr, "Bob");
     grant_weapon(&mut server, alice_id, DEFAULT_PISTOL_ITEM);
-    place_player(&mut alice, alice_id, [30.0, 40.0, 15.0], DEFAULT_PISTOL_ITEM);
+    place_player(
+        &mut alice,
+        alice_id,
+        [30.0, 40.0, 15.0],
+        DEFAULT_PISTOL_ITEM,
+    );
     place_player(&mut bob, bob_id, [31.0, 40.0, 15.0], 0);
     let _ = step_and_drain(
         &mut server,

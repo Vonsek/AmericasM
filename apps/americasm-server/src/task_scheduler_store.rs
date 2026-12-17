@@ -20,8 +20,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use americasm_scripting::{
-    CleanupReport, DueJobDispatch, ExecutionOutcome, JobExecutionRecord, JobInspectionView,
-    JobKey, JobState, MAX_DUE_DISPATCHES_PER_TICK, MissedExecutionPolicy, OrphanCleanupPolicy,
+    CleanupReport, DueJobDispatch, ExecutionOutcome, JobExecutionRecord, JobInspectionView, JobKey,
+    JobState, MAX_DUE_DISPATCHES_PER_TICK, MissedExecutionPolicy, OrphanCleanupPolicy,
     PersistentJob, PersistentScheduler, PersistentTaskBridge, RecoveryReport, RetryPolicy,
     ScheduleJobRequest, SchedulerInspectionSnapshot, SchedulerPersistenceOp, ScriptError,
     ScriptValue, TaskSchedule, current_utc_ms, decode_script_value, encode_script_value,
@@ -368,9 +368,9 @@ impl PersistentTaskService {
         dispatch_id: u64,
         now_utc_ms: u64,
     ) -> Result<bool, ScriptError> {
-        let acked = self
-            .scheduler
-            .report_success_for_resource(owner_resource, dispatch_id, now_utc_ms)?;
+        let acked =
+            self.scheduler
+                .report_success_for_resource(owner_resource, dispatch_id, now_utc_ms)?;
         self.flush_ops_async();
         Ok(acked)
     }
@@ -392,11 +392,7 @@ impl PersistentTaskService {
         Ok(nacked)
     }
 
-    pub fn get_job_view(
-        &self,
-        owner_resource: &str,
-        job_name: &str,
-    ) -> Option<JobInspectionView> {
+    pub fn get_job_view(&self, owner_resource: &str, job_name: &str) -> Option<JobInspectionView> {
         self.scheduler.get_job_view(owner_resource, job_name)
     }
 
@@ -422,12 +418,7 @@ impl PersistentTaskService {
         resource_mgr: &mut ResourceManager,
         now_utc_ms: u64,
     ) -> Vec<TaskExecutionResult> {
-        let running: BTreeSet<String> = resource_mgr
-            .catalog()
-            .running()
-            .keys()
-            .cloned()
-            .collect();
+        let running: BTreeSet<String> = resource_mgr.catalog().running().keys().cloned().collect();
         if running.is_empty() {
             return Vec::new();
         }
@@ -630,12 +621,7 @@ impl SharedPersistentTaskService {
         resource_mgr: &mut ResourceManager,
         now_utc_ms: u64,
     ) -> Vec<TaskExecutionResult> {
-        let running: BTreeSet<String> = resource_mgr
-            .catalog()
-            .running()
-            .keys()
-            .cloned()
-            .collect();
+        let running: BTreeSet<String> = resource_mgr.catalog().running().keys().cloned().collect();
         if running.is_empty() {
             return Vec::new();
         }
@@ -752,8 +738,7 @@ impl PersistentTaskBridge for SharedPersistentTaskService {
 
 fn open_task_db_connection(path: &Path) -> Result<Connection, String> {
     crate::config::precreate_private_db_file(path);
-    let conn =
-        Connection::open(path).map_err(|e| format!("failed to open task sqlite db: {e}"))?;
+    let conn = Connection::open(path).map_err(|e| format!("failed to open task sqlite db: {e}"))?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
@@ -1125,8 +1110,7 @@ fn apply_batch(conn: &mut Connection, ops: &[SchedulerPersistenceOp]) -> Result<
                         ("catch_up_bounded", i64::from(max_catch_up))
                     }
                 };
-                let payload_blob =
-                    encode_script_value(&job.payload).unwrap_or_else(|_| vec![0u8]);
+                let payload_blob = encode_script_value(&job.payload).unwrap_or_else(|_| vec![0u8]);
                 let pending_csv = job
                     .pending_catch_up
                     .iter()

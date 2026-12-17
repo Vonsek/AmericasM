@@ -15,9 +15,9 @@
 use std::collections::{HashMap, HashSet};
 
 use americasm_proto::{
-    BlockChannels, BlockError, BlockRosterPeer, BlockSyncEntry, BlockSyncPacket,
-    BlockUpdatePacket, MAX_BLOCKED_PLAYERS_PER_SERVER, MessageOrigin, OpaqueBlockId, PlayerId,
-    PlayerIdentityId, ServerBlockScope, ServerBlockSecret, decode_block_sync, decode_block_update,
+    BlockChannels, BlockError, BlockRosterPeer, BlockSyncEntry, BlockSyncPacket, BlockUpdatePacket,
+    MAX_BLOCKED_PLAYERS_PER_SERVER, MessageOrigin, OpaqueBlockId, PlayerId, PlayerIdentityId,
+    ServerBlockScope, ServerBlockSecret, decode_block_sync, decode_block_update,
     encode_block_roster_chunks, encode_block_sync_chunks, sanitize_block_display_name,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -587,7 +587,10 @@ impl ServerBlockRegistry {
     }
 
     /// Returns a snapshot of persisted blocks for `blocker_identity`, sorted by `opaque_id`.
-    pub fn blocks_for_identity(&self, blocker_identity: &PlayerIdentityId) -> Vec<ServerBlockRecord> {
+    pub fn blocks_for_identity(
+        &self,
+        blocker_identity: &PlayerIdentityId,
+    ) -> Vec<ServerBlockRecord> {
         let mut out: Vec<ServerBlockRecord> = self
             .blocks_by_blocker
             .get(blocker_identity)
@@ -627,7 +630,10 @@ impl ServerBlockRegistry {
 
     /// Builds MTU-safe [`EVENT_PLAYER_BLOCK_SYNC`] chunks (`full_replace = true`) representing
     /// server-persisted blocks for `blocker_identity`.
-    pub fn build_sync_chunks_for_identity(&self, blocker_identity: &PlayerIdentityId) -> Vec<Vec<u8>> {
+    pub fn build_sync_chunks_for_identity(
+        &self,
+        blocker_identity: &PlayerIdentityId,
+    ) -> Vec<Vec<u8>> {
         let entries: Vec<BlockSyncEntry> = self
             .blocks_for_identity(blocker_identity)
             .into_iter()
@@ -710,8 +716,13 @@ impl ServerBlockRegistry {
                 continue;
             }
             let updated_at = u64::try_from(updated_raw).unwrap_or(0);
-            match self.set_block_for_identity(&blocker_id, opaque_id, channels, &name_raw, updated_at)
-            {
+            match self.set_block_for_identity(
+                &blocker_id,
+                opaque_id,
+                channels,
+                &name_raw,
+                updated_at,
+            ) {
                 Ok(()) => stats.loaded_entries += 1,
                 Err(BlockError::BlockListFull { .. }) => stats.dropped_over_cap += 1,
                 Err(_) => stats.dropped_corrupted += 1,
@@ -824,7 +835,9 @@ pub fn ensure_player_blocks_schema(conn: &Connection) -> Result<(), String> {
 }
 
 /// Loads or atomically initializes the 32-byte server block secret stored inside SQLite.
-pub fn load_or_init_block_secret_sqlite(conn: &mut Connection) -> Result<ServerBlockSecret, String> {
+pub fn load_or_init_block_secret_sqlite(
+    conn: &mut Connection,
+) -> Result<ServerBlockSecret, String> {
     ensure_player_blocks_schema(conn)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)

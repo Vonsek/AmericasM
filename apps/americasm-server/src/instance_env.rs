@@ -357,7 +357,11 @@ impl InstanceEnvManager {
     }
 
     /// Sets global weather with optional smooth linear transition duration (`0.0` = instant).
-    pub fn set_global_weather(&mut self, target_weather_hash: u32, transition_secs: f32) -> WorldEnvState {
+    pub fn set_global_weather(
+        &mut self,
+        target_weather_hash: u32,
+        transition_secs: f32,
+    ) -> WorldEnvState {
         let duration = sanitize_transition_secs(transition_secs);
         let current = current_visual_weather(
             self.global_env.weather_hash,
@@ -798,13 +802,12 @@ impl InstanceEnvManager {
     ) -> BucketTransitionEnvPlan {
         let mut plan =
             self.on_player_bucket_transition(from_bucket, to_bucket, from_remaining_occupants);
-        plan.transition_epoch = if from_bucket != to_bucket
-            || self.player_transition_epoch(player_id) == 0
-        {
-            self.advance_player_epoch(player_id)
-        } else {
-            self.player_transition_epoch(player_id)
-        };
+        plan.transition_epoch =
+            if from_bucket != to_bucket || self.player_transition_epoch(player_id) == 0 {
+                self.advance_player_epoch(player_id)
+            } else {
+                self.player_transition_epoch(player_id)
+            };
         plan
     }
 

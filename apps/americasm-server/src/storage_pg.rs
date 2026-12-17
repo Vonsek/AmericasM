@@ -1069,7 +1069,10 @@ mod tests {
         else {
             panic!("{dsn:?}")
         };
-        assert_eq!((*port, ssl_mode.as_deref(), *mariadb), (3306, Some("REQUIRED"), false));
+        assert_eq!(
+            (*port, ssl_mode.as_deref(), *mariadb),
+            (3306, Some("REQUIRED"), false)
+        );
         let shown = format!("{dsn} | {dsn:?}");
         assert!(!shown.contains("S3cret"), "{shown}");
         assert_eq!(

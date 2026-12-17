@@ -183,12 +183,18 @@ end)
         thread::sleep(Duration::from_millis(15));
     }
     assert_eq!(bag_int(&server, "shot_events"), Some(1));
-    assert_eq!(bag_int(&server, "last_src"), Some(i64::from(alice_id.raw())));
+    assert_eq!(
+        bag_int(&server, "last_src"),
+        Some(i64::from(alice_id.raw()))
+    );
     assert_eq!(
         bag_int(&server, "last_data_source"),
         Some(i64::from(alice_id.raw()))
     );
-    assert_eq!(bag_int(&server, "last_weapon"), Some(i64::from(pistol_hash)));
+    assert_eq!(
+        bag_int(&server, "last_weapon"),
+        Some(i64::from(pistol_hash))
+    );
     assert!((bag_float(&server, "last_x").unwrap() - 10.0).abs() < 0.01);
     assert!((bag_float(&server, "last_y").unwrap() - 20.0).abs() < 0.01);
     assert!((bag_float(&server, "last_z").unwrap() - 30.0).abs() < 0.01);
@@ -223,11 +229,20 @@ end)
         "hit shot claim must emit americasm:shotFired"
     );
     assert_eq!(bag_int(&server, "shot_events"), Some(2));
-    assert_eq!(bag_int(&server, "last_src"), Some(i64::from(alice_id.raw())));
-    assert_eq!(bag_int(&server, "last_weapon"), Some(i64::from(pistol_hash)));
+    assert_eq!(
+        bag_int(&server, "last_src"),
+        Some(i64::from(alice_id.raw()))
+    );
+    assert_eq!(
+        bag_int(&server, "last_weapon"),
+        Some(i64::from(pistol_hash))
+    );
     assert_eq!(bag_bool(&server, "last_hit"), Some(true));
     assert_eq!(bag_bool(&server, "last_victim_nil"), Some(false));
-    assert_eq!(bag_int(&server, "last_victim"), Some(i64::from(bob_id.raw())));
+    assert_eq!(
+        bag_int(&server, "last_victim"),
+        Some(i64::from(bob_id.raw()))
+    );
     assert_eq!(bag_int(&server, "last_count"), Some(1));
 
     let _ = std::fs::remove_dir_all(&tmp_dir);

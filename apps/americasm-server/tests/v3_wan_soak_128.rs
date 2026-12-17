@@ -253,7 +253,9 @@ fn v3_128_bot_wan_impaired_soak_exit_gates() {
                 });
                 late_hello_sent = true;
                 late_connected_at = Some(now);
-            } else if late_connected_at.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(900)) {
+            } else if late_connected_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(900))
+            {
                 break;
             }
         }

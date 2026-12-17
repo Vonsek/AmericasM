@@ -2059,10 +2059,13 @@ impl EntityAuthority {
         let new_owner = if let Some(p) = passenger_candidate {
             p
         } else if allow_nearby_observer
-            && let Some((best_id, best_dist_sq)) =
-                nearest_player_in_bucket_filtered(veh_pos, veh_bucket, exiting_player, candidates, |pid| {
-                    can_own(pid, net_id)
-                })
+            && let Some((best_id, best_dist_sq)) = nearest_player_in_bucket_filtered(
+                veh_pos,
+                veh_bucket,
+                exiting_player,
+                candidates,
+                |pid| can_own(pid, net_id),
+            )
             && best_dist_sq <= INFINITY_MIGRATION_DISTANCE_SQ
         {
             best_id
@@ -2129,14 +2132,11 @@ impl EntityAuthority {
             .map(|p| (p.net_id, p.pos, p.routing_bucket))
             .collect();
         for (net_id, pos, bucket) in ped_ids {
-            let new_owner = nearest_player_in_bucket_filtered(
-                pos,
-                bucket,
-                disconnected,
-                candidates,
-                |pid| can_own(pid, net_id),
-            )
-            .map_or(PlayerId::NONE, |(id, _)| id);
+            let new_owner =
+                nearest_player_in_bucket_filtered(pos, bucket, disconnected, candidates, |pid| {
+                    can_own(pid, net_id)
+                })
+                .map_or(PlayerId::NONE, |(id, _)| id);
             let owner_epoch = self.bump_lease(net_id, new_owner);
             out.push(EpochOwnershipTransfer {
                 net_id,
@@ -2160,14 +2160,11 @@ impl EntityAuthority {
             .map(|p| (p.net_id, p.pos, p.routing_bucket))
             .collect();
         for (net_id, pos, bucket) in prop_ids {
-            let new_owner = nearest_player_in_bucket_filtered(
-                pos,
-                bucket,
-                disconnected,
-                candidates,
-                |pid| can_own(pid, net_id),
-            )
-            .map_or(PlayerId::NONE, |(id, _)| id);
+            let new_owner =
+                nearest_player_in_bucket_filtered(pos, bucket, disconnected, candidates, |pid| {
+                    can_own(pid, net_id)
+                })
+                .map_or(PlayerId::NONE, |(id, _)| id);
             let owner_epoch = self.bump_lease(net_id, new_owner);
             out.push(EpochOwnershipTransfer {
                 net_id,
@@ -2783,11 +2780,7 @@ mod tests {
         assert_eq!(auth.try_reserve_seat(PlayerId(2), net_id, 1), Ok(None));
 
         let xfer = auth
-            .handoff_on_vehicle_exit(
-                PlayerId(1),
-                net_id,
-                &[(PlayerId(2), pos, 0)],
-            )
+            .handoff_on_vehicle_exit(PlayerId(1), net_id, &[(PlayerId(2), pos, 0)])
             .expect("handoff to seated passenger");
         assert_eq!(xfer.new_owner, PlayerId(2));
         let v = auth.vehicle(net_id).unwrap();
@@ -3965,10 +3958,26 @@ mod tests {
         // Bit 31 (PLAYER_SCOPE_TAG) must NEVER be allocated even if next_id approaches 0x8000_0000.
         let mut next_id = 0x7FFF_FFFFu32;
         let v1 = auth
-            .spawn_server_vehicle(NetEntityId::NONE, 0x1111, [0.0, 0.0, 0.0], 0.0, 0, 0, &mut next_id)
+            .spawn_server_vehicle(
+                NetEntityId::NONE,
+                0x1111,
+                [0.0, 0.0, 0.0],
+                0.0,
+                0,
+                0,
+                &mut next_id,
+            )
             .unwrap();
         let v2 = auth
-            .spawn_server_vehicle(NetEntityId::NONE, 0x1111, [10.0, 0.0, 0.0], 0.0, 0, 0, &mut next_id)
+            .spawn_server_vehicle(
+                NetEntityId::NONE,
+                0x1111,
+                [10.0, 0.0, 0.0],
+                0.0,
+                0,
+                0,
+                &mut next_id,
+            )
             .unwrap();
         assert_eq!(v1.raw() & 0x8000_0000, 0);
         assert_eq!(v2.raw() & 0x8000_0000, 0);
@@ -3978,10 +3987,26 @@ mod tests {
         let mut st = auth.vehicle(v1).unwrap().clone();
         st.owner = PlayerId(1);
         let (_, ep) = auth
-            .apply_vehicle_update_with_epoch(PlayerId(1), 0, Some([0.0, 0.0, 0.0]), 1, st.clone(), 0.1, &mut next_id)
+            .apply_vehicle_update_with_epoch(
+                PlayerId(1),
+                0,
+                Some([0.0, 0.0, 0.0]),
+                1,
+                st.clone(),
+                0.1,
+                &mut next_id,
+            )
             .unwrap();
         let future_err = auth
-            .apply_vehicle_update_with_epoch(PlayerId(1), 0, Some([0.0, 0.0, 0.0]), ep + 5, st, 0.1, &mut next_id)
+            .apply_vehicle_update_with_epoch(
+                PlayerId(1),
+                0,
+                Some([0.0, 0.0, 0.0]),
+                ep + 5,
+                st,
+                0.1,
+                &mut next_id,
+            )
             .expect_err("future epoch must be rejected");
         assert!(matches!(future_err, VehicleAuthError::StaleEpoch { .. }));
 
@@ -3991,13 +4016,9 @@ mod tests {
             (PlayerId(3), [25.0, 0.0, 0.0], 0),
         ];
         let transfer = auth
-            .handoff_on_vehicle_exit_mode_filtered(
-                PlayerId(1),
-                v1,
-                &candidates,
-                true,
-                |pid, _| pid == PlayerId(3),
-            )
+            .handoff_on_vehicle_exit_mode_filtered(PlayerId(1), v1, &candidates, true, |pid, _| {
+                pid == PlayerId(3)
+            })
             .expect("exit handoff should pick ACKed peer 3");
         assert_eq!(transfer.new_owner, PlayerId(3));
 

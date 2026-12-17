@@ -10,8 +10,8 @@ use std::str::FromStr;
 use americasm_proto::{
     BotMode, DEFAULT_GAME_BUILD_HASH, DEFAULT_PORT, MAX_ALLOWED_PLAYERS, MAX_RESOURCES_IN_WELCOME,
     MAX_SERVER_IMAGE_URL_LEN, MAX_SERVER_WEBSITE_URL_LEN, ServerLocale, ServerMetadata,
-    ServerPrivacy, ServerProfile, parse_server_locale, sanitize_discord_invite_url, sanitize_https_public_url,
-    sanitize_server_description,
+    ServerPrivacy, ServerProfile, parse_server_locale, sanitize_discord_invite_url,
+    sanitize_https_public_url, sanitize_server_description,
 };
 use americasm_scripting::{parse_ace_principal_spec, parse_ace_rule_spec};
 
@@ -177,7 +177,8 @@ pub(crate) fn stage_starter(path: Option<&Path>, preset: WorldPreset) -> (u16, S
         collect_toml_kv_lines(&existing)
             .iter()
             .any(|(section, key, value)| {
-                if section == "replicated_convars" && unquote(key).eq_ignore_ascii_case("world_preset")
+                if section == "replicated_convars"
+                    && unquote(key).eq_ignore_ascii_case("world_preset")
                 {
                     return true;
                 }
@@ -200,7 +201,8 @@ pub(crate) fn stage_starter(path: Option<&Path>, preset: WorldPreset) -> (u16, S
     {
         return (
             409,
-            r#"{"error":"Custom startup settings detected. Edit the config file directly."}"#.into(),
+            r#"{"error":"Custom startup settings detected. Edit the config file directly."}"#
+                .into(),
         );
     }
     let resources = preset
@@ -1859,7 +1861,9 @@ pub(crate) fn validate_typed_toml_value(
             if !unq.parse::<f32>().is_ok_and(f32::is_finite) {
                 return Err(err(
                     "a number between 0.0 and 1.0",
-                    format!("Set '{key}' to a decimal between 0.0 and 1.0 (for example: {key} = 1.0)."),
+                    format!(
+                        "Set '{key}' to a decimal between 0.0 and 1.0 (for example: {key} = 1.0)."
+                    ),
                 ));
             }
         }
@@ -2181,7 +2185,14 @@ pub fn validate_server_toml(file_label: &str, text: &str) -> Result<ServerConfig
         }
 
         if !val.starts_with('[') || current_section == "scripting" {
-            validate_typed_toml_value(file_label, &current_section, &key_lc, val, line_no, val_col)?;
+            validate_typed_toml_value(
+                file_label,
+                &current_section,
+                &key_lc,
+                val,
+                line_no,
+                val_col,
+            )?;
         }
     }
 
@@ -4436,11 +4447,13 @@ mod tests {
         assert_eq!(mode(&db), 0o600);
         assert_eq!(mode(&dir.join("server.db-wal")), 0o600);
         drop(conn);
-        let backup = crate::db::backup_sqlite_database_named(&db, &dir.join("backups"), "b.db")
-            .unwrap();
+        let backup =
+            crate::db::backup_sqlite_database_named(&db, &dir.join("backups"), "b.db").unwrap();
         assert_eq!(mode(&backup), 0o600);
         let check = rusqlite::Connection::open(&backup).unwrap();
-        let n: i64 = check.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+        let n: i64 = check
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(n, 1);
         // An existing database keeps its mode, and in-memory paths are left alone.
         fs::set_permissions(&db, fs::Permissions::from_mode(0o640)).unwrap();
@@ -4700,7 +4713,10 @@ mod tests {
         assert_eq!(cfg.max_players, 64);
         assert_eq!(cfg.tick_rate_hz, 25);
         assert_eq!(cfg.visibility, ServerVisibility::Public);
-        assert_eq!(cfg.masterlist_url.as_deref(), Some(DEFAULT_PUBLIC_MASTERLIST_URL));
+        assert_eq!(
+            cfg.masterlist_url.as_deref(),
+            Some(DEFAULT_PUBLIC_MASTERLIST_URL)
+        );
         assert!(!cfg.whitelist_only);
         assert_eq!(cfg.preset, WorldPreset::Freeroam);
         assert!(cfg.enable_police);
@@ -4736,8 +4752,7 @@ mod tests {
             Some(DEFAULT_PUBLIC_MASTERLIST_URL)
         );
         assert!(!priv_cfg.whitelist_only);
-        let offline =
-            ServerConfig::parse_toml("visibility = \"private\"\njoin_code = false\n");
+        let offline = ServerConfig::parse_toml("visibility = \"private\"\njoin_code = false\n");
         assert_eq!(offline.masterlist_url, None);
         assert!(!offline.unlisted);
         let pub_like = ServerConfig::parse_toml("visibility = \"public\"\n");
@@ -4745,7 +4760,10 @@ mod tests {
         // Saving the config again (panel) keeps it private and code-only.
         let again = ServerConfig::parse_toml(&render_server_toml_from_config(&priv_cfg));
         assert_eq!(again.visibility, ServerVisibility::Private);
-        assert!(again.unlisted, "a saved private server must not turn public");
+        assert!(
+            again.unlisted,
+            "a saved private server must not turn public"
+        );
         let again = ServerConfig::parse_toml(&render_server_toml_from_config(&offline));
         assert_eq!(again.masterlist_url, None);
 
@@ -5258,7 +5276,10 @@ discord = "https://discord.gg/portwatch2"
             meta.description.as_deref(),
             Some("Coastal roleplay with custom jobs & housing.")
         );
-        assert_eq!(meta.website.as_deref(), Some("https://portwatch.example.com"));
+        assert_eq!(
+            meta.website.as_deref(),
+            Some("https://portwatch.example.com")
+        );
         assert_eq!(
             meta.discord.as_deref(),
             Some("https://discord.gg/portwatch2")
@@ -5284,15 +5305,30 @@ discord = "https://discord.com/channels/1/2"
     #[test]
     fn directory_privacy_defaults_to_join_links_and_accepts_explicit_opt_out() {
         assert!(ServerConfig::default().server_privacy().hide_endpoint);
-        assert!(ServerConfig::parse_toml(DEFAULT_SERVER_TOML).server_privacy().hide_endpoint);
-        assert!(!ServerConfig::parse_cfg("sv_privacy false\n").server_privacy().hide_endpoint);
-        assert!(!ServerConfig::parse_toml("sv_privacy = false\n").server_privacy().hide_endpoint);
+        assert!(
+            ServerConfig::parse_toml(DEFAULT_SERVER_TOML)
+                .server_privacy()
+                .hide_endpoint
+        );
+        assert!(
+            !ServerConfig::parse_cfg("sv_privacy false\n")
+                .server_privacy()
+                .hide_endpoint
+        );
+        assert!(
+            !ServerConfig::parse_toml("sv_privacy = false\n")
+                .server_privacy()
+                .hide_endpoint
+        );
     }
 
     #[test]
     fn sets_locale_is_one_language_tag_or_international() {
         let locale = |c: &ServerConfig| server_locale_from(c.locale_setting());
-        assert_eq!(locale(&ServerConfig::default()), (ServerLocale::default(), None));
+        assert_eq!(
+            locale(&ServerConfig::default()),
+            (ServerLocale::default(), None)
+        );
         assert_eq!(
             locale(&ServerConfig::parse_toml(DEFAULT_SERVER_TOML)),
             (ServerLocale::default(), None)
@@ -5314,7 +5350,10 @@ discord = "https://discord.com/channels/1/2"
                 "sets locale must be ONE language tag such as pt-BR; got 'pt-BR,en-US'. The server will be listed as International."
             )
         );
-        assert_eq!(server_locale_from(Some("  ")), (ServerLocale::default(), None));
+        assert_eq!(
+            server_locale_from(Some("  ")),
+            (ServerLocale::default(), None)
+        );
     }
 
     #[test]

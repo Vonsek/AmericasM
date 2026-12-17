@@ -82,7 +82,11 @@ impl Server {
 
     /// Applies `SetPedHealth`, `SetPedMaxHealth` and `SetPedInvincible`. The host already
     /// checked that `resource` spawned the ped; the server checks it again.
-    pub(super) fn apply_script_ped_op(&mut self, op: ServerWorldOp, events: &mut Vec<ResourceEvent>) {
+    pub(super) fn apply_script_ped_op(
+        &mut self,
+        op: ServerWorldOp,
+        events: &mut Vec<ResourceEvent>,
+    ) {
         let tick = u64::from(self.server_tick);
         let (resource, net_id) = match &op {
             ServerWorldOp::SetServerPedHealth {
@@ -108,10 +112,7 @@ impl Server {
                 match server_ped_damage::set_health(ped, health, tick) {
                     Some(killed) => {
                         if killed {
-                            events.push((
-                                resource,
-                                ped_died_event(net_id, PlayerId::SERVER, 0),
-                            ));
+                            events.push((resource, ped_died_event(net_id, PlayerId::SERVER, 0)));
                         }
                         true
                     }
@@ -236,7 +237,9 @@ impl Server {
                 opts,
             } => {
                 if !americasm_scripting::valid_sound_path(&file)
-                    || !self.resource_mgr.resource_ships_client_file(&resource, &file)
+                    || !self
+                        .resource_mgr
+                        .resource_ships_client_file(&resource, &file)
                     || !self.allow_script_sound(target_id)
                 {
                     return;
@@ -287,7 +290,10 @@ impl Server {
     fn allow_script_sound(&mut self, target_id: PlayerId) -> bool {
         let tick = u64::from(self.server_tick);
         let hz = u64::from(self.config.tick_rate_hz.max(1));
-        let window = self.script_sound_windows.entry(target_id).or_insert((tick, 0));
+        let window = self
+            .script_sound_windows
+            .entry(target_id)
+            .or_insert((tick, 0));
         if tick.saturating_sub(window.0) >= hz {
             *window = (tick, 0);
         }

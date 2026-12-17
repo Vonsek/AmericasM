@@ -488,21 +488,14 @@ impl SharedNpcManager {
 
         let mut owner_counts = self.build_owner_counts();
         for net_id in owned_ids {
-            let Some((bucket, pos)) = self
-                .npcs
-                .get(&net_id)
-                .map(|n| (n.routing_bucket, n.pos))
+            let Some((bucket, pos)) = self.npcs.get(&net_id).map(|n| (n.routing_bucket, n.pos))
             else {
                 continue;
             };
-            if let Some(new_owner) = pick_migration_candidate(
-                disconnected,
-                bucket,
-                pos,
-                remaining_peers,
-                &owner_counts,
-            ) && let Some(transfer) =
-                auth.migrate_shared_npc_lease(net_id, new_owner, "owner_disconnect")
+            if let Some(new_owner) =
+                pick_migration_candidate(disconnected, bucket, pos, remaining_peers, &owner_counts)
+                && let Some(transfer) =
+                    auth.migrate_shared_npc_lease(net_id, new_owner, "owner_disconnect")
             {
                 if let Some(npc) = self.npcs.get_mut(&net_id) {
                     npc.owner = new_owner;
@@ -672,12 +665,10 @@ impl SharedNpcManager {
             };
             let track = viewer_state.known.get(&npc.net_id).copied();
             let first_sight = track.is_none();
-            let owner_changed = track.is_some_and(|t| {
-                t.last_owner != npc.owner || t.last_epoch != npc.owner_epoch
-            });
-            let vital_changed = track.is_some_and(|t| {
-                t.last_health != npc.health || t.last_flags != npc.flags
-            });
+            let owner_changed =
+                track.is_some_and(|t| t.last_owner != npc.owner || t.last_epoch != npc.owner_epoch);
+            let vital_changed =
+                track.is_some_and(|t| t.last_health != npc.health || t.last_flags != npc.flags);
             let ticks_since_send =
                 track.map_or(u64::MAX, |t| server_tick.saturating_sub(t.last_sent_tick));
             let ticks_since_model =
@@ -1081,14 +1072,8 @@ mod tests {
         let nid = res.assignments[0].net_id;
 
         let mut viewer_state = ViewerNpcState::default();
-        let snap1 = mgr.build_viewer_snapshot(
-            PlayerId(2),
-            [5.0, 0.0, 20.0],
-            0,
-            11,
-            25,
-            &mut viewer_state,
-        );
+        let snap1 =
+            mgr.build_viewer_snapshot(PlayerId(2), [5.0, 0.0, 20.0], 0, 11, 25, &mut viewer_state);
         assert_eq!(snap1.updates.len(), 1);
         assert_eq!(snap1.updates[0].model, 0xCAFE_BEEF);
         assert_eq!(snap1.updates[0].owner, PlayerId(1));
@@ -1116,14 +1101,8 @@ mod tests {
             &mut auth,
             &mut alloc,
         );
-        let snap2 = mgr.build_viewer_snapshot(
-            PlayerId(2),
-            [5.0, 0.0, 20.0],
-            0,
-            15,
-            25,
-            &mut viewer_state,
-        );
+        let snap2 =
+            mgr.build_viewer_snapshot(PlayerId(2), [5.0, 0.0, 20.0], 0, 15, 25, &mut viewer_state);
         assert_eq!(snap2.updates.len(), 1);
         assert_eq!(snap2.updates[0].model, 0);
         assert_eq!(snap2.updates[0].owner, PlayerId::NONE);
@@ -1295,12 +1274,12 @@ mod tests {
             .map(|(_, items)| items[0])
             .expect("melee item");
         let cases: &[(u32, u8)] = &[
-            (melee_item, 25),  // Melee
-            (0x1b06_d571, 50), // Pistol
-            (0x83bf_0278, 48), // Rifle
-            (0x1d07_3a89, 70), // Shotgun
+            (melee_item, 25),   // Melee
+            (0x1b06_d571, 50),  // Pistol
+            (0x83bf_0278, 48),  // Rifle
+            (0x1d07_3a89, 70),  // Shotgun
             (0x05fc_3c11, 100), // Sniper
-            (0xDEAD_BEEF, 25), // Unknown hash cannot exceed conservative cap
+            (0xDEAD_BEEF, 25),  // Unknown hash cannot exceed conservative cap
         ];
         for (i, &(held_weapon, expected_cap)) in cases.iter().enumerate() {
             let (_, fwd) = mgr

@@ -244,7 +244,9 @@ impl MyConn {
             | CLIENT_CONNECT_WITH_DB;
         caps &= greeting.caps | CLIENT_CONNECT_WITH_DB;
         if caps & CLIENT_PROTOCOL_41 == 0 || caps & CLIENT_PLUGIN_AUTH == 0 {
-            return Err(MyError::proto("the database server is too old (MySQL 5.7+ / MariaDB 10.3+ needed)"));
+            return Err(MyError::proto(
+                "the database server is too old (MySQL 5.7+ / MariaDB 10.3+ needed)",
+            ));
         }
         let offers_tls = greeting.caps & CLIENT_SSL != 0;
         let use_tls = match cfg.ssl_mode {
@@ -270,7 +272,11 @@ impl MyConn {
             conn.start_tls(cfg)?;
         }
 
-        let auth = auth_response(&greeting.plugin, cfg.password.as_deref(), &greeting.scramble)?;
+        let auth = auth_response(
+            &greeting.plugin,
+            cfg.password.as_deref(),
+            &greeting.scramble,
+        )?;
         let mut resp = Vec::new();
         resp.extend_from_slice(&caps.to_le_bytes());
         resp.extend_from_slice(&(MAX_PACKET as u32).to_le_bytes());
@@ -578,7 +584,10 @@ impl MyConn {
                 self.seq = self.seq.wrapping_add(1);
             }
         }
-        let res = self.stream.write_all(&out).and_then(|()| self.stream.flush());
+        let res = self
+            .stream
+            .write_all(&out)
+            .and_then(|()| self.stream.flush());
         res.inspect_err(|_| self.broken = true)?;
         Ok(())
     }
@@ -666,7 +675,9 @@ fn parse_greeting(p: &[u8]) -> Result<Greeting, MyError> {
         return Err(parse_err(p));
     }
     if p.first() != Some(&10) {
-        return Err(MyError::proto("not a MySQL / MariaDB server (protocol 10 expected)"));
+        return Err(MyError::proto(
+            "not a MySQL / MariaDB server (protocol 10 expected)",
+        ));
     }
     let bad = || MyError::proto("bad greeting from the database server");
     let vend = p[1..].iter().position(|&b| b == 0).ok_or_else(bad)? + 1;
@@ -704,7 +715,11 @@ fn parse_greeting(p: &[u8]) -> Result<Greeting, MyError> {
 }
 
 /// The scrambled password for `plugin` (empty password: empty reply).
-fn auth_response(plugin: &str, password: Option<&str>, scramble: &[u8]) -> Result<Vec<u8>, MyError> {
+fn auth_response(
+    plugin: &str,
+    password: Option<&str>,
+    scramble: &[u8],
+) -> Result<Vec<u8>, MyError> {
     let pw = password.unwrap_or("");
     if pw.is_empty() {
         return Ok(Vec::new());
@@ -743,7 +758,13 @@ fn caching_sha2(pw: &[u8], scramble: &[u8]) -> [u8; 32] {
 
 /// SHA-1 (FIPS 180-4), only for the `mysql_native_password` login exchange.
 fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
     let mut msg = data.to_vec();
     let bits = (data.len() as u64).wrapping_mul(8);
     msg.push(0x80);
@@ -858,19 +879,35 @@ fn parse_binary_row(p: &[u8], types: &[ColType]) -> Result<MyRow, MyError> {
         let text = match col.ty {
             1 => {
                 let b = take(1)?[0];
-                if col.unsigned { b.to_string() } else { (b as i8).to_string() }
+                if col.unsigned {
+                    b.to_string()
+                } else {
+                    (b as i8).to_string()
+                }
             }
             2 | 13 => {
                 let v = u16::from_le_bytes(take(2)?.try_into().map_err(|_| bad())?);
-                if col.unsigned { v.to_string() } else { (v as i16).to_string() }
+                if col.unsigned {
+                    v.to_string()
+                } else {
+                    (v as i16).to_string()
+                }
             }
             3 | 9 => {
                 let v = u32::from_le_bytes(take(4)?.try_into().map_err(|_| bad())?);
-                if col.unsigned { v.to_string() } else { (v as i32).to_string() }
+                if col.unsigned {
+                    v.to_string()
+                } else {
+                    (v as i32).to_string()
+                }
             }
             8 => {
                 let v = u64::from_le_bytes(take(8)?.try_into().map_err(|_| bad())?);
-                if col.unsigned { v.to_string() } else { (v as i64).to_string() }
+                if col.unsigned {
+                    v.to_string()
+                } else {
+                    (v as i64).to_string()
+                }
             }
             4 => {
                 let v = f32::from_le_bytes(take(4)?.try_into().map_err(|_| bad())?);
@@ -925,7 +962,8 @@ fn read_lenenc_str(p: &[u8], at: &mut usize) -> Result<String, MyError> {
         .get(*at..*at + len)
         .ok_or_else(|| MyError::proto("short packet from the database server"))?;
     *at += len;
-    String::from_utf8(s.to_vec()).map_err(|_| MyError::proto("the database sent text that is not UTF-8"))
+    String::from_utf8(s.to_vec())
+        .map_err(|_| MyError::proto("the database sent text that is not UTF-8"))
 }
 
 fn put_lenenc_int(buf: &mut Vec<u8>, v: u64) {
@@ -966,9 +1004,14 @@ mod tests {
     #[test]
     fn sha1_matches_the_standard_vectors() {
         assert_eq!(hex(&sha1(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
-        assert_eq!(hex(&sha1(b"abc")), "a9993e364706816aba3e25717850c26c9cd0d89d");
         assert_eq!(
-            hex(&sha1(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            hex(&sha1(b"abc")),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            hex(&sha1(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
             "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
         );
         assert_eq!(
@@ -988,13 +1031,26 @@ mod tests {
         let mask = sha1(&m);
         let recovered: Vec<u8> = reply.iter().zip(mask).map(|(a, b)| a ^ b).collect();
         assert_eq!(sha1(&recovered), stored);
-        assert!(auth_response("mysql_native_password", None, scramble).unwrap().is_empty());
+        assert!(
+            auth_response("mysql_native_password", None, scramble)
+                .unwrap()
+                .is_empty()
+        );
         assert!(auth_response("dialog", Some("x"), scramble).is_err());
     }
 
     #[test]
     fn lengths_round_trip() {
-        for v in [0u64, 250, 251, 65_535, 65_536, 16_777_215, 16_777_216, u64::MAX] {
+        for v in [
+            0u64,
+            250,
+            251,
+            65_535,
+            65_536,
+            16_777_215,
+            16_777_216,
+            u64::MAX,
+        ] {
             let mut b = Vec::new();
             put_lenenc_int(&mut b, v);
             let mut at = 0;
@@ -1007,7 +1063,10 @@ mod tests {
     fn ssl_modes() {
         assert_eq!(SslMode::parse(None).unwrap(), SslMode::Preferred);
         assert_eq!(SslMode::parse(Some("REQUIRED")).unwrap(), SslMode::Required);
-        assert_eq!(SslMode::parse(Some("verify-identity")).unwrap(), SslMode::VerifyIdentity);
+        assert_eq!(
+            SslMode::parse(Some("verify-identity")).unwrap(),
+            SslMode::VerifyIdentity
+        );
         assert_eq!(SslMode::parse(Some("disable")).unwrap(), SslMode::Disabled);
         assert!(SslMode::parse(Some("verify_ca")).is_err());
     }
@@ -1015,10 +1074,22 @@ mod tests {
     #[test]
     fn binary_rows_decode_to_text() {
         let types = [
-            ColType { ty: 8, unsigned: false },
-            ColType { ty: 5, unsigned: false },
-            ColType { ty: 253, unsigned: false },
-            ColType { ty: 8, unsigned: false },
+            ColType {
+                ty: 8,
+                unsigned: false,
+            },
+            ColType {
+                ty: 5,
+                unsigned: false,
+            },
+            ColType {
+                ty: 253,
+                unsigned: false,
+            },
+            ColType {
+                ty: 8,
+                unsigned: false,
+            },
         ];
         let mut p = vec![0x00, 0b0010_0000]; // column 3 (bit 5) is NULL
         p.extend_from_slice(&(-7i64).to_le_bytes());
@@ -1036,7 +1107,12 @@ mod tests {
         let row = parse_binary_row(&p, &types).unwrap();
         assert_eq!(
             row,
-            [Some("-7".to_owned()), Some("1e16".to_owned()), Some("Zoë".to_owned()), None]
+            [
+                Some("-7".to_owned()),
+                Some("1e16".to_owned()),
+                Some("Zoë".to_owned()),
+                None
+            ]
         );
         assert_eq!("1e16".parse::<f64>().unwrap(), 1e16);
     }

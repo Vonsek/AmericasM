@@ -246,8 +246,8 @@ impl GranterAuthority {
         permanent_role: u8,
         permanent_permissions: BTreeSet<String>,
     ) -> Result<Self, TempPermError> {
-        let canonical_id = normalize_canonical_actor(username)
-            .map_err(|_| TempPermError::InvalidActor)?;
+        let canonical_id =
+            normalize_canonical_actor(username).map_err(|_| TempPermError::InvalidActor)?;
         if !(1..=4).contains(&permanent_role) {
             return Err(TempPermError::InvalidActor);
         }
@@ -372,10 +372,7 @@ impl TempGrantRecord {
             Some(s) => format!(r#""{}""#, escape_json(&s.format_spec())),
             None => "null".to_owned(),
         };
-        let revoked_by = self
-            .revoked_by_canonical_id
-            .as_deref()
-            .unwrap_or("");
+        let revoked_by = self.revoked_by_canonical_id.as_deref().unwrap_or("");
         let revoke_reason = self.revoke_reason.as_deref().unwrap_or("");
         format!(
             r#"{{"id":"{}","grantee":"{}","kind":"{}","value":"{}","starts_at_unix_secs":{},"ends_at_unix_secs":{},"recurring_shift":{},"granted_by":"{}","granted_at_unix_secs":{},"reason":"{}","status":"{}","revoked_at_unix_secs":{},"revoked_by":"{}","revoke_reason":"{}"}}"#,
@@ -445,7 +442,10 @@ impl fmt::Display for TempPermError {
             Self::InvalidActor => write!(f, "invalid or generic staff identity"),
             Self::InvalidGrant(msg) => write!(f, "invalid temporary grant: {msg}"),
             Self::InvalidTimeWindow => {
-                write!(f, "ends_at_unix_secs must be strictly greater than starts_at_unix_secs")
+                write!(
+                    f,
+                    "ends_at_unix_secs must be strictly greater than starts_at_unix_secs"
+                )
             }
             Self::InvalidShift(msg) => write!(f, "invalid recurring UTC shift: {msg}"),
             Self::OwnerElevationForbidden => write!(
@@ -457,7 +457,10 @@ impl fmt::Display for TempPermError {
                 "forbidden: temporary grants must have a bounded UTC end time <= 30 days"
             ),
             Self::SelfGrantForbidden => {
-                write!(f, "forbidden: staff cannot grant temporary permissions to themselves")
+                write!(
+                    f,
+                    "forbidden: staff cannot grant temporary permissions to themselves"
+                )
             }
             Self::TemporaryGranterForbidden => write!(
                 f,
@@ -569,7 +572,9 @@ impl TempPermissionManager {
                 &granter_canon,
                 "temp_grant_escalation_blocked",
                 &grantee_canon,
-                &format!("blocked: duration {duration}s exceeds max {MAX_TEMP_GRANT_DURATION_SECS}s"),
+                &format!(
+                    "blocked: duration {duration}s exceeds max {MAX_TEMP_GRANT_DURATION_SECS}s"
+                ),
             );
             return Err(TempPermError::PermanentGrantForbidden);
         }
@@ -967,11 +972,11 @@ impl TempPermissionManager {
 
     fn prune_history(&mut self, now_unix_secs: u64) {
         while self.grants.len() > MAX_STORED_TEMP_GRANTS {
-            if let Some(pos) = self
-                .order
-                .iter()
-                .position(|id| self.grants.get(id).is_some_and(|g| g.is_terminal_at(now_unix_secs)))
-            {
+            if let Some(pos) = self.order.iter().position(|id| {
+                self.grants
+                    .get(id)
+                    .is_some_and(|g| g.is_terminal_at(now_unix_secs))
+            }) {
                 if let Some(old) = self.order.remove(pos) {
                     self.grants.remove(&old);
                 }
@@ -1306,9 +1311,9 @@ fn is_explicitly_denied_in_ace(ace: &AceEngine, identity: &str, norm_obj: &str) 
         }
     }
 
-    ace.all_rules_with_origin()
-        .into_iter()
-        .any(|r| !r.allow && visited.contains(&r.principal) && ace_object_matches(&r.object, norm_obj))
+    ace.all_rules_with_origin().into_iter().any(|r| {
+        !r.allow && visited.contains(&r.principal) && ace_object_matches(&r.object, norm_obj)
+    })
 }
 
 fn generate_grant_id() -> Result<String, TempPermError> {
@@ -1404,7 +1409,10 @@ mod tests {
             (0, 570)
         );
         // 2023-11-14 22:13:20 UTC (1_700_000_000) -> Tuesday (1), 22:13 = 1333
-        assert_eq!(unix_secs_to_utc_weekday_and_minute(1_700_000_000), (1, 1333));
+        assert_eq!(
+            unix_secs_to_utc_weekday_and_minute(1_700_000_000),
+            (1, 1333)
+        );
     }
 
     #[test]

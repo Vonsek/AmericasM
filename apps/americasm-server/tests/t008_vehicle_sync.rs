@@ -14,9 +14,7 @@ use americasm_proto::{
     ClientTransport, ConnectionStatus, Lmp3Capabilities, NetEntityId, PlayerIdentity, PlayerState,
     VehicleState, player_flags,
 };
-use americasm_server::{
-    EVENT_LMP3_HELLO, Server, ServerConfig, encode_lmp3_caps_payload,
-};
+use americasm_server::{EVENT_LMP3_HELLO, Server, ServerConfig, encode_lmp3_caps_payload};
 
 fn unique_temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -108,7 +106,11 @@ fn t008_vehicle_capture_timestamp_bypasses_motion_heuristic_and_jitter() {
     let addr = server.local_addr();
 
     let mut driver = connect_client(&mut server, addr, "StampDriver");
-    negotiate_caps(&mut server, &mut driver, Lmp3Capabilities::CLIENT_IMPLEMENTED);
+    negotiate_caps(
+        &mut server,
+        &mut driver,
+        Lmp3Capabilities::CLIENT_IMPLEMENTED,
+    );
     assert!(
         driver
             .negotiated_lmp3_caps()
@@ -191,7 +193,11 @@ fn t008_mixed_version_old_client_and_new_server_sync_cars_and_ignore_unnegotiate
     // Old client: never negotiates V3_VEHICLE_TIMESTAMP (legacy V2.0 peer).
     let mut old_driver = connect_client(&mut server, addr, "LegacyDriver");
     let mut observer = connect_client(&mut server, addr, "NewObserver");
-    negotiate_caps(&mut server, &mut observer, Lmp3Capabilities::CLIENT_IMPLEMENTED);
+    negotiate_caps(
+        &mut server,
+        &mut observer,
+        Lmp3Capabilities::CLIENT_IMPLEMENTED,
+    );
 
     let old_pid = old_driver.local_player_id().expect("old pid");
     let car_model = americasm_server::rage9_archetype_hash("cheetah");
@@ -264,7 +270,11 @@ fn t008_mixed_version_old_client_and_new_server_sync_cars_and_ignore_unnegotiate
         "server must ignore vehicle capture stamp unless peer negotiated V3_VEHICLE_TIMESTAMP"
     );
     let obs_car = observer.vehicles().get(&veh_id).expect("observer car");
-    assert!(obs_car.pos[0] >= 0.4, "observer must track legacy car pos: {:?}", obs_car.pos);
+    assert!(
+        obs_car.pos[0] >= 0.4,
+        "observer must track legacy car pos: {:?}",
+        obs_car.pos
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -389,7 +399,11 @@ fn t008_fast_driver_handoff_epoch_fencing_rejects_stale_owner_and_aba_race() {
 
     let mut alice = connect_client(&mut server, addr, "Alice");
     let mut bob = connect_client(&mut server, addr, "Bob");
-    negotiate_caps(&mut server, &mut alice, Lmp3Capabilities::CLIENT_IMPLEMENTED);
+    negotiate_caps(
+        &mut server,
+        &mut alice,
+        Lmp3Capabilities::CLIENT_IMPLEMENTED,
+    );
     negotiate_caps(&mut server, &mut bob, Lmp3Capabilities::CLIENT_IMPLEMENTED);
 
     let alice_pid = alice.local_player_id().expect("alice pid");
@@ -515,7 +529,10 @@ fn t008_fast_driver_handoff_epoch_fencing_rejects_stale_owner_and_aba_race() {
     let epoch3 = alice
         .entity_owner_epoch(veh_id)
         .expect("Alice must receive bumped epoch on A->B->A handoff");
-    assert!(epoch3 > epoch2, "expected epoch3 > epoch2 ({epoch3} vs {epoch2})");
+    assert!(
+        epoch3 > epoch2,
+        "expected epoch3 > epoch2 ({epoch3} vs {epoch2})"
+    );
 
     let _ = alice.send_vehicle_state_with_stamp_and_epoch(
         &VehicleState {
@@ -531,7 +548,9 @@ fn t008_fast_driver_handoff_epoch_fencing_rejects_stale_owner_and_aba_race() {
     );
     step_all(&mut server, &mut [&mut alice, &mut bob], 15, 4);
 
-    let pos_after_aba = server.vehicle_pos(veh_id).expect("vehicle pos after A->B->A");
+    let pos_after_aba = server
+        .vehicle_pos(veh_id)
+        .expect("vehicle pos after A->B->A");
     assert!(
         (pos_after_aba[0] - 14.0).abs() < 1.0,
         "delayed epoch1 packet from re-acquired owner Alice must be rejected; got {pos_after_aba:?}"

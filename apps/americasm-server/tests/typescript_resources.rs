@@ -14,10 +14,8 @@ fn root(tag: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "americasm-ts-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("americasm-ts-{tag}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(dir.join("resources")).unwrap();
     dir
 }
@@ -74,7 +72,10 @@ fn typescript_scripts_run_on_both_sides_next_to_lua() {
     write(
         &dir.join("resources/plain"),
         &[
-            ("resource.toml", "[resource]\nname = \"plain\"\n[scripts]\nserver = [\"main.lua\"]\n"),
+            (
+                "resource.toml",
+                "[resource]\nname = \"plain\"\n[scripts]\nserver = [\"main.lua\"]\n",
+            ),
             ("main.lua", "exports('hi', function() return 'lua' end)\n"),
         ],
     );
@@ -92,15 +93,26 @@ fn typescript_scripts_run_on_both_sides_next_to_lua() {
     );
 
     // A runtime error names the TypeScript file and line.
-    let err = mgr.call_export("shop", "boom", vec![]).unwrap_err().to_string();
+    let err = mgr
+        .call_export("shop", "boom", vec![])
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("shop/server/main.ts:7:"), "{err}");
 
     // What players download is Lua, under the script's own name, and has nothing of the server.
     let bundle = &mgr.catalog().running()["shop"];
     let client = &bundle.files["client/main.ts"];
     let lua = std::fs::read_to_string(&client.disk_path).unwrap();
-    assert!(lua.contains("\"show\"") && !lua.contains(": number"), "{lua}");
-    assert!(!bundle.files.values().any(|f| f.disk_path.ends_with("math.ts")));
+    assert!(
+        lua.contains("\"show\"") && !lua.contains(": number"),
+        "{lua}"
+    );
+    assert!(
+        !bundle
+            .files
+            .values()
+            .any(|f| f.disk_path.ends_with("math.ts"))
+    );
     let host = InMemoryHostApi::new();
     let mut rt = LuaScriptRuntime::new(ScriptSide::Client, LuaSandboxConfig::default());
     rt.load_resource(bundle, &host).unwrap();
@@ -118,7 +130,10 @@ fn typescript_scripts_run_on_both_sides_next_to_lua() {
         americasm_typescript::types_dir(&dir.join("resources/shop")).join("server-exports.d.ts"),
     )
     .unwrap();
-    assert!(exports.contains("'price'(this: void, item: string): number;"), "{exports}");
+    assert!(
+        exports.contains("'price'(this: void, item: string): number;"),
+        "{exports}"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -128,7 +143,10 @@ fn a_script_that_does_not_compile_names_its_line_and_does_not_start() {
     write(&dir.join("resources/shop"), SHOP);
     write(
         &dir.join("resources/shop"),
-        &[("server/math.ts", "export function total(base: number {\n  return base;\n}\n")],
+        &[(
+            "server/math.ts",
+            "export function total(base: number {\n  return base;\n}\n",
+        )],
     );
     let mut mgr = manager(&dir);
     let err = mgr.start("shop").unwrap_err().to_string();
@@ -172,12 +190,19 @@ fn signed_restart_queues_compilation_and_keeps_the_old_vm_until_commit() {
     })
     .unwrap();
     let price = |server: &mut Server| {
-        server.resource_manager_mut()
+        server
+            .resource_manager_mut()
             .call_export("shop", "price", vec![ScriptValue::Str("water".into())])
             .unwrap()
     };
     assert_eq!(price(&mut server), ScriptValue::Int(3));
-    write(&res, &[("server/math.ts", "export function total(a: number, b: number): number { return a + b + 5; }\n")]);
+    write(
+        &res,
+        &[(
+            "server/math.ts",
+            "export function total(a: number, b: number): number { return a + b + 5; }\n",
+        )],
+    );
     sign_resource_bundle(&res, "1.0.0", &signer).unwrap();
     let (reply, _) = server.execute_command(ServerCommand::Restart("shop".into()));
     assert!(reply.contains("Queued"), "{reply}");
@@ -189,14 +214,23 @@ fn signed_restart_queues_compilation_and_keeps_the_old_vm_until_commit() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let since = server.log_buffer().latest_seq();
-    write(&res, &[("server/math.ts", "export function total(a: number, b: number): number { return a + b + 9; }\n")]);
+    write(
+        &res,
+        &[(
+            "server/math.ts",
+            "export function total(a: number, b: number): number { return a + b + 9; }\n",
+        )],
+    );
     let (reply, _) = server.execute_command(ServerCommand::Restart("shop".into()));
     assert!(reply.contains("Queued"), "{reply}");
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         server.step(Instant::now());
         let (_, logs) = server.log_buffer().tail_since(since, 100);
-        if logs.iter().any(|entry| entry.message.contains("bundle tree")) {
+        if logs
+            .iter()
+            .any(|entry| entry.message.contains("bundle tree"))
+        {
             break;
         }
         assert!(Instant::now() < deadline, "unsigned change was not refused");
@@ -235,7 +269,10 @@ fn signed_typescript_is_checked_by_its_sources() {
     // A changed import is refused even though resource.toml does not list it.
     write(
         &res,
-        &[("server/math.ts", "export const total = (a: number, b: number) => a * 100 + b;\n")],
+        &[(
+            "server/math.ts",
+            "export const total = (a: number, b: number) => a * 100 + b;\n",
+        )],
     );
     let err = signed(&dir).start("shop").unwrap_err().to_string();
     assert!(err.contains("bundle tree"), "{err}");

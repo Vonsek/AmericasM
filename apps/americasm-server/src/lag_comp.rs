@@ -1142,7 +1142,9 @@ mod tests {
         };
         let hit = lc
             .preview_shot(&shot, Some([rendered_victim_x, 0.0, 0.0]), rtt_ms, now_ms)
-            .expect("shot aimed directly at shooter's rendered 20 m/s target on rough WAN must hit");
+            .expect(
+                "shot aimed directly at shooter's rendered 20 m/s target on rough WAN must hit",
+            );
         let rewound_time_ms = (hit.hit_pos[0] / speed_mps * 1000.0).round() as i64;
         let view_err_ms = (rewound_time_ms - render_ms as i64).abs();
         assert!(
@@ -1187,8 +1189,13 @@ mod tests {
             headshot: false,
         };
         assert!(
-            lc.preview_shot(&implausible_shot, Some([fallback_x, 0.0, 0.0]), rtt_ms, now_ms)
-                .is_ok(),
+            lc.preview_shot(
+                &implausible_shot,
+                Some([fallback_x, 0.0, 0.0]),
+                rtt_ms,
+                now_ms
+            )
+            .is_ok(),
             "implausible client_time_ms must fall back to rtt/2 + interp"
         );
 

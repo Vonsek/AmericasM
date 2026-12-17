@@ -3289,7 +3289,10 @@ mod tests {
         let path = temp_db("settings");
         let settings = vec![
             americasm_proto::AppearanceSetting { key: 3, value: 900 },
-            americasm_proto::AppearanceSetting { key: 257, value: 12 },
+            americasm_proto::AppearanceSetting {
+                key: 257,
+                value: 12,
+            },
         ];
         let (mut db, _) = ServerDb::open(&path, None, None, None).unwrap();
         db.enqueue_upsert_character(CharacterRecord {

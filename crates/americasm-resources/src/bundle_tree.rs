@@ -20,7 +20,10 @@ pub fn collect_bundle_tree_hashes(
         if meta.file_type().is_symlink() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("symlink forbidden inside signed resource bundle: {}", path.display()),
+                format!(
+                    "symlink forbidden inside signed resource bundle: {}",
+                    path.display()
+                ),
             ));
         }
         let rel = path
@@ -71,4 +74,3 @@ pub fn encode_bundle_tree_entries(entries: &BTreeMap<String, [u8; 32]>) -> io::R
     }
     Ok(out)
 }
-

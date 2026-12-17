@@ -1805,7 +1805,12 @@ fn players_still_loading_in_cannot_be_hit() {
     assert_eq!(server.lag_comp().health(bob_id), health_before);
 
     // A client can't hide itself: only the server's staff bags set the staff bit.
-    place(&mut server, &mut alice, &mut bob, player_flags::STAFF_HIDDEN);
+    place(
+        &mut server,
+        &mut alice,
+        &mut bob,
+        player_flags::STAFF_HIDDEN,
+    );
     assert_eq!(shoot(&mut server, &mut alice, &mut bob, 2), Some(true));
     assert!(server.lag_comp().health(bob_id) < health_before);
     let health_hit = server.lag_comp().health(bob_id);
@@ -3804,7 +3809,10 @@ fn security_audit_authority_snapback_quotas_doors_events_and_nat_immunity() {
         &mut [&mut alice, &mut bob],
         &mut logs,
         Duration::from_secs(2),
-        |srv, _, _| srv.world_state().door_in_bucket(0, 0xD001).is_some_and(|d| d.locked)
+        |srv, _, _| srv
+            .world_state()
+            .door_in_bucket(0, 0xD001)
+            .is_some_and(|d| d.locked)
     ));
     bob.send_door_state(&DoorState {
         door_hash: 0xD001,
@@ -3819,7 +3827,11 @@ fn security_audit_authority_snapback_quotas_doors_events_and_nat_immunity() {
         thread::sleep(Duration::from_millis(5));
     }
     assert!(
-        server.world_state().door_in_bucket(0, 0xD001).unwrap().locked,
+        server
+            .world_state()
+            .door_in_bucket(0, 0xD001)
+            .unwrap()
+            .locked,
         "Bob (>12m away) MUST NOT remotely unlock door 0xD001!"
     );
 
@@ -4906,7 +4918,10 @@ end)
         &mut [],
         &mut [],
         Duration::from_secs(2),
-        |srv, _, _| srv.state_bags().get(BagTarget::Global, "wh_rate_limited").is_some(),
+        |srv, _, _| srv
+            .state_bags()
+            .get(BagTarget::Global, "wh_rate_limited")
+            .is_some(),
     ));
 
     assert_eq!(
@@ -5536,8 +5551,7 @@ fn server_combat_fire_rate_dual_seat_collision_passenger_ac_and_driver_handoff()
     .unwrap();
     let handoff_deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < handoff_deadline
-        && (!saw_handoff
-            || server.entity_authority().seat_occupant(veh_net_id, 0) != Some(bob_id))
+        && (!saw_handoff || server.entity_authority().seat_occupant(veh_net_id, 0) != Some(bob_id))
     {
         server.step(Instant::now());
         let _ = alice.poll();
@@ -8439,7 +8453,10 @@ fn audit_crash_grace_hold_keeps_slot_and_never_exceeds_max_players() {
         Duration::from_secs(2),
         |_, cls, _| cls[0].status() == ConnectionStatus::Connected,
     );
-    assert!(!bob_in, "a stranger must not take a slot held for a crashed player");
+    assert!(
+        !bob_in,
+        "a stranger must not take a slot held for a crashed player"
+    );
     assert_eq!(server.client_count(), 0);
 
     let mut alice2 = ClientTransport::new();
@@ -8457,7 +8474,11 @@ fn audit_crash_grace_hold_keeps_slot_and_never_exceeds_max_players() {
         "crash-grace reconnect must get its held slot back (reason: {:?})",
         alice2.last_disconnect_reason()
     );
-    assert_eq!(server.client_count(), 1, "never more players than max_players");
+    assert_eq!(
+        server.client_count(),
+        1,
+        "never more players than max_players"
+    );
 }
 
 /// A client that sends at its own frame cadence (54 ms here, a 37 FPS game behind the 33 ms

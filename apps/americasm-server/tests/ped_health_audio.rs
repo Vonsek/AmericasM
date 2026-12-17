@@ -261,8 +261,16 @@ fn ped_hits_follow_server_rules_and_reach_only_the_owner() {
     );
     let mut server = start_server(&root, &["pedfight", "intruder", "nocap"]);
     assert_eq!(server.server_ped_count(), 5);
-    assert_eq!(global_bool(&server, "nocap_err"), Some(true), "ped_damage is required");
-    assert_eq!(global_bool(&server, "noaudio_err"), Some(true), "audio is required");
+    assert_eq!(
+        global_bool(&server, "nocap_err"),
+        Some(true),
+        "ped_damage is required"
+    );
+    assert_eq!(
+        global_bool(&server, "noaudio_err"),
+        Some(true),
+        "audio is required"
+    );
     let ped = ped_id(&server, "ped");
     let tank = ped_id(&server, "tank");
     let armored = ped_id(&server, "armored");
@@ -280,7 +288,12 @@ fn ped_hits_follow_server_rules_and_reach_only_the_owner() {
     };
     alice.send_local_state(&at_peds).unwrap();
     bob.send_local_state(&at_peds).unwrap();
-    pump_for(&mut server, &mut [&mut alice, &mut bob], &mut audio, Duration::from_millis(200));
+    pump_for(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        &mut audio,
+        Duration::from_millis(200),
+    );
 
     // Both players see the peds with full health, and that they can be hurt.
     assert!(pump_until(
@@ -308,7 +321,10 @@ fn ped_hits_follow_server_rules_and_reach_only_the_owner() {
         ),
         "pedDamaged must fire for a valid hit"
     );
-    assert_eq!(global_int(&server, "last_attacker"), Some(i64::from(alice_id.raw())));
+    assert_eq!(
+        global_int(&server, "last_attacker"),
+        Some(i64::from(alice_id.raw()))
+    );
     assert_eq!(global_int(&server, "last_weapon"), Some(i64::from(PISTOL)));
     assert_eq!(global_float(&server, "last_damage"), Some(100.0));
     assert_eq!(global_float(&server, "last_left"), Some(100.0));
@@ -362,11 +378,18 @@ fn ped_hits_follow_server_rules_and_reach_only_the_owner() {
         global_int(&server, &format!("died_weapon_{}", ped.raw())),
         Some(i64::from(PISTOL))
     );
-    assert_eq!(global_bool(&server, &format!("dead_read_{}", ped.raw())), Some(true));
+    assert_eq!(
+        global_bool(&server, &format!("dead_read_{}", ped.raw())),
+        Some(true)
+    );
     for refused in [armored, far] {
         assert_eq!(global(&server, &format!("hits_{}", refused.raw())), None);
     }
-    assert_eq!(global(&server, "plain_hit"), None, "a ped without ped_damage takes no hits");
+    assert_eq!(
+        global(&server, "plain_hit"),
+        None,
+        "a ped without ped_damage takes no hits"
+    );
     assert!(
         pump_until(
             &mut server,
@@ -415,7 +438,10 @@ fn ped_hits_follow_server_rules_and_reach_only_the_owner() {
         |srv, _, _| global_int(srv, &format!("died_{}", tank.raw())).is_some(),
     ));
     assert_eq!(global_bool(&server, "kill_ok"), Some(true));
-    assert_eq!(global_int(&server, &format!("died_{}", tank.raw())), Some(0));
+    assert_eq!(
+        global_int(&server, &format!("died_{}", tank.raw())),
+        Some(0)
+    );
     alice
         .send_server_ped_damage(&hit(tank, alice_id, 10, [12.0, 20.0, 30.0]))
         .unwrap();
@@ -444,13 +470,23 @@ fn ped_hits_follow_server_rules_and_reach_only_the_owner() {
     ));
 
     // 6. At most 16 hits a second count for one attacker.
-    pump_for(&mut server, &mut [&mut alice, &mut bob], &mut audio, Duration::from_millis(1100));
+    pump_for(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        &mut audio,
+        Duration::from_millis(1100),
+    );
     for _ in 0..20 {
         alice
             .send_server_ped_damage(&hit(tank, alice_id, 1, [12.0, 20.0, 30.0]))
             .unwrap();
     }
-    pump_for(&mut server, &mut [&mut alice, &mut bob], &mut audio, Duration::from_millis(400));
+    pump_for(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        &mut audio,
+        Duration::from_millis(400),
+    );
     send_cmd(&mut alice, "t:probe");
     assert!(pump_until(
         &mut server,
@@ -459,10 +495,19 @@ fn ped_hits_follow_server_rules_and_reach_only_the_owner() {
         Duration::from_secs(2),
         |srv, _, _| global_int(srv, "probes") == Some(2),
     ));
-    assert_eq!(global_int(&server, &format!("hits_{}", tank.raw())), Some(16));
-    assert_eq!(global_float(&server, "probe_tank"), Some(5000.0 - 16.0 * 100.0));
+    assert_eq!(
+        global_int(&server, &format!("hits_{}", tank.raw())),
+        Some(16)
+    );
+    assert_eq!(
+        global_float(&server, "probe_tank"),
+        Some(5000.0 - 16.0 * 100.0)
+    );
 
-    assert!(audio.iter().all(Vec::is_empty), "no audio commands were sent");
+    assert!(
+        audio.iter().all(Vec::is_empty),
+        "no audio commands were sent"
+    );
     alice.disconnect("done");
     bob.disconnect("done");
     server.shutdown();

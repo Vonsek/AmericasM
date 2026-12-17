@@ -1170,12 +1170,18 @@ mod tests {
         let _ = fs::remove_file(&tmp);
         let mut store = CharacterStore::load_or_empty(&tmp);
         let mut req = sample_request();
-        req.appearance.settings = vec![AppearanceSetting { key: 2, value: 1501 }];
+        req.appearance.settings = vec![AppearanceSetting {
+            key: 2,
+            value: 1501,
+        }];
         let res = store.create_character("cta:a", &req);
         assert!(!res.accepted && !res.locked, "{}", res.reason);
 
         req.appearance.settings = vec![
-            AppearanceSetting { key: 2, value: -500 },
+            AppearanceSetting {
+                key: 2,
+                value: -500,
+            },
             AppearanceSetting { key: 300, value: 7 },
         ];
         assert!(store.create_character("cta:a", &req).accepted);

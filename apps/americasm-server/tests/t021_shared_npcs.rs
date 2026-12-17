@@ -144,7 +144,12 @@ fn t021_nearest_24_within_120m_replicated_and_late_join_receives_snapshot() {
             ..PlayerState::default()
         });
     }
-    step_all(&mut server, &mut [&mut owner, &mut viewer, &mut legacy], 10, 5);
+    step_all(
+        &mut server,
+        &mut [&mut owner, &mut viewer, &mut legacy],
+        10,
+        5,
+    );
 
     // Report 24 NPCs inside 120 m plus 2 beyond 120 m (in two batches to test cap & cutoff).
     let mut batch_npcs = Vec::new();
@@ -162,7 +167,12 @@ fn t021_nearest_24_within_120m_replicated_and_late_join_receives_snapshot() {
             npcs: batch_npcs,
         })
         .expect("send batch");
-    step_all(&mut server, &mut [&mut owner, &mut viewer, &mut legacy], 25, 10);
+    step_all(
+        &mut server,
+        &mut [&mut owner, &mut viewer, &mut legacy],
+        25,
+        10,
+    );
 
     let assigns = owner.drain_npc_assignments();
     assert_eq!(assigns.len(), MAX_OWNED_NPCS_PER_PLAYER);
@@ -611,7 +621,10 @@ fn measure_shared_npc_bandwidth(
         for (i, c) in clients.iter_mut().enumerate() {
             let _ = c.poll();
             for assign in c.drain_npc_assignments() {
-                if let Some(n) = bot_npcs[i].iter_mut().find(|n| n.local_id == assign.local_id) {
+                if let Some(n) = bot_npcs[i]
+                    .iter_mut()
+                    .find(|n| n.local_id == assign.local_id)
+                {
                     n.net_id = assign.net_id;
                     n.epoch = assign.owner_epoch;
                 }
@@ -684,7 +697,10 @@ fn measure_shared_npc_bandwidth(
         for (i, c) in clients.iter_mut().enumerate() {
             let _ = c.poll();
             for assign in c.drain_npc_assignments() {
-                if let Some(n) = bot_npcs[i].iter_mut().find(|n| n.local_id == assign.local_id) {
+                if let Some(n) = bot_npcs[i]
+                    .iter_mut()
+                    .find(|n| n.local_id == assign.local_id)
+                {
                     n.net_id = assign.net_id;
                     n.epoch = assign.owner_epoch;
                 }
@@ -822,8 +838,16 @@ fn t021_bandwidth_budget_8_and_32_players_shared_npcs() {
             m.p95_tick_ms,
             m.max_tick_ms,
         );
-        assert!(m.active_npcs >= 20, "expected active shared NPCs: {}", m.active_npcs);
-        assert!(m.avg_visible_npcs >= 16.0, "expected visible shared NPCs: {}", m.avg_visible_npcs);
+        assert!(
+            m.active_npcs >= 20,
+            "expected active shared NPCs: {}",
+            m.active_npcs
+        );
+        assert!(
+            m.avg_visible_npcs >= 16.0,
+            "expected visible shared NPCs: {}",
+            m.avg_visible_npcs
+        );
         assert!(
             m.npc_egress_bps_per_client > 100.0,
             "expected non-zero measured shared NPC egress bytes/s, got {:.1}",
@@ -850,7 +874,11 @@ fn t021_fix2_default_client_caps_leave_shared_npcs_disabled() {
 
     let mut default_client = connect_client(&mut server, addr, "DefaultClient");
     let mut opt_in_owner = connect_client(&mut server, addr, "OptInOwner");
-    negotiate_caps(&mut server, &mut default_client, Lmp3Capabilities::CLIENT_IMPLEMENTED);
+    negotiate_caps(
+        &mut server,
+        &mut default_client,
+        Lmp3Capabilities::CLIENT_IMPLEMENTED,
+    );
     negotiate_caps(
         &mut server,
         &mut opt_in_owner,
@@ -876,7 +904,12 @@ fn t021_fix2_default_client_caps_leave_shared_npcs_disabled() {
             ..PlayerState::default()
         });
     }
-    step_all(&mut server, &mut [&mut default_client, &mut opt_in_owner], 10, 5);
+    step_all(
+        &mut server,
+        &mut [&mut default_client, &mut opt_in_owner],
+        10,
+        5,
+    );
 
     opt_in_owner
         .send_local_npc_batch(&LocalNpcBatch {
@@ -884,7 +917,12 @@ fn t021_fix2_default_client_caps_leave_shared_npcs_disabled() {
             npcs: vec![make_local_npc(1, 0xABCD_0001, 8.0, 0.0)],
         })
         .expect("send batch");
-    step_all(&mut server, &mut [&mut default_client, &mut opt_in_owner], 20, 8);
+    step_all(
+        &mut server,
+        &mut [&mut default_client, &mut opt_in_owner],
+        20,
+        8,
+    );
 
     assert_eq!(server.shared_npc_count(), 1);
     assert!(

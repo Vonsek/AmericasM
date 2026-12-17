@@ -14,9 +14,7 @@ use americasm_proto::{
     PresentationHookSample, PresentationKind, PresentationTimelinePlayer, PresentationWireMsg,
     ReliableMsg, evaluate_hook_sample,
 };
-use americasm_scripting::{
-    PresentationBridge, QueuedPresentationBridge, ScriptPresentationTarget,
-};
+use americasm_scripting::{PresentationBridge, QueuedPresentationBridge, ScriptPresentationTarget};
 use americasm_server::{
     MAX_ACTIVE_SERVER_PRESENTATIONS, MAX_PRESENTATIONS_PER_RESOURCE, PresentationDelivery,
     PresentationPeer, PresentationScheduler, PresentationSchedulerError, PresentationTarget,
@@ -61,7 +59,10 @@ fn wire_round_trip(delivery: &PresentationDelivery, scratch: &mut Vec<u8>) -> Pr
             payload,
         } => {
             assert_eq!(sender_id, PlayerId::SERVER);
-            assert_eq!(target, americasm_proto::EventTarget::Player(delivery.recipient));
+            assert_eq!(
+                target,
+                americasm_proto::EventTarget::Player(delivery.recipient)
+            );
             assert_eq!(name, EVENT_PRESENTATION_SYNC);
             PresentationWireMsg::decode(&payload).expect("decode presentation payload")
         }
@@ -80,7 +81,11 @@ struct SimClient {
     next_frame_server_f: f64,
     last_poll_local_ms: u64,
     player: PresentationTimelinePlayer,
-    in_flight: VecDeque<(u64 /* deliver_at_server_ms */, u32 /* rtt_ms */, Vec<u8>)>,
+    in_flight: VecDeque<(
+        u64, /* deliver_at_server_ms */
+        u32, /* rtt_ms */
+        Vec<u8>,
+    )>,
     rng: u64,
     pkt_counter: u64,
 }
@@ -508,7 +513,10 @@ fn clock_drift_slews_smoothly_and_hard_snaps_on_host_stall() {
             max_err_ms = max_err_ms.max((expected - ev.media_pos_ms as i32).abs());
         }
     }
-    assert!(saw_slew, "slow-oscillator client should slew to stay synced");
+    assert!(
+        saw_slew,
+        "slow-oscillator client should slew to stay synced"
+    );
     assert!(
         max_err_ms <= 120,
         "clock drift error grew too large despite slewing: {max_err_ms} ms"
@@ -585,7 +593,10 @@ fn late_join_policies_bucket_transitions_auto_cancel_and_legacy_isolation() {
         .unwrap();
     // Only p1 and p2 (capable & bucket 7) receive it; legacy v2 & 2.0.0 peers receive NOTHING.
     assert_eq!(d_b7.len(), 2);
-    assert!(d_b7.iter().all(|d| d.recipient == PlayerId(1) || d.recipient == PlayerId(2)));
+    assert!(
+        d_b7.iter()
+            .all(|d| d.recipient == PlayerId(1) || d.recipient == PlayerId(2))
+    );
 
     // AudioCue default caps reject Pause but allow Seek & Cancel.
     assert!(matches!(
@@ -737,8 +748,12 @@ fn hook_evaluator_camera_blend_and_scripting_bridge_1_to_1_handles() {
         )
         .unwrap();
     bridge.pause_presentation("cam_director", handle).unwrap();
-    bridge.resume_presentation("cam_director", handle, 50).unwrap();
-    bridge.seek_presentation("cam_director", handle, 200).unwrap();
+    bridge
+        .resume_presentation("cam_director", handle, 50)
+        .unwrap();
+    bridge
+        .seek_presentation("cam_director", handle, 200)
+        .unwrap();
 
     let peers = [capable_peer(1, 3)];
     let mut sched = PresentationScheduler::new();
@@ -753,7 +768,10 @@ fn hook_evaluator_camera_blend_and_scripting_bridge_1_to_1_handles() {
     // Apply pause (at 1200), resume (at 1500), seek (at 1600 -> media 200ms) using exact handle!
     let _ = sched.apply_script_op(ops.remove(0), 1_200, &peers).unwrap();
     let _ = sched.apply_script_op(ops.remove(0), 1_500, &peers).unwrap();
-    let d_seek = sched.apply_script_op(ops.remove(0), 1_600, &peers).unwrap().1;
+    let d_seek = sched
+        .apply_script_op(ops.remove(0), 1_600, &peers)
+        .unwrap()
+        .1;
     assert!(matches!(
         d_seek[0].msg,
         PresentationWireMsg::Seek {
@@ -924,7 +942,10 @@ fn bucket_leave_and_reenter_resumes_live_and_fences_stale_packets() {
     client1.tick(11_000, &mut out);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].state, ClientPlaybackState::Cancelled);
-    assert_eq!(out[0].cancel_reason, Some(PresentationCancelReason::WorldOrBucketChanged));
+    assert_eq!(
+        out[0].cancel_reason,
+        Some(PresentationCancelReason::WorldOrBucketChanged)
+    );
     // Stale initial Schedule(rev=1) arriving while in bucket 0 MUST be rejected!
     assert!(!client1.apply_wire_msg(initial_msg, 11_016, 16));
     assert_eq!(client1.active_count(), 0);

@@ -154,11 +154,15 @@ impl World {
 
     /// Runs one script step for the first player and lets its results arrive.
     fn step(&mut self, name: &str) {
-        let args = americasm_scripting::encode_script_args(&[americasm_scripting::ScriptValue::Str(
-            name.to_owned(),
-        )])
-        .unwrap();
-        self.peers[0].client.send_net_event("t:step", &args).unwrap();
+        let args =
+            americasm_scripting::encode_script_args(&[americasm_scripting::ScriptValue::Str(
+                name.to_owned(),
+            )])
+            .unwrap();
+        self.peers[0]
+            .client
+            .send_net_event("t:step", &args)
+            .unwrap();
         self.until(name, |w| {
             w.global("done") == Some(BagValue::Str(name.to_owned()))
         });
@@ -166,7 +170,10 @@ impl World {
     }
 
     fn global(&self, key: &str) -> Option<BagValue> {
-        self.server.state_bags().get(BagTarget::Global, key).cloned()
+        self.server
+            .state_bags()
+            .get(BagTarget::Global, key)
+            .cloned()
     }
 
     fn held(&self, i: usize, key: &str) -> Option<BagValue> {
@@ -186,12 +193,24 @@ fn private_keys_reach_only_their_owner(tag: &str, scoped: bool) {
 
     w.step("first");
     assert_eq!(w.held(0, "job:salary"), Some(BagValue::Int(1200)));
-    assert_eq!(w.global("read"), Some(BagValue::Int(1200)), "server scripts read it");
+    assert_eq!(
+        w.global("read"),
+        Some(BagValue::Int(1200)),
+        "server scripts read it"
+    );
     w.step("update");
     assert_eq!(w.held(0, "job:salary"), Some(BagValue::Int(1300)));
-    assert_eq!(w.global("handler"), Some(BagValue::Int(1300)), "handlers still fire");
+    assert_eq!(
+        w.global("handler"),
+        Some(BagValue::Int(1300)),
+        "handlers still fire"
+    );
     w.step("show");
-    assert_eq!(w.held(1, "job:title"), Some(text("medic")), "a public key still reaches Bob");
+    assert_eq!(
+        w.held(1, "job:title"),
+        Some(text("medic")),
+        "a public key still reaches Bob"
+    );
 
     // Public to private: Bob loses it and sees no later value. Alice never loses it.
     w.step("hide");
@@ -203,7 +222,10 @@ fn private_keys_reach_only_their_owner(tag: &str, scoped: bool) {
     // Someone who joins later gets neither key.
     w.join("Carol");
     assert!(w.peers[2].values("job:title").is_empty());
-    assert_eq!(w.peers[1].values("job:title"), [text("medic"), BagValue::Null]);
+    assert_eq!(
+        w.peers[1].values("job:title"),
+        [text("medic"), BagValue::Null]
+    );
     assert!(!w.peers[0].values("job:title").contains(&BagValue::Null));
 
     // Private to public: everyone gets the current value.
@@ -215,7 +237,10 @@ fn private_keys_reach_only_their_owner(tag: &str, scoped: bool) {
     w.step("retire");
     assert_eq!(w.global("read"), Some(BagValue::Int(1400)));
     for i in [1, 2] {
-        assert!(w.peers[i].values("job:salary").is_empty(), "client {i} saw the salary");
+        assert!(
+            w.peers[i].values("job:salary").is_empty(),
+            "client {i} saw the salary"
+        );
     }
     w.step("bad");
     assert_eq!(w.global("bad_id"), Some(BagValue::Bool(true)));

@@ -133,7 +133,10 @@ impl fmt::Display for RulesError {
             Self::DuplicateRuleId(id) => write!(f, "duplicate rule id '{id}'"),
             Self::VersionNotFound(v) => write!(f, "rules version v{v} not found"),
             Self::InvalidIdentity(id) => {
-                write!(f, "invalid Ed25519 player identity '{id}' (expected cta:<32-hex>)")
+                write!(
+                    f,
+                    "invalid Ed25519 player identity '{id}' (expected cta:<32-hex>)"
+                )
             }
             Self::StorageError(msg) => write!(f, "rules storage error: {msg}"),
         }
@@ -153,11 +156,7 @@ pub struct RuleItem {
 }
 
 impl RuleItem {
-    pub fn new(
-        id: impl Into<String>,
-        title: impl Into<String>,
-        body: impl Into<String>,
-    ) -> Self {
+    pub fn new(id: impl Into<String>, title: impl Into<String>, body: impl Into<String>) -> Self {
         Self {
             id: id.into(),
             title: title.into(),
@@ -436,7 +435,11 @@ impl RulesDiff {
     }
 
     pub fn to_json(&self) -> String {
-        let modified_json: Vec<String> = self.modified.iter().map(RuleModification::to_json).collect();
+        let modified_json: Vec<String> = self
+            .modified
+            .iter()
+            .map(RuleModification::to_json)
+            .collect();
         let reordered_json: Vec<String> = self.reordered.iter().map(RuleReorder::to_json).collect();
         format!(
             r#"{{"from_version":{},"to_version":{},"has_material_changes":{},"added":[{}],"removed":[{}],"modified":[{}],"reordered":[{}],"unchanged_count":{}}}"#,
@@ -587,8 +590,7 @@ pub struct PublishRulesRequest {
 
 impl PublishRulesRequest {
     pub fn from_json(json: &str) -> Result<Self, RulesError> {
-        let title = parse_json_str(json, "title")
-            .unwrap_or_else(|| "Server Rules".to_owned());
+        let title = parse_json_str(json, "title").unwrap_or_else(|| "Server Rules".to_owned());
         let summary = parse_json_str(json, "summary").unwrap_or_default();
         let editorial_only = parse_json_bool(json, "editorial_only").unwrap_or(false);
         let force_reaccept = parse_json_bool(json, "force_reaccept").unwrap_or(false);
@@ -807,8 +809,9 @@ impl RulesSqliteStore {
                 .map_err(|e| RulesError::StorageError(format!("create db dir: {e}")))?;
         }
         crate::config::precreate_private_db_file(path);
-        let conn = Connection::open(path)
-            .map_err(|e| RulesError::StorageError(format!("open sqlite {}: {e}", path.display())))?;
+        let conn = Connection::open(path).map_err(|e| {
+            RulesError::StorageError(format!("open sqlite {}: {e}", path.display()))
+        })?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         let _ = conn.pragma_update(None, "synchronous", "NORMAL");
         let _ = conn.busy_timeout(Duration::from_secs(5));
@@ -957,7 +960,9 @@ impl RulesSqliteStore {
         Ok(())
     }
 
-    fn load_acceptances(&self) -> Result<HashMap<PlayerIdentityId, RuleAcceptanceRecord>, RulesError> {
+    fn load_acceptances(
+        &self,
+    ) -> Result<HashMap<PlayerIdentityId, RuleAcceptanceRecord>, RulesError> {
         let mut stmt = self
             .conn
             .prepare(
@@ -1070,11 +1075,7 @@ impl ServerRulesManager {
                     return None;
                 }
                 let title = sanitize_single_line(&text, MAX_RULE_TITLE_LEN);
-                Some(RuleItem::new(
-                    format!("rule-{}", idx + 1),
-                    title,
-                    text,
-                ))
+                Some(RuleItem::new(format!("rule-{}", idx + 1), title, text))
             })
             .take(MAX_RULES_COUNT)
             .collect();
@@ -1180,7 +1181,11 @@ impl ServerRulesManager {
     }
 
     /// Computes a structured diff between two stored versions.
-    pub fn diff_versions(&self, from_version: u64, to_version: u64) -> Result<RulesDiff, RulesError> {
+    pub fn diff_versions(
+        &self,
+        from_version: u64,
+        to_version: u64,
+    ) -> Result<RulesDiff, RulesError> {
         let from_rules = if from_version == 0 {
             &[][..]
         } else {
@@ -1195,7 +1200,12 @@ impl ServerRulesManager {
             .get(&to_version)
             .ok_or(RulesError::VersionNotFound(to_version))?
             .rules[..];
-        Ok(compute_rules_diff(from_version, from_rules, to_version, to_rules))
+        Ok(compute_rules_diff(
+            from_version,
+            from_rules,
+            to_version,
+            to_rules,
+        ))
     }
 
     /// Publishes a new immutable rules version, persists it, and invalidates in-flight pending prompts.
@@ -1246,7 +1256,12 @@ impl ServerRulesManager {
         let prev_opt = self.current_version().cloned();
         let next_version_num = prev_opt.as_ref().map_or(1, |v| v.version + 1);
         let diff = prev_opt.as_ref().map(|prev| {
-            compute_rules_diff(prev.version, &prev.rules, next_version_num, &sanitized_rules)
+            compute_rules_diff(
+                prev.version,
+                &prev.rules,
+                next_version_num,
+                &sanitized_rules,
+            )
         });
 
         // Safety invariant: rule additions, removals, or material field edits ALWAYS trigger a material bump,
@@ -1261,7 +1276,9 @@ impl ServerRulesManager {
         let material_version = if is_material {
             next_version_num
         } else {
-            prev_opt.as_ref().map_or(next_version_num, |p| p.material_version)
+            prev_opt
+                .as_ref()
+                .map_or(next_version_num, |p| p.material_version)
         };
 
         let content_hash = compute_version_hash(next_version_num, &title, &sanitized_rules);
@@ -1287,7 +1304,8 @@ impl ServerRulesManager {
             )?;
         }
 
-        self.versions.insert(new_version.version, new_version.clone());
+        self.versions
+            .insert(new_version.version, new_version.clone());
         while self.versions.len() > MAX_RULES_HISTORY_VERSIONS {
             if let Some(&oldest_key) = self.versions.keys().next() {
                 self.versions.remove(&oldest_key);
@@ -1447,7 +1465,11 @@ impl ServerRulesManager {
     /// Handles [`EVENT_RULES_FETCH`] sent by `americasm-loadingscreen` once client resources have
     /// loaded, returning a fresh [`RulesPromptPayload`] if `player_id` is still awaiting acceptance
     /// (ensuring prompts emitted during `Welcome` are never lost during resource download).
-    pub fn on_rules_fetch(&mut self, player_id: PlayerId, now_unix: u64) -> Option<RulesPromptPayload> {
+    pub fn on_rules_fetch(
+        &mut self,
+        player_id: PlayerId,
+        now_unix: u64,
+    ) -> Option<RulesPromptPayload> {
         if !self.config.is_gate_enforced() {
             return None;
         }
@@ -1659,7 +1681,10 @@ impl ServerRulesManager {
     }
 
     /// Revokes a specific Ed25519 identity's persisted acceptance so they must re-accept on next join.
-    pub fn revoke_acceptance(&mut self, identity_id: &PlayerIdentityId) -> Result<bool, RulesError> {
+    pub fn revoke_acceptance(
+        &mut self,
+        identity_id: &PlayerIdentityId,
+    ) -> Result<bool, RulesError> {
         let removed_mem = self.acceptances.remove(identity_id).is_some();
         let removed_db = if let Some(store) = &self.store {
             store.delete_acceptance(identity_id)?
@@ -1702,7 +1727,11 @@ impl ServerRulesManager {
 
     /// Encodes full version history (`GET /v1/rules/history`).
     pub fn admin_history_json(&self) -> String {
-        let items: Vec<String> = self.history().into_iter().map(RulesVersion::to_json).collect();
+        let items: Vec<String> = self
+            .history()
+            .into_iter()
+            .map(RulesVersion::to_json)
+            .collect();
         format!(r#"{{"versions":[{}]}}"#, items.join(","))
     }
 
@@ -2112,9 +2141,8 @@ fn is_json_delimiter(rest: &str) -> bool {
 }
 
 fn parse_rules_array_field(json: &str, key: &str) -> Result<Vec<RuleItem>, RulesError> {
-    let arr_slice = find_json_field_value(json, key).ok_or_else(|| {
-        RulesError::InvalidInput(format!("missing '{key}' array"))
-    })?;
+    let arr_slice = find_json_field_value(json, key)
+        .ok_or_else(|| RulesError::InvalidInput(format!("missing '{key}' array")))?;
     parse_rules_array_raw(arr_slice)
 }
 

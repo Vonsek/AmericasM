@@ -176,14 +176,23 @@ mod tests {
         let b = PlayerId(2);
         let first = store.apply(spec, a, delta(5, vec![1, 2]), now).unwrap();
         assert_eq!(first.seq, 1);
-        assert_eq!(store.apply(spec, a, delta(4, vec![3]), now), Err(FacetDrop::Stale));
-        assert_eq!(store.apply(spec, a, delta(6, vec![1, 2]), now), Err(FacetDrop::Same));
+        assert_eq!(
+            store.apply(spec, a, delta(4, vec![3]), now),
+            Err(FacetDrop::Stale)
+        );
+        assert_eq!(
+            store.apply(spec, a, delta(6, vec![1, 2]), now),
+            Err(FacetDrop::Same)
+        );
         // Another driver has its own sequence.
         assert_eq!(store.apply(spec, b, delta(1, vec![9]), now).unwrap().seq, 2);
         assert_eq!(store.replay(FacetTarget::Entity(NetEntityId(7))).len(), 1);
         assert!(store.apply(spec, b, delta(2, Vec::new()), now).is_ok());
         assert!(store.replay(FacetTarget::Entity(NetEntityId(7))).is_empty());
-        assert_eq!(store.apply(spec, b, delta(3, Vec::new()), now), Err(FacetDrop::Same));
+        assert_eq!(
+            store.apply(spec, b, delta(3, Vec::new()), now),
+            Err(FacetDrop::Same)
+        );
     }
 
     #[test]
@@ -191,14 +200,20 @@ mod tests {
         let spec = spec(FACET_VEH_DEFORM).unwrap();
         let t0 = Instant::now();
         let mut store = FacetStore::default();
-        store.apply(spec, PlayerId(1), delta(1, vec![1]), t0).unwrap();
+        store
+            .apply(spec, PlayerId(1), delta(1, vec![1]), t0)
+            .unwrap();
         let ttl = Duration::from_secs(60);
         store.expire(t0 + Duration::from_secs(59), ttl);
         assert_eq!(store.len(), 1);
         store.expire(t0 + ttl, ttl);
         assert!(store.is_empty());
         // The same value is new again.
-        assert!(store.apply(spec, PlayerId(1), delta(2, vec![1]), t0 + ttl).is_ok());
+        assert!(
+            store
+                .apply(spec, PlayerId(1), delta(2, vec![1]), t0 + ttl)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -216,6 +231,10 @@ mod tests {
         }
         assert!(dropped);
         // Another sender still has its own budget.
-        assert!(store.apply(spec, PlayerId(2), delta(1, vec![1; 380]), now).is_ok());
+        assert!(
+            store
+                .apply(spec, PlayerId(2), delta(1, vec![1; 380]), now)
+                .is_ok()
+        );
     }
 }

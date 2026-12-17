@@ -229,10 +229,7 @@ fn v3_256_bot_wan_impaired_soak_exit_gates() {
         .iter()
         .filter(|b| b.client.status() == ConnectionStatus::Connected)
         .count();
-    let client_replay_drops: u64 = bots
-        .iter()
-        .map(|b| b.client.replay_window_drops())
-        .sum();
+    let client_replay_drops: u64 = bots.iter().map(|b| b.client.replay_window_drops()).sum();
     let server_replay_drops = server.replay_window_drops();
     let (sync_egress_bytes, _voice_egress_bytes) = server.egress_bytes_totals();
 
@@ -249,10 +246,19 @@ fn v3_256_bot_wan_impaired_soak_exit_gates() {
         sync_egress_bytes / 1024
     );
 
-    assert_eq!(connected_bots, BOT_COUNT, "0 false kicks across 256 WAN bots");
+    assert_eq!(
+        connected_bots, BOT_COUNT,
+        "0 false kicks across 256 WAN bots"
+    );
     assert_eq!(total_snapbacks, 0, "0 anti-cheat snapbacks at 256p");
-    assert_eq!(server_replay_drops, 0, "0 server ReplayWindow(1024) drops at 256p");
-    assert_eq!(client_replay_drops, 0, "0 client ReplayWindow(1024) drops at 256p");
+    assert_eq!(
+        server_replay_drops, 0,
+        "0 server ReplayWindow(1024) drops at 256p"
+    );
+    assert_eq!(
+        client_replay_drops, 0,
+        "0 client ReplayWindow(1024) drops at 256p"
+    );
     assert!(sync_egress_bytes > 0, "sync egress bytes must be tracked");
     #[cfg(not(debug_assertions))]
     assert!(

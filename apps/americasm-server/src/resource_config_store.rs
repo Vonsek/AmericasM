@@ -152,9 +152,7 @@ impl ConfigStoreError {
                     ));
                 }
                 arr.push(']');
-                format!(
-                    r#"{{"ok":false,"error":"validation failed","errors":{arr}}}"#
-                )
+                format!(r#"{{"ok":false,"error":"validation failed","errors":{arr}}}"#)
             }
             Self::PermissionDenied {
                 field,
@@ -167,7 +165,10 @@ impl ConfigStoreError {
                 required.as_str(),
                 actual.as_str()
             ),
-            _ => format!(r#"{{"ok":false,"error":"{}"}}"#, escape_json_str(&self.to_string())),
+            _ => format!(
+                r#"{{"ok":false,"error":"{}"}}"#,
+                escape_json_str(&self.to_string())
+            ),
         }
     }
 }
@@ -267,7 +268,10 @@ impl ResourceConfigStore {
 
     /// Registers a [`ResourceConfigSchema`] and hydrates any persisted overrides from SQLite.
     /// Invalid or obsolete persisted keys are safely ignored and fall back to schema defaults.
-    pub fn register_schema(&mut self, schema: ResourceConfigSchema) -> Result<(), ConfigStoreError> {
+    pub fn register_schema(
+        &mut self,
+        schema: ResourceConfigSchema,
+    ) -> Result<(), ConfigStoreError> {
         let resource = schema.resource.clone();
         let mut values = schema.default_values();
 
@@ -562,7 +566,13 @@ impl ResourceConfigStore {
         } else {
             reason
         };
-        self.apply_patch_with_hook(resource, actor, &defaults_patch, clean_reason, on_live_apply)
+        self.apply_patch_with_hook(
+            resource,
+            actor,
+            &defaults_patch,
+            clean_reason,
+            on_live_apply,
+        )
     }
 
     /// Rolls back `resource` to a previously persisted revision snapshot (including sensitive fields
@@ -1104,7 +1114,9 @@ fn scan_json_value_end(s: &str, start: usize) -> Result<usize, String> {
         }
         _ => {
             let mut i = start;
-            while i < bytes.len() && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+            while i < bytes.len()
+                && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+            {
                 i += 1;
             }
             Ok(i)

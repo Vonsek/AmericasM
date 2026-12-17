@@ -91,7 +91,12 @@ impl HotReloader {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let prewarm: Arc<Mutex<Option<Prewarm>>> = Arc::default();
-        let (e, r, s, p) = (enabled.clone(), roots.clone(), stop.clone(), prewarm.clone());
+        let (e, r, s, p) = (
+            enabled.clone(),
+            roots.clone(),
+            stop.clone(),
+            prewarm.clone(),
+        );
         let _ = std::thread::Builder::new()
             .name("hot-reload".into())
             .spawn(move || watch_loop(&e, &r, &p, &s, &tx));
@@ -180,7 +185,9 @@ fn watch_loop(
                     w.changed_at = Some(now);
                 }
                 Some(_) => {
-                    if w.changed_at.is_some_and(|t| now.duration_since(t) >= SETTLE) {
+                    if w.changed_at
+                        .is_some_and(|t| now.duration_since(t) >= SETTLE)
+                    {
                         w.changed_at = None;
                         let work = prewarm.lock().ok().and_then(|p| p.clone());
                         if let Some(work) = work {

@@ -345,7 +345,10 @@ impl ConflictReport {
         let mut s = String::with_capacity(1024);
         s.push('{');
         s.push_str(&format!("\"schema_version\":{},", self.schema_version));
-        s.push_str(&format!("\"resources_scanned\":{},", self.resources_scanned));
+        s.push_str(&format!(
+            "\"resources_scanned\":{},",
+            self.resources_scanned
+        ));
         s.push_str(&format!("\"scripts_scanned\":{},", self.scripts_scanned));
         s.push_str("\"summary\":{");
         s.push_str(&format!("\"errors\":{},", self.error_count()));
@@ -1343,8 +1346,7 @@ fn check_nui_manifest_conflicts(loaded: &[LoadedResource], report: &mut Conflict
         });
     }
 
-    if loading_layer_pages.len() > 1
-        && loading_layer_pages.iter().any(|(_, is_target)| *is_target)
+    if loading_layer_pages.len() > 1 && loading_layer_pages.iter().any(|(_, is_target)| *is_target)
     {
         let count = loading_layer_pages.len();
         report.diagnostics.push(ConflictDiagnostic {
@@ -1467,9 +1469,7 @@ fn tokenize_script(source: &str, lang: ScriptLang) -> (Vec<Token>, bool) {
                 }
             }
             // Lua long string literal `[[ ... ]]` or `[=[ ... ]=]`
-            b'[' if lang == ScriptLang::Lua
-                && match_lua_long_bracket(bytes, i).is_some() =>
-            {
+            b'[' if lang == ScriptLang::Lua && match_lua_long_bracket(bytes, i).is_some() => {
                 let start_line = line;
                 if let Some((eq_count, open_end)) = match_lua_long_bracket(bytes, i) {
                     let body_start = open_end;
@@ -1706,7 +1706,10 @@ fn skip_lua_long_bracket(bytes: &[u8], start: usize, eq_count: usize, line: &mut
 
 /// Extracts top-level comma-separated argument slices inside a parenthesized call starting at `lparen_idx`.
 fn extract_call_args(tokens: &[Token], lparen_idx: usize) -> Option<(Vec<&[Token]>, usize)> {
-    if !matches!(tokens.get(lparen_idx).map(|t| &t.kind), Some(TokKind::LParen)) {
+    if !matches!(
+        tokens.get(lparen_idx).map(|t| &t.kind),
+        Some(TokKind::LParen)
+    ) {
         return None;
     }
     let mut args = Vec::new();
@@ -1875,7 +1878,8 @@ fn read_bounded_script(path: &Path, max_bytes: u64) -> std::io::Result<Option<St
     use std::io::Read;
     let file = fs::File::open(path)?;
     let mut buf = Vec::new();
-    file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
     if buf.len() as u64 > max_bytes {
         return Ok(None);
     }
@@ -2099,9 +2103,7 @@ fn analyze_tokens(
         // Collect dotted identifier chains like `RegisterCommand`, `lib.callback.register`,
         // `ESX.RegisterServerCallback`, `QBCore.Functions.CreateCallback`, `QBCore.Commands.Add`, etc.
         // Skip chains starting right after `.` or `:` (e.g. `getObj().RegisterCommand(...)`).
-        if !preceded_by_member_op
-            && let TokKind::Ident(first_ident) = &tokens[i].kind
-        {
+        if !preceded_by_member_op && let TokKind::Ident(first_ident) = &tokens[i].kind {
             let chain_start = i;
             let call_line = tokens[i].line;
             let mut chain = vec![first_ident.as_str()];
@@ -2118,9 +2120,7 @@ fn analyze_tokens(
                 && !is_function_definition_prefix(tokens, chain_start)
                 && let Some((args, _)) = extract_call_args(tokens, j)
             {
-                handle_api_call(
-                    res, rel_file, side, call_line, &chain, &args, facts, report,
-                );
+                handle_api_call(res, rel_file, side, call_line, &chain, &args, facts, report);
                 // Advance past the callee chain (not past args so nested calls inside callbacks are also scanned!)
                 i = j + 1;
                 continue;
@@ -2170,7 +2170,10 @@ fn analyze_exports_bracket_call(
                 kind: TokKind::Ident(fn_name),
                 ..
             }) = tokens.get(after + 1)
-                && matches!(tokens.get(after + 2).map(|t| &t.kind), Some(TokKind::LParen))
+                && matches!(
+                    tokens.get(after + 2).map(|t| &t.kind),
+                    Some(TokKind::LParen)
+                )
             {
                 match resolve_string_arg(res_arg) {
                     ArgResolution::Literal(target_res) => {
@@ -2841,8 +2844,9 @@ fn check_missing_exports(
             .declared_exports
             .get(&call.target_resource)
             .is_some_and(|set| {
-                set.iter()
-                    .any(|(name, exp_side)| name == &call.export_name && exp_side.overlaps(call.owner.side))
+                set.iter().any(|(name, exp_side)| {
+                    name == &call.export_name && exp_side.overlaps(call.owner.side)
+                })
             });
 
         if !export_found {
@@ -3038,7 +3042,10 @@ mod tests {
             &root,
             "alpha",
             "[resource]\napi_version = 2\nname = \"alpha\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server/main.lua\"]\n",
-            &[("server/main.lua", "-- comment\nRegisterCommand('revive', function() end, false)\n")],
+            &[(
+                "server/main.lua",
+                "-- comment\nRegisterCommand('revive', function() end, false)\n",
+            )],
         );
         write_res(
             &root,
@@ -3099,13 +3106,19 @@ mod tests {
             &root,
             "shop-a",
             "[resource]\napi_version = 2\nname = \"shop-a\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"s.lua\"]\n",
-            &[("s.lua", "RegisterServerCallback('shop:price', function() return 1 end)\n")],
+            &[(
+                "s.lua",
+                "RegisterServerCallback('shop:price', function() return 1 end)\n",
+            )],
         );
         write_res(
             &root,
             "shop-b",
             "[resource]\napi_version = 2\nname = \"shop-b\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"s.lua\"]\n",
-            &[("s.lua", "lib.callback.register('shop:price', function() return 2 end)\n")],
+            &[(
+                "s.lua",
+                "lib.callback.register('shop:price', function() return 2 end)\n",
+            )],
         );
 
         let report = detect_conflicts_in_path(&root, None).expect("scan");
@@ -3124,13 +3137,19 @@ mod tests {
             &root,
             "listener-a",
             "[resource]\napi_version = 2\nname = \"listener-a\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"s.lua\"]\n",
-            &[("s.lua", "AddEventHandler('playerJoining', function() end)\n")],
+            &[(
+                "s.lua",
+                "AddEventHandler('playerJoining', function() end)\n",
+            )],
         );
         write_res(
             &root,
             "listener-b",
             "[resource]\napi_version = 2\nname = \"listener-b\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"s.lua\"]\n",
-            &[("s.lua", "AddEventHandler('playerJoining', function() end)\n")],
+            &[(
+                "s.lua",
+                "AddEventHandler('playerJoining', function() end)\n",
+            )],
         );
 
         let report = detect_conflicts_in_path(&root, None).expect("scan");
@@ -3148,7 +3167,10 @@ mod tests {
             &root,
             "dyn-res",
             "[resource]\napi_version = 2\nname = \"dyn-res\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"s.lua\"]\n",
-            &[("s.lua", "local cmd = 'foo'\nRegisterCommand(cmd, function() end, false)\n")],
+            &[(
+                "s.lua",
+                "local cmd = 'foo'\nRegisterCommand(cmd, function() end, false)\n",
+            )],
         );
 
         let report = detect_conflicts_in_path(&root, None).expect("scan");
@@ -3181,7 +3203,10 @@ mod tests {
             "cyc-a",
             "[resource]\napi_version = 2\nname = \"cyc-a\"\nversion = \"1.0.0\"\ndependencies = [\"cyc-b\", \"lib-base >= 2.0.0\"]\n[scripts]\nserver = [\"s.lua\"]\n[nui]\nloadscreen = \"ui/a.html\"\nlayer = \"loading\"\n",
             &[
-                ("s.lua", "exports[\"lib-base\"]:MissingFn()\nRegisterNUICallback(\"close\", function() end)\nRegisterNUICallback(\"close\", function() end)\n"),
+                (
+                    "s.lua",
+                    "exports[\"lib-base\"]:MissingFn()\nRegisterNUICallback(\"close\", function() end)\nRegisterNUICallback(\"close\", function() end)\n",
+                ),
                 ("ui/a.html", "<!doctype html><html><body>A</body></html>"),
             ],
         );
@@ -3302,7 +3327,8 @@ mod tests {
 
     #[test]
     fn unterminated_js_block_comment_emits_no_trailing_token() {
-        let (tokens, truncated) = tokenize_script("/* unterminated comment ending with x", ScriptLang::Js);
+        let (tokens, truncated) =
+            tokenize_script("/* unterminated comment ending with x", ScriptLang::Js);
         assert!(!truncated);
         assert!(
             tokens.is_empty(),
@@ -3314,8 +3340,11 @@ mod tests {
     fn symlink_escape_script_is_blocked_by_confinement() {
         let root = tmp_root("symlink_escape");
         let outside = root.join("outside.lua");
-        fs::write(&outside, "RegisterCommand('leaked_cmd', function() end, false)\n")
-            .expect("write outside");
+        fs::write(
+            &outside,
+            "RegisterCommand('leaked_cmd', function() end, false)\n",
+        )
+        .expect("write outside");
         let res_dir = write_res(
             &root,
             "confined-res",
@@ -3335,7 +3364,10 @@ mod tests {
                 &root,
                 "other-res",
                 "[resource]\napi_version = 2\nname = \"other-res\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"s.lua\"]\n",
-                &[("s.lua", "RegisterCommand('leaked_cmd', function() end, false)\n")],
+                &[(
+                    "s.lua",
+                    "RegisterCommand('leaked_cmd', function() end, false)\n",
+                )],
             );
             let report = detect_conflicts_in_path(&root, None).expect("scan");
             assert_eq!(

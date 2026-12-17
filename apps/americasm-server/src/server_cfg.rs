@@ -24,11 +24,11 @@ use std::path::{Component, Path, PathBuf};
 use americasm_scripting::{parse_ace_principal_spec, parse_ace_rule_spec};
 
 use crate::config::{
-    ConfigError, FIRST_RUN_MAP_MARKERS_RESOURCE, FIRST_RUN_SERVER_NAME,
-    KNOWN_CHARACTERS_KEYS, KNOWN_LOADING_SCREEN_KEYS, KNOWN_SCRIPTING_KEYS,
-    KNOWN_SERVER_TOML_KEYS, ServerConfig, SetupWizardConfig, TomlKeyState, damerau_levenshtein,
-    first_run_default_resources, parse_string_list, render_server_toml, strip_cfg_color_codes,
-    strip_cfg_comment, tokenize_cfg_line, validate_typed_toml_value,
+    ConfigError, FIRST_RUN_MAP_MARKERS_RESOURCE, FIRST_RUN_SERVER_NAME, KNOWN_CHARACTERS_KEYS,
+    KNOWN_LOADING_SCREEN_KEYS, KNOWN_SCRIPTING_KEYS, KNOWN_SERVER_TOML_KEYS, ServerConfig,
+    SetupWizardConfig, TomlKeyState, damerau_levenshtein, first_run_default_resources,
+    parse_string_list, render_server_toml, strip_cfg_color_codes, strip_cfg_comment,
+    tokenize_cfg_line, validate_typed_toml_value,
 };
 
 /// Deepest `exec` nesting followed; deeper includes are skipped with a warning.
@@ -330,7 +330,12 @@ impl CfgEval {
             "set" | "setr" | "sets" => self.convar(file, line_no, &cmd, args),
             "add_ace" => {
                 if args.len() < 3 {
-                    return self.usage(file, line_no, "add_ace", "<principal> <object> <allow|deny>");
+                    return self.usage(
+                        file,
+                        line_no,
+                        "add_ace",
+                        "<principal> <object> <allow|deny>",
+                    );
                 }
                 match parse_ace_rule_spec(&format!("{} {} {}", args[0], args[1], args[2])) {
                     Some(rule) => self.cfg.ace_rules.push(rule),
@@ -593,7 +598,9 @@ fn check_cfg_value(
             if ServerConfig::parse_shop_zone_line(&setting.key, value).is_none() {
                 return Err(fail(
                     format!("'{written}' is not a shop line"),
-                    format!("Write '{written} \"clothing | Name | x, y, z | radius\"' (clothing or barber)"),
+                    format!(
+                        "Write '{written} \"clothing | Name | x, y, z | radius\"' (clothing or barber)"
+                    ),
                 ));
             }
             return Ok(());
@@ -671,7 +678,11 @@ pub fn cfg_list_value(items: &[String]) -> String {
 /// own spelling and comment and gets the new value; a setting with no line is appended.
 pub fn patch_server_cfg_keys(existing: &str, updates: &[(&str, &[&str], String)]) -> String {
     let bom = existing.starts_with('\u{feff}');
-    let newline = if existing.contains("\r\n") { "\r\n" } else { "\n" };
+    let newline = if existing.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let mut lines: Vec<String> = existing
         .trim_start_matches('\u{feff}')
         .lines()
@@ -698,7 +709,9 @@ pub fn patch_server_cfg_keys(existing: &str, updates: &[(&str, &[&str], String)]
             // `set sv_whitelist true` is a setting line as well.
             let words = match tokens.as_slice() {
                 [set, name, ..]
-                    if ["set", "setr", "sets"].iter().any(|s| set.eq_ignore_ascii_case(s))
+                    if ["set", "setr", "sets"]
+                        .iter()
+                        .any(|s| set.eq_ignore_ascii_case(s))
                         && set_changes_setting(name) =>
                 {
                     &tokens[..2]
@@ -740,9 +753,11 @@ fn replace_resource_lines(lines: &mut Vec<String>, resources: &[String]) {
     for line in lines.drain(..) {
         let words = tokenize_cfg_line(strip_cfg_comment(&line).trim());
         let is_resource_line = words.first().is_some_and(|w| {
-            matches!(w.to_ascii_lowercase().as_str(), "ensure" | "start" | "restart")
-                || resolve_cfg_setting(w)
-                    .is_some_and(|s| s.section.is_empty() && s.key == "enabled_resources")
+            matches!(
+                w.to_ascii_lowercase().as_str(),
+                "ensure" | "start" | "restart"
+            ) || resolve_cfg_setting(w)
+                .is_some_and(|s| s.section.is_empty() && s.key == "enabled_resources")
         });
         if is_resource_line {
             first.get_or_insert(kept.len());
@@ -765,7 +780,10 @@ fn replace_resource_lines(lines: &mut Vec<String>, resources: &[String]) {
 pub fn cfg_resource_list_is_custom(text: &str) -> bool {
     text.lines().any(|raw| {
         let words = tokenize_cfg_line(strip_cfg_comment(raw).trim());
-        let first = words.first().map(|w| w.to_ascii_lowercase()).unwrap_or_default();
+        let first = words
+            .first()
+            .map(|w| w.to_ascii_lowercase())
+            .unwrap_or_default();
         let second = words.get(1).map(String::as_str).unwrap_or("");
         match first.as_str() {
             "exec" | "stop" => true,
@@ -822,7 +840,9 @@ pub fn render_server_cfg(setup: &SetupWizardConfig) -> String {
 }
 
 /// The settings the setup wizard writes into an existing config, as `server.toml` updates.
-pub fn setup_wizard_updates(setup: &SetupWizardConfig) -> Vec<(&'static str, &'static [&'static str], String)> {
+pub fn setup_wizard_updates(
+    setup: &SetupWizardConfig,
+) -> Vec<(&'static str, &'static [&'static str], String)> {
     let full = ServerConfig::parse_toml(&render_server_toml(setup));
     vec![
         ("server", &["name"][..], format!("\"{}\"", full.name)),
@@ -832,15 +852,27 @@ pub fn setup_wizard_updates(setup: &SetupWizardConfig) -> Vec<(&'static str, &'s
             &["asset_http_bind", "sv_asset_http_bind"][..],
             format!("\"{}\"", full.asset_http_bind.unwrap_or_default()),
         ),
-        ("server", &["profile", "server_profile"][..], format!("\"{}\"", full.profile)),
+        (
+            "server",
+            &["profile", "server_profile"][..],
+            format!("\"{}\"", full.profile),
+        ),
         ("server", &["max_players"][..], full.max_players.to_string()),
-        ("visibility", &["visibility"][..], format!("\"{}\"", full.visibility)),
+        (
+            "visibility",
+            &["visibility"][..],
+            format!("\"{}\"", full.visibility),
+        ),
         (
             "visibility",
             &["whitelist_enabled", "whitelist_only", "whitelisted"][..],
             full.whitelist_only.to_string(),
         ),
-        ("world", &["preset", "world_preset"][..], format!("\"{}\"", full.preset)),
+        (
+            "world",
+            &["preset", "world_preset"][..],
+            format!("\"{}\"", full.preset),
+        ),
         (
             "world",
             &["onesync_population_mode"][..],
@@ -1044,9 +1076,7 @@ pub fn render_first_run_server_cfg(resources_dir: Option<&Path>) -> String {
     let marker_line = if markers_present_or_unknown {
         format!("ensure {FIRST_RUN_MAP_MARKERS_RESOURCE}\n")
     } else {
-        format!(
-            "# ensure {FIRST_RUN_MAP_MARKERS_RESOURCE}  # uncomment once it is in resources/\n"
-        )
+        format!("# ensure {FIRST_RUN_MAP_MARKERS_RESOURCE}  # uncomment once it is in resources/\n")
     };
     let mut text = DEFAULT_SERVER_CFG.replace(
         "sv_hostname \"AmericasM Dedicated Server\"",
@@ -1267,32 +1297,120 @@ mod tests {
             };
         }
         put!(
-            bind, profile, max_players, name, tick_rate_hz, client_timeout_ms, resources_dir,
-            initial_bot_mode, admin_identities, allow_loopback_admin, db_path, database_url,
-            bans_path, characters_path, economy_path, admin_audit_path, disable_sp_economy,
-            drop_weapon_on_death, weapon_drop_expiry_secs, isolate_character_creator_bucket,
-            builtin_character_creator, expected_game_build_hash, allowed_client_builds,
-            webhook_allowed_hosts, websocket_allowed_hosts, private_backend_hosts,
-            max_connecting_queue, connecting_timeout_ms, whitelist_only, whitelist_ids,
-            max_egress_bytes_per_sec, client_relay_event_allowlist, server_key_path,
-            enable_anticheat, enable_wan_discovery, rate_limit, rcon_password, rcon_bind,
-            rcon_allow_remote, asset_http_bind, connect_page, webapi_info, webapi_players,
-            webapi_dynamic, webapi_players_token, server_icon, asset_cdn_url, admin_api_token,
-            webpanel_delegation_token, admin_api_bind, web_panel_bind, config_path,
-            masterlist_url, public_endpoint, tags, icon_url, banner_url, description, website,
-            discord, privacy, privacy_player, privacy_join_epoch, ensured_resources, convars,
-            replicated_convars, server_info_convars,
-            story_switches, visibility, preset, enable_police, enable_wanted_police,
-            enable_npc_encounters, traffic_density, ped_density, onesync_population_mode,
-            blip_mode, enable_pvp, purge_story_hud, weather, time_hour, time_minute,
-            freeze_clock, enable_economy, enable_voice, enabled_resources,
-            enabled_resources_explicit, disabled_resources, hot_reload, ace_principals,
-            ace_rules, allow_http_resources, allow_ace_mutate_resources, allow_csharp_resources,
-            allow_node_resources, node_path, has_capabilities_section, anticheat,
-            require_signed_resources, script_player_ips, resource_signing_pubkeys,
-            masterlist_v2_enabled, masterlist_region, masterlist_language, masterlist_tags,
-            pcap_dir, backup_dir, loading_screen, shop_zones, game_characters,
-            locked_character_groups, lua_sandbox, join_code, unlisted,
+            bind,
+            profile,
+            max_players,
+            name,
+            tick_rate_hz,
+            client_timeout_ms,
+            resources_dir,
+            initial_bot_mode,
+            admin_identities,
+            allow_loopback_admin,
+            db_path,
+            database_url,
+            bans_path,
+            characters_path,
+            economy_path,
+            admin_audit_path,
+            disable_sp_economy,
+            drop_weapon_on_death,
+            weapon_drop_expiry_secs,
+            isolate_character_creator_bucket,
+            builtin_character_creator,
+            expected_game_build_hash,
+            allowed_client_builds,
+            webhook_allowed_hosts,
+            websocket_allowed_hosts,
+            private_backend_hosts,
+            max_connecting_queue,
+            connecting_timeout_ms,
+            whitelist_only,
+            whitelist_ids,
+            max_egress_bytes_per_sec,
+            client_relay_event_allowlist,
+            server_key_path,
+            enable_anticheat,
+            enable_wan_discovery,
+            rate_limit,
+            rcon_password,
+            rcon_bind,
+            rcon_allow_remote,
+            asset_http_bind,
+            connect_page,
+            webapi_info,
+            webapi_players,
+            webapi_dynamic,
+            webapi_players_token,
+            server_icon,
+            asset_cdn_url,
+            admin_api_token,
+            webpanel_delegation_token,
+            admin_api_bind,
+            web_panel_bind,
+            config_path,
+            masterlist_url,
+            public_endpoint,
+            tags,
+            icon_url,
+            banner_url,
+            description,
+            website,
+            discord,
+            privacy,
+            privacy_player,
+            privacy_join_epoch,
+            ensured_resources,
+            convars,
+            replicated_convars,
+            server_info_convars,
+            story_switches,
+            visibility,
+            preset,
+            enable_police,
+            enable_wanted_police,
+            enable_npc_encounters,
+            traffic_density,
+            ped_density,
+            onesync_population_mode,
+            blip_mode,
+            enable_pvp,
+            purge_story_hud,
+            weather,
+            time_hour,
+            time_minute,
+            freeze_clock,
+            enable_economy,
+            enable_voice,
+            enabled_resources,
+            enabled_resources_explicit,
+            disabled_resources,
+            hot_reload,
+            ace_principals,
+            ace_rules,
+            allow_http_resources,
+            allow_ace_mutate_resources,
+            allow_csharp_resources,
+            allow_node_resources,
+            node_path,
+            has_capabilities_section,
+            anticheat,
+            require_signed_resources,
+            script_player_ips,
+            resource_signing_pubkeys,
+            masterlist_v2_enabled,
+            masterlist_region,
+            masterlist_language,
+            masterlist_tags,
+            pcap_dir,
+            backup_dir,
+            loading_screen,
+            shop_zones,
+            game_characters,
+            locked_character_groups,
+            lua_sandbox,
+            join_code,
+            unlisted,
         );
         out
     }
@@ -1337,7 +1455,11 @@ mod tests {
     ];
 
     fn toml_line(section: &str, key: &str, value: &str) -> String {
-        let header = if section.is_empty() { "server" } else { section };
+        let header = if section.is_empty() {
+            "server"
+        } else {
+            section
+        };
         format!("[{header}]\n{key} = {value}\n")
     }
 
@@ -1378,7 +1500,9 @@ mod tests {
                 (!toml.is_empty()).then(|| (v.clone(), toml))
             });
             let Some((value, toml_changes)) = found else {
-                failures.push(format!("{section}.{key}: no sample value changes the config"));
+                failures.push(format!(
+                    "{section}.{key}: no sample value changes the config"
+                ));
                 continue;
             };
             let cfg_name = cfg_name_for(section, key);
@@ -1406,7 +1530,11 @@ mod tests {
                 }
             }
         }
-        assert!(failures.is_empty(), "cfg/toml parity:\n{}", failures.join("\n"));
+        assert!(
+            failures.is_empty(),
+            "cfg/toml parity:\n{}",
+            failures.join("\n")
+        );
     }
 
     #[test]
@@ -1441,7 +1569,10 @@ mod tests {
     fn example_cfg_file_is_the_default_template() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../server.example.cfg");
         let text = fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
-        assert_eq!(text, DEFAULT_SERVER_CFG, "regenerate server.example.cfg from DEFAULT_SERVER_CFG");
+        assert_eq!(
+            text, DEFAULT_SERVER_CFG,
+            "regenerate server.example.cfg from DEFAULT_SERVER_CFG"
+        );
     }
 
     #[test]
@@ -1493,7 +1624,10 @@ mod tests {
              add_whitelist CTA:DEF\n",
         );
         assert_eq!(cfg.name, "Red Server");
-        assert_eq!(cfg.max_players, 32, "sv_profile without sv_maxclients uses the tier default");
+        assert_eq!(
+            cfg.max_players, 32,
+            "sv_profile without sv_maxclients uses the tier default"
+        );
         assert_eq!(cfg.bind, "127.0.0.1:0");
         assert_eq!(cfg.tags, vec!["pvp", "drift"]);
         assert_eq!(cfg.allowed_client_builds, vec!["high-v1", "standard-v1"]);
@@ -1525,21 +1659,36 @@ mod tests {
             None,
         );
         let lines: Vec<usize> = load.warnings.iter().map(|w| w.line).collect();
-        assert_eq!(lines, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], "{:#?}", load.warnings);
+        assert_eq!(
+            lines,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+            "{:#?}",
+            load.warnings
+        );
         for w in &load.warnings {
             let text = w.to_string();
             assert!(text.starts_with("server.cfg line "), "{text}");
             assert!(!w.fix.is_empty(), "{text}");
-            assert!(!text.contains("topsecret"), "a warning printed a secret: {text}");
+            assert!(
+                !text.contains("topsecret"),
+                "a warning printed a secret: {text}"
+            );
         }
         assert!(load.warnings[0].message.contains("sv_maxclients"));
-        assert!(load.warnings[3].fix.contains("sv_maxclients"), "{}", load.warnings[3]);
+        assert!(
+            load.warnings[3].fix.contains("sv_maxclients"),
+            "{}",
+            load.warnings[3]
+        );
         assert!(load.warnings[4].message.contains("every player"));
         assert!(load.warnings[6].message.contains("server list"));
         assert!(load.error.is_none());
         // A bad value leaves the default in place; the valid lines still apply.
         assert_eq!(load.config.max_players, ServerConfig::default().max_players);
-        assert_eq!(load.config.convars.get("sv_maxclient").map(String::as_str), Some("48"));
+        assert_eq!(
+            load.config.convars.get("sv_maxclient").map(String::as_str),
+            Some("48")
+        );
     }
 
     #[test]
@@ -1549,14 +1698,19 @@ mod tests {
             "sv_hostname ok\nsv_database_url \"postgres://user:supersecret@\"\n",
             None,
         );
-        let err = load.error.expect("an invalid database url must stop startup");
+        let err = load
+            .error
+            .expect("an invalid database url must stop startup");
         assert_eq!(err.line, 2);
         let text = err.to_string();
         assert!(text.contains("sv_database_url"), "{text}");
         assert!(!text.contains("supersecret"), "{text}");
         // The raw value stays in the config for the startup check, which drops it in sanitize().
         let mut cfg = load.config;
-        assert_eq!(cfg.database_url.as_deref(), Some("postgres://user:supersecret@"));
+        assert_eq!(
+            cfg.database_url.as_deref(),
+            Some("postgres://user:supersecret@")
+        );
         cfg.sanitize();
         assert!(cfg.database_url.is_none());
         let ok = load_cfg_text(
@@ -1572,7 +1726,11 @@ mod tests {
     fn connect_page_is_read_from_server_cfg() {
         assert!(ServerConfig::parse_cfg("").connect_page);
         assert!(ServerConfig::parse_cfg(DEFAULT_SERVER_CFG).connect_page);
-        for line in ["sv_connect_page false", "connect_page false", "sv_connect_page \"off\""] {
+        for line in [
+            "sv_connect_page false",
+            "connect_page false",
+            "sv_connect_page \"off\"",
+        ] {
             let load = load_cfg_text("server.cfg", &format!("{line}\n"), None);
             assert!(load.warnings.is_empty(), "{line}: {:?}", load.warnings);
             assert!(!load.config.connect_page, "{line}");
@@ -1649,8 +1807,11 @@ mod tests {
         fs::create_dir_all(dir.join("cfg")).unwrap();
         fs::write(dir.join("server.cfg"), "exec cfg/a.cfg\nsv_maxclients 40\n").unwrap();
         fs::write(dir.join("cfg/a.cfg"), "ensure one\nexec cfg/b.cfg\n").unwrap();
-        fs::write(dir.join("cfg/b.cfg"), "sv_maxclients nope\nexec cfg/a.cfg\nexec server.cfg\n")
-            .unwrap();
+        fs::write(
+            dir.join("cfg/b.cfg"),
+            "sv_maxclients nope\nexec cfg/a.cfg\nexec server.cfg\n",
+        )
+        .unwrap();
         let load = load_cfg_file(&dir.join("server.cfg")).unwrap();
         assert_eq!(load.config.ensured_resources, vec!["one"]);
         assert_eq!(load.config.max_players, 40);
@@ -1659,14 +1820,22 @@ mod tests {
             .iter()
             .map(|w| {
                 (
-                    Path::new(&w.file).file_name().unwrap().to_string_lossy().into_owned(),
+                    Path::new(&w.file)
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
                     w.line,
                 )
             })
             .collect();
         assert_eq!(
             found,
-            vec![("b.cfg".to_owned(), 1), ("b.cfg".to_owned(), 2), ("b.cfg".to_owned(), 3)]
+            vec![
+                ("b.cfg".to_owned(), 1),
+                ("b.cfg".to_owned(), 2),
+                ("b.cfg".to_owned(), 3)
+            ]
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1677,7 +1846,10 @@ mod tests {
         let path = dir.join("server.cfg");
         assert!(write_first_run_server_cfg(&path, None).unwrap());
         fs::write(&path, "sv_hostname mine\n").unwrap();
-        assert!(!write_first_run_server_cfg(&path, None).unwrap(), "never overwrites");
+        assert!(
+            !write_first_run_server_cfg(&path, None).unwrap(),
+            "never overwrites"
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), "sv_hostname mine\n");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1716,12 +1888,19 @@ mod tests {
         assert_eq!(cfg.ensured_resources, vec!["my-resource"]);
         assert_eq!(cfg.convars.get("onesync").map(String::as_str), Some("on"));
         // A second save changes nothing more.
-        assert_eq!(patch_server_cfg_keys(&next, &setup_wizard_updates(&setup)), next);
+        assert_eq!(
+            patch_server_cfg_keys(&next, &setup_wizard_updates(&setup)),
+            next
+        );
         // A loading screen list with a comma inside an item survives.
         let tips = vec!["No RDM, no VDM".to_owned(), "Have fun".to_owned()];
         let next = patch_server_cfg_keys(
             "",
-            &[("loading_screen", &["tips"][..], format!("[\"{}\", \"{}\"]", tips[0], tips[1]))],
+            &[(
+                "loading_screen",
+                &["tips"][..],
+                format!("[\"{}\", \"{}\"]", tips[0], tips[1]),
+            )],
         );
         assert_eq!(ServerConfig::parse_cfg(&next).loading_screen.tips, tips);
     }
@@ -1776,7 +1955,10 @@ mod tests {
             "server.toml".to_owned(),
             String::new(),
         ] {
-            assert!(resolve_console_exec_path(&dir, &bad).is_err(), "{bad} must be refused");
+            assert!(
+                resolve_console_exec_path(&dir, &bad).is_err(),
+                "{bad} must be refused"
+            );
         }
         // A .cfg name that points at another kind of file is refused as well.
         #[cfg(unix)]

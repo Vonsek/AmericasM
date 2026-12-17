@@ -63,9 +63,18 @@ fn f09_two_players_same_coords_different_instances_have_isolated_env() {
 
     assert_ne!(gen1, gen2);
     assert_ne!(gen1, gen3);
-    assert_eq!((env1.hour, env1.minute, env1.weather_hash, env1.freeze_clock), (23, 45, thunder, true));
-    assert_eq!((env2.hour, env2.minute, env2.weather_hash, env2.freeze_clock), (5, 10, foggy, false));
-    assert_eq!((env3.hour, env3.minute, env3.weather_hash, env3.freeze_clock), (12, 0, sunny, false));
+    assert_eq!(
+        (env1.hour, env1.minute, env1.weather_hash, env1.freeze_clock),
+        (23, 45, thunder, true)
+    );
+    assert_eq!(
+        (env2.hour, env2.minute, env2.weather_hash, env2.freeze_clock),
+        (5, 10, foggy, false)
+    );
+    assert_eq!(
+        (env3.hour, env3.minute, env3.weather_hash, env3.freeze_clock),
+        (12, 0, sunny, false)
+    );
 
     // Advance 2.0 real seconds:
     // - Global (bucket 0) advances +1 min -> 12:01
@@ -77,14 +86,29 @@ fn f09_two_players_same_coords_different_instances_have_isolated_env() {
 
     // Player 1 (frozen bucket 101) receives NO spurious tick broadcast.
     assert!(broadcasts.iter().all(|b| b.player_id != p1.0));
-    let b2 = broadcasts.iter().find(|b| b.player_id == p2.0).expect("p2 updated");
-    let b3 = broadcasts.iter().find(|b| b.player_id == p3.0).expect("p3 updated");
-    assert_eq!((b2.env.hour, b2.env.minute, b2.env.weather_hash), (5, 12, foggy));
-    assert_eq!((b3.env.hour, b3.env.minute, b3.env.weather_hash), (12, 1, sunny));
+    let b2 = broadcasts
+        .iter()
+        .find(|b| b.player_id == p2.0)
+        .expect("p2 updated");
+    let b3 = broadcasts
+        .iter()
+        .find(|b| b.player_id == p3.0)
+        .expect("p3 updated");
+    assert_eq!(
+        (b2.env.hour, b2.env.minute, b2.env.weather_hash),
+        (5, 12, foggy)
+    );
+    assert_eq!(
+        (b3.env.hour, b3.env.minute, b3.env.weather_hash),
+        (12, 1, sunny)
+    );
 
     // Verify p1's bucket is completely untouched.
     let env1_after = mgr.resolve_env(101);
-    assert_eq!((env1_after.hour, env1_after.minute, env1_after.weather_hash), (23, 45, thunder));
+    assert_eq!(
+        (env1_after.hour, env1_after.minute, env1_after.weather_hash),
+        (23, 45, thunder)
+    );
 }
 
 /// F09 Late Join: A player joining mid-way through a smooth weather transition and independent
@@ -174,16 +198,27 @@ fn f09_bucket_transition_restores_global_and_reused_bucket_starts_clean() {
     assert_eq!(plan_to_7.new_env.hour, 1);
     let bucket7_first_gen = plan_to_7.to_generation;
     let bucket7_first_frame = plan_to_7.to_sync_frame();
-    assert!(client_fence.apply_fenced_frame(bucket7_first_frame.clone()).is_some());
+    assert!(
+        client_fence
+            .apply_fenced_frame(bucket7_first_frame.clone())
+            .is_some()
+    );
 
     // Move 7 -> 8 (switching directly between two custom instances; player was the last one in 7).
     let plan_to_8 = mgr.on_player_moved_bucket(PlayerId(1), 7, 8, 0);
     assert!(plan_to_8.env_changed);
-    assert!(plan_to_8.from_bucket_cleaned, "last occupant leaving bucket 7 must auto-clean it");
+    assert!(
+        plan_to_8.from_bucket_cleaned,
+        "last occupant leaving bucket 7 must auto-clean it"
+    );
     assert!(!mgr.has_override(7));
     assert_eq!(plan_to_8.new_env.weather_hash, snow);
     assert_eq!(plan_to_8.new_env.hour, 6);
-    assert!(client_fence.apply_fenced_frame(plan_to_8.to_sync_frame()).is_some());
+    assert!(
+        client_fence
+            .apply_fenced_frame(plan_to_8.to_sync_frame())
+            .is_some()
+    );
 
     // Move 8 -> 0 (returning to global world restores global sunny 14:30!).
     let plan_to_0 = mgr.on_player_moved_bucket(PlayerId(1), 8, 0, 0);
@@ -212,8 +247,16 @@ fn f09_bucket_transition_restores_global_and_reused_bucket_starts_clean() {
 
     // Wire-only transition into reused bucket 7 advances the client fence even when env_changed==false;
     // a stale delayed packet from bucket 7's FIRST generation must be rejected!
-    assert!(client_fence.apply_fenced_frame(plan_reuse_7.to_sync_frame()).is_some());
-    assert!(client_fence.apply_fenced_frame(bucket7_first_frame).is_none());
+    assert!(
+        client_fence
+            .apply_fenced_frame(plan_reuse_7.to_sync_frame())
+            .is_some()
+    );
+    assert!(
+        client_fence
+            .apply_fenced_frame(bucket7_first_frame)
+            .is_none()
+    );
     assert_eq!(client_fence.effective_env().weather_hash, sunny);
 }
 
@@ -247,7 +290,10 @@ fn f09_wire_only_bucket_transitions_and_o1_extreme_dt_safety() {
     mgr.set_instance_time(7, 2, 0, 0).unwrap();
     let move_0_7 = mgr.on_player_moved_bucket(pid, 0, 7, 1).to_sync_frame();
     assert!(deliver(&mut fence, &move_0_7));
-    assert_eq!((fence.active_bucket(), fence.effective_env().weather_hash), (7, thunder));
+    assert_eq!(
+        (fence.active_bucket(), fence.effective_env().weather_hash),
+        (7, thunder)
+    );
 
     // Delayed tick frame from bucket 0 (epoch 1) is rejected on the wire.
     assert!(!deliver(&mut fence, &f0));
@@ -255,7 +301,10 @@ fn f09_wire_only_bucket_transitions_and_o1_extreme_dt_safety() {
     // 3. Move 7 -> 0 (restores CLEAR 12:00 even though bucket 0 has lower generation).
     let move_7_0 = mgr.on_player_moved_bucket(pid, 7, 0, 0).to_sync_frame();
     assert!(deliver(&mut fence, &move_7_0));
-    assert_eq!((fence.active_bucket(), fence.effective_env().weather_hash), (0, clear));
+    assert_eq!(
+        (fence.active_bucket(), fence.effective_env().weather_hash),
+        (0, clear)
+    );
 
     // Delayed frame from departed bucket 7 is rejected.
     assert!(!deliver(&mut fence, &move_0_7));
@@ -343,7 +392,10 @@ fn f09_inheritance_clearing_and_pre_join_grace_housekeeping() {
     mgr.set_instance_time(66, 3, 15, 0).unwrap();
     let after_clear_weather = mgr.clear_instance_weather(66);
     assert_eq!(after_clear_weather.weather_hash, clear);
-    assert_eq!((after_clear_weather.hour, after_clear_weather.minute), (3, 15));
+    assert_eq!(
+        (after_clear_weather.hour, after_clear_weather.minute),
+        (3, 15)
+    );
     assert!(mgr.has_override(66));
 
     // Clearing time too leaves zero overrides and automatically removes the empty entry.
@@ -417,7 +469,14 @@ fn f09_script_api_queue_and_server_execution() {
 
     let insp = mgr.inspect_instance(90);
     assert_eq!(insp.effective_env.next_weather_hash, rain);
-    assert_eq!((insp.effective_env.hour, insp.effective_env.minute, insp.effective_env.second), (21, 15, 30));
+    assert_eq!(
+        (
+            insp.effective_env.hour,
+            insp.effective_env.minute,
+            insp.effective_env.second
+        ),
+        (21, 15, 30)
+    );
     assert!((insp.time_scale - 3.0).abs() < 1e-6);
     assert!(insp.has_active_transition);
 
@@ -591,11 +650,20 @@ fn f10_identical_variable_names_in_separate_instances_isolated_replication() {
         assert!(deliver_wire_outbound(target, &d.payload, &mut changes));
     }
 
-    assert_eq!(c10.get("mission_stage"), Some(&BagValue::Str("stealth".into())));
+    assert_eq!(
+        c10.get("mission_stage"),
+        Some(&BagValue::Str("stealth".into()))
+    );
     assert_eq!(c10.get("loot_value"), Some(&BagValue::Int(250_000)));
-    assert_eq!(c20.get("mission_stage"), Some(&BagValue::Str("escape".into())));
+    assert_eq!(
+        c20.get("mission_stage"),
+        Some(&BagValue::Str("escape".into()))
+    );
     assert_eq!(c20.get("loot_value"), Some(&BagValue::Int(900_000)));
-    assert_eq!(c0.get("mission_stage"), Some(&BagValue::Str("freeroam".into())));
+    assert_eq!(
+        c0.get("mission_stage"),
+        Some(&BagValue::Str("freeroam".into()))
+    );
     assert_eq!(c0.get("loot_value"), None);
 }
 
@@ -673,7 +741,10 @@ fn f10_inflight_updates_during_bucket_transfer_rejected_both_directions() {
     let fresh_req = client
         .build_write_request("ready", BagValue::Bool(true))
         .unwrap();
-    assert!(mgr.handle_client_write(PlayerId(1), &fresh_req, 300).is_ok());
+    assert!(
+        mgr.handle_client_write(PlayerId(1), &fresh_req, 300)
+            .is_ok()
+    );
     assert_eq!(mgr.get(20, "ready"), Some(&BagValue::Bool(true)));
     assert_eq!(mgr.get(10, "ready"), None);
 
@@ -807,7 +878,9 @@ fn f10_late_join_chunked_snapshot_change_handlers_and_script_api() {
 
     // Register filtered server change handlers.
     let res: Arc<str> = Arc::from("heist_script");
-    let h_all_33 = mgr.add_change_handler(Arc::clone(&res), None, Some(33)).unwrap();
+    let h_all_33 = mgr
+        .add_change_handler(Arc::clone(&res), None, Some(33))
+        .unwrap();
     let h_key_0 = mgr
         .add_change_handler(Arc::clone(&res), Some("k_00".into()), None)
         .unwrap();
@@ -832,13 +905,20 @@ fn f10_late_join_chunked_snapshot_change_handlers_and_script_api() {
     assert_eq!(events.len(), 40);
     assert_eq!(events[0].matched_handler_ids, vec![h_all_33, h_key_0]);
     assert_eq!(events[1].matched_handler_ids, vec![h_all_33]);
-    assert!(events.iter().all(|e| !e.matched_handler_ids.contains(&h_other_bucket)));
+    assert!(
+        events
+            .iter()
+            .all(|e| !e.matched_handler_ids.contains(&h_other_bucket))
+    );
     assert!(events.iter().all(|e| e.source == InstanceVarSource::Server));
 
     // Late joiner enters bucket 33 and receives multi-chunk snapshot over wire codec.
     let mut snaps = Vec::new();
     mgr.on_player_join(PlayerId(10), 33, modern, &mut snaps);
-    assert!(snaps.len() >= 2, "40 large entries must split across >= 2 MTU-safe chunks");
+    assert!(
+        snaps.len() >= 2,
+        "40 large entries must split across >= 2 MTU-safe chunks"
+    );
     for (idx, chunk) in snaps.iter().enumerate() {
         assert_eq!(chunk.chunk_index, idx as u16);
         assert_eq!(chunk.total_chunks, snaps.len() as u16);
@@ -949,7 +1029,10 @@ fn f10_configurable_size_rate_limits_grace_and_zero_idle_alloc() {
     // Per-bucket key cap = 3 blocks a 4th distinct key.
     assert!(matches!(
         mgr.set_server_var(5, "d", BagValue::Int(4), 100),
-        Err(InstanceStateError::BucketKeyLimitExceeded { bucket: 5, limit: 3 })
+        Err(InstanceStateError::BucketKeyLimitExceeded {
+            bucket: 5,
+            limit: 3
+        })
     ));
     // Updating existing key "a" at same timestamp hits bucket rate limit (burst exhausted).
     assert!(matches!(
@@ -1022,7 +1105,8 @@ fn m2_lmp3_01_replayed_lmp3_hello_never_resets_rate_limiter_or_floods_snapshots(
 
     let mut snaps = Vec::new();
     // 1. Welcome registers player with `Lmp3Capabilities::NONE`.
-    let _welcome_epoch = state_mgr.on_player_join(PlayerId(7), 15, Lmp3Capabilities::NONE, &mut snaps);
+    let _welcome_epoch =
+        state_mgr.on_player_join(PlayerId(7), 15, Lmp3Capabilities::NONE, &mut snaps);
     assert!(snaps.is_empty());
     assert!(!state_mgr.has_completed_lmp3_hello(PlayerId(7)));
 
@@ -1047,7 +1131,11 @@ fn m2_lmp3_01_replayed_lmp3_hello_never_resets_rate_limiter_or_floods_snapshots(
         key: "ready".to_owned(),
         value: BagValue::Bool(true),
     };
-    assert!(state_mgr.handle_client_write(PlayerId(7), &req1, 500).is_ok());
+    assert!(
+        state_mgr
+            .handle_client_write(PlayerId(7), &req1, 500)
+            .is_ok()
+    );
 
     let req2 = InstanceVarWriteRequest {
         value: BagValue::Bool(false),
@@ -1060,10 +1148,16 @@ fn m2_lmp3_01_replayed_lmp3_hello_never_resets_rate_limiter_or_floods_snapshots(
 
     // 4. Malicious client replays `EVENT_LMP3_HELLO` trying to reset TokenRateLimiter and flood snapshots!
     assert!(!guard.try_accept_once(PlayerId(7)));
-    assert!(env_mgr.on_lmp3_hello(PlayerId(7), 15, CAP_INSTANCE_STATE).is_none());
-    assert!(state_mgr
-        .on_lmp3_hello(PlayerId(7), 15, CAP_INSTANCE_STATE, &mut snaps)
-        .is_none());
+    assert!(
+        env_mgr
+            .on_lmp3_hello(PlayerId(7), 15, CAP_INSTANCE_STATE)
+            .is_none()
+    );
+    assert!(
+        state_mgr
+            .on_lmp3_hello(PlayerId(7), 15, CAP_INSTANCE_STATE, &mut snaps)
+            .is_none()
+    );
     assert!(snaps.is_empty(), "replay MUST emit zero snapshot chunks");
 
     // Even direct duplicate `on_player_join` MUST NOT reset an active player's rate limiter!
@@ -1085,10 +1179,16 @@ fn m2_lmp3_01_replayed_lmp3_hello_never_resets_rate_limiter_or_floods_snapshots(
     env_mgr.on_player_disconnected(PlayerId(7), 15, 1);
     state_mgr.on_player_disconnected(PlayerId(7), 15, 1);
     assert!(guard.try_accept_once(PlayerId(7)));
-    assert!(env_mgr.on_lmp3_hello(PlayerId(7), 15, CAP_INSTANCE_STATE).is_some());
-    assert!(state_mgr
-        .on_lmp3_hello(PlayerId(7), 15, CAP_INSTANCE_STATE, &mut snaps)
-        .is_some());
+    assert!(
+        env_mgr
+            .on_lmp3_hello(PlayerId(7), 15, CAP_INSTANCE_STATE)
+            .is_some()
+    );
+    assert!(
+        state_mgr
+            .on_lmp3_hello(PlayerId(7), 15, CAP_INSTANCE_STATE, &mut snaps)
+            .is_some()
+    );
 }
 
 #[test]
@@ -1148,7 +1248,10 @@ fn m2_f09_03_legacy_1_1_x_world_env_state_omits_12th_byte_wanted_police() {
     let msg_fenced = frame.to_wire_msg(PlayerId(4), CAP_INSTANCE_STATE, true);
     match msg_fenced {
         ReliableMsg::NetEvent { name, payload, .. } => {
-            assert_eq!(name, americasm_proto::instance_state::EVENT_INSTANCE_ENV_SYNC);
+            assert_eq!(
+                name,
+                americasm_proto::instance_state::EVENT_INSTANCE_ENV_SYNC
+            );
             let decoded = InstanceEnvSyncFrame::decode(&payload).unwrap();
             assert!(decoded.env.enable_wanted_police);
         }

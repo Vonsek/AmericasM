@@ -728,14 +728,20 @@ mod tests {
         };
         assert_eq!(route(&mut router), [PlayerId(2)]);
         router.set_forced_range(PlayerId(1), Some(VoiceRange::Whisper));
-        assert!(route(&mut router).is_empty(), "server whisper wins over client shout");
+        assert!(
+            route(&mut router).is_empty(),
+            "server whisper wins over client shout"
+        );
         router.set_forced_range(PlayerId(1), None);
 
         // A ringing call carries nothing; a connected one reaches the other party only.
         router.set_call_partner(PlayerId(1), Some(PlayerId(3)));
         assert_eq!(route(&mut router), [PlayerId(2)]);
         router.set_call_partner(PlayerId(3), Some(PlayerId(1)));
-        assert_eq!(router.connected_call_partner(PlayerId(1)), Some(PlayerId(3)));
+        assert_eq!(
+            router.connected_call_partner(PlayerId(1)),
+            Some(PlayerId(3))
+        );
         assert_eq!(route(&mut router), [PlayerId(3), PlayerId(2)]);
         router.set_call_partner(PlayerId(3), None);
         assert_eq!(route(&mut router), [PlayerId(2)]);

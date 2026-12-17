@@ -1132,11 +1132,8 @@ fn run_init_setup(cli: &Cli, config_path: &Path) -> Result<()> {
                 .filter(|p| !p.as_os_str().is_empty())
                 .map_or_else(|| PathBuf::from("resources"), |p| p.join("resources"))
         });
-        let (status, body) = americasm_server::recipes::apply_recipe(
-            Some(config_path),
-            &resources_dir,
-            recipe,
-        );
+        let (status, body) =
+            americasm_server::recipes::apply_recipe(Some(config_path), &resources_dir, recipe);
         if status != 200 {
             anyhow::bail!("could not apply the {} recipe: {body}", recipe.id());
         }

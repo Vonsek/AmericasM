@@ -97,13 +97,7 @@ impl ServerPedDamage {
         server_tick: u64,
         tick_rate_hz: u32,
     ) -> Result<ServerPedHit, ServerPedHitReject> {
-        let res = self.check_and_apply(
-            ped,
-            attacker,
-            report,
-            server_tick,
-            tick_rate_hz,
-        );
+        let res = self.check_and_apply(ped, attacker, report, server_tick, tick_rate_hz);
         match res {
             Ok(_) => self.hits_applied_total = self.hits_applied_total.saturating_add(1),
             Err(_) => self.hits_rejected_total = self.hits_rejected_total.saturating_add(1),
@@ -158,7 +152,9 @@ impl ServerPedDamage {
         }
         window.count = window.count.saturating_add(1);
 
-        let percent = report.damage.min(max_npc_damage_for_weapon(attacker.weapon_hash));
+        let percent = report
+            .damage
+            .min(max_npc_damage_for_weapon(attacker.weapon_hash));
         let damage = (f32::from(percent) * ped.max_health.max(1.0) / 100.0).min(ped.health);
         ped.health = (ped.health - damage).max(0.0);
         let lethal = ped.health <= 0.0;
@@ -253,9 +249,7 @@ pub fn body_expired(ped: &ServerPed, server_tick: u64, tick_rate_hz: u32) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entity_authority::{
-        SERVER_PED_DEFAULT_DEATH_SECONDS, SERVER_PED_DEFAULT_HEALTH,
-    };
+    use crate::entity_authority::{SERVER_PED_DEFAULT_DEATH_SECONDS, SERVER_PED_DEFAULT_HEALTH};
 
     const PISTOL: u32 = 0x1b06_d571;
 

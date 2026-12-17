@@ -123,11 +123,23 @@ fn f12_example_typed_events_resource_bindings_match_generator_and_run_end_to_end
         .dispatch_client_net_event(player, "shop:purchase", &bad_bytes)
         .expect_err("invalid typed C2S payload must be rejected");
     let err_msg = err.to_string();
-    assert!(err_msg.contains("quantity"), "missing quantity path: {err_msg}");
-    assert!(err_msg.contains("payment"), "missing payment path: {err_msg}");
+    assert!(
+        err_msg.contains("quantity"),
+        "missing quantity path: {err_msg}"
+    );
+    assert!(
+        err_msg.contains("payment"),
+        "missing payment path: {err_msg}"
+    );
     assert!(err_msg.contains("tags"), "missing tags path: {err_msg}");
-    assert!(err_msg.contains("meta.shop_id"), "missing meta.shop_id path: {err_msg}");
-    assert!(err_msg.contains("meta.spoof"), "missing meta.spoof path: {err_msg}");
+    assert!(
+        err_msg.contains("meta.shop_id"),
+        "missing meta.shop_id path: {err_msg}"
+    );
+    assert!(
+        err_msg.contains("meta.spoof"),
+        "missing meta.spoof path: {err_msg}"
+    );
 
     // Confirm Lua handler NEVER ran for the rejected event!
     let stats = mgr
@@ -404,7 +416,11 @@ exports("last", function() return seen end)
     // Also test standalone JsScriptRuntime client-side TriggerTypedServerEvent validation + generated JS helpers.
     let mut catalog = ResourceCatalog::new(&root);
     let _ = catalog.refresh();
-    let bundle = catalog.start_with_deps("js-typed-shop").unwrap().pop().unwrap();
+    let bundle = catalog
+        .start_with_deps("js-typed-shop")
+        .unwrap()
+        .pop()
+        .unwrap();
     let js_helpers = generate_js_bindings("js-typed-shop", &bundle.manifest.events);
     assert!(js_helpers.contains("sendServerJsOrder"));
     assert!(js_helpers.contains("sendClientJsOrderAck"));
@@ -451,7 +467,9 @@ exports("sendInvalid", function() {
     let mut ccat = ResourceCatalog::new(&client_root);
     let _ = ccat.refresh();
     let cbundle = ccat.start_with_deps("js-client").unwrap().pop().unwrap();
-    client_js.load_resource(&cbundle, &host).expect("load client js");
+    client_js
+        .load_resource(&cbundle, &host)
+        .expect("load client js");
     client_js
         .call_export("js-client", "sendValid", vec![], &host)
         .expect("valid vec3 send");
@@ -564,7 +582,8 @@ args = [ { name = "amount", type = "int", required = true } ]
     // Stopping res-a unregisters `bank:balance` so res-b can now start cleanly!
     assert!(mgr.stop("res-a").unwrap());
     assert!(mgr.typed_events().get("bank:balance").is_none());
-    mgr.start("res-b").expect("res-b starts after res-a stopped");
+    mgr.start("res-b")
+        .expect("res-b starts after res-a stopped");
     assert_eq!(
         mgr.typed_events().get("bank:balance").map(|(r, _)| r),
         Some("res-b")
@@ -725,7 +744,10 @@ exports("audit", function() {
     };
     assert_eq!(m.get("posLot"), Some(&ScriptValue::Str("LOT-9".to_owned())));
     assert_eq!(m.get("posAmount"), Some(&ScriptValue::Int(450)));
-    assert_eq!(m.get("typedLot"), Some(&ScriptValue::Str("LOT-9".to_owned())));
+    assert_eq!(
+        m.get("typedLot"),
+        Some(&ScriptValue::Str("LOT-9".to_owned()))
+    );
     assert_eq!(m.get("typedAmount"), Some(&ScriptValue::Int(450)));
     assert_eq!(m.get("typedSrc"), Some(&ScriptValue::Int(12)));
 
@@ -878,7 +900,9 @@ exports("getRuns", function() {
     assert!(results[0].succeeded);
     assert_eq!(results[0].idempotency_key, crashed_key);
 
-    let st = mgr.call_export("econ-jobs", "inspectState", vec![]).unwrap();
+    let st = mgr
+        .call_export("econ-jobs", "inspectState", vec![])
+        .unwrap();
     let ScriptValue::Map(m) = st else {
         panic!("expected state map");
     };
@@ -914,7 +938,9 @@ exports("getRuns", function() {
     assert!(r2[0].succeeded);
     assert_eq!(r1[0].idempotency_key, r2[0].idempotency_key);
 
-    let st2 = mgr.call_export("econ-jobs", "inspectState", vec![]).unwrap();
+    let st2 = mgr
+        .call_export("econ-jobs", "inspectState", vec![])
+        .unwrap();
     let ScriptValue::Map(m2) = st2 else {
         panic!("expected state map");
     };
@@ -1586,7 +1612,11 @@ exports("inspectJs", function() {
         mgr2.start("js-sched").unwrap();
 
         let dispatches = svc2.step_with_resource_manager(&mut mgr2, 65_000);
-        assert_eq!(dispatches.len(), 2, "both Lua and JS overdue tasks must fire");
+        assert_eq!(
+            dispatches.len(),
+            2,
+            "both Lua and JS overdue tasks must fire"
+        );
 
         let lua_st = mgr2.call_export("lua-sched", "inspectLua", vec![]).unwrap();
         let ScriptValue::Map(lm) = lua_st else {
@@ -1669,7 +1699,8 @@ exports("inspectJs", function() {
 
         // Backoff (2_000 ms from 66_000 -> 68_000) must be strictly honored.
         assert!(
-            svc3.step_with_resource_manager(&mut mgr3, 67_999).is_empty(),
+            svc3.step_with_resource_manager(&mut mgr3, 67_999)
+                .is_empty(),
             "retry backoff must not fire early"
         );
 
@@ -1784,7 +1815,11 @@ server = ["main.lua"]
 "#,
     )
     .unwrap();
-    fs::write(broken_b.join("main.lua"), "error('intentional startup failure')\n").unwrap();
+    fs::write(
+        broken_b.join("main.lua"),
+        "error('intentional startup failure')\n",
+    )
+    .unwrap();
 
     // Healthy independent resource `healthy-c`: verifies normal stop/start keeps persisted jobs intact.
     let healthy_c = root.join("healthy-c");
@@ -1832,7 +1867,9 @@ exports("runJob", function(_) return true end)
         .start("broken-b")
         .expect_err("broken-b startup must fail and trigger transactional rollback");
     assert!(
-        start_err.to_string().contains("intentional startup failure"),
+        start_err
+            .to_string()
+            .contains("intentional startup failure"),
         "unexpected error: {start_err}"
     );
     assert!(

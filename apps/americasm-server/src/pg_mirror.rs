@@ -263,7 +263,11 @@ fn ensure_pg_schema(pg: &mut RemoteConn, infos: &[TableInfo]) -> Result<(), DbEr
             let mut d = format!(
                 "ALTER TABLE {} ADD COLUMN {}{} {}",
                 qi(&t.pg_name()),
-                if existing.is_none() { "IF NOT EXISTS " } else { "" },
+                if existing.is_none() {
+                    "IF NOT EXISTS "
+                } else {
+                    ""
+                },
                 qi(&c.name),
                 pg_type(c.kind, dialect, false)
             );
@@ -288,7 +292,11 @@ fn sqlite_value_text(v: ValueRef<'_>, dialect: Dialect) -> Result<Option<String>
         ValueRef::Real(f) => Some(if f.is_finite() {
             format!("{f:?}")
         } else if dialect != Dialect::Postgres {
-            let clamped = if f.is_nan() { 0.0 } else { f.clamp(f64::MIN, f64::MAX) };
+            let clamped = if f.is_nan() {
+                0.0
+            } else {
+                f.clamp(f64::MIN, f64::MAX)
+            };
             format!("{clamped:?}")
         } else if f.is_nan() {
             "NaN".to_owned()
@@ -363,11 +371,7 @@ fn replace_pg_table(
     Ok(rows.len())
 }
 
-fn pull_pg_table(
-    pg: &mut RemoteConn,
-    t: &TableInfo,
-    sqlite: &Connection,
-) -> Result<usize, String> {
+fn pull_pg_table(pg: &mut RemoteConn, t: &TableInfo, sqlite: &Connection) -> Result<usize, String> {
     let rows = pg
         .query(
             &format!(
@@ -932,7 +936,12 @@ mod tests {
         assert_eq!(text(f64::NAN, Dialect::Postgres), "NaN");
         assert_eq!(text(f64::NEG_INFINITY, Dialect::Postgres), "-Infinity");
         assert_eq!(text(f64::NAN, Dialect::MySql), "0.0");
-        assert_eq!(text(f64::INFINITY, Dialect::MariaDb).parse::<f64>().unwrap(), f64::MAX);
+        assert_eq!(
+            text(f64::INFINITY, Dialect::MariaDb)
+                .parse::<f64>()
+                .unwrap(),
+            f64::MAX
+        );
         assert_eq!(text(1.5, Dialect::MySql), "1.5");
     }
 

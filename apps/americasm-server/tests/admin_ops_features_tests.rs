@@ -134,16 +134,56 @@ fn f16_load_from_resource_dir_and_validate_all_types() {
     assert_eq!(schema.resource, "americasm-economy");
 
     // Verify all 6 types validate correctly and reject out-of-range/invalid inputs.
-    assert!(schema.validate_value("enabled", &ConfigValue::Bool(false)).is_ok());
-    assert!(schema.validate_value("starting_cash", &ConfigValue::Integer(1500)).is_ok());
-    assert!(schema.validate_value("starting_cash", &ConfigValue::Integer(1525)).is_err());
-    assert!(schema.validate_value("starting_cash", &ConfigValue::Integer(200_000)).is_err());
-    assert!(schema.validate_value("tax_rate", &ConfigValue::Float(0.25)).is_ok());
-    assert!(schema.validate_value("tax_rate", &ConfigValue::Float(-0.1)).is_err());
-    assert!(schema.validate_value("tax_rate", &ConfigValue::Float(f64::INFINITY)).is_err());
-    assert!(schema.validate_value("shop_banner", &ConfigValue::Text("Bad Space!".into())).is_err());
-    assert!(schema.validate_value("currency", &ConfigValue::Dropdown("eur".into())).is_ok());
-    assert!(schema.validate_value("currency", &ConfigValue::Dropdown("jpy".into())).is_err());
+    assert!(
+        schema
+            .validate_value("enabled", &ConfigValue::Bool(false))
+            .is_ok()
+    );
+    assert!(
+        schema
+            .validate_value("starting_cash", &ConfigValue::Integer(1500))
+            .is_ok()
+    );
+    assert!(
+        schema
+            .validate_value("starting_cash", &ConfigValue::Integer(1525))
+            .is_err()
+    );
+    assert!(
+        schema
+            .validate_value("starting_cash", &ConfigValue::Integer(200_000))
+            .is_err()
+    );
+    assert!(
+        schema
+            .validate_value("tax_rate", &ConfigValue::Float(0.25))
+            .is_ok()
+    );
+    assert!(
+        schema
+            .validate_value("tax_rate", &ConfigValue::Float(-0.1))
+            .is_err()
+    );
+    assert!(
+        schema
+            .validate_value("tax_rate", &ConfigValue::Float(f64::INFINITY))
+            .is_err()
+    );
+    assert!(
+        schema
+            .validate_value("shop_banner", &ConfigValue::Text("Bad Space!".into()))
+            .is_err()
+    );
+    assert!(
+        schema
+            .validate_value("currency", &ConfigValue::Dropdown("eur".into()))
+            .is_ok()
+    );
+    assert!(
+        schema
+            .validate_value("currency", &ConfigValue::Dropdown("jpy".into()))
+            .is_err()
+    );
     assert!(
         schema
             .validate_value(
@@ -226,7 +266,10 @@ fn f16_sensitive_redaction_and_sentinel_preservation() {
     assert_eq!(out2.changed_keys, vec!["starting_cash"]);
     assert!(!out2.restart_required);
     assert_eq!(
-        store.runtime_values("americasm-economy").unwrap().get("ledger_api_key"),
+        store
+            .runtime_values("americasm-economy")
+            .unwrap()
+            .get("ledger_api_key"),
         Some(&ConfigValue::Text("super-secret-prod-9999".to_owned()))
     );
 }
@@ -242,13 +285,21 @@ fn f16_live_vs_restart_required_indicators_and_permission_enforcement() {
 
     // Moderator can edit moderator-level field (`currency`).
     let mut mod_ok = BTreeMap::new();
-    mod_ok.insert("currency".to_owned(), ConfigValue::Dropdown("eur".to_owned()));
+    mod_ok.insert(
+        "currency".to_owned(),
+        ConfigValue::Dropdown("eur".to_owned()),
+    );
     let r1 = store
         .apply_patch("americasm-economy", &moderator, &mod_ok, "Switch display")
         .unwrap();
     assert_eq!(r1.live_applied_keys, vec!["currency"]);
     assert!(!r1.restart_required);
-    assert!(store.pending_restart_keys("americasm-economy").unwrap().is_empty());
+    assert!(
+        store
+            .pending_restart_keys("americasm-economy")
+            .unwrap()
+            .is_empty()
+    );
 
     // Moderator denied on admin-level field (`starting_cash`).
     let mut mod_denied = BTreeMap::new();
@@ -268,7 +319,10 @@ fn f16_live_vs_restart_required_indicators_and_permission_enforcement() {
     // Admin denied on superadmin-level field (`ledger_api_key`).
     let mut admin_denied = BTreeMap::new();
     admin_denied.insert("starting_cash".to_owned(), ConfigValue::Integer(2000));
-    admin_denied.insert("ledger_api_key".to_owned(), ConfigValue::Text("new-secret-12345".into()));
+    admin_denied.insert(
+        "ledger_api_key".to_owned(),
+        ConfigValue::Text("new-secret-12345".into()),
+    );
     let err2 = store
         .apply_patch("americasm-economy", &admin, &admin_denied, "Try secret")
         .unwrap_err();
@@ -282,7 +336,10 @@ fn f16_live_vs_restart_required_indicators_and_permission_enforcement() {
     ));
     // All-or-nothing: `starting_cash` must remain untouched at 500!
     assert_eq!(
-        store.runtime_values("americasm-economy").unwrap().get("starting_cash"),
+        store
+            .runtime_values("americasm-economy")
+            .unwrap()
+            .get("starting_cash"),
         Some(&ConfigValue::Integer(500))
     );
 
@@ -301,7 +358,12 @@ fn f16_live_vs_restart_required_indicators_and_permission_enforcement() {
         vec!["active_districts"]
     );
     assert!(store.mark_resource_restarted("americasm-economy"));
-    assert!(store.pending_restart_keys("americasm-economy").unwrap().is_empty());
+    assert!(
+        store
+            .pending_restart_keys("americasm-economy")
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -324,7 +386,10 @@ fn f16_atomic_all_or_nothing_apply_and_rollback_on_live_hook_failure() {
     ));
     assert_eq!(store.revision("americasm-economy").unwrap(), 0);
     assert_eq!(
-        store.runtime_values("americasm-economy").unwrap().get("starting_cash"),
+        store
+            .runtime_values("americasm-economy")
+            .unwrap()
+            .get("starting_cash"),
         Some(&ConfigValue::Integer(500))
     );
 
@@ -350,14 +415,25 @@ fn f16_atomic_all_or_nothing_apply_and_rollback_on_live_hook_failure() {
     // Verify in-memory state rolled back cleanly.
     assert_eq!(store.revision("americasm-economy").unwrap(), 0);
     assert_eq!(
-        store.runtime_values("americasm-economy").unwrap().get("starting_cash"),
+        store
+            .runtime_values("americasm-economy")
+            .unwrap()
+            .get("starting_cash"),
         Some(&ConfigValue::Integer(500))
     );
     assert_eq!(
-        store.runtime_values("americasm-economy").unwrap().get("active_districts"),
+        store
+            .runtime_values("americasm-economy")
+            .unwrap()
+            .get("active_districts"),
         Some(&ConfigValue::List(vec!["downtown".into(), "harbor".into()]))
     );
-    assert!(store.list_history("americasm-economy", 10).unwrap().is_empty());
+    assert!(
+        store
+            .list_history("americasm-economy", 10)
+            .unwrap()
+            .is_empty()
+    );
 
     // Reopen from disk to prove SQLite rolled back completely too!
     drop(store);
@@ -365,10 +441,18 @@ fn f16_atomic_all_or_nothing_apply_and_rollback_on_live_hook_failure() {
     reopened.register_schema(schema).unwrap();
     assert_eq!(reopened.revision("americasm-economy").unwrap(), 0);
     assert_eq!(
-        reopened.runtime_values("americasm-economy").unwrap().get("starting_cash"),
+        reopened
+            .runtime_values("americasm-economy")
+            .unwrap()
+            .get("starting_cash"),
         Some(&ConfigValue::Integer(500))
     );
-    assert!(reopened.list_history("americasm-economy", 10).unwrap().is_empty());
+    assert!(
+        reopened
+            .list_history("americasm-economy", 10)
+            .unwrap()
+            .is_empty()
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -386,14 +470,24 @@ fn f16_persistence_across_restart_revision_rollback_and_reset_to_defaults() {
 
         let mut p1 = BTreeMap::new();
         p1.insert("starting_cash".to_owned(), ConfigValue::Integer(1200));
-        p1.insert("ledger_api_key".to_owned(), ConfigValue::Text("secret-rev-1-xyz".into()));
-        let o1 = store.apply_patch("americasm-economy", &owner, &p1, "Rev 1").unwrap();
+        p1.insert(
+            "ledger_api_key".to_owned(),
+            ConfigValue::Text("secret-rev-1-xyz".into()),
+        );
+        let o1 = store
+            .apply_patch("americasm-economy", &owner, &p1, "Rev 1")
+            .unwrap();
         assert_eq!(o1.revision, 1);
 
         let mut p2 = BTreeMap::new();
         p2.insert("starting_cash".to_owned(), ConfigValue::Integer(3000));
-        p2.insert("ledger_api_key".to_owned(), ConfigValue::Text("secret-rev-2-xyz".into()));
-        let o2 = store.apply_patch("americasm-economy", &owner, &p2, "Rev 2").unwrap();
+        p2.insert(
+            "ledger_api_key".to_owned(),
+            ConfigValue::Text("secret-rev-2-xyz".into()),
+        );
+        let o2 = store
+            .apply_patch("americasm-economy", &owner, &p2, "Rev 2")
+            .unwrap();
         assert_eq!(o2.revision, 2);
     }
 
@@ -402,39 +496,65 @@ fn f16_persistence_across_restart_revision_rollback_and_reset_to_defaults() {
     store.register_schema(schema).unwrap();
     assert_eq!(store.revision("americasm-economy").unwrap(), 2);
     assert_eq!(
-        store.runtime_values("americasm-economy").unwrap().get("starting_cash"),
+        store
+            .runtime_values("americasm-economy")
+            .unwrap()
+            .get("starting_cash"),
         Some(&ConfigValue::Integer(3000))
     );
     assert_eq!(
-        store.runtime_values("americasm-economy").unwrap().get("ledger_api_key"),
+        store
+            .runtime_values("americasm-economy")
+            .unwrap()
+            .get("ledger_api_key"),
         Some(&ConfigValue::Text("secret-rev-2-xyz".into()))
     );
 
     // Roll back to revision 1: restores both starting_cash AND secret-rev-1-xyz cleanly!
     let rb = store
-        .rollback_to_revision_with_hook("americasm-economy", &owner, 1, "Revert rev 2", |_, _| Ok(()))
+        .rollback_to_revision_with_hook("americasm-economy", &owner, 1, "Revert rev 2", |_, _| {
+            Ok(())
+        })
         .unwrap();
     assert_eq!(rb.revision, 3);
     assert_eq!(
-        store.runtime_values("americasm-economy").unwrap().get("starting_cash"),
+        store
+            .runtime_values("americasm-economy")
+            .unwrap()
+            .get("starting_cash"),
         Some(&ConfigValue::Integer(1200))
     );
     assert_eq!(
-        store.runtime_values("americasm-economy").unwrap().get("ledger_api_key"),
+        store
+            .runtime_values("americasm-economy")
+            .unwrap()
+            .get("ledger_api_key"),
         Some(&ConfigValue::Text("secret-rev-1-xyz".into()))
     );
 
     // Reset to defaults: restores all defaults atomically and logs change history.
     let rst = store
-        .reset_to_defaults_with_hook("americasm-economy", &owner, None, "Factory reset", |_, _| Ok(()))
+        .reset_to_defaults_with_hook(
+            "americasm-economy",
+            &owner,
+            None,
+            "Factory reset",
+            |_, _| Ok(()),
+        )
         .unwrap();
     assert_eq!(rst.revision, 4);
     assert_eq!(
-        store.runtime_values("americasm-economy").unwrap().get("starting_cash"),
+        store
+            .runtime_values("americasm-economy")
+            .unwrap()
+            .get("starting_cash"),
         Some(&ConfigValue::Integer(500))
     );
     assert_eq!(
-        store.runtime_values("americasm-economy").unwrap().get("ledger_api_key"),
+        store
+            .runtime_values("americasm-economy")
+            .unwrap()
+            .get("ledger_api_key"),
         Some(&ConfigValue::Text("initial-secret-token-0001".into()))
     );
 
@@ -469,7 +589,10 @@ fn f16_json_patch_parser_handles_all_types() {
     }"#;
     let patch = parse_config_patch_json(&schema, json).expect("valid json patch");
     assert_eq!(patch.get("enabled"), Some(&ConfigValue::Bool(false)));
-    assert_eq!(patch.get("starting_cash"), Some(&ConfigValue::Integer(1500)));
+    assert_eq!(
+        patch.get("starting_cash"),
+        Some(&ConfigValue::Integer(1500))
+    );
     assert_eq!(patch.get("tax_rate"), Some(&ConfigValue::Float(0.15)));
     assert_eq!(
         patch.get("shop_banner"),
@@ -481,7 +604,10 @@ fn f16_json_patch_parser_handles_all_types() {
     );
     assert_eq!(
         patch.get("active_districts"),
-        Some(&ConfigValue::List(vec!["downtown".into(), "airport".into()]))
+        Some(&ConfigValue::List(vec![
+            "downtown".into(),
+            "airport".into()
+        ]))
     );
     assert_eq!(
         schema.field("active_districts").unwrap().apply_mode,
@@ -587,7 +713,10 @@ fn f19_temp_failures_bounded_exponential_backoff_and_eventual_recovery() {
     assert!((4..=20).contains(&delay1), "delay1={delay1}");
 
     // Not due before next_attempt_at_unix
-    assert_eq!(queue.process_due(&transport, now + delay1 - 1, 4).unwrap(), 0);
+    assert_eq!(
+        queue.process_due(&transport, now + delay1 - 1, 4).unwrap(),
+        0
+    );
 
     // Attempt 2 -> 429 -> larger backoff, still bounded <= max_backoff_secs (20)
     now = d1.next_attempt_at_unix;
@@ -693,7 +822,11 @@ fn f19_restart_recovery_persists_queue_and_recovers_in_flight_deliveries() {
     let t1 = t0 + 30;
     let mut reopened = PersistentWebhookQueue::open(&db_path, policy, t1).unwrap();
     assert_eq!(
-        reopened.get_delivery(&id_crashed_inflight).unwrap().unwrap().status,
+        reopened
+            .get_delivery(&id_crashed_inflight)
+            .unwrap()
+            .unwrap()
+            .status,
         DeliveryStatus::Retrying
     );
     let ok_transport = ScriptedTransport::new(vec![
@@ -706,7 +839,11 @@ fn f19_restart_recovery_persists_queue_and_recovers_in_flight_deliveries() {
         DeliveryStatus::Delivered
     );
     assert_eq!(
-        reopened.get_delivery(&id_crashed_inflight).unwrap().unwrap().status,
+        reopened
+            .get_delivery(&id_crashed_inflight)
+            .unwrap()
+            .unwrap()
+            .status,
         DeliveryStatus::Delivered
     );
 
@@ -764,7 +901,10 @@ fn f19_expiration_manual_retry_queue_limits_and_cancel() {
         .unwrap_err();
     assert!(matches!(
         full_err,
-        WebhookQueueError::QueueFull { active: 2, limit: 2 }
+        WebhookQueueError::QueueFull {
+            active: 2,
+            limit: 2
+        }
     ));
 
     // Cancel id2 cleanly.
@@ -855,7 +995,10 @@ fn f19_ssrf_guard_configured_destinations_only_and_policy_revocation() {
 
     let transport = ScriptedTransport::new(vec![TransportOutcome::HttpStatus(200)]);
     assert_eq!(q.process_due(&transport, t0, 4).unwrap(), 1);
-    assert!(transport.seen_calls().is_empty(), "revoked host must never be contacted");
+    assert!(
+        transport.seen_calls().is_empty(),
+        "revoked host must never be contacted"
+    );
     let view = q.get_delivery(&id).unwrap().unwrap();
     assert_eq!(view.status, DeliveryStatus::DeadLetter);
     let attempts = q.attempt_history(&id, 5).unwrap();
@@ -1079,12 +1222,20 @@ fn f16_snapshots_pruned_alongside_bounded_history() {
         }
         // Revision 1..=5 must have been pruned from snapshots while rev 0 and latest 500 remain.
         assert!(matches!(
-            store.rollback_to_revision_with_hook("americasm-economy", &owner, 1, "Old", |_, _| Ok(())),
+            store.rollback_to_revision_with_hook("americasm-economy", &owner, 1, "Old", |_, _| Ok(
+                ()
+            )),
             Err(ConfigStoreError::RevisionNotFound { revision: 1, .. })
         ));
         assert!(
             store
-                .rollback_to_revision_with_hook("americasm-economy", &owner, 0, "Baseline", |_, _| Ok(()))
+                .rollback_to_revision_with_hook(
+                    "americasm-economy",
+                    &owner,
+                    0,
+                    "Baseline",
+                    |_, _| Ok(())
+                )
                 .is_ok()
         );
     }
@@ -1108,7 +1259,10 @@ fn f16_snapshots_pruned_alongside_bounded_history() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(leaked_old_secret, 0, "pruned revision secret must be removed from SQLite");
+    assert_eq!(
+        leaked_old_secret, 0,
+        "pruned revision secret must be removed from SQLite"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1266,7 +1420,11 @@ fn f16_and_f19_admin_http_end_to_end_resource_config_and_durable_webhook_dispatc
     let (st, body) = dispatch("POST", "/v1/ops/resource-config/apply", good_live);
     assert_eq!(st, 422, "hook failure must return 422: {body}");
     assert_eq!(
-        cfg_store.lock().unwrap().revision("americasm-economy").unwrap(),
+        cfg_store
+            .lock()
+            .unwrap()
+            .revision("americasm-economy")
+            .unwrap(),
         0
     );
 
@@ -1300,7 +1458,10 @@ fn f16_and_f19_admin_http_end_to_end_resource_config_and_durable_webhook_dispatc
         secret_url,
         "POST",
         r#"{"content":"audit alert"}"#,
-        &[("Authorization".to_owned(), "Bearer SUPER_SECRET_BEARER".to_owned())],
+        &[(
+            "Authorization".to_owned(),
+            "Bearer SUPER_SECRET_BEARER".to_owned(),
+        )],
     );
     assert_eq!(enqueue_res.as_deref(), Ok("queued"));
     assert_eq!(wh_handle.enqueued_count(), 1);
@@ -1355,7 +1516,9 @@ fn f16_and_f19_in_memory_sqlite_path_guard_never_creates_literal_memory_files() 
     use americasm_server::{derive_sibling_sqlite_path, is_in_memory_sqlite_path};
 
     assert!(is_in_memory_sqlite_path(Path::new(":memory:")));
-    assert!(is_in_memory_sqlite_path(Path::new("file::memory:?cache=shared")));
+    assert!(is_in_memory_sqlite_path(Path::new(
+        "file::memory:?cache=shared"
+    )));
     assert!(is_in_memory_sqlite_path(Path::new("")));
     assert!(!is_in_memory_sqlite_path(Path::new("server.db")));
     assert!(derive_sibling_sqlite_path(Path::new(":memory:"), "webhooks.sqlite").is_none());

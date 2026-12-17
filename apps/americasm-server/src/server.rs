@@ -5,9 +5,9 @@
 pub(crate) mod history;
 pub mod maintenance;
 mod moderation;
+mod player_vitals;
 mod script_peds_audio;
 mod vehicle_fire;
-mod player_vitals;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::f32::consts::TAU;
@@ -24,40 +24,39 @@ use americasm_browser::masterlist_v2::{
 };
 use americasm_proto::{
     BagTarget, BagValue, BotMode, COOKIE_EPOCH_SECS, CharacterResult, CryptoError,
-    DEFAULT_GAME_BUILD_HASH, DEFAULT_RESEND_INTERVAL, DamageAck,
-    DoorState, EVENT_ADMIN_BOT_ADD, EVENT_ADMIN_BOT_CLEAR, EVENT_LMP3_BAG_PRUNE,
-    EVENT_LMP3_ENTITY_SPAWN_ACK, EVENT_LMP3_OWNERSHIP_EPOCH, EVENT_LMP3_RECONNECT_TOKEN,
-    EVENT_LMP3_SERVER_RESTARTING, EVENT_LMP3_VEHICLE_EPOCH_UPDATE, EVENT_LMP3_VEHICLE_EXT,
-    EventTarget, ForceTeleport, LMP2_DATA_HEADER_SIZE, LMP2_TAG_SIZE, LMP3_CAP_TLV_LEN,
-    LMP3_CAP_TLV_MAGIC, Lmp2Frame, Lmp3Capabilities, MAX_CLIENT_BAG_VALUE_BYTES,
-    MAX_CLIENT_KEYS_PER_PLAYER, MAX_COMPACT_STATES_PER_PACKET, MAX_COMPACT_VEHICLES_PER_PACKET,
-    MAX_PACKET_SIZE, MAX_PEERS_IN_WELCOME, MAX_RESOURCES_IN_WELCOME, MAX_STATE_BAGS_PER_BATCH,
-    MAX_WIRE_PACKET_SIZE, NetEntityId, OwnershipEpochWire, OwnershipTransfer, PACKET_HEADER_SIZE,
-    PROTOCOL_VERSION, Packet, PacketHeader, PacketPayload, PeerInfo, PlayerDied, PlayerId,
-    PlayerIdentity, PlayerIdentityId, PlayerState, RELEASE_VERSION, ReconnectPriorityToken,
-    ReliableChannel, ReliableLane, ReliableMsg, ResourceManifestFile, ResourceManifestPacket,
-    SenderTimeline, ServerHandshakeContext, ServerInfo, ServerProfile, ServerRespawn,
-    ServerRestarting, SessionCipher, SignedHeartbeat, SpDisableSwitches, StateBagDelta,
-    StateBagStore, UnreliableMsg, VehicleEpochUpdateWire, VehicleExtendedDelta,
-    VehicleExtendedState, VehicleState, VoiceFrame, VoiceRange, WorldEnvState,
-    append_compact_player_state_wire, append_compact_player_state_wire_v3,
-    append_compact_vehicle_state_wire, begin_compact_state_snapshot,
-    begin_compact_state_snapshot_v3, begin_compact_vehicle_snapshot, decode_admin_bot_add,
-    decode_capability_tlv, decode_ed25519_pubkey_hex, decode_entity_spawn_ack_payload,
-    decode_packet, encode_ack_only_into, encode_discover_response, encode_handshake_reject,
-    encode_packet_into, encode_reliable_msg_into, encode_scoped_bag_prune_payloads,
-    encode_voice_frame_into, estimate_state_bag_delta_wire_len, finish_compact_snapshot_packet,
-    generate_random_8, header_flags, negotiate_capabilities, npc_model_for_index, pack_vel_16,
-    parse_client_auth_reconnect_token, parse_lmp2_frame, parse_u64_hex_or_dec,
-    patch_packet_header_in_place, player_flags,
-    relay_age_ms, resample_player_state, resample_vehicle_state, veh_ext_dirty, vehicle_flags,
+    DEFAULT_GAME_BUILD_HASH, DEFAULT_RESEND_INTERVAL, DamageAck, DoorState, EVENT_ADMIN_BOT_ADD,
+    EVENT_ADMIN_BOT_CLEAR, EVENT_LMP3_BAG_PRUNE, EVENT_LMP3_ENTITY_SPAWN_ACK,
+    EVENT_LMP3_OWNERSHIP_EPOCH, EVENT_LMP3_RECONNECT_TOKEN, EVENT_LMP3_SERVER_RESTARTING,
+    EVENT_LMP3_VEHICLE_EPOCH_UPDATE, EVENT_LMP3_VEHICLE_EXT, EventTarget, ForceTeleport,
+    LMP2_DATA_HEADER_SIZE, LMP2_TAG_SIZE, LMP3_CAP_TLV_LEN, LMP3_CAP_TLV_MAGIC, Lmp2Frame,
+    Lmp3Capabilities, MAX_CLIENT_BAG_VALUE_BYTES, MAX_CLIENT_KEYS_PER_PLAYER,
+    MAX_COMPACT_STATES_PER_PACKET, MAX_COMPACT_VEHICLES_PER_PACKET, MAX_PACKET_SIZE,
+    MAX_PEERS_IN_WELCOME, MAX_RESOURCES_IN_WELCOME, MAX_STATE_BAGS_PER_BATCH, MAX_WIRE_PACKET_SIZE,
+    NetEntityId, OwnershipEpochWire, OwnershipTransfer, PACKET_HEADER_SIZE, PROTOCOL_VERSION,
+    Packet, PacketHeader, PacketPayload, PeerInfo, PlayerDied, PlayerId, PlayerIdentity,
+    PlayerIdentityId, PlayerState, RELEASE_VERSION, ReconnectPriorityToken, ReliableChannel,
+    ReliableLane, ReliableMsg, ResourceManifestFile, ResourceManifestPacket, SenderTimeline,
+    ServerHandshakeContext, ServerInfo, ServerProfile, ServerRespawn, ServerRestarting,
+    SessionCipher, SignedHeartbeat, SpDisableSwitches, StateBagDelta, StateBagStore, UnreliableMsg,
+    VehicleEpochUpdateWire, VehicleExtendedDelta, VehicleExtendedState, VehicleState, VoiceFrame,
+    VoiceRange, WorldEnvState, append_compact_player_state_wire,
+    append_compact_player_state_wire_v3, append_compact_vehicle_state_wire,
+    begin_compact_state_snapshot, begin_compact_state_snapshot_v3, begin_compact_vehicle_snapshot,
+    decode_admin_bot_add, decode_capability_tlv, decode_ed25519_pubkey_hex,
+    decode_entity_spawn_ack_payload, decode_packet, encode_ack_only_into, encode_discover_response,
+    encode_handshake_reject, encode_packet_into, encode_reliable_msg_into,
+    encode_scoped_bag_prune_payloads, encode_voice_frame_into, estimate_state_bag_delta_wire_len,
+    finish_compact_snapshot_packet, generate_random_8, header_flags, negotiate_capabilities,
+    npc_model_for_index, pack_vel_16, parse_client_auth_reconnect_token, parse_lmp2_frame,
+    parse_u64_hex_or_dec, patch_packet_header_in_place, player_flags, relay_age_ms,
+    resample_player_state, resample_vehicle_state, veh_ext_dirty, vehicle_flags,
 };
 // Combat sync: shots relayed to nearby players, clients' own health reports.
 use americasm_proto::WeaponFireEvent;
-use americasm_proto::sync::character_display_name as chat_character_name;
 use americasm_proto::combat_sync::{
     EVENT_REMOTE_SHOT, EVENT_VITALS, REMOTE_SHOT_RELAY_RANGE_M, RemoteShot, Vitals,
 };
+use americasm_proto::sync::character_display_name as chat_character_name;
 // Crossplay: forward-compatible decoding and the post-handshake build descriptor.
 use americasm_proto::{
     BuildInfo, DecodedPacket, EVENT_COMPAT_BUILD, SkippedPacket, decode_packet_compat,
@@ -66,34 +65,33 @@ use americasm_proto::{
 // Drivers' inputs relayed beside the vehicle snapshots.
 use americasm_proto::{VehicleInputs, append_vehicle_inputs_ext, vehicle_inputs_ext_len};
 // Shared on-foot NPC replication (`V3_SHARED_NPCS`).
+use crate::shared_npc::{
+    AuthoritativeSharedNpc, SharedNpcManager, ViewerNpcState, ViewerSnapshotScratch,
+};
 use americasm_proto::{
     EVENT_LMP3_NPC_ASSIGN, EVENT_LMP3_NPC_DAMAGE, EVENT_LMP3_NPC_DESPAWN, LocalNpcBatch,
     NpcDamageWire, encode_npc_assignments, encode_npc_despawns,
-};
-use crate::shared_npc::{
-    AuthoritativeSharedNpc, SharedNpcManager, ViewerNpcState, ViewerSnapshotScratch,
 };
 // Deleted vehicles leave every client at once.
 use americasm_proto::{
     EVENT_VEHICLE_REMOVED, MAX_VEHICLES_REMOVED_PER_EVENT, encode_vehicle_removed,
 };
 // Server-authoritative ground weapon drops & pickups (Sync #9).
+use crate::weapon_drops::{
+    PickupRejectReason, RecentWeaponDrop, WeaponDropStore, weapon_class_default_ammo,
+    weapon_class_max_ammo,
+};
 use americasm_proto::{
     EVENT_WEAPON_DROP_REMOVE, EVENT_WEAPON_DROP_REQUEST, EVENT_WEAPON_DROP_SPAWN,
     EVENT_WEAPON_DROP_SYNC, EVENT_WEAPON_PICKUP_DENIED, EVENT_WEAPON_PICKUP_REQUEST,
     WeaponDropRemove, WeaponDropRemoveReason, WeaponDropRequest, WeaponPickupDenied,
     WeaponPickupDeniedReason, WeaponPickupRequest, encode_weapon_drop_sync_chunks,
 };
-use crate::weapon_drops::{
-    PickupRejectReason, RecentWeaponDrop, WeaponDropStore, weapon_class_default_ammo,
-    weapon_class_max_ammo,
-};
 use americasm_scripting::{
     CapabilityPolicy, DeferralAction, DeferralKind, EVENT_RPC_REQUEST, EVENT_RPC_RESPONSE,
     EconomyBridge, MAX_RPC_INFLIGHT_PER_PLAYER, MAX_RPC_REQUESTS_PER_SEC, NetEventVerdict,
-    OutboundEvent,
-    RESERVED_SYSTEM_EVENT_PREFIX, RoutingBucketOp, ScriptValue, ServerWorldOp, decode_script_args,
-    encode_script_args,
+    OutboundEvent, RESERVED_SYSTEM_EVENT_PREFIX, RoutingBucketOp, ScriptValue, ServerWorldOp,
+    decode_script_args, encode_script_args,
 };
 
 use crate::admin::AdminAuditLog;
@@ -241,7 +239,10 @@ fn take_lap_us(lap: &mut Instant) -> u64 {
 
 /// `"text"` (escaped) or `null`.
 fn json_opt_str(v: Option<&str>) -> String {
-    v.map_or_else(|| "null".to_owned(), |v| format!("\"{}\"", escape_json_str(v)))
+    v.map_or_else(
+        || "null".to_owned(),
+        |v| format!("\"{}\"", escape_json_str(v)),
+    )
 }
 
 fn capacity_json(gauges: &[(&'static str, usize, usize)]) -> String {
@@ -382,10 +383,7 @@ fn parse_rules_accept_payload(payload: &[u8]) -> Option<(u64, String)> {
         let rest = &json_str[idx + "\"version\"".len()..];
         let colon = rest.find(':')?;
         let after = rest[colon + 1..].trim_start();
-        let digits_len = after
-            .bytes()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
+        let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digits_len == 0 {
             return None;
         }
@@ -524,7 +522,8 @@ impl ServerCommand {
         let mut parts = trimmed.split_whitespace();
         let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
         // Commands shared with server.cfg read their words like it: quotes group, comments end.
-        let words = crate::config::tokenize_cfg_line(crate::config::strip_cfg_comment(trimmed).trim());
+        let words =
+            crate::config::tokenize_cfg_line(crate::config::strip_cfg_comment(trimmed).trim());
         let arg = |i: usize| words.get(i).map(String::as_str);
         match cmd.as_str() {
             "status" => Ok(Some(Self::Status)),
@@ -1100,7 +1099,11 @@ impl ServerEconomyBridge {
 
     fn mirror_account(&self, account: PlayerAccount) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if st.player_to_cta.values().any(|active| active == &account.cta_id) {
+        if st
+            .player_to_cta
+            .values()
+            .any(|active| active == &account.cta_id)
+        {
             st.store.upsert_account_in_memory(account);
         }
     }
@@ -1264,7 +1267,8 @@ fn pack_state_bag_batches(deltas: Vec<StateBagDelta>) -> Vec<ReliableMsg> {
     }
     let max_body = MAX_PACKET_SIZE.saturating_sub(PACKET_HEADER_SIZE + 2);
     let mut out = Vec::new();
-    let mut batch: Vec<StateBagDelta> = Vec::with_capacity(deltas.len().min(MAX_STATE_BAGS_PER_BATCH));
+    let mut batch: Vec<StateBagDelta> =
+        Vec::with_capacity(deltas.len().min(MAX_STATE_BAGS_PER_BATCH));
     let mut batch_bytes = 0usize;
     for delta in deltas {
         let item_bytes = estimate_state_bag_delta_wire_len(&delta);
@@ -1867,8 +1871,7 @@ impl CompactVehicleBuffers {
         }
         let nf_end = self.near_first.len() as u32;
 
-        let speed_sq =
-            veh.vel[0] * veh.vel[0] + veh.vel[1] * veh.vel[1] + veh.vel[2] * veh.vel[2];
+        let speed_sq = veh.vel[0] * veh.vel[0] + veh.vel[1] * veh.vel[1] + veh.vel[2] * veh.vel[2];
         let speed_mps = if speed_sq.is_finite() {
             speed_sq.sqrt()
         } else {
@@ -1902,7 +1905,10 @@ fn relayed_inputs(veh: &VehicleState) -> Option<VehicleInputs> {
 #[derive(Clone, Copy)]
 enum VehicleDelivery {
     Changed,
-    Settling { age: u32, occupied_stop: bool },
+    Settling {
+        age: u32,
+        occupied_stop: bool,
+    },
     /// Moving vehicle held at `MAX_RELAY_EXTRAPOLATION_MS`: do not emit fake idle heartbeats
     /// with zero velocity/displacement while waiting for the driver's next packet.
     RelayCapped,
@@ -1939,8 +1945,7 @@ impl VehicleDelivery {
                     let speed2 = |v: [f32; 3]| v.iter().map(|n| n * n).sum::<f32>();
                     let non_pose_changed = last.owner != veh.owner
                         || last.seats != veh.seat_occupants
-                        || last.controls
-                            != americasm_proto::codec::quantized_vehicle_controls(veh);
+                        || last.controls != americasm_proto::codec::quantized_vehicle_controls(veh);
                     last.occupied_stop = !synthetic_relay_stop
                         && !veh.seat_occupants.is_empty()
                         && speed2(veh.vel) < 0.05 * 0.05
@@ -2241,7 +2246,10 @@ fn owner_private_bag_owner(delta: &StateBagDelta) -> Option<PlayerId> {
     let key = delta.key.as_str();
     (key.starts_with("economy:")
         || key.starts_with("player:economy:")
-        || matches!(key, "cash" | "bank" | "shop:last_purchase" | "shop:styling_paid"))
+        || matches!(
+            key,
+            "cash" | "bank" | "shop:last_purchase" | "shop:styling_paid"
+        ))
     .then_some(owner)
 }
 
@@ -2422,7 +2430,8 @@ impl PeerDelivery {
         } else {
             IDLE_HEARTBEAT_DIVISOR
         };
-        (first_sync || self.priority >= 10.0 || phase.is_multiple_of(divisor)).then_some(self.priority)
+        (first_sync || self.priority >= 10.0 || phase.is_multiple_of(divisor))
+            .then_some(self.priority)
     }
 
     fn received_copy(&self, acked: u32, bits: u64) -> bool {
@@ -2742,7 +2751,8 @@ impl ClientSlot {
     /// Returns `true` when this peer negotiated the `V4_FACETS` sync registry.
     #[inline]
     fn uses_facets(&self) -> bool {
-        self.negotiated_lmp3_caps.contains(Lmp3Capabilities::V4_FACETS)
+        self.negotiated_lmp3_caps
+            .contains(Lmp3Capabilities::V4_FACETS)
     }
 
     /// Returns `true` when this peer negotiated `V3_VEHICLE_TIMESTAMP` sender capture stamps.
@@ -2773,7 +2783,10 @@ impl ClientSlot {
         }
         self.first_scoped_entity_at
             .is_some_and(|first| now.saturating_duration_since(first) >= SPAWN_ACK_DEADLOCK_GRACE)
-            && self.scoped_entities_all.binary_search(&net_id.raw()).is_ok()
+            && self
+                .scoped_entities_all
+                .binary_search(&net_id.raw())
+                .is_ok()
     }
 
     /// Returns `true` when `player_id` is in this client's current `SpatialHashGrid` actor scope.
@@ -3220,7 +3233,10 @@ const MAX_WORLD_FACETS_PER_BUCKET: usize = 2048;
 /// all the time, so a bucket that never empties must not fill up for good.
 const WORLD_FACET_TTL: Duration = Duration::from_secs(15 * 60);
 
-type StagedRestart = (americasm_resources::ResourceBundle, americasm_resources::ManifestDiff);
+type StagedRestart = (
+    americasm_resources::ResourceBundle,
+    americasm_resources::ManifestDiff,
+);
 
 struct TypeScriptRestart {
     name: String,
@@ -3301,6 +3317,8 @@ pub struct Server {
     platform_bans: americasm_platform::bans::BanCache,
     platform_ban_hashes: HashMap<String, String>,
     platform_bans_epoch: Instant,
+    /// Protected resources that did not open: name, error code, what happened.
+    protected_problems: Vec<(String, &'static str, String)>,
     /// Outcomes of masterlist deliveries reported by the heartbeat worker.
     heartbeat_result_rx: Option<mpsc::Receiver<MasterlistOutcome>>,
     /// Heartbeat timestamps, never going backwards (the masterlist refuses older ones).
@@ -3562,8 +3580,8 @@ impl Server {
         ) = if let Some(db_path) = &config.db_path {
             let remote = match config.validated_storage_dsn() {
                 Ok(Some(dsn)) => {
-                    let remote = crate::remote_db::RemoteConfig::from_dsn(&dsn)
-                        .map_err(io::Error::other)?;
+                    let remote =
+                        crate::remote_db::RemoteConfig::from_dsn(&dsn).map_err(io::Error::other)?;
                     if let Some(cfg) = &remote {
                         tracing::info!(
                             url = %dsn.redacted_url(),
@@ -3838,34 +3856,44 @@ impl Server {
             _ => None,
         };
         // F19: persist durable webhook queue alongside ServerDb (strictly :memory:-safe).
-        let webhook = match config
-            .db_path
-            .as_deref()
-            .and_then(|p| crate::webhook_queue::derive_sibling_sqlite_path(p, "webhooks.sqlite"))
-        {
-            Some(queue_path) => WebhookDispatcher::with_sqlite(
-                &queue_path,
-                crate::webhook_queue::WebhookQueuePolicy {
-                    allowed_hosts: config.webhook_allowed_hosts.clone(),
-                    ..Default::default()
-                },
-            )
-            .unwrap_or_else(|err| {
-                tracing::warn!(%err, "falling back to in-memory F19 webhook queue");
-                WebhookDispatcher::new(config.webhook_allowed_hosts.clone())
-            }),
-            None => WebhookDispatcher::new(config.webhook_allowed_hosts.clone()),
-        };
+        let webhook =
+            match config.db_path.as_deref().and_then(|p| {
+                crate::webhook_queue::derive_sibling_sqlite_path(p, "webhooks.sqlite")
+            }) {
+                Some(queue_path) => WebhookDispatcher::with_sqlite(
+                    &queue_path,
+                    crate::webhook_queue::WebhookQueuePolicy {
+                        allowed_hosts: config.webhook_allowed_hosts.clone(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_or_else(|err| {
+                    tracing::warn!(%err, "falling back to in-memory F19 webhook queue");
+                    WebhookDispatcher::new(config.webhook_allowed_hosts.clone())
+                }),
+                None => WebhookDispatcher::new(config.webhook_allowed_hosts.clone()),
+            };
         let economy_bridge = Arc::new(ServerEconomyBridge::new(
             Vec::new(),
             db.as_ref().map(ServerDb::handle),
         ));
-        let mut resource_mgr =
-            ResourceManager::new(&config.resources_dir, config.lua_sandbox);
+        // Protected (paid) resources: opened into memory with a key from the key service.
+        let protected_problems = register_protected_resources(
+            &config.resources_dir,
+            config.masterlist_url.as_deref(),
+            &server_identity,
+            config
+                .public_endpoint
+                .as_deref()
+                .unwrap_or(config.bind.as_str()),
+        );
+        let mut resource_mgr = ResourceManager::new(&config.resources_dir, config.lua_sandbox);
         // The server's file cache: hashes of unchanged resource files survive restarts.
-        resource_mgr.set_file_hash_cache(americasm_resources::file_hash_cache::FileHashCache::open(
-            crate::resource_mgr::file_hash_cache_path(&config.resources_dir),
-        ));
+        resource_mgr.set_file_hash_cache(
+            americasm_resources::file_hash_cache::FileHashCache::open(
+                crate::resource_mgr::file_hash_cache_path(&config.resources_dir),
+            ),
+        );
         resource_mgr.set_signed_resource_policy(
             config.require_signed_resources,
             &config.resource_signing_pubkeys,
@@ -3894,12 +3922,10 @@ impl Server {
                 config.private_backend_hosts.clone(),
             ),
         })));
-        resource_mgr.set_websocket_bridge(Some(Arc::new(
-            crate::websocket::WebSocketManager::new(
-                config.websocket_allowed_hosts.clone(),
-                config.private_backend_hosts.clone(),
-            ),
-        )));
+        resource_mgr.set_websocket_bridge(Some(Arc::new(crate::websocket::WebSocketManager::new(
+            config.websocket_allowed_hosts.clone(),
+            config.private_backend_hosts.clone(),
+        ))));
         resource_mgr.set_economy_bridge(Some(economy_bridge.clone()));
         // O01: isolate config-derived grants (`server.toml`, built-in defaults, `admin_identities`)
         // from SQLite-persisted ACE rows so temporary config admins never leak into SQLite.
@@ -4012,7 +4038,8 @@ impl Server {
                 };
                 for name in members {
                     if !expanded.contains(&name) && !config.disabled_resources.contains(&name) {
-                        if !resources.contains(&name) && resources.len() < MAX_RESOURCES_IN_WELCOME {
+                        if !resources.contains(&name) && resources.len() < MAX_RESOURCES_IN_WELCOME
+                        {
                             resources.push(name.clone());
                         }
                         expanded.push(name);
@@ -4103,7 +4130,9 @@ impl Server {
                 })
                 .and_then(|p| {
                     crate::server_rules::RulesSqliteStore::open(&p)
-                        .and_then(|s| crate::server_rules::ServerRulesManager::with_sqlite(&config.name, s))
+                        .and_then(|s| {
+                            crate::server_rules::ServerRulesManager::with_sqlite(&config.name, s)
+                        })
                         .ok()
                 })
                 .unwrap_or_else(|| {
@@ -4125,9 +4154,9 @@ impl Server {
                 .unwrap_or_else(|| std::path::PathBuf::from(":memory:"));
             let mut store = crate::resource_config_store::ResourceConfigStore::open(&cfg_db_path)
                 .unwrap_or_else(|_| {
-                    crate::resource_config_store::ResourceConfigStore::open(
-                        std::path::Path::new(":memory:"),
-                    )
+                    crate::resource_config_store::ResourceConfigStore::open(std::path::Path::new(
+                        ":memory:",
+                    ))
                     .expect("in-memory F16 ResourceConfigStore")
                 });
             for (name, bundle) in resource_mgr.catalog().discovered() {
@@ -4454,6 +4483,7 @@ impl Server {
             platform_bans: americasm_platform::bans::BanCache::new(),
             platform_ban_hashes: HashMap::new(),
             platform_bans_epoch: Instant::now(),
+            protected_problems,
             heartbeat_result_rx,
             masterlist_last_accepted: None,
             masterlist_last_error,
@@ -4695,9 +4725,7 @@ impl Server {
     }
 
     /// Returns the shared F20 [`crate::temp_permissions::TempPermissionManager`].
-    pub fn temp_permissions(
-        &self,
-    ) -> Arc<Mutex<crate::temp_permissions::TempPermissionManager>> {
+    pub fn temp_permissions(&self) -> Arc<Mutex<crate::temp_permissions::TempPermissionManager>> {
         Arc::clone(&self.temp_permissions)
     }
 
@@ -5960,7 +5988,11 @@ impl Server {
             return false;
         }
         let catalog = self.resource_mgr.catalog();
-        let Some(bundle) = catalog.running().get(name).or_else(|| catalog.discovered().get(name)) else {
+        let Some(bundle) = catalog
+            .running()
+            .get(name)
+            .or_else(|| catalog.discovered().get(name))
+        else {
             return false;
         };
         if bundle.typescript_scripts().is_empty() {
@@ -5977,36 +6009,58 @@ impl Server {
             if !active.worker.is_finished() {
                 return;
             }
-            let Some(job) = self.active_restart.take() else { return };
+            let Some(job) = self.active_restart.take() else {
+                return;
+            };
             let name = job.name;
-            let result = job.worker.join().unwrap_or_else(|_| Err("compiler worker panicked".into()))
+            let result = job
+                .worker
+                .join()
+                .unwrap_or_else(|_| Err("compiler worker panicked".into()))
                 .and_then(|staged| {
                     if self.manifest_revision != job.revision {
                         return Err("resource set changed during compilation, retry restart".into());
                     }
                     self.sync_script_snapshot();
-                    let diff = self.resource_mgr.apply_restart(&name, staged).map_err(|e| e.to_string())?;
+                    let diff = self
+                        .resource_mgr
+                        .apply_restart(&name, staged)
+                        .map_err(|e| e.to_string())?;
                     self.publish_restart(&name, &diff, now);
                     Ok(())
                 });
             if let Err(error) = result {
-                self.log_buffer.push("ERROR", "resources", format!("restart '{name}' failed: {error}"));
+                self.log_buffer.push(
+                    "ERROR",
+                    "resources",
+                    format!("restart '{name}' failed: {error}"),
+                );
                 tracing::warn!(resource = %name, %error, "TypeScript restart failed");
             }
         }
         if let Some(name) = self.queued_restarts.pop_front() {
             let catalog = self.resource_mgr.reload_snapshot();
             let target = name.clone();
-            match std::thread::Builder::new().name("ts-restart".into()).spawn(move || {
-                catalog.stage_reload_resource(&target).map_err(|e| e.to_string())
-            }) {
-                Ok(worker) => self.active_restart = Some(TypeScriptRestart {
-                    name,
-                    revision: self.manifest_revision,
-                    worker,
-                }),
+            match std::thread::Builder::new()
+                .name("ts-restart".into())
+                .spawn(move || {
+                    catalog
+                        .stage_reload_resource(&target)
+                        .map_err(|e| e.to_string())
+                }) {
+                Ok(worker) => {
+                    self.active_restart = Some(TypeScriptRestart {
+                        name,
+                        revision: self.manifest_revision,
+                        worker,
+                    })
+                }
                 Err(error) => {
-                    self.log_buffer.push("ERROR", "resources", format!("restart '{name}' failed: {error}"));
+                    self.log_buffer.push(
+                        "ERROR",
+                        "resources",
+                        format!("restart '{name}' failed: {error}"),
+                    );
                 }
             }
         }
@@ -6060,8 +6114,7 @@ impl Server {
             .as_deref()
             .filter(|p| p.is_file())
             .is_some_and(|path| {
-                save_config_updates(path, &[("resources", &["hot_reload"], on.to_string())])
-                    .is_ok()
+                save_config_updates(path, &[("resources", &["hot_reload"], on.to_string())]).is_ok()
             });
         self.audit_log.record(
             "admin_http",
@@ -6088,7 +6141,12 @@ impl Server {
         Ok(diff)
     }
 
-    fn publish_restart(&mut self, name: &str, diff: &americasm_resources::ManifestDiff, now: Instant) {
+    fn publish_restart(
+        &mut self,
+        name: &str,
+        diff: &americasm_resources::ManifestDiff,
+        now: Instant,
+    ) {
         self.flush_script_outputs(now);
         self.log_buffer.push(
             "INFO",
@@ -6223,12 +6281,7 @@ impl Server {
         }
     }
 
-    fn broadcast_weapon_drop_remove(
-        &mut self,
-        bucket: u32,
-        rem: WeaponDropRemove,
-        now: Instant,
-    ) {
+    fn broadcast_weapon_drop_remove(&mut self, bucket: u32, rem: WeaponDropRemove, now: Instant) {
         self.broadcast_reliable_in_bucket(
             bucket,
             ReliableMsg::NetEvent {
@@ -6462,7 +6515,9 @@ impl Server {
 
         // Only touch persistent economy ownership when `disable_sp_economy` is enabled.
         let to_remove: Vec<u32> = if self.config.disable_sp_economy {
-            let revoked = self.economy.revoke_weapon_matching(&identity_id, weapon_hash);
+            let revoked = self
+                .economy
+                .revoke_weapon_matching(&identity_id, weapon_hash);
             if revoked.is_empty() {
                 return None;
             }
@@ -6611,19 +6666,18 @@ impl Server {
         };
 
         let now_ms = now.saturating_duration_since(self.started_at).as_millis() as u64;
-        let candidate = match self.weapon_drops.validate_pickup(
-            req.drop_id,
-            picker_pos,
-            picker_bucket,
-            now_ms,
-        ) {
-            Ok(drop) => drop.clone(),
-            Err(PickupRejectReason::Expired) => {
-                self.prune_expired_weapon_drops(now);
-                return false;
-            }
-            Err(_) => return false,
-        };
+        let candidate =
+            match self
+                .weapon_drops
+                .validate_pickup(req.drop_id, picker_pos, picker_bucket, now_ms)
+            {
+                Ok(drop) => drop.clone(),
+                Err(PickupRejectReason::Expired) => {
+                    self.prune_expired_weapon_drops(now);
+                    return false;
+                }
+                Err(_) => return false,
+            };
 
         // Weapons are picked up on foot. A seated player is refused here as well as in the
         // game, so a modified game cannot grab a weapon through the car door.
@@ -6821,7 +6875,11 @@ impl Server {
         } else {
             let keys = self.private_bag_keys.get_mut(&player_id);
             let removed = keys.is_some_and(|keys| keys.remove(key));
-            if self.private_bag_keys.get(&player_id).is_some_and(BTreeSet::is_empty) {
+            if self
+                .private_bag_keys
+                .get(&player_id)
+                .is_some_and(BTreeSet::is_empty)
+            {
                 self.private_bag_keys.remove(&player_id);
             }
             removed
@@ -6890,8 +6948,12 @@ impl Server {
                 replicated: true,
             });
             for viewer in viewers {
-                let _ =
-                    self.queue_client_reliable(viewer, ReliableLane::StateBags, removal.clone(), now);
+                let _ = self.queue_client_reliable(
+                    viewer,
+                    ReliableLane::StateBags,
+                    removal.clone(),
+                    now,
+                );
             }
         }
     }
@@ -7700,7 +7762,9 @@ impl Server {
         self.resource_mgr
             .sync_world_vehicles(americasm_scripting::script_vehicles(
                 self.entity_authority.vehicles().map(|v| (v.net_id, v)),
-                self.clients.values().map(|c| (c.player_id, &c.latest_state)),
+                self.clients
+                    .values()
+                    .map(|c| (c.player_id, &c.latest_state)),
             ));
         self.resource_mgr
             .sync_spawned_vehicles(&self.entity_authority);
@@ -7838,7 +7902,8 @@ impl Server {
             if !dirty_buckets.is_empty() {
                 self.scratch_env_players.clear();
                 for c in self.clients.values() {
-                    self.scratch_env_players.push((c.player_id, c.routing_bucket));
+                    self.scratch_env_players
+                        .push((c.player_id, c.routing_bucket));
                 }
                 for bucket in dirty_buckets {
                     self.instance_env.plan_bucket_broadcasts(
@@ -7888,9 +7953,8 @@ impl Server {
             {
                 // M2-F06-01: respect personal text blocks on script-emitted chat events while
                 // never blocking essential system/admin announcements.
-                let chat_origin = americasm_scripting::resolve_outbound_script_chat_origin(
-                    &name, &args, None,
-                );
+                let chat_origin =
+                    americasm_scripting::resolve_outbound_script_chat_origin(&name, &args, None);
                 let payload = match encode_script_args(&args) {
                     Ok(payload) => payload,
                     Err(err) => {
@@ -8005,10 +8069,8 @@ impl Server {
             self.scratch_var_players
                 .push((c.player_id, c.routing_bucket, c.negotiated_lmp3_caps));
         }
-        self.instance_state.flush_pending_deltas(
-            &self.scratch_var_players,
-            &mut self.scratch_var_deliveries,
-        );
+        self.instance_state
+            .flush_pending_deltas(&self.scratch_var_players, &mut self.scratch_var_deliveries);
         let deliveries = std::mem::take(&mut self.scratch_var_deliveries);
         for delivery in &deliveries {
             let (ev_name, payload) = match &delivery.payload {
@@ -8728,8 +8790,12 @@ impl Server {
                     heading,
                     opts,
                 } => {
-                    let (damageable, max_health, health, death_seconds) =
-                        (opts.damageable, opts.max_health, opts.health, opts.death_seconds);
+                    let (damageable, max_health, health, death_seconds) = (
+                        opts.damageable,
+                        opts.max_health,
+                        opts.health,
+                        opts.death_seconds,
+                    );
                     if let Some(mut ped) = self.entity_authority.spawn_server_ped(
                         net_id,
                         model_hash,
@@ -8971,7 +9037,12 @@ impl Server {
     /// The `ip:port` players outside this network use: `public_endpoint`, else the address the
     /// last reach test saw with the game port.
     fn public_join_address(&self) -> Option<String> {
-        if let Some(ep) = self.config.public_endpoint.as_deref().filter(|e| !e.is_empty()) {
+        if let Some(ep) = self
+            .config
+            .public_endpoint
+            .as_deref()
+            .filter(|e| !e.is_empty())
+        {
             return Some(ep.to_owned());
         }
         let port = self
@@ -9044,6 +9115,12 @@ impl Server {
         }
     }
 
+    /// Protected resources that could not be opened (`AM-410` no licence or key service down,
+    /// `AM-411` damaged file or wrong key): name, code, message.
+    pub fn protected_problems(&self) -> &[(String, &'static str, String)] {
+        &self.protected_problems
+    }
+
     /// Pure mode (P14): `set sv_pureLevel 0|1|2` in the server config (FiveM's name). 0 = off, 1 =
     /// graphics-only mods allowed, 2 = nothing extra. A missing or invalid value is off. The check
     /// itself runs when the client reports its modules (needs the client side, a PC pass).
@@ -9063,7 +9140,8 @@ impl Server {
     }
 
     fn platform_clock(&self, now: Instant) -> u64 {
-        now.saturating_duration_since(self.platform_bans_epoch).as_secs()
+        now.saturating_duration_since(self.platform_bans_epoch)
+            .as_secs()
     }
 
     /// Sends the next batch of unknown player hashes to the masterlist, if one is due.
@@ -9085,8 +9163,12 @@ impl Server {
             .clone()
             .unwrap_or_else(|| self.local_addr.to_string());
         let sent = self.heartbeat_tx.as_ref().is_some_and(|tx| {
-            tx.try_send(MasterlistJob::BanCheck { hashes: batch.clone(), body, endpoint })
-                .is_ok()
+            tx.try_send(MasterlistJob::BanCheck {
+                hashes: batch.clone(),
+                body,
+                endpoint,
+            })
+            .is_ok()
         });
         if !sent {
             self.platform_bans.apply(&batch, None, clock);
@@ -9102,9 +9184,14 @@ impl Server {
     ) {
         let clock = self.platform_clock(now);
         let parsed = match result {
-            Ok(resp) if resp.status == 200 => americasm_platform::bans::parse_check_response(&resp.body),
+            Ok(resp) if resp.status == 200 => {
+                americasm_platform::bans::parse_check_response(&resp.body)
+            }
             Ok(resp) => {
-                tracing::debug!(status = resp.status, "platform ban check refused by the masterlist");
+                tracing::debug!(
+                    status = resp.status,
+                    "platform ban check refused by the masterlist"
+                );
                 None
             }
             Err(err) => {
@@ -9235,7 +9322,10 @@ impl Server {
         let s = self.stats();
         let catalog = self.resource_mgr.catalog();
         let wanted = if crate::server_cfg::is_cfg_path(
-            self.config.config_path.as_deref().unwrap_or(std::path::Path::new("server.cfg")),
+            self.config
+                .config_path
+                .as_deref()
+                .unwrap_or(std::path::Path::new("server.cfg")),
         ) {
             &self.config.ensured_resources
         } else {
@@ -9272,14 +9362,23 @@ impl Server {
             },
             Err(_) => Reach::NotTested,
         };
-        let newest_backup = std::fs::read_dir(&self.config.backup_dir).ok().and_then(|dir| {
-            dir.filter_map(Result::ok)
-                .filter_map(|e| {
-                    let age = e.metadata().ok()?.modified().ok()?.elapsed().ok()?.as_secs();
-                    Some((e.file_name().to_string_lossy().into_owned(), age))
-                })
-                .min_by_key(|(_, age)| *age)
-        });
+        let newest_backup = std::fs::read_dir(&self.config.backup_dir)
+            .ok()
+            .and_then(|dir| {
+                dir.filter_map(Result::ok)
+                    .filter_map(|e| {
+                        let age = e
+                            .metadata()
+                            .ok()?
+                            .modified()
+                            .ok()?
+                            .elapsed()
+                            .ok()?
+                            .as_secs();
+                        Some((e.file_name().to_string_lossy().into_owned(), age))
+                    })
+                    .min_by_key(|(_, age)| *age)
+            });
         let inputs = HealthInputs {
             uptime_secs: s.uptime_secs,
             players: u32::try_from(s.real_players).unwrap_or(u32::MAX),
@@ -9351,7 +9450,10 @@ impl Server {
             if let Ok(mut r) = self.reach_check.lock() {
                 r.testing = false;
             }
-            return (500, r#"{"ok":false,"error":"could not start the test"}"#.to_owned());
+            return (
+                500,
+                r#"{"ok":false,"error":"could not start the test"}"#.to_owned(),
+            );
         }
         (202, r#"{"ok":true,"testing":true}"#.to_owned())
     }
@@ -9609,9 +9711,8 @@ impl Server {
         let mut issued = Vec::with_capacity(peers.len());
         for (idx, (pid, identity_id)) in peers.into_iter().enumerate() {
             let mut nonce = [0u8; 16];
-            let r0 = generate_random_8().unwrap_or_else(|_| {
-                now_unix.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes()
-            });
+            let r0 = generate_random_8()
+                .unwrap_or_else(|_| now_unix.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes());
             let r1 = generate_random_8().unwrap_or_else(|_| {
                 (idx as u64 ^ u64::from(pid.raw()))
                     .wrapping_mul(0xbf58_476d_1ce4_e5b9)
@@ -9969,7 +10070,13 @@ impl Server {
         self.ban_by(id, reason, duration, "server")
     }
 
-    fn ban_by(&mut self, id: PlayerId, reason: &str, duration: Option<Duration>, actor: &str) -> bool {
+    fn ban_by(
+        &mut self,
+        id: PlayerId,
+        reason: &str,
+        duration: Option<Duration>,
+        actor: &str,
+    ) -> bool {
         let Some((identity_id, ip)) = self
             .clients
             .get(&id)
@@ -10822,7 +10929,10 @@ impl Server {
             .as_deref()
             .and_then(std::path::Path::parent)
             .filter(|p| !p.as_os_str().is_empty())
-            .map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf);
+            .map_or_else(
+                || std::path::PathBuf::from("."),
+                std::path::Path::to_path_buf,
+            );
         let mut out = Vec::new();
         self.exec_cfg_file(&base, target, &mut Vec::new(), &mut out);
         out.join("\n")
@@ -10840,7 +10950,9 @@ impl Server {
             Err(err) => return out.push(err),
         };
         if stack.contains(&path) {
-            return out.push(format!("exec {target}: skipped, the file is already being read"));
+            return out.push(format!(
+                "exec {target}: skipped, the file is already being read"
+            ));
         }
         if stack.len() >= crate::server_cfg::MAX_CFG_EXEC_DEPTH {
             return out.push(format!("exec {target}: skipped, exec is nested too deep"));
@@ -10891,7 +11003,9 @@ impl Server {
                     Err(err) => match self.dispatch_console_script_command(line) {
                         Ok(true) => {}
                         Err(script_err) => out.push(format!("{at}: {script_err}")),
-                        Ok(false) if crate::server_cfg::resolve_cfg_setting(&words[0]).is_some() => {
+                        Ok(false)
+                            if crate::server_cfg::resolve_cfg_setting(&words[0]).is_some() =>
+                        {
                             out.push(format!(
                                 "{at}: '{}' is a startup setting; it applies when the server restarts",
                                 words[0]
@@ -11294,7 +11408,12 @@ impl Server {
     }
 
     /// Rate-limit reports for long steps and late publication starts together.
-    fn report_slow_tick(&mut self, now: Instant, elapsed_us: u64, phases: &[u64; STEP_PHASES.len()]) {
+    fn report_slow_tick(
+        &mut self,
+        now: Instant,
+        elapsed_us: u64,
+        phases: &[u64; STEP_PHASES.len()],
+    ) {
         if (!self.publication.missed && elapsed_us <= duration_us(self.tick_interval))
             || self
                 .last_slow_tick_log
@@ -11325,7 +11444,11 @@ impl Server {
         vec![
             ("global_doors", global, cap),
             ("bucket_doors", bucket, cap),
-            ("pending_sessions", self.pending_sessions.len(), MAX_PENDING_SESSIONS),
+            (
+                "pending_sessions",
+                self.pending_sessions.len(),
+                MAX_PENDING_SESSIONS,
+            ),
         ]
     }
 
@@ -11946,8 +12069,12 @@ impl Server {
                 // slot, or holding a verified graceful-restart priority slot).
                 let is_existing = self.addr_to_id.contains_key(&src);
                 let slot = self.join_slot_claim(
-                    self.queue_grace.has_active_grace(res.identity_id.as_str(), now),
-                    self.has_priority_reconnect_slot(res.identity_id.as_str(), BanList::now_unix_secs()),
+                    self.queue_grace
+                        .has_active_grace(res.identity_id.as_str(), now),
+                    self.has_priority_reconnect_slot(
+                        res.identity_id.as_str(),
+                        BanList::now_unix_secs(),
+                    ),
                 );
                 if !is_existing && !self.join_fits_capacity(slot, now) {
                     let reject = encode_handshake_reject(client_random, "server full");
@@ -12101,8 +12228,12 @@ impl Server {
 
         // Peek only: `finalize_client_join` consumes the hold and re-checks capacity.
         let slot = self.join_slot_claim(
-            self.queue_grace.has_active_grace(pending.identity_id.as_str(), now),
-            self.has_priority_reconnect_slot(pending.identity_id.as_str(), BanList::now_unix_secs()),
+            self.queue_grace
+                .has_active_grace(pending.identity_id.as_str(), now),
+            self.has_priority_reconnect_slot(
+                pending.identity_id.as_str(),
+                BanList::now_unix_secs(),
+            ),
         );
         if !self.join_fits_capacity(slot, now) {
             let mut ch = ReliableChannel::new();
@@ -12353,7 +12484,9 @@ impl Server {
         }
         // Nobody listens: skip the dispatch and the script flush it would cost (a chat flood
         // reports every message it sends).
-        if !self.resource_mgr.has_server_hook_handler("OnSuspiciousAction")
+        if !self
+            .resource_mgr
+            .has_server_hook_handler("OnSuspiciousAction")
             || !self.suspicious_hook_gate.admit(client_id, category, now)
         {
             return;
@@ -12623,7 +12756,10 @@ impl Server {
             let mut immediate_deltas: Vec<StateBagDelta> = Vec::new();
             let mut remote_deltas: Vec<StateBagDelta> = Vec::new();
             for delta in self.state_bags.replicated_snapshot() {
-                if self.private_bag_owner(&delta).is_some_and(|owner| owner != player_id) {
+                if self
+                    .private_bag_owner(&delta)
+                    .is_some_and(|owner| owner != player_id)
+                {
                     continue;
                 }
                 if let BagTarget::Entity(nid) = delta.target
@@ -12881,7 +13017,9 @@ impl Server {
             }
         }
         // F09/F10: register initial bucket incarnation (F11 late-join waits for EVENT_LMP3_HELLO!).
-        let _ = self.instance_env.sync_player_join(player_id, initial_bucket);
+        let _ = self
+            .instance_env
+            .sync_player_join(player_id, initial_bucket);
         let _ = self.instance_state.on_player_join(
             player_id,
             initial_bucket,
@@ -13518,9 +13656,7 @@ impl Server {
             // window so in-flight pre-death UDP packets never false-kick an innocent victim
             // (`SEC-HIGH-03`).
             let is_client_dead = (state.flags & player_flags::DEAD) != 0;
-            if is_client_dead
-                && let Some(c) = self.clients.get_mut(&client_id)
-            {
+            if is_client_dead && let Some(c) = self.clients.get_mut(&client_id) {
                 c.last_lethal_hit_at = None;
             }
             let in_lethal_rtt_grace = self.lag_comp.is_dead(client_id)
@@ -13529,7 +13665,9 @@ impl Server {
                     .clients
                     .get(&client_id)
                     .and_then(|c| c.last_lethal_hit_at)
-                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(1_500));
+                    .is_some_and(|t| {
+                        now.saturating_duration_since(t) < Duration::from_millis(1_500)
+                    });
             let observed_hp = match self
                 .state_bags
                 .get(BagTarget::Player(client_id), "player:health")
@@ -14204,8 +14342,7 @@ impl Server {
                 .is_valid()
                 .then(|| self.entity_authority.vehicle(req_net_id))
                 .flatten();
-            let is_owner = existing_veh
-                .is_none_or(|v| v.owner == client_id || !v.owner.is_valid());
+            let is_owner = existing_veh.is_none_or(|v| v.owner == client_id || !v.owner.is_valid());
             let vehicle_locked = req_net_id.is_valid()
                 && existing_veh.is_some()
                 && self.vehicle_is_locked(req_net_id);
@@ -14348,7 +14485,9 @@ impl Server {
                         let stamp = c
                             .last_vehicle_update_at
                             .get(&net_id)
-                            .map_or(earliest_arrival, |&prev| earliest_arrival.max(prev.min(now)));
+                            .map_or(earliest_arrival, |&prev| {
+                                earliest_arrival.max(prev.min(now))
+                            });
                         c.last_vehicle_update_at.insert(net_id, stamp);
                         if c.last_vehicle_update_at.len() > 16 {
                             c.last_vehicle_update_at
@@ -14439,12 +14578,8 @@ impl Server {
                     );
                     c.guard.reset_accepted_pos(prev_pos, now);
                 }
-                self.anticheat_v2.record_snapback(
-                    client_id,
-                    prev_pos,
-                    now,
-                    DEFAULT_TELEPORT_GRACE,
-                );
+                self.anticheat_v2
+                    .record_snapback(client_id, prev_pos, now, DEFAULT_TELEPORT_GRACE);
                 let _ = self.queue_client_reliable(
                     client_id,
                     ReliableLane::Events,
@@ -14601,9 +14736,11 @@ impl Server {
             }
             // Check voice egress budget BEFORE advancing the unreliable sequence counter so
             // budget-dropped frames never create artificial sequence gaps on the client.
-            let est_wire_cost =
-                (PACKET_HEADER_SIZE + 18 + frame.data.len() + LMP2_DATA_HEADER_SIZE + LMP2_TAG_SIZE)
-                    as f64;
+            let est_wire_cost = (PACKET_HEADER_SIZE
+                + 18
+                + frame.data.len()
+                + LMP2_DATA_HEADER_SIZE
+                + LMP2_TAG_SIZE) as f64;
             if client.voice_egress_budget_bytes < est_wire_cost {
                 continue;
             }
@@ -15243,7 +15380,8 @@ impl Server {
                     );
                 }
                 if ack.accepted && ack.lethal {
-                    let death_life_gen = if let Some(victim) = self.clients.get_mut(&ack.victim_id) {
+                    let death_life_gen = if let Some(victim) = self.clients.get_mut(&ack.victim_id)
+                    {
                         victim.last_death_life_gen = Some(victim.life_generation);
                         victim.last_lethal_hit_at = Some(now);
                         Some(victim.life_generation)
@@ -15325,7 +15463,8 @@ impl Server {
                         );
                     }
                     if let Some(life_gen) = death_life_gen {
-                        let _ = self.try_drop_weapon_on_death(ack.victim_id, life_gen, victim_pos, now);
+                        let _ =
+                            self.try_drop_weapon_on_death(ack.victim_id, life_gen, victim_pos, now);
                     }
                     if !self.script_owns_respawn(ack.victim_id) {
                         self.trigger_server_respawn(ack.victim_id, now);
@@ -15334,18 +15473,24 @@ impl Server {
             }
             ReliableMsg::PlayerDied(died) => {
                 let policy = self.config.rate_limit;
-                let (action, last_self_report, client_bucket, life_gen, last_death_gen, last_revive_at) =
-                    match self.clients.get_mut(&client_id) {
-                        Some(c) => (
-                            c.guard.allow_event(&policy, now),
-                            c.last_self_death_report,
-                            c.routing_bucket,
-                            c.life_generation,
-                            c.last_death_life_gen,
-                            c.last_revive_at,
-                        ),
-                        None => return,
-                    };
+                let (
+                    action,
+                    last_self_report,
+                    client_bucket,
+                    life_gen,
+                    last_death_gen,
+                    last_revive_at,
+                ) = match self.clients.get_mut(&client_id) {
+                    Some(c) => (
+                        c.guard.allow_event(&policy, now),
+                        c.last_self_death_report,
+                        c.routing_bucket,
+                        c.life_generation,
+                        c.last_death_life_gen,
+                        c.last_revive_at,
+                    ),
+                    None => return,
+                };
                 if action != StrikeAction::Allow {
                     self.apply_client_strike_action(client_id, "death event flood", action);
                     return;
@@ -15565,9 +15710,11 @@ impl Server {
                         client.latest_state.ped_model = app.ped_model;
                     }
                     // M2-F06-05: propagate mid-session character name lock into F06 block roster.
-                    if let Some(new_name) =
-                        chat_character_name(&app.first_name, &app.last_name)
-                        && self.player_blocks.on_player_renamed(client_id, &new_name).is_some()
+                    if let Some(new_name) = chat_character_name(&app.first_name, &app.last_name)
+                        && self
+                            .player_blocks
+                            .on_player_renamed(client_id, &new_name)
+                            .is_some()
                         && let Some(peer_roster) =
                             self.player_blocks.build_peer_roster_payload(client_id)
                     {
@@ -15643,9 +15790,7 @@ impl Server {
                     self.economy.upsert_account_in_memory(acc);
                     self.sync_player_economy_bag(dirty_pid, &cta, now);
                 }
-                let shops_enabled = self
-                    .state_bags
-                    .get(BagTarget::Global, "shops_enabled")
+                let shops_enabled = self.state_bags.get(BagTarget::Global, "shops_enabled")
                     == Some(&BagValue::Bool(true));
                 let expected_prefix = format!(
                     "{}:{}:",
@@ -15683,7 +15828,10 @@ impl Server {
                     // `character_store` / SQLite so disconnecting, skipping Lua confirmation, or
                     // transferring cash away can NEVER yield free permanent styling (`SEC-HIGH-02`).
                     let debit_res = if shops_enabled && price > 0 {
-                        match self.economy.remove_money(identity_id.as_str(), "cash", price) {
+                        match self
+                            .economy
+                            .remove_money(identity_id.as_str(), "cash", price)
+                        {
                             Ok(rem) => Ok(Some(("cash", rem, price))),
                             Err(_) => self
                                 .economy
@@ -16142,11 +16290,7 @@ impl Server {
                     .map_or(1.0, |prev| {
                         now.saturating_duration_since(*prev).as_secs_f32()
                     });
-                let check_model = if upd.model != 0 {
-                    upd.model
-                } else {
-                    veh.model
-                };
+                let check_model = if upd.model != 0 { upd.model } else { veh.model };
                 if self.config.anticheat.enabled {
                     let is_owner = veh.owner == sender_id || !veh.owner.is_valid();
                     let vehicle_locked = self.vehicle_is_locked(upd.net_id);
@@ -16193,14 +16337,17 @@ impl Server {
                         let stamp = c
                             .last_vehicle_update_at
                             .get(&net_id)
-                            .map_or(earliest_arrival, |&prev| earliest_arrival.max(prev.min(now)));
+                            .map_or(earliest_arrival, |&prev| {
+                                earliest_arrival.max(prev.min(now))
+                            });
                         c.last_vehicle_update_at.insert(net_id, stamp);
                         if let Some(client_ms) = c
                             .send_timeline
                             .receiver_to_sender_ms(server_ms)
                             .map(|ms| ms.max(1) as u64)
                         {
-                            self.vehicle_relay_stamps.insert(net_id, (sender_id, client_ms));
+                            self.vehicle_relay_stamps
+                                .insert(net_id, (sender_id, client_ms));
                         }
                     }
                 }
@@ -16398,7 +16545,9 @@ impl Server {
                 return;
             };
             let distance_sq = |pos: [f32; 3]| {
-                (0..3).map(|i| (pos[i] - event.origin[i]).powi(2)).sum::<f32>()
+                (0..3)
+                    .map(|i| (pos[i] - event.origin[i]).powi(2))
+                    .sum::<f32>()
             };
             let origin_distance = distance_sq(sender.latest_state.pos);
             if event.shooter_id != sender_id
@@ -16558,7 +16707,8 @@ impl Server {
                 match outcome {
                     Ok(crate::server_rules::AcceptanceOutcome::AcceptedAndUnlocked { .. })
                     | Ok(crate::server_rules::AcceptanceOutcome::NotGated { .. }) => {
-                        if let Ok(p) = encode_script_args(&[ScriptValue::Str("accepted".to_owned())])
+                        if let Ok(p) =
+                            encode_script_args(&[ScriptValue::Str("accepted".to_owned())])
                         {
                             let _ = self.queue_client_reliable(
                                 sender_id,
@@ -16634,9 +16784,9 @@ impl Server {
                 americasm_proto::instance_state::InstanceVarWriteRequest::decode(&payload)
             {
                 let now_ms = now.saturating_duration_since(self.started_at).as_millis() as u64;
-                if let Ok(Some(entry)) =
-                    self.instance_state
-                        .handle_client_write(sender_id, &req, now_ms)
+                if let Ok(Some(entry)) = self
+                    .instance_state
+                    .handle_client_write(sender_id, &req, now_ms)
                 {
                     let val = if matches!(entry.value, BagValue::Null) {
                         None
@@ -16729,7 +16879,10 @@ impl Server {
             }
             return;
         }
-        if name.to_ascii_lowercase().starts_with(WEAPON_DROP_EVENT_PREFIX) {
+        if name
+            .to_ascii_lowercase()
+            .starts_with(WEAPON_DROP_EVENT_PREFIX)
+        {
             // Drop any other client-sent `__americasm:weapon_drop:*` event (e.g. forged spawn /
             // remove / sync or non-Server target) before relay or Lua dispatch.
             return;
@@ -16868,8 +17021,9 @@ impl Server {
             EventTarget::Server => {
                 tracing::debug!(%sender_id, %name, bytes = payload.len(), "received server NetEvent");
                 if !self.resource_mgr.catalog().running().is_empty() {
-                    if let NetEventVerdict::Drop { report } =
-                        self.resource_mgr.check_net_event_limit(sender_id, &name, now)
+                    if let NetEventVerdict::Drop { report } = self
+                        .resource_mgr
+                        .check_net_event_limit(sender_id, &name, now)
                     {
                         if report {
                             tracing::warn!(
@@ -17151,7 +17305,10 @@ impl Server {
         let mut deltas: Vec<StateBagDelta> = Vec::new();
         for &target in targets {
             for delta in self.state_bags.replicated_for_target(target) {
-                if self.private_bag_owner(&delta).is_some_and(|owner| owner != observer) {
+                if self
+                    .private_bag_owner(&delta)
+                    .is_some_and(|owner| owner != observer)
+                {
                     continue;
                 }
                 deltas.push(delta);
@@ -17161,8 +17318,7 @@ impl Server {
             && let Some(client) = self.clients.get_mut(&observer)
         {
             for d in &deltas {
-                if !matches!(d.target, BagTarget::Global)
-                    && d.target != BagTarget::Player(observer)
+                if !matches!(d.target, BagTarget::Global) && d.target != BagTarget::Player(observer)
                 {
                     client.sent_scoped_bag_targets.insert(d.target);
                 }
@@ -17175,12 +17331,7 @@ impl Server {
 
     /// Emits compact [`EVENT_LMP3_BAG_PRUNE`] eviction events on `ReliableLane::StateBags` so a
     /// `V3_SCOPED_STATE_BAGS` client prunes cached state bags for targets that left its scope.
-    fn send_scoped_bag_prune(
-        &mut self,
-        observer: PlayerId,
-        targets: &[BagTarget],
-        now: Instant,
-    ) {
+    fn send_scoped_bag_prune(&mut self, observer: PlayerId, targets: &[BagTarget], now: Instant) {
         if let Some(client) = self.clients.get_mut(&observer) {
             for &t in targets {
                 client.sent_scoped_bag_targets.remove(&t);
@@ -17213,13 +17364,15 @@ impl Server {
         if deltas.is_empty() {
             return;
         }
-        let any_scoped_peer = self.clients.values().any(ClientSlot::uses_scoped_state_bags);
+        let any_scoped_peer = self
+            .clients
+            .values()
+            .any(ClientSlot::uses_scoped_state_bags);
         let all_global = deltas.iter().all(|d| matches!(d.target, BagTarget::Global));
         if !any_scoped_peer || all_global {
             if !all_global {
                 for c in self.clients.values_mut() {
-                    if !c.lmp3_hello_received
-                        && bucket_filter.is_none_or(|b| c.routing_bucket == b)
+                    if !c.lmp3_hello_received && bucket_filter.is_none_or(|b| c.routing_bucket == b)
                     {
                         for d in &deltas {
                             if !matches!(d.target, BagTarget::Global)
@@ -17245,8 +17398,7 @@ impl Server {
             .clients
             .values()
             .filter(|c| {
-                !c.uses_scoped_state_bags()
-                    && bucket_filter.is_none_or(|b| c.routing_bucket == b)
+                !c.uses_scoped_state_bags() && bucket_filter.is_none_or(|b| c.routing_bucket == b)
             })
             .map(|c| c.player_id)
             .collect();
@@ -17254,8 +17406,7 @@ impl Server {
             .clients
             .values()
             .filter(|c| {
-                c.uses_scoped_state_bags()
-                    && bucket_filter.is_none_or(|b| c.routing_bucket == b)
+                c.uses_scoped_state_bags() && bucket_filter.is_none_or(|b| c.routing_bucket == b)
             })
             .filter_map(|c| {
                 let filtered: Vec<StateBagDelta> = deltas
@@ -17282,12 +17433,8 @@ impl Server {
                     }
                 }
                 for msg in &legacy_msgs {
-                    let _ = self.queue_client_reliable(
-                        pid,
-                        ReliableLane::StateBags,
-                        msg.clone(),
-                        now,
-                    );
+                    let _ =
+                        self.queue_client_reliable(pid, ReliableLane::StateBags, msg.clone(), now);
                 }
             }
         }
@@ -17961,12 +18108,12 @@ impl Server {
             || self.entity_authority.server_ped_count() > 0
             || self.entity_authority.world_prop_count() > 0
         {
-            let use_v3_epoch_migration =
-                self.config.onesync_population_mode == OneSyncPopulationMode::Infinity
-                    || self
-                        .clients
-                        .values()
-                        .any(|c| c.uses_ownership_epoch() || c.uses_entity_spawn_ack());
+            let use_v3_epoch_migration = self.config.onesync_population_mode
+                == OneSyncPopulationMode::Infinity
+                || self
+                    .clients
+                    .values()
+                    .any(|c| c.uses_ownership_epoch() || c.uses_entity_spawn_ack());
             if use_v3_epoch_migration {
                 let clients_ref = &self.clients;
                 let epoch_transfers = self
@@ -18056,12 +18203,13 @@ impl Server {
             let now_ms = now.saturating_duration_since(self.started_at).as_millis() as u64;
             self.scratch_presentation_peers.clear();
             for c in self.clients.values() {
-                self.scratch_presentation_peers
-                    .push(crate::presentation_events::PresentationPeer {
+                self.scratch_presentation_peers.push(
+                    crate::presentation_events::PresentationPeer {
                         player_id: c.player_id,
                         routing_bucket: c.routing_bucket,
                         capabilities: c.negotiated_lmp3_caps,
-                    });
+                    },
+                );
             }
             self.presentation_scheduler.tick(
                 now_ms,
@@ -19264,60 +19412,58 @@ impl Server {
             let active_chunks = client_chunks.len();
             let taken_scratches: Vec<WorkerTxScratch> =
                 self.worker_scratches.drain(..active_chunks).collect();
-            let items: Vec<(Vec<ClientSlot>, WorkerTxScratch)> = client_chunks
-                .into_iter()
-                .zip(taken_scratches)
-                .collect();
+            let items: Vec<(Vec<ClientSlot>, WorkerTxScratch)> =
+                client_chunks.into_iter().zip(taken_scratches).collect();
             let socket = Arc::clone(&self.socket);
             let compact_actors = Arc::clone(&self.compact_actors);
             let compact_vehicles = Arc::clone(&self.compact_vehicles);
-            let (results, panics) = self.fanout_pool.dispatch(
-                items,
-                move |(mut client_chunk, mut scratch)| {
-                    let mut local_tx = 0u64;
-                    let mut local_sync_bytes = 0u64;
-                    for client in &mut client_chunk {
-                        let before_bytes = client.egress_bytes_sent;
-                        refill_client_egress_budget(client, max_egress_bps, dt_secs);
-                        if has_vehicles {
-                            send_compact_vehicles_for_client(
-                                client,
-                                &compact_vehicles,
-                                &compact_actors,
-                                server_tick,
-                                blip_mode,
-                                max_egress_bps,
-                                dt_secs,
-                                &socket,
-                                &mut scratch.tx_buf,
-                                &mut scratch.wire_tx_buf,
-                                &mut scratch.veh_candidates,
-                                &mut local_tx,
+            let (results, panics) =
+                self.fanout_pool
+                    .dispatch(items, move |(mut client_chunk, mut scratch)| {
+                        let mut local_tx = 0u64;
+                        let mut local_sync_bytes = 0u64;
+                        for client in &mut client_chunk {
+                            let before_bytes = client.egress_bytes_sent;
+                            refill_client_egress_budget(client, max_egress_bps, dt_secs);
+                            if has_vehicles {
+                                send_compact_vehicles_for_client(
+                                    client,
+                                    &compact_vehicles,
+                                    &compact_actors,
+                                    server_tick,
+                                    blip_mode,
+                                    max_egress_bps,
+                                    dt_secs,
+                                    &socket,
+                                    &mut scratch.tx_buf,
+                                    &mut scratch.wire_tx_buf,
+                                    &mut scratch.veh_candidates,
+                                    &mut local_tx,
+                                );
+                            }
+                            if has_actors {
+                                send_compact_snapshots_for_client(
+                                    client,
+                                    &compact_actors,
+                                    server_tick,
+                                    server_time_ms,
+                                    tick_rate_hz,
+                                    blip_mode,
+                                    max_egress_bps,
+                                    &socket,
+                                    &mut scratch.tx_buf,
+                                    &mut scratch.tx_buf_alt,
+                                    &mut scratch.wire_tx_buf,
+                                    &mut scratch.prio_candidates,
+                                    &mut local_tx,
+                                );
+                            }
+                            local_sync_bytes = local_sync_bytes.saturating_add(
+                                client.egress_bytes_sent.saturating_sub(before_bytes),
                             );
                         }
-                        if has_actors {
-                            send_compact_snapshots_for_client(
-                                client,
-                                &compact_actors,
-                                server_tick,
-                                server_time_ms,
-                                tick_rate_hz,
-                                blip_mode,
-                                max_egress_bps,
-                                &socket,
-                                &mut scratch.tx_buf,
-                                &mut scratch.tx_buf_alt,
-                                &mut scratch.wire_tx_buf,
-                                &mut scratch.prio_candidates,
-                                &mut local_tx,
-                            );
-                        }
-                        local_sync_bytes = local_sync_bytes
-                            .saturating_add(client.egress_bytes_sent.saturating_sub(before_bytes));
-                    }
-                    (client_chunk, scratch, local_tx, local_sync_bytes)
-                },
-            );
+                        (client_chunk, scratch, local_tx, local_sync_bytes)
+                    });
             if panics > 0 {
                 tracing::error!(panics, "snapshot fanout worker panicked");
             }
@@ -19336,8 +19482,9 @@ impl Server {
             }
             self.clients.restore_chunks(client_count, restored_chunks);
             self.tx_packets = self.tx_packets.saturating_add(sent_total);
-            self.sync_egress_bytes_total =
-                self.sync_egress_bytes_total.saturating_add(sync_bytes_total);
+            self.sync_egress_bytes_total = self
+                .sync_egress_bytes_total
+                .saturating_add(sync_bytes_total);
         } else {
             let compact_actors = &*self.compact_actors;
             let compact_vehicles = &*self.compact_vehicles;
@@ -19422,12 +19569,7 @@ impl Server {
         self.shared_npcs.damage_routed_total
     }
 
-    fn handle_local_npc_batch(
-        &mut self,
-        client_id: PlayerId,
-        batch: LocalNpcBatch,
-        now: Instant,
-    ) {
+    fn handle_local_npc_batch(&mut self, client_id: PlayerId, batch: LocalNpcBatch, now: Instant) {
         let Some((bucket, owner_pos)) = self
             .clients
             .get(&client_id)
@@ -19470,10 +19612,10 @@ impl Server {
         // those ids and registers the pedestrians again.
         if !outcome.dropped_net_ids.is_empty() {
             let tick_rate_hz = u32::from(self.config.tick_rate_hz.max(1));
-            let may_notify = self
-                .clients
-                .get_mut(&client_id)
-                .is_some_and(|c| c.viewer_npcs.allow_dropped_notice(server_tick, tick_rate_hz));
+            let may_notify = self.clients.get_mut(&client_id).is_some_and(|c| {
+                c.viewer_npcs
+                    .allow_dropped_notice(server_tick, tick_rate_hz)
+            });
             if may_notify {
                 for payload in encode_npc_despawns(&outcome.dropped_net_ids) {
                     let bytes = payload.len() as u64;
@@ -19594,13 +19736,13 @@ impl Server {
             if !self.scratch_npc_snapshot.updates.is_empty() {
                 let updates = self.scratch_npc_snapshot.updates.clone();
                 let pkt = match self.clients.get_mut(&viewer_id) {
-                    Some(c) => c.reliable.build_unreliable(
-                        UnreliableMsg::CompactNpcSnapshot {
+                    Some(c) => c
+                        .reliable
+                        .build_unreliable(UnreliableMsg::CompactNpcSnapshot {
                             server_tick,
                             server_time_ms,
                             npcs: updates,
-                        },
-                    ),
+                        }),
                     None => continue,
                 };
                 self.send_to_client_id(viewer_id, &pkt);
@@ -19608,10 +19750,8 @@ impl Server {
                 if let Some(c) = self.clients.get_mut(&viewer_id) {
                     c.egress_bytes_sent = c.egress_bytes_sent.saturating_add(delta);
                 }
-                self.shared_npc_egress_bytes =
-                    self.shared_npc_egress_bytes.saturating_add(delta);
-                self.sync_egress_bytes_total =
-                    self.sync_egress_bytes_total.saturating_add(delta);
+                self.shared_npc_egress_bytes = self.shared_npc_egress_bytes.saturating_add(delta);
+                self.sync_egress_bytes_total = self.sync_egress_bytes_total.saturating_add(delta);
             }
         }
     }
@@ -20127,15 +20267,16 @@ impl Server {
     }
 
     fn handle_vehicle_shot(&mut self, sender_id: PlayerId, payload: &[u8], now: Instant) {
-        use americasm_proto::vehicle_shot::{
-            EVENT_LMP3_VEHICLE_SHOT, VehicleShotWire, validate,
-        };
+        use americasm_proto::vehicle_shot::{EVENT_LMP3_VEHICLE_SHOT, VehicleShotWire, validate};
         let Some(report) = VehicleShotWire::decode(payload) else {
             return;
         };
         let lag_alive = !self.lag_comp.is_dead(sender_id) && self.lag_comp.health(sender_id) > 0.0;
-        let Some((shooter_pos, shooter_alive, weapon, bucket)) =
-            self.clients.get(&sender_id).filter(|c| c.has_state).map(|c| {
+        let Some((shooter_pos, shooter_alive, weapon, bucket)) = self
+            .clients
+            .get(&sender_id)
+            .filter(|c| c.has_state)
+            .map(|c| {
                 (
                     c.latest_state.pos,
                     lag_alive && (c.latest_state.flags & player_flags::DEAD) == 0,
@@ -20165,9 +20306,14 @@ impl Server {
         if owner == sender_id || !self.clients.contains_key(&owner) {
             return;
         }
-        let Some(forward) =
-            validate(&report, sender_id, shooter_pos, shooter_alive, weapon, car_pos)
-        else {
+        let Some(forward) = validate(
+            &report,
+            sender_id,
+            shooter_pos,
+            shooter_alive,
+            weapon,
+            car_pos,
+        ) else {
             return;
         };
         let now_ms = self.elapsed_ms_u64(now);
@@ -20296,7 +20442,9 @@ impl Server {
                             c.is_bag_target_in_scope(BagTarget::Entity(net_id))
                         }
                         FacetTarget::World(_) => true,
-                        FacetTarget::Player(pid) => c.is_bag_target_in_scope(BagTarget::Player(pid)),
+                        FacetTarget::Player(pid) => {
+                            c.is_bag_target_in_scope(BagTarget::Player(pid))
+                        }
                     })
                     .cloned()
                     .collect();
@@ -20334,9 +20482,11 @@ impl Server {
         }
         let disabled = self.get_convar(DISABLED_FACETS_CONVAR).unwrap_or_default();
         if let Some(store) = self.world_facets.get(&bucket) {
-            out.extend(store.replay_all().into_iter().filter(|d| {
-                spec(d.facet).is_some_and(|spec| !is_disabled(&disabled, spec.name))
-            }));
+            out.extend(
+                store.replay_all().into_iter().filter(|d| {
+                    spec(d.facet).is_some_and(|spec| !is_disabled(&disabled, spec.name))
+                }),
+            );
         }
         for batch in batches(out) {
             self.queue_script_event(client_id, ReliableMsg::Facets(batch), now);
@@ -21527,7 +21677,8 @@ impl Server {
             || (!weather_changed && !time_changed);
         self.scratch_env_players.clear();
         for c in self.clients.values() {
-            self.scratch_env_players.push((c.player_id, c.routing_bucket));
+            self.scratch_env_players
+                .push((c.player_id, c.routing_bucket));
         }
         self.instance_env.plan_global_broadcasts(
             weather_changed,
@@ -21857,21 +22008,22 @@ fn send_compact_snapshots_for_client(
             let tier = lod.to_interest_tier();
             let is_near = lod == LodTier::Near;
             let entry = client.peer_priority.get_or_insert_default(raw_sid);
-            let Some(prio) = entry.priority_for_tick(
-                first_sync,
-                is_dirty,
-                actor_changed_tick,
-                ack,
-                tier,
-                phase,
-            ) else {
+            let Some(prio) =
+                entry.priority_for_tick(first_sync, is_dirty, actor_changed_tick, ack, tier, phase)
+            else {
                 continue;
             };
             candidates.push((idx, raw_sid, prio, first_sync, is_near));
         } else if blip_mode == BlipMode::Global
             && (first_sync || phase.is_multiple_of(blip_divisor))
         {
-            candidates.push((idx, raw_sid, if first_sync { 50.0 } else { 1.0 }, first_sync, false));
+            candidates.push((
+                idx,
+                raw_sid,
+                if first_sync { 50.0 } else { 1.0 },
+                first_sync,
+                false,
+            ));
         }
     }
 
@@ -21954,8 +22106,8 @@ fn send_compact_snapshots_for_client(
         // of non-zero `ped_model` if the initial unreliable `first_sync` UDP datagram was dropped.
         let send_model = first_sync || (phase % PLAYER_MODEL_REFRESH_DIVISOR == 0);
         let vid = actors.meta[idx].5;
-        let route_slim =
-            any_slim_seated && (!vid.is_valid() || actor_uses_v3_slim_seated(client, vid, send_model));
+        let route_slim = any_slim_seated
+            && (!vid.is_valid() || actor_uses_v3_slim_seated(client, vid, send_model));
 
         let record: &[u8] = if route_slim {
             if send_model {
@@ -22061,12 +22213,7 @@ fn send_compact_snapshots_for_client(
                     lane.buf,
                 )
             } else {
-                begin_compact_state_snapshot(
-                    placeholder_hdr,
-                    server_tick,
-                    server_time_ms,
-                    lane.buf,
-                )
+                begin_compact_state_snapshot(placeholder_hdr, server_tick, server_time_ms, lane.buf)
             };
             lane.pkt_start_idx = idx;
             lane.open_seq = next_open_seq;
@@ -22813,7 +22960,10 @@ enum MasterlistOutcome {
     /// Any answer (the tick classifies it), or the transport error.
     ServerInfo(Result<crate::masterlist::MasterlistResponse, String>),
     /// The hashes that were asked about and the masterlist's answer.
-    BanCheck(Vec<String>, Result<crate::masterlist::MasterlistResponse, String>),
+    BanCheck(
+        Vec<String>,
+        Result<crate::masterlist::MasterlistResponse, String>,
+    ),
 }
 
 /// Spawns a single bounded background worker that delivers signed heartbeats and server-info
@@ -22850,8 +23000,13 @@ fn spawn_heartbeat_worker(
                         let result = post_masterlist_json(&base_url, path, &body, &endpoint);
                         MasterlistOutcome::ServerInfo(result.map_err(|err| err.to_string()))
                     }
-                    MasterlistJob::BanCheck { hashes, body, endpoint } => {
-                        let result = post_masterlist_json(&base_url, "/v1/bans/check", &body, &endpoint);
+                    MasterlistJob::BanCheck {
+                        hashes,
+                        body,
+                        endpoint,
+                    } => {
+                        let result =
+                            post_masterlist_json(&base_url, "/v1/bans/check", &body, &endpoint);
                         MasterlistOutcome::BanCheck(hashes, result.map_err(|err| err.to_string()))
                     }
                 };
@@ -22931,6 +23086,107 @@ fn post_signed_heartbeat_http(
             resp.body_for_log()
         )))
     }
+}
+
+/// Opens every `<name>.amprot` file in the resources folder (top level) with the key the key
+/// service gives this server, and registers the plain files in memory only (nothing is written to
+/// disk). The key is dropped as soon as the files are open. Returns what did not open.
+fn register_protected_resources(
+    resources_dir: &std::path::Path,
+    masterlist_url: Option<&str>,
+    identity: &PlayerIdentity,
+    endpoint: &str,
+) -> Vec<(String, &'static str, String)> {
+    use americasm_platform::protect;
+    let mut problems = Vec::new();
+    let Ok(entries) = std::fs::read_dir(resources_dir) else {
+        return problems;
+    };
+    let mut files: Vec<std::path::PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("amprot"))
+                && p.is_file()
+        })
+        .collect();
+    files.sort();
+    for path in files {
+        let Some(name) = path.file_stem().and_then(|n| n.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        let mut fail = |code: &'static str, msg: String| {
+            tracing::warn!(resource = %name, code, "protected resource not loaded: {msg}");
+            problems.push((name.clone(), code, msg));
+        };
+        let Ok(blob) = std::fs::read(&path) else {
+            fail(protect::DAMAGED_CODE, "cannot read the file".to_owned());
+            continue;
+        };
+        if !protect::is_protected(&blob) {
+            fail(
+                protect::DAMAGED_CODE,
+                "not a protected resource file".to_owned(),
+            );
+            continue;
+        }
+        let Some(url) = masterlist_url else {
+            fail(
+                protect::NOT_LICENSED_CODE,
+                "this server has no server list address to ask for the key".to_owned(),
+            );
+            continue;
+        };
+        let body = protect::key_request_body(identity, &name, BanList::now_unix_secs());
+        let key = match post_masterlist_json(url, "/v1/protect/key", &body, endpoint) {
+            Ok(resp) if resp.status == 200 => protect::parse_key_response(&resp.body),
+            Ok(resp) if resp.status == 403 => {
+                fail(
+                    protect::NOT_LICENSED_CODE,
+                    format!(
+                        "this server has no licence for '{name}' (server id {})",
+                        identity.id()
+                    ),
+                );
+                continue;
+            }
+            Ok(resp) => {
+                fail(
+                    protect::NOT_LICENSED_CODE,
+                    format!("the key service answered {}", resp.status),
+                );
+                continue;
+            }
+            Err(e) => {
+                fail(
+                    protect::NOT_LICENSED_CODE,
+                    format!("the key service could not be reached: {e}"),
+                );
+                continue;
+            }
+        };
+        let Some(key) = key else {
+            fail(
+                protect::NOT_LICENSED_CODE,
+                "the key service sent no key".to_owned(),
+            );
+            continue;
+        };
+        match protect::open(&name, &key, &blob) {
+            Ok(plain) => {
+                let root = resources_dir.join(&name);
+                match americasm_resources::overlay::register(&root, plain) {
+                    Ok(()) => {
+                        tracing::info!(resource = %name, "protected resource opened in memory")
+                    }
+                    Err(e) => fail(protect::DAMAGED_CODE, e.to_string()),
+                }
+            }
+            Err(e) => fail(protect::DAMAGED_CODE, e.to_string()),
+        }
+    }
+    problems
 }
 
 /// Posts a signed JSON body. Never replay a signed request over a redirect or downgrade TLS.
@@ -23180,8 +23436,14 @@ mod chat_name_tests {
 
     #[test]
     fn chat_uses_the_character_name() {
-        assert_eq!(chat_character_name("Gargamel", "Smith").as_deref(), Some("Gargamel Smith"));
-        assert_eq!(chat_character_name(" Gargamel ", "").as_deref(), Some("Gargamel"));
+        assert_eq!(
+            chat_character_name("Gargamel", "Smith").as_deref(),
+            Some("Gargamel Smith")
+        );
+        assert_eq!(
+            chat_character_name(" Gargamel ", "").as_deref(),
+            Some("Gargamel")
+        );
         assert_eq!(chat_character_name("", "  "), None);
     }
 }
@@ -23260,7 +23522,10 @@ mod tests {
         .expect("bind server");
 
         assert_eq!(server.dispatch_console_script_command("con_ok"), Ok(true));
-        assert_eq!(server.dispatch_console_script_command("con_none"), Ok(false));
+        assert_eq!(
+            server.dispatch_console_script_command("con_none"),
+            Ok(false)
+        );
         let err = server
             .dispatch_console_script_command("con_bad")
             .unwrap_err();
@@ -23887,7 +24152,9 @@ mod tests {
             let client = server.clients.get(&pid).unwrap();
             assert!(client.pending_join_msgs.is_empty());
             assert_eq!(
-                client.reliable.in_flight_count_lane(ReliableLane::Resources),
+                client
+                    .reliable
+                    .in_flight_count_lane(ReliableLane::Resources),
                 1
             );
         }
@@ -24451,8 +24718,14 @@ mod tests {
                 &mut server.next_vehicle_id,
             )
             .unwrap();
-        server.entity_authority.try_reserve_seat(driver, id, 0).unwrap();
-        server.entity_authority.try_reserve_seat(passenger, id, 1).unwrap();
+        server
+            .entity_authority
+            .try_reserve_seat(driver, id, 0)
+            .unwrap();
+        server
+            .entity_authority
+            .try_reserve_seat(passenger, id, 1)
+            .unwrap();
         let target = BagTarget::Entity(id);
         let request = |burning| StateBagDelta {
             target,
@@ -24469,7 +24742,10 @@ mod tests {
         assert_eq!(server.state_bags.get(target, "veh:burning"), None);
         server.clients.get_mut(&driver).unwrap().routing_bucket = 0;
         server.handle_state_bag_write(driver, request(true), now);
-        assert_eq!(server.state_bags.get(target, "veh:burning"), Some(&BagValue::Bool(true)));
+        assert_eq!(
+            server.state_bags.get(target, "veh:burning"),
+            Some(&BagValue::Bool(true))
+        );
         server.handle_state_bag_write(driver, request(false), now);
         let later = now + Duration::from_secs(10);
         server.step(later);
@@ -25838,7 +26114,10 @@ mod tests {
             now + Duration::from_millis(10),
         );
         assert_eq!(
-            server.entity_authority.player_seat(passenger).map(|(car, _)| car),
+            server
+                .entity_authority
+                .player_seat(passenger)
+                .map(|(car, _)| car),
             Some(car_id),
             "the passenger sits in the car"
         );
@@ -25852,18 +26131,25 @@ mod tests {
         let at = now + Duration::from_millis(20);
         server.handle_state_bag_write(passenger, write("entity:radio", 0x1234), at);
         assert_eq!(
-            server.state_bags.get(BagTarget::Entity(car_id), "entity:radio"),
+            server
+                .state_bags
+                .get(BagTarget::Entity(car_id), "entity:radio"),
             Some(&BagValue::Int(0x1234)),
             "the passenger's station is the car's"
         );
         server.handle_state_bag_write(passenger, write("entity:look", 1), at);
         assert!(
-            server.state_bags.get(BagTarget::Entity(car_id), "entity:look").is_none(),
+            server
+                .state_bags
+                .get(BagTarget::Entity(car_id), "entity:look")
+                .is_none(),
             "a passenger may not write the car's other keys"
         );
         server.handle_state_bag_write(bystander, write("entity:radio", 0x9999), at);
         assert_eq!(
-            server.state_bags.get(BagTarget::Entity(car_id), "entity:radio"),
+            server
+                .state_bags
+                .get(BagTarget::Entity(car_id), "entity:radio"),
             Some(&BagValue::Int(0x1234)),
             "a player outside the car may not change its radio"
         );
@@ -26044,7 +26330,10 @@ mod tests {
             t0,
         );
         assert_eq!(server.clients.get(&pid).unwrap().life_generation, 1);
-        assert_eq!(server.clients.get(&pid).unwrap().last_death_life_gen, Some(1));
+        assert_eq!(
+            server.clients.get(&pid).unwrap().last_death_life_gen,
+            Some(1)
+        );
         // Duplicate PlayerDied 15 s later (past the old 10 s cooldown!) in the SAME life gen 1
         // without a revive must be rejected.
         let t_dup = t0 + Duration::from_secs(15);
@@ -26099,7 +26388,10 @@ mod tests {
             server.clients.get(&pid).unwrap().last_self_death_report,
             Some(t_real)
         );
-        assert_eq!(server.clients.get(&pid).unwrap().last_death_life_gen, Some(2));
+        assert_eq!(
+            server.clients.get(&pid).unwrap().last_death_life_gen,
+            Some(2)
+        );
         server.shutdown();
     }
 
@@ -27779,7 +28071,10 @@ mod tests {
             locked: false,
             open_ratio: 1.0,
         };
-        assert_eq!(ws.set_door(global_locked.clone()), Some(global_locked.clone()));
+        assert_eq!(
+            ws.set_door(global_locked.clone()),
+            Some(global_locked.clone())
+        );
         assert_eq!(
             ws.validate_and_set_door(bucket_open_1.clone(), None, true, 7),
             Ok(Some(bucket_open_1.clone()))
@@ -27790,12 +28085,8 @@ mod tests {
         );
 
         let mut bags = StateBagStore::new();
-        let bag_delta = bags.apply_authoritative(
-            BagTarget::Global,
-            "weather:mode",
-            BagValue::Int(3),
-            true,
-        );
+        let bag_delta =
+            bags.apply_authoritative(BagTarget::Global, "weather:mode", BagValue::Int(3), true);
         let env_msg = ReliableMsg::WorldEnvState(WorldEnvState::default());
         let bag_msg = ReliableMsg::StateBagDelta(bag_delta.clone());
         let batch_msg = ReliableMsg::StateBagBatch(vec![bag_delta]);
@@ -27900,7 +28191,10 @@ mod tests {
         let (_same, mut same_cli) = review_connect(&mut server);
         let (other, mut other_cli) = review_connect(&mut server);
         assert!(server.set_player_routing_bucket(other, 7));
-        servernet_pump(&mut server, &mut [&mut target_cli, &mut same_cli, &mut other_cli]);
+        servernet_pump(
+            &mut server,
+            &mut [&mut target_cli, &mut same_cli, &mut other_cli],
+        );
 
         let identity = server.client_identity(target).unwrap().clone();
         let saved = server.character_store.create_character(
@@ -27956,7 +28250,10 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(2));
         }
-        assert!(same_models.is_empty(), "unchanged ped_model emitted SetModel");
+        assert!(
+            same_models.is_empty(),
+            "unchanged ped_model emitted SetModel"
+        );
         assert!(other_models.is_empty());
 
         // Model swap emits SetModel immediately to same-bucket peer only.
@@ -28146,8 +28443,14 @@ mod tests {
             c.egress_budget_bytes = f64::from(cap) * 0.25;
             let mut actors = CompactActorBuffers::default();
             let mut vehicles = CompactVehicleBuffers::default();
-            let (mut tx, mut tx_alt, mut wire, mut candidates, mut veh_cands, mut sent) =
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0u64);
+            let (mut tx, mut tx_alt, mut wire, mut candidates, mut veh_cands, mut sent) = (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                0u64,
+            );
             let mut people: [Track; ACTORS] = std::array::from_fn(|_| Track::default());
             let mut cars: [Track; CARS] = std::array::from_fn(|_| Track::default());
             let mut unpaired = 0usize;
@@ -28288,7 +28591,10 @@ mod tests {
                 "seated={seated} late={late} bytes={bytes} unpaired={unpaired} \
                  (total,min rolling Hz,max interval ms,max stale ms) actors={a:?} cars={v:?} runner={r:?}"
             );
-            assert!(a.1 > 0 && v.1 > 0, "an entity went silent for a full second");
+            assert!(
+                a.1 > 0 && v.1 > 0,
+                "an entity went silent for a full second"
+            );
             (r.0, a.0)
         };
 
@@ -28319,8 +28625,14 @@ mod tests {
         const PLAYERS: u16 = 40;
         let mut actors = CompactActorBuffers::default();
         let mut vehicles = CompactVehicleBuffers::default();
-        let (mut tx_buf, mut tx_buf_alt, mut wire, mut cands, mut veh_cands, mut sent) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0u64);
+        let (mut tx_buf, mut tx_buf_alt, mut wire, mut cands, mut veh_cands, mut sent) = (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            0u64,
+        );
         let mut last_car = vec![0u32; CARS as usize + 1];
         let mut last_player = vec![0u32; usize::from(PLAYERS) + 1];
         let mut car_gap = 0u32;
@@ -28452,8 +28764,14 @@ mod tests {
             super::VehicleDelivery::Changed,
             0,
         );
-        let (mut tx_buf, mut tx_buf_alt, mut wire, mut cands, mut veh_cands, mut sent) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0u64);
+        let (mut tx_buf, mut tx_buf_alt, mut wire, mut cands, mut veh_cands, mut sent) = (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            0u64,
+        );
         let c = server.clients.get_mut(&pid).unwrap();
         c.addr = "[::1]:9".parse().unwrap();
         c.actor_cursor = 7;
@@ -28498,7 +28816,10 @@ mod tests {
                 .is_some_and(|p| p.priority >= 1000.0 && p.last_sent == 0)
         );
         assert_eq!(c.egress_bytes_sent, 0);
-        assert_eq!(c.actor_cursor, 7, "failed send must not advance actor_cursor");
+        assert_eq!(
+            c.actor_cursor, 7,
+            "failed send must not advance actor_cursor"
+        );
     }
 
     #[test]
@@ -28552,10 +28873,17 @@ mod tests {
         let good = c.addr;
         c.addr = "[::1]:9".parse().unwrap(); // IPv6 target on our IPv4 socket
         c.reliable.reset();
-        let ping = ReliableMsg::Ping { nonce: 3, client_time_ms: 0 };
-        c.reliable.try_queue_reliable_on_lane(ReliableLane::Resources, ping.clone(), sent).unwrap();
-        c.reliable.on_receive_reliable_on_lane(ReliableLane::Resources, 1, ping.clone());
-        c.reliable.on_receive_reliable_on_lane(ReliableLane::Events, 1, ping);
+        let ping = ReliableMsg::Ping {
+            nonce: 3,
+            client_time_ms: 0,
+        };
+        c.reliable
+            .try_queue_reliable_on_lane(ReliableLane::Resources, ping.clone(), sent)
+            .unwrap();
+        c.reliable
+            .on_receive_reliable_on_lane(ReliableLane::Resources, 1, ping.clone());
+        c.reliable
+            .on_receive_reliable_on_lane(ReliableLane::Events, 1, ping);
 
         server.step(due);
         assert_eq!(server.scratch_resends.len(), 1);
@@ -28570,7 +28898,10 @@ mod tests {
         );
         assert!(!server.clients.get(&pid).unwrap().reliable.needs_ack());
         server.step(due + Duration::from_millis(2));
-        assert!(server.scratch_resends.is_empty(), "a successful resend must back off");
+        assert!(
+            server.scratch_resends.is_empty(),
+            "a successful resend must back off"
+        );
     }
 
     #[test]
@@ -28600,7 +28931,10 @@ mod tests {
         server.step(due);
         assert_eq!(server.scratch_resends.len(), LIMIT);
         server.step(due + Duration::from_millis(1));
-        assert!(server.scratch_resends.is_empty(), "poll refilled the budget");
+        assert!(
+            server.scratch_resends.is_empty(),
+            "poll refilled the budget"
+        );
         server.step(server.next_broadcast_at());
         assert_eq!(server.scratch_resends.len(), 3);
     }
@@ -28861,16 +29195,18 @@ mod tests {
         server.step(Instant::now());
         assert!(rx.try_recv().is_err(), "heartbeat sent inside the 2 s gap");
         server.step(Instant::now() + MASTERLIST_EARLY_HEARTBEAT_GAP);
-        assert!(
-            !heartbeat(rx.try_recv().expect("no heartbeat after the gap")).whitelisted
-        );
+        assert!(!heartbeat(rx.try_recv().expect("no heartbeat after the gap")).whitelisted);
         server.shutdown();
     }
 
     #[test]
     fn scheduled_restart_cannot_silently_remove_whitelist_enforcement() {
         let config = std::env::temp_dir().join(format!("g7-policy-{}.toml", std::process::id()));
-        std::fs::write(&config, "[server]\nname=\"G7\"\n[visibility]\nvisibility=\"private\"\nwhitelist_only=false\n").unwrap();
+        std::fs::write(
+            &config,
+            "[server]\nname=\"G7\"\n[visibility]\nvisibility=\"private\"\nwhitelist_only=false\n",
+        )
+        .unwrap();
         let mut server = review_server();
         server.config.config_path = Some(config.clone());
         server.supervise(&config, 0, 0).unwrap();
@@ -28880,7 +29216,11 @@ mod tests {
         server.set_whitelist_only(true);
         assert!(!server.restart_due(Instant::now() + Duration::from_secs(61)));
         assert_eq!(arm(&mut server), 409);
-        std::fs::write(&config, "[server]\nname=\"G7\"\n[visibility]\nvisibility=\"private\"\nwhitelist_only=true\n").unwrap();
+        std::fs::write(
+            &config,
+            "[server]\nname=\"G7\"\n[visibility]\nvisibility=\"private\"\nwhitelist_only=true\n",
+        )
+        .unwrap();
         assert_eq!(arm(&mut server), 200);
         assert!(server.restart_due(Instant::now() + Duration::from_secs(61)));
         std::fs::remove_file(config).unwrap();
@@ -29029,9 +29369,10 @@ mod tests {
         let (bob, mut cb) = review_connect(&mut server);
         servernet_pump(&mut server, &mut [&mut ca, &mut cb]);
         let target = BagTarget::Player(alice);
-        let public = server
-            .state_bags
-            .apply_authoritative(target, "job:rank", BagValue::Int(1), true);
+        let public =
+            server
+                .state_bags
+                .apply_authoritative(target, "job:rank", BagValue::Int(1), true);
         let other = StateBagDelta {
             key: "job:title".to_owned(),
             ..public.clone()
@@ -29053,12 +29394,16 @@ mod tests {
         );
 
         // Engine code that broadcasts a player bag itself cannot get around it.
-        let direct = server
-            .state_bags
-            .apply_authoritative(target, "job:rank", BagValue::Int(2), true);
+        let direct =
+            server
+                .state_bags
+                .apply_authoritative(target, "job:rank", BagValue::Int(2), true);
         server.broadcast_reliable(ReliableMsg::StateBagDelta(direct), None, Instant::now());
         servernet_pump(&mut server, &mut [&mut ca, &mut cb]);
-        assert_eq!(ca.get_state_bag(target, "job:rank"), Some(&BagValue::Int(2)));
+        assert_eq!(
+            ca.get_state_bag(target, "job:rank"),
+            Some(&BagValue::Int(2))
+        );
         assert_eq!(cb.get_state_bag(target, "job:rank"), None);
 
         // Alice leaves. A late write goes to nobody, and the next player with her id gets
@@ -29077,7 +29422,10 @@ mod tests {
         assert_eq!(cc.get_state_bag(target, "job:rank"), None);
         server.set_player_state_bag(alice, "job:rank", BagValue::Int(4), true);
         servernet_pump(&mut server, &mut [&mut cb, &mut cc]);
-        assert_eq!(cb.get_state_bag(target, "job:rank"), Some(&BagValue::Int(4)));
+        assert_eq!(
+            cb.get_state_bag(target, "job:rank"),
+            Some(&BagValue::Int(4))
+        );
     }
 
     fn join_tail(server: &Server, pid: PlayerId) -> &VecDeque<ReliableMsg> {
@@ -29327,7 +29675,10 @@ mod tests {
             .get(&pid)
             .expect("a legal instance move dropped the viewer");
         assert!(
-            connection.reliable.in_flight_count_lane(ReliableLane::Events) < 128,
+            connection
+                .reliable
+                .in_flight_count_lane(ReliableLane::Events)
+                < 128,
             "the move filled the event lane"
         );
         assert!(join_tail(&server, pid).len() <= cap as usize);
@@ -29713,7 +30064,10 @@ mod tests {
                 } else {
                     "200 OK"
                 };
-                let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n", reply.len());
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n",
+                    reply.len()
+                );
                 let _ = s.write_all(format!("{head}{reply}").as_bytes());
                 let _ = seen_tx.send((path, body));
             }
@@ -29852,7 +30206,12 @@ mod tests {
         // anyone sitting in it; no other key is open to riders.
         assert!(is_client_writable_entity_bag_key("entity:radio"));
         assert!(is_occupant_writable_entity_bag_key("entity:radio"));
-        for key in ["entity:look", "entity:lights", "entity:anim", "entity:custom:x"] {
+        for key in [
+            "entity:look",
+            "entity:lights",
+            "entity:anim",
+            "entity:custom:x",
+        ] {
             assert!(!is_occupant_writable_entity_bag_key(key));
         }
         assert!(!is_client_writable_player_bag_key("entity:radio"));
@@ -29939,7 +30298,9 @@ mod tests {
             now,
         );
         send(&mut server, visual);
-        server.set_convar("sync_projectiles", "false", false).unwrap();
+        server
+            .set_convar("sync_projectiles", "false", false)
+            .unwrap();
         send(&mut server, visual);
 
         // A reliable marker on each lane makes the negative assertions independent of timing.
@@ -30338,8 +30699,7 @@ end)
         let mut alice = ClientTransport::new();
         alice.connect(&addr, "Alice", 0x1111).unwrap();
         let step_all = |srv: &mut Server, cls: &mut [&mut ClientTransport], ticks: usize| {
-            let mut events: Vec<Vec<americasm_proto::ClientEvent>> =
-                vec![Vec::new(); cls.len()];
+            let mut events: Vec<Vec<americasm_proto::ClientEvent>> = vec![Vec::new(); cls.len()];
             for _ in 0..ticks {
                 srv.step(Instant::now());
                 for (i, c) in cls.iter_mut().enumerate() {
@@ -30599,9 +30959,8 @@ end)
         c.latest_state.seat_idx = 1; // Passenger in own car.
         c.egress_budget_bytes = 0.0;
 
-        let mut scoped_vehicles: Vec<(u32, LodTier)> = (1..=PARKED_CARS)
-            .map(|id| (id, LodTier::Near))
-            .collect();
+        let mut scoped_vehicles: Vec<(u32, LodTier)> =
+            (1..=PARKED_CARS).map(|id| (id, LodTier::Near)).collect();
         for id in FAR_SLOW_START..FAR_SLOW_START + FAR_SLOW_COUNT {
             scoped_vehicles.push((id, LodTier::Mid));
         }
@@ -30778,7 +31137,8 @@ end)
 
         for actor in [actor_a, actor_b, actor_c] {
             c.seen_peers.insert(u32::from(actor.raw()));
-            c.scoped_actors.push((u32::from(actor.raw()), LodTier::Near));
+            c.scoped_actors
+                .push((u32::from(actor.raw()), LodTier::Near));
         }
         c.scoped_actors.sort_unstable_by_key(|&(id, _)| id);
 
@@ -30789,8 +31149,11 @@ end)
         c.scoped_vehicles.sort_unstable_by_key(|&(id, _)| id);
 
         let mut actors = CompactActorBuffers::default();
-        for (actor, veh, x) in [(actor_a, veh_a, 5.0), (actor_b, veh_b, 8.0), (actor_c, veh_c, 11.0)]
-        {
+        for (actor, veh, x) in [
+            (actor_a, veh_a, 5.0),
+            (actor_b, veh_b, 8.0),
+            (actor_c, veh_c, 11.0),
+        ] {
             actors.push_actor(
                 &PlayerState {
                     player_id: actor,
@@ -30846,7 +31209,11 @@ end)
             }
         }
 
-        assert_eq!(received.len(), 3, "all three seated actors must be delivered");
+        assert_eq!(
+            received.len(),
+            3,
+            "all three seated actors must be delivered"
+        );
         let (tag_a, model_a) = received[&actor_a];
         let (tag_b, model_b) = received[&actor_b];
         let (tag_c, model_c) = received[&actor_c];
@@ -31118,8 +31485,7 @@ end)
 
     fn run_t009_crowded_soak(bot_count: usize, clusters: &[[f32; 3]], tag: &str) {
         use americasm_proto::{
-            ClientTransport, ConnectionStatus, NetImpairmentConfig, PlayerIdentity,
-            WorldSyncEvent,
+            ClientTransport, ConnectionStatus, NetImpairmentConfig, PlayerIdentity, WorldSyncEvent,
         };
         const SOAK_TICKS: usize = 100; // 4.0 s @ 25 Hz
         const PISTOL_HASH: u32 = 0x1b06_d571;
@@ -31508,7 +31874,10 @@ end)
             "[t009_crowded_{bot_count}p] peers={connected}/{bot_count} sync_B_per_player_s={sync_b_per_player_s:.1} rx_B_per_player_s={rx_b_per_player_s:.1} rel_q_mean={q_total_mean:.1} rel_q_peak={q_total_peak} rel_q_max_cli={q_max_client_peak} outbox_peak={outbox_peak} dmg_acks_rx={damage_acks_total} own_xfers_rx={ownership_xfers_total} tick_p50={p50_ms:.2}ms tick_p95={p95_ms:.2}ms tick_p99={p99_ms:.2}ms tick_max={max_ms:.2}ms snapbacks={total_snapbacks} replay_drops_srv={server_replay_drops} replay_drops_cli={client_replay_drops}"
         );
 
-        assert_eq!(connected, bot_count, "all {bot_count} bots must stay connected");
+        assert_eq!(
+            connected, bot_count,
+            "all {bot_count} bots must stay connected"
+        );
         assert_eq!(total_snapbacks, 0, "expected 0 anti-cheat snapbacks");
         assert_eq!(server_replay_drops, 0, "expected 0 server replay drops");
         assert_eq!(client_replay_drops, 0, "expected 0 client replay drops");

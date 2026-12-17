@@ -477,10 +477,7 @@ impl WebhookTransport for LiveSsrfPinnedTransport {
             "X-AmericasM-Delivery-Id".to_owned(),
             req.delivery_id.clone(),
         ));
-        all_headers.push((
-            "X-AmericasM-Attempt".to_owned(),
-            req.attempt_no.to_string(),
-        ));
+        all_headers.push(("X-AmericasM-Attempt".to_owned(), req.attempt_no.to_string()));
         if req.parsed_url.is_https {
             match send_pinned_https_curl(addrs[0], req, &all_headers) {
                 Ok(code) => TransportOutcome::HttpStatus(code),
@@ -538,8 +535,9 @@ impl PersistentWebhookQueue {
         policy: WebhookQueuePolicy,
         now_unix: u64,
     ) -> Result<Self, WebhookQueueError> {
-        let conn = Connection::open_in_memory()
-            .map_err(|e| WebhookQueueError::Storage(format!("sqlite in-memory open failed: {e}")))?;
+        let conn = Connection::open_in_memory().map_err(|e| {
+            WebhookQueueError::Storage(format!("sqlite in-memory open failed: {e}"))
+        })?;
         let mut q = Self {
             conn,
             policy: policy.sanitized(),
@@ -603,7 +601,10 @@ impl PersistentWebhookQueue {
 
     /// Recovers any `in_flight` rows from an unclean restart back to `retrying`, and expires
     /// any active deliveries already past their `expires_at_unix`.
-    pub fn recover_on_startup(&mut self, now_unix: u64) -> Result<(usize, usize), WebhookQueueError> {
+    pub fn recover_on_startup(
+        &mut self,
+        now_unix: u64,
+    ) -> Result<(usize, usize), WebhookQueueError> {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -748,7 +749,17 @@ impl PersistentWebhookQueue {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| WebhookQueueError::Storage(e.to_string()))?;
 
-        let row: Option<(String, String, String, String, String, String, u32, u32, u64)> = tx
+        let row: Option<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            u32,
+            u32,
+            u64,
+        )> = tx
             .query_row(
                 "SELECT delivery_id, resource, url, method, body, headers_json,
                         attempts, max_attempts, expires_at_unix
@@ -847,9 +858,11 @@ impl PersistentWebhookQueue {
         let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
         let (http_status, outcome, raw_diag) = match transport_res {
-            TransportOutcome::HttpStatus(code) if (200..300).contains(&code) => {
-                (Some(code), AttemptOutcome::Delivered, format!("HTTP {code} OK"))
-            }
+            TransportOutcome::HttpStatus(code) if (200..300).contains(&code) => (
+                Some(code),
+                AttemptOutcome::Delivered,
+                format!("HTTP {code} OK"),
+            ),
             TransportOutcome::HttpStatus(code) if is_retryable_http_status(code) => (
                 Some(code),
                 AttemptOutcome::RetryableError,
@@ -865,9 +878,7 @@ impl PersistentWebhookQueue {
                 AttemptOutcome::PermanentError,
                 format!("Remote server permanently rejected request with HTTP {code}"),
             ),
-            TransportOutcome::TransientError(err) => {
-                (None, AttemptOutcome::RetryableError, err)
-            }
+            TransportOutcome::TransientError(err) => (None, AttemptOutcome::RetryableError, err),
             TransportOutcome::SsrfBlocked(err) => (None, AttemptOutcome::SsrfBlocked, err),
             TransportOutcome::PermanentError(err) => (None, AttemptOutcome::PermanentError, err),
         };
@@ -1366,8 +1377,9 @@ impl ReliableWebhookHandle {
             limit,
             reply: tx,
         })?;
-        rx.recv_timeout(ADMIN_CMD_TIMEOUT)
-            .map_err(|_| WebhookQueueError::Storage("webhook worker response timed out".to_owned()))?
+        rx.recv_timeout(ADMIN_CMD_TIMEOUT).map_err(|_| {
+            WebhookQueueError::Storage("webhook worker response timed out".to_owned())
+        })?
     }
 
     pub fn delivery_detail_json(&self, delivery_id: &str) -> Result<String, WebhookQueueError> {
@@ -1376,8 +1388,9 @@ impl ReliableWebhookHandle {
             delivery_id: delivery_id.to_owned(),
             reply: tx,
         })?;
-        rx.recv_timeout(ADMIN_CMD_TIMEOUT)
-            .map_err(|_| WebhookQueueError::Storage("webhook worker response timed out".to_owned()))?
+        rx.recv_timeout(ADMIN_CMD_TIMEOUT).map_err(|_| {
+            WebhookQueueError::Storage("webhook worker response timed out".to_owned())
+        })?
     }
 
     pub fn manual_retry(
@@ -1391,8 +1404,9 @@ impl ReliableWebhookHandle {
             extend_ttl_secs,
             reply: tx,
         })?;
-        rx.recv_timeout(ADMIN_CMD_TIMEOUT)
-            .map_err(|_| WebhookQueueError::Storage("webhook worker response timed out".to_owned()))?
+        rx.recv_timeout(ADMIN_CMD_TIMEOUT).map_err(|_| {
+            WebhookQueueError::Storage("webhook worker response timed out".to_owned())
+        })?
     }
 
     pub fn cancel_delivery(
@@ -1404,8 +1418,9 @@ impl ReliableWebhookHandle {
             delivery_id: delivery_id.to_owned(),
             reply: tx,
         })?;
-        rx.recv_timeout(ADMIN_CMD_TIMEOUT)
-            .map_err(|_| WebhookQueueError::Storage("webhook worker response timed out".to_owned()))?
+        rx.recv_timeout(ADMIN_CMD_TIMEOUT).map_err(|_| {
+            WebhookQueueError::Storage("webhook worker response timed out".to_owned())
+        })?
     }
 
     /// Enqueues a durable webhook delivery and returns its initial redacted [`WebhookDeliveryView`]
@@ -1877,17 +1892,16 @@ fn find_embedded_http_url_start(word: &str) -> Option<usize> {
 }
 
 fn extract_clean_url_path(path_and_query: &str) -> Result<&str, String> {
-    let path = path_and_query
-        .split('?')
-        .next()
-        .unwrap_or(path_and_query);
+    let path = path_and_query.split('?').next().unwrap_or(path_and_query);
     let lower = path.to_ascii_lowercase();
     if path.contains('\\')
         || lower.contains("%2e")
         || lower.contains("%2f")
         || lower.contains("%5c")
     {
-        return Err("webhook URL path contains forbidden traversal or encoded path separator".to_owned());
+        return Err(
+            "webhook URL path contains forbidden traversal or encoded path separator".to_owned(),
+        );
     }
     for seg in path.split('/') {
         if seg == "." || seg == ".." {

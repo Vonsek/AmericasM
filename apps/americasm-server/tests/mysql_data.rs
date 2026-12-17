@@ -178,8 +178,9 @@ fn core_data_moves_to_mysql_and_to_a_new_machine() {
     drop(db);
 
     // A new machine with an empty local database gets everything back.
-    let (db, snap) = ServerDb::open_with_remote(&dir.join("new.db"), None, None, None, Some(cfg.clone()))
-        .unwrap();
+    let (db, snap) =
+        ServerDb::open_with_remote(&dir.join("new.db"), None, None, None, Some(cfg.clone()))
+            .unwrap();
     assert_eq!(snap.whitelist_ids, ["cta:Bo"]);
     let got = snap
         .economy_accounts
@@ -313,7 +314,11 @@ fn script_data_moves_to_mysql_and_to_a_new_machine() {
         db.handle().execute(BANK, orphan, &[]).is_err(),
         "foreign key is back"
     );
-    exec(&db, "INSERT INTO res_bank__owners (name) VALUES ('Bo')", &[]);
+    exec(
+        &db,
+        "INSERT INTO res_bank__owners (name) VALUES ('Bo')",
+        &[],
+    );
     assert_eq!(
         rows(&db, "SELECT id FROM res_bank__owners WHERE name = 'Bo'"),
         [[DbValue::Int(4)]]
@@ -366,7 +371,10 @@ fn changes_made_while_mysql_was_away_are_uploaded_not_replaced() {
             &[Some(c.database.as_str())],
         )
         .unwrap();
-    for id in ids.into_iter().filter_map(|r| r.into_iter().next().flatten()) {
+    for id in ids
+        .into_iter()
+        .filter_map(|r| r.into_iter().next().flatten())
+    {
         let _ = admin.batch(&format!("KILL {id}"));
     }
     exec(&db, "UPDATE res_bank__t SET v = 3", &[]);
@@ -381,7 +389,9 @@ fn changes_made_while_mysql_was_away_are_uploaded_not_replaced() {
 
 #[test]
 fn a_second_server_never_loses_its_own_script_data() {
-    let Some(cfg) = database("shared") else { return };
+    let Some(cfg) = database("shared") else {
+        return;
+    };
     let dir = dir("shared");
     let (a_path, b_path) = (dir.join("a.db"), dir.join("b.db"));
     let mut b = open(&b_path, None);

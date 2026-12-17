@@ -137,10 +137,11 @@ impl SensitiveAction {
             "schedule_restart" => Ok(Self::ScheduleRestart),
             "modify_approval_policy" | "approval_policy" => Ok(Self::ModifyApprovalPolicy),
             other => {
-                if other
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b':'))
-                {
+                if other.bytes().all(|b| {
+                    b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || matches!(b, b'_' | b'-' | b'.' | b':')
+                }) {
                     Ok(Self::Custom(other.to_owned()))
                 } else {
                     Err(ApprovalError::InvalidSpec(
@@ -377,7 +378,10 @@ impl ApprovalPolicyConfig {
         if !self.required_actions.is_subset(&next.required_actions) {
             return true;
         }
-        if !self.enforced_interfaces.is_subset(&next.enforced_interfaces) {
+        if !self
+            .enforced_interfaces
+            .is_subset(&next.enforced_interfaces)
+        {
             return true;
         }
         for act in self
@@ -414,7 +418,11 @@ impl ApprovalPolicyConfig {
             "max_history_entries".to_owned(),
             norm.max_history_entries.to_string(),
         );
-        let actions: Vec<&str> = norm.required_actions.iter().map(SensitiveAction::as_str).collect();
+        let actions: Vec<&str> = norm
+            .required_actions
+            .iter()
+            .map(SensitiveAction::as_str)
+            .collect();
         map.insert("required_actions".to_owned(), actions.join(","));
         let interfaces: Vec<&str> = norm
             .enforced_interfaces
@@ -427,7 +435,8 @@ impl ApprovalPolicyConfig {
                 format!("rule.{}", act.as_str()),
                 format!(
                     "ttl={},role={},min={},distinct_iface={}",
-                    rule.ttl_secs.map_or_else(|| "default".to_owned(), |v| v.to_string()),
+                    rule.ttl_secs
+                        .map_or_else(|| "default".to_owned(), |v| v.to_string()),
                     rule.required_approver_role,
                     rule.min_approvals,
                     rule.require_distinct_interfaces
@@ -530,9 +539,7 @@ pub fn normalize_canonical_actor(raw: &str) -> Result<String, ApprovalError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 128
-        || trimmed
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return Err(ApprovalError::InvalidActor);
     }
@@ -697,7 +704,10 @@ impl ApprovalState {
     }
 
     pub fn is_active(&self) -> bool {
-        matches!(self, Self::Pending | Self::Approved | Self::Executing { .. })
+        matches!(
+            self,
+            Self::Pending | Self::Approved | Self::Executing { .. }
+        )
     }
 
     pub fn is_terminal(&self) -> bool {
@@ -747,11 +757,7 @@ impl ApprovalRecord {
                 } else {
                     redact_secrets(v)
                 };
-                format!(
-                    r#""{}":"{}""#,
-                    escape_json(k),
-                    escape_json(&safe_val)
-                )
+                format!(r#""{}":"{}""#, escape_json(k), escape_json(&safe_val))
             })
             .collect();
         let approvals: Vec<String> = self
@@ -771,7 +777,8 @@ impl ApprovalRecord {
         let state_detail = match &self.state {
             ApprovalState::Pending => format!(
                 "Awaiting {} distinct approval(s) from role >= {}",
-                self.required_approvals.saturating_sub(self.approvals.len() as u8),
+                self.required_approvals
+                    .saturating_sub(self.approvals.len() as u8),
                 self.required_approver_role
             ),
             ApprovalState::Approved => "Approved and ready for single-use execution".to_owned(),
@@ -1606,9 +1613,8 @@ impl ApprovalManager {
         // Verify exact cryptographic hash binding, live alias-resolved requester/approver
         // separation, approver role tiers, and pairwise-distinct multi-approver invariant.
         let exec_hash = execution_spec.proposal_hash();
-        let all_sigs_valid =
-            ct_eq_32(&exec_hash, &rec.proposal_hash)
-                && self.verify_record_approvals(&rec, &exec_hash);
+        let all_sigs_valid = ct_eq_32(&exec_hash, &rec.proposal_hash)
+            && self.verify_record_approvals(&rec, &exec_hash);
         if !all_sigs_valid {
             self.record_audit(
                 now_unix_secs,
@@ -1811,7 +1817,11 @@ impl ApprovalManager {
     }
 
     /// Validates every signature currently present on `rec` (for both Pending and Approved records).
-    fn verify_signatures_well_formed(&self, rec: &ApprovalRecord, expected_hash: &[u8; 32]) -> bool {
+    fn verify_signatures_well_formed(
+        &self,
+        rec: &ApprovalRecord,
+        expected_hash: &[u8; 32],
+    ) -> bool {
         let live_requester = self.resolve_stored_id(&rec.requester_canonical_id);
         let mut live_approvers: Vec<(String, Option<&str>, Option<&[u8; 32]>)> =
             Vec::with_capacity(rec.approvals.len());
@@ -1886,11 +1896,11 @@ impl ApprovalManager {
             .max_pending_requests
             .saturating_add(self.policy.max_history_entries);
         while self.proposals.len() > max_total {
-            if let Some(pos) = self
-                .insertion_order
-                .iter()
-                .position(|id| self.proposals.get(id).is_some_and(|r| r.state.is_terminal()))
-            {
+            if let Some(pos) = self.insertion_order.iter().position(|id| {
+                self.proposals
+                    .get(id)
+                    .is_some_and(|r| r.state.is_terminal())
+            }) {
                 if let Some(old_id) = self.insertion_order.remove(pos) {
                     self.proposals.remove(&old_id);
                 }
@@ -1943,7 +1953,8 @@ impl ApprovalManager {
                     file,
                     "RULE\t{}\t{}\t{}\t{}\t{}",
                     act.as_str(),
-                    rule.ttl_secs.map_or_else(|| "-".to_owned(), |v| v.to_string()),
+                    rule.ttl_secs
+                        .map_or_else(|| "-".to_owned(), |v| v.to_string()),
                     rule.required_approver_role,
                     rule.min_approvals,
                     rule.require_distinct_interfaces,
@@ -1963,7 +1974,12 @@ impl ApprovalManager {
                         started_unix_secs,
                         executor_canonical_id,
                         ..
-                    } => ("executing", *started_unix_secs, executor_canonical_id.as_str(), ""),
+                    } => (
+                        "executing",
+                        *started_unix_secs,
+                        executor_canonical_id.as_str(),
+                        "",
+                    ),
                     ApprovalState::Executed {
                         executed_unix_secs,
                         executor_canonical_id,
@@ -2162,13 +2178,13 @@ impl ApprovalManager {
                     let target = unescape_tsv(cols[3]).ok_or_else(invalid)?;
                     let reason = unescape_tsv(cols[4]).ok_or_else(invalid)?;
                     let proposal_hash = hex_decode_32(cols[5]).ok_or_else(invalid)?;
-                    let requester_canonical_id = normalize_canonical_actor(
-                        &unescape_tsv(cols[6]).ok_or_else(invalid)?,
-                    )
-                    .map_err(|_| invalid())?;
+                    let requester_canonical_id =
+                        normalize_canonical_actor(&unescape_tsv(cols[6]).ok_or_else(invalid)?)
+                            .map_err(|_| invalid())?;
                     let requester_display_name = unescape_tsv(cols[7]).ok_or_else(invalid)?;
                     let requester_role = cols[8].parse::<u8>().map_err(|_| invalid())?;
-                    if !(1..=4).contains(&requester_role) || requester_role < action.min_actor_role()
+                    if !(1..=4).contains(&requester_role)
+                        || requester_role < action.min_actor_role()
                     {
                         return Err(invalid());
                     }
@@ -2268,10 +2284,9 @@ impl ApprovalManager {
                 }
                 Some("SIG") if cols.len() == 11 => {
                     let id = unescape_tsv(cols[1]).ok_or_else(invalid)?;
-                    let approver_canonical_id = normalize_canonical_actor(
-                        &unescape_tsv(cols[2]).ok_or_else(invalid)?,
-                    )
-                    .map_err(|_| invalid())?;
+                    let approver_canonical_id =
+                        normalize_canonical_actor(&unescape_tsv(cols[2]).ok_or_else(invalid)?)
+                            .map_err(|_| invalid())?;
                     let approver_display_name = unescape_tsv(cols[3]).ok_or_else(invalid)?;
                     let approver_role = cols[4].parse::<u8>().map_err(|_| invalid())?;
                     if !(1..=4).contains(&approver_role) {
@@ -2596,9 +2611,7 @@ pub fn redact_secrets(input: &str) -> String {
     let mut i = 0usize;
     while i < bytes.len() {
         let rest = &input[i..];
-        if rest.len() >= 7
-            && rest.is_char_boundary(7)
-            && rest[..7].eq_ignore_ascii_case("bearer ")
+        if rest.len() >= 7 && rest.is_char_boundary(7) && rest[..7].eq_ignore_ascii_case("bearer ")
         {
             out.push_str(&rest[..7]);
             i += 7;
@@ -2673,7 +2686,10 @@ mod tests {
             ApprovalProposalSpec::new(
                 SensitiveAction::ConsoleCommand,
                 format!("cmd-{n}"),
-                BTreeMap::from([("command".to_owned(), "rcon_password=supersecret123".to_owned())]),
+                BTreeMap::from([(
+                    "command".to_owned(),
+                    "rcon_password=supersecret123".to_owned(),
+                )]),
                 "token=mysecretvalue",
             )
             .unwrap()
@@ -2681,7 +2697,10 @@ mod tests {
 
         let p1 = mgr.create_proposal(&alice, mk(1), 1_000).unwrap();
         let _p2 = mgr.create_proposal(&alice, mk(2), 1_001).unwrap();
-        assert_eq!(mgr.create_proposal(&alice, mk(3), 1_002), Err(ApprovalError::QueueFull));
+        assert_eq!(
+            mgr.create_proposal(&alice, mk(3), 1_002),
+            Err(ApprovalError::QueueFull)
+        );
 
         // After TTL expires, sweeping automatically frees capacity.
         let p3 = mgr.create_proposal(&alice, mk(3), 1_065).unwrap();

@@ -198,7 +198,11 @@ impl EventFieldType {
                 max_len,
                 ascii_only,
             } => {
-                let base = if *ascii_only { "ascii_string" } else { "string" };
+                let base = if *ascii_only {
+                    "ascii_string"
+                } else {
+                    "string"
+                };
                 match (min_len, max_len) {
                     (Some(lo), Some(hi)) => format!("{base}(len {lo}..={hi})"),
                     (Some(lo), None) => format!("{base}(len >={lo})"),
@@ -496,9 +500,9 @@ impl TypedEventSpec {
         if let Some(perm) = &self.require_permission
             && (perm.is_empty()
                 || perm.len() > 96
-                || !perm.bytes().all(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':')
-                }))
+                || !perm
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':')))
         {
             return Err(ResourceError::InvalidManifest(format!(
                 "typed event '{}' has invalid require_permission '{perm}'",
@@ -1084,9 +1088,8 @@ fn parse_toml_finite_f64(val: &str) -> Result<FiniteF64, ResourceError> {
     let parsed = val.trim().replace('_', "").parse::<f64>().map_err(|_| {
         ResourceError::InvalidManifest(format!("expected finite float, got '{val}'"))
     })?;
-    FiniteF64::new(parsed).ok_or_else(|| {
-        ResourceError::InvalidManifest(format!("non-finite float '{val}' rejected"))
-    })
+    FiniteF64::new(parsed)
+        .ok_or_else(|| ResourceError::InvalidManifest(format!("non-finite float '{val}' rejected")))
 }
 
 fn parse_toml_string(val: &str) -> Result<String, ResourceError> {

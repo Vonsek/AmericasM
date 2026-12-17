@@ -78,7 +78,11 @@ impl HttpFetcher {
     }
 
     #[cfg(test)]
-    fn for_tests(allowed: Vec<String>, private: Vec<String>, ip_forbidden: fn(IpAddr) -> bool) -> Self {
+    fn for_tests(
+        allowed: Vec<String>,
+        private: Vec<String>,
+        ip_forbidden: fn(IpAddr) -> bool,
+    ) -> Self {
         Self {
             ip_forbidden,
             ..Self::new(allowed, private)
@@ -117,7 +121,12 @@ impl HttpBridge for HttpFetcher {
         headers: &[(String, String)],
         done: Box<dyn FnOnce(HttpResponse) + Send>,
     ) -> Result<(), String> {
-        let parsed = parse_fetch_url(url, &self.allowed_hosts, &self.private_backends, self.ip_forbidden)?;
+        let parsed = parse_fetch_url(
+            url,
+            &self.allowed_hosts,
+            &self.private_backends,
+            self.ip_forbidden,
+        )?;
         let method = validate_webhook_request_parts(method, body, headers)?;
         {
             let mut m = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
@@ -170,7 +179,11 @@ fn fetch(
     headers: &[(String, String)],
 ) -> Result<HttpResponse, String> {
     let deadline = Instant::now() + HTTP_FETCH_TIMEOUT;
-    let guard = if p.private { is_never_allowed_ip } else { f.ip_forbidden };
+    let guard = if p.private {
+        is_never_allowed_ip
+    } else {
+        f.ip_forbidden
+    };
     let mut stream = connect_pinned(&*f.resolver, guard, &p.host, p.port, p.tls)?;
     let default_port = if p.tls { 443 } else { 80 };
     let host = if p.host.contains(':') {
@@ -256,7 +269,12 @@ fn read_response(stream: &mut Stream, deadline: Instant) -> Result<HttpResponse,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
             // A TLS peer that closes without close_notify still ended the response.
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => eof = true,
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
                 return Err("HTTP request timed out".to_owned());
             }
             Err(e) => return Err(format!("HTTP read failed: {e}")),
@@ -430,10 +448,23 @@ mod tests {
         (port, h)
     }
 
-    fn run(f: &HttpFetcher, url: &str, method: &str, body: &str, hdrs: &[(String, String)]) -> HttpResponse {
+    fn run(
+        f: &HttpFetcher,
+        url: &str,
+        method: &str,
+        body: &str,
+        hdrs: &[(String, String)],
+    ) -> HttpResponse {
         let (tx, rx) = mpsc::channel();
-        f.request("rp", url, method, body, hdrs, Box::new(move |r| tx.send(r).unwrap()))
-            .unwrap();
+        f.request(
+            "rp",
+            url,
+            method,
+            body,
+            hdrs,
+            Box::new(move |r| tx.send(r).unwrap()),
+        )
+        .unwrap();
         rx.recv_timeout(Duration::from_secs(10)).unwrap()
     }
 
@@ -442,15 +473,28 @@ mod tests {
         let (port, server) = backend(
             b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nX-Core: 1\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
         );
-        let f = HttpFetcher::for_tests(Vec::new(), vec![format!("127.0.0.1:{port}")], is_forbidden_webhook_ip);
+        let f = HttpFetcher::for_tests(
+            Vec::new(),
+            vec![format!("127.0.0.1:{port}")],
+            is_forbidden_webhook_ip,
+        );
         let hdrs = vec![("Authorization".to_owned(), "Bearer abc".to_owned())];
-        let r = run(&f, &format!("http://127.0.0.1:{port}/api/players?x=1"), "POST", "{\"a\":1}", &hdrs);
+        let r = run(
+            &f,
+            &format!("http://127.0.0.1:{port}/api/players?x=1"),
+            "POST",
+            "{\"a\":1}",
+            &hdrs,
+        );
         assert_eq!(r.status, 201);
         assert_eq!(r.body, b"{\"ok\":true}");
         assert!(r.error.is_none());
         assert!(r.headers.contains(&("X-Core".to_owned(), "1".to_owned())));
         let req = server.join().unwrap();
-        assert!(req.starts_with("POST /api/players?x=1 HTTP/1.1\r\n"), "{req}");
+        assert!(
+            req.starts_with("POST /api/players?x=1 HTTP/1.1\r\n"),
+            "{req}"
+        );
         assert!(req.contains("Authorization: Bearer abc\r\n"));
         assert!(req.contains("Content-Type: application/json\r\n"));
         assert!(req.ends_with("{\"a\":1}"));
@@ -461,7 +505,11 @@ mod tests {
         let (port, _server) = backend(
             b"HTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nnope\r\n3\r\n!!!\r\n0\r\n\r\n",
         );
-        let f = HttpFetcher::for_tests(Vec::new(), vec![format!("localhost:{port}")], is_forbidden_webhook_ip);
+        let f = HttpFetcher::for_tests(
+            Vec::new(),
+            vec![format!("localhost:{port}")],
+            is_forbidden_webhook_ip,
+        );
         let r = run(&f, &format!("http://localhost:{port}/"), "GET", "", &[]);
         assert_eq!((r.status, r.body.as_slice()), (404, b"nope!!!".as_slice()));
         assert_eq!(r.error.as_deref(), Some("HTTP 404"));
@@ -473,29 +521,59 @@ mod tests {
         // Loopback without an entry is refused before any connect.
         let f = HttpFetcher::new(vec!["127.0.0.1".to_owned()], Vec::new());
         let err = f
-            .request("rp", &format!("http://127.0.0.1:{port}/"), "GET", "", &[], Box::new(|_| {}))
+            .request(
+                "rp",
+                &format!("http://127.0.0.1:{port}/"),
+                "GET",
+                "",
+                &[],
+                Box::new(|_| {}),
+            )
             .unwrap_err();
         assert!(err.contains("SSRF") || err.contains("not in"), "{err}");
         // Another port on the same host is not covered.
-        let f = HttpFetcher::new(Vec::new(), vec![format!("127.0.0.1:{}", port.wrapping_add(1))]);
-        assert!(f
-            .request("rp", &format!("http://127.0.0.1:{port}/"), "GET", "", &[], Box::new(|_| {}))
-            .is_err());
+        let f = HttpFetcher::new(
+            Vec::new(),
+            vec![format!("127.0.0.1:{}", port.wrapping_add(1))],
+        );
+        assert!(
+            f.request(
+                "rp",
+                &format!("http://127.0.0.1:{port}/"),
+                "GET",
+                "",
+                &[],
+                Box::new(|_| {})
+            )
+            .is_err()
+        );
         // Metadata is refused even when listed.
         let f = HttpFetcher::new(Vec::new(), vec!["169.254.169.254:80".to_owned()]);
         let err = f
-            .request("rp", "http://169.254.169.254/latest/meta-data", "GET", "", &[], Box::new(|_| {}))
+            .request(
+                "rp",
+                "http://169.254.169.254/latest/meta-data",
+                "GET",
+                "",
+                &[],
+                Box::new(|_| {}),
+            )
             .unwrap_err();
         assert!(err.contains("SSRF"), "{err}");
         // With the exact entry it works.
         let f = HttpFetcher::new(Vec::new(), vec![format!("127.0.0.1:{port}")]);
-        assert_eq!(run(&f, &format!("http://127.0.0.1:{port}/"), "GET", "", &[]).status, 200);
+        assert_eq!(
+            run(&f, &format!("http://127.0.0.1:{port}/"), "GET", "", &[]).status,
+            200
+        );
     }
 
     #[test]
     fn public_hosts_keep_the_post_dns_guard() {
         let f = HttpFetcher {
-            resolver: Arc::new(|_: &str, port: u16| Ok(vec![std::net::SocketAddr::from(([192, 168, 1, 9], port))])),
+            resolver: Arc::new(|_: &str, port: u16| {
+                Ok(vec![std::net::SocketAddr::from(([192, 168, 1, 9], port))])
+            }),
             ..HttpFetcher::new(vec!["api.example.com".to_owned()], Vec::new())
         };
         let r = run(&f, "https://api.example.com/x", "GET", "", &[]);
@@ -505,7 +583,15 @@ mod tests {
 
     #[test]
     fn never_allowed_covers_metadata_and_link_local() {
-        for ip in ["169.254.169.254", "0.0.0.0", "100.100.100.200", "fe80::1", "::ffff:169.254.1.1", "fd00:ec2::254", "224.0.0.1"] {
+        for ip in [
+            "169.254.169.254",
+            "0.0.0.0",
+            "100.100.100.200",
+            "fe80::1",
+            "::ffff:169.254.1.1",
+            "fd00:ec2::254",
+            "224.0.0.1",
+        ] {
             assert!(is_never_allowed_ip(ip.parse().unwrap()), "{ip}");
         }
         for ip in ["127.0.0.1", "10.0.0.5", "192.168.1.2", "::1", "fd12::1"] {
@@ -524,9 +610,37 @@ mod tests {
             ..HttpFetcher::new(vec!["api.example.com".to_owned()], Vec::new())
         };
         for _ in 0..HTTP_FETCH_MAX_INFLIGHT_PER_RESOURCE {
-            f.request("rp", "https://api.example.com/", "GET", "", &[], Box::new(|_| {})).unwrap();
+            f.request(
+                "rp",
+                "https://api.example.com/",
+                "GET",
+                "",
+                &[],
+                Box::new(|_| {}),
+            )
+            .unwrap();
         }
-        assert!(f.request("rp", "https://api.example.com/", "GET", "", &[], Box::new(|_| {})).is_err());
-        assert!(f.request("other", "https://api.example.com/", "GET", "", &[], Box::new(|_| {})).is_ok());
+        assert!(
+            f.request(
+                "rp",
+                "https://api.example.com/",
+                "GET",
+                "",
+                &[],
+                Box::new(|_| {})
+            )
+            .is_err()
+        );
+        assert!(
+            f.request(
+                "other",
+                "https://api.example.com/",
+                "GET",
+                "",
+                &[],
+                Box::new(|_| {})
+            )
+            .is_ok()
+        );
     }
 }

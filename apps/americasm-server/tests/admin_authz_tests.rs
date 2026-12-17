@@ -48,10 +48,22 @@ fn f18_disabled_by_default_preserves_single_owner_workflow_unchanged() {
     let mut mgr = ApprovalManager::new(ApprovalPolicyConfig::default());
     assert!(!mgr.policy().enabled);
 
-    let owner = actor("owner", 4, AdminInterface::WebPanel, Some("sess-1"), Some("owner-tok"));
+    let owner = actor(
+        "owner",
+        4,
+        AdminInterface::WebPanel,
+        Some("sess-1"),
+        Some("owner-tok"),
+    );
     let rcon_actor = actor("owner", 4, AdminInterface::Rcon, None, Some("rcon-pw"));
     let http_actor = actor("owner", 4, AdminInterface::AdminHttp, None, Some("api-tok"));
-    let ingame_actor = actor("cta:0123456789abcdef", 4, AdminInterface::InGameAdmin, None, None);
+    let ingame_actor = actor(
+        "cta:0123456789abcdef",
+        4,
+        AdminInterface::InGameAdmin,
+        None,
+        None,
+    );
 
     for act in [&owner, &rcon_actor, &http_actor, &ingame_actor] {
         let decision = mgr
@@ -70,8 +82,20 @@ fn f18_full_two_person_approval_lifecycle_and_audit_trail() {
     policy.default_ttl_secs = 600;
     let mut mgr = ApprovalManager::new(policy);
 
-    let alice = actor("alice", 3, AdminInterface::WebPanel, Some("sess-a1"), Some("tok-alice"));
-    let bob = actor("bob", 3, AdminInterface::WebPanel, Some("sess-b1"), Some("tok-bob"));
+    let alice = actor(
+        "alice",
+        3,
+        AdminInterface::WebPanel,
+        Some("sess-a1"),
+        Some("tok-alice"),
+    );
+    let bob = actor(
+        "bob",
+        3,
+        AdminInterface::WebPanel,
+        Some("sess-b1"),
+        Some("tok-bob"),
+    );
     let spec = ban_spec("42", "confirmed aimbot");
 
     // 1. Alice requests sensitive action -> queued for approval, not executed.
@@ -117,7 +141,11 @@ fn f18_full_two_person_approval_lifecycle_and_audit_trail() {
     let guard = shared.lock();
     let final_rec = guard.get_proposal(&proposal.id, 1_700_000_061).unwrap();
     assert!(matches!(final_rec.state, ApprovalState::Executed { .. }));
-    let actions: Vec<&str> = guard.audit_history().iter().map(|e| e.action.as_str()).collect();
+    let actions: Vec<&str> = guard
+        .audit_history()
+        .iter()
+        .map(|e| e.action.as_str())
+        .collect();
     assert!(actions.contains(&"approval_requested"));
     assert!(actions.contains(&"approval_approved"));
     assert!(actions.contains(&"approval_execution_started"));
@@ -194,7 +222,13 @@ fn f18_blocks_self_approval_across_second_session_case_alias_and_shared_token() 
     );
 
     // Attack 5: Built-in "owner" vs "superadmin" canonical alias.
-    let owner_a = actor("owner", 4, AdminInterface::WebPanel, Some("s-o1"), Some("owner-secret"));
+    let owner_a = actor(
+        "owner",
+        4,
+        AdminInterface::WebPanel,
+        Some("s-o1"),
+        Some("owner-secret"),
+    );
     let superadmin_b = actor(
         "superadmin",
         4,
@@ -206,18 +240,18 @@ fn f18_blocks_self_approval_across_second_session_case_alias_and_shared_token() 
         .create_proposal(&owner_a, ban_spec("10", "spam"), 1_700_000_020)
         .expect("owner proposal");
     assert_eq!(
-        mgr.approve_proposal(&owner_prop.id, &superadmin_b, None, "alias self", 1_700_000_021),
+        mgr.approve_proposal(
+            &owner_prop.id,
+            &superadmin_b,
+            None,
+            "alias self",
+            1_700_000_021
+        ),
         Err(ApprovalError::SelfApprovalForbidden)
     );
 
     // Attack 6: Generic/unattributed actors cannot approve.
-    let generic = ActorContext::new(
-        "admin_http",
-        4,
-        AdminInterface::AdminHttp,
-        None,
-        None,
-    );
+    let generic = ActorContext::new("admin_http", 4, AdminInterface::AdminHttp, None, None);
     assert_eq!(generic, Err(ApprovalError::InvalidActor));
 
     // Verify self-approval attempts are logged in audit trail.
@@ -232,8 +266,20 @@ fn f18_blocks_self_approval_across_second_session_case_alias_and_shared_token() 
 #[test]
 fn f18_cryptographic_hash_binding_rejects_any_proposal_mutation() {
     let mut mgr = ApprovalManager::new(ApprovalPolicyConfig::default_enabled());
-    let alice = actor("alice", 3, AdminInterface::WebPanel, Some("s-a"), Some("tok-a"));
-    let bob = actor("bob", 3, AdminInterface::WebPanel, Some("s-b"), Some("tok-b"));
+    let alice = actor(
+        "alice",
+        3,
+        AdminInterface::WebPanel,
+        Some("s-a"),
+        Some("tok-a"),
+    );
+    let bob = actor(
+        "bob",
+        3,
+        AdminInterface::WebPanel,
+        Some("s-b"),
+        Some("tok-b"),
+    );
 
     // Verify hash determinism independent of BTreeMap insertion order and length-prefix collision resistance.
     let mut p1 = BTreeMap::new();
@@ -252,7 +298,9 @@ fn f18_cryptographic_hash_binding_rejects_any_proposal_mutation() {
     assert_ne!(s_shift.proposal_hash(), s_shift2.proposal_hash());
 
     let orig_spec = ban_spec("12", "cheating");
-    let prop = mgr.create_proposal(&alice, orig_spec.clone(), 1_700_000_000).unwrap();
+    let prop = mgr
+        .create_proposal(&alice, orig_spec.clone(), 1_700_000_000)
+        .unwrap();
 
     // Approving with wrong expected hash must fail.
     assert_eq!(
@@ -267,8 +315,14 @@ fn f18_cryptographic_hash_binding_rejects_any_proposal_mutation() {
     );
 
     // Approve with correct hash.
-    mgr.approve_proposal(&prop.id, &bob, Some(&prop.proposal_hash_hex), "ok", 1_700_000_010)
-        .unwrap();
+    mgr.approve_proposal(
+        &prop.id,
+        &bob,
+        Some(&prop.proposal_hash_hex),
+        "ok",
+        1_700_000_010,
+    )
+    .unwrap();
 
     // Attempting to execute with a mutated target, param, or reason must fail and never run closure.
     let shared = SharedApprovalManager::new(mgr);
@@ -300,7 +354,12 @@ fn f18_cryptographic_hash_binding_rejects_any_proposal_mutation() {
     {
         let mut guard = shared.lock();
         let amended = guard
-            .amend_proposal(&prop.id, &alice, ban_spec("12", "updated evidence"), 1_700_000_025)
+            .amend_proposal(
+                &prop.id,
+                &alice,
+                ban_spec("12", "updated evidence"),
+                1_700_000_025,
+            )
             .expect("requester can amend");
         assert_eq!(amended.state, ApprovalState::Pending);
         assert!(amended.approvals.is_empty());
@@ -321,13 +380,33 @@ fn f18_cryptographic_hash_binding_rejects_any_proposal_mutation() {
 #[test]
 fn f18_atomic_single_execution_lock_prevents_concurrent_and_replay_execution() {
     let mut mgr = ApprovalManager::new(ApprovalPolicyConfig::default_enabled());
-    let alice = actor("alice", 3, AdminInterface::WebPanel, Some("s-a"), Some("tok-a"));
-    let bob = actor("bob", 3, AdminInterface::WebPanel, Some("s-b"), Some("tok-b"));
+    let alice = actor(
+        "alice",
+        3,
+        AdminInterface::WebPanel,
+        Some("s-a"),
+        Some("tok-a"),
+    );
+    let bob = actor(
+        "bob",
+        3,
+        AdminInterface::WebPanel,
+        Some("s-b"),
+        Some("tok-b"),
+    );
     let spec = ban_spec("77", "exploit");
 
-    let prop = mgr.create_proposal(&alice, spec.clone(), 1_700_000_000).unwrap();
-    mgr.approve_proposal(&prop.id, &bob, Some(&prop.proposal_hash_hex), "approved", 1_700_000_005)
+    let prop = mgr
+        .create_proposal(&alice, spec.clone(), 1_700_000_000)
         .unwrap();
+    mgr.approve_proposal(
+        &prop.id,
+        &bob,
+        Some(&prop.proposal_hash_hex),
+        "approved",
+        1_700_000_005,
+    )
+    .unwrap();
 
     let shared = Arc::new(SharedApprovalManager::new(mgr));
     let threads = 16usize;
@@ -376,7 +455,11 @@ fn f18_atomic_single_execution_lock_prevents_concurrent_and_replay_execution() {
         h.join().expect("thread finished");
     }
 
-    assert_eq!(exec_count.load(Ordering::SeqCst), 1, "side effect must run strictly once");
+    assert_eq!(
+        exec_count.load(Ordering::SeqCst),
+        1,
+        "side effect must run strictly once"
+    );
     assert_eq!(success_count.load(Ordering::SeqCst), 1);
     assert_eq!(conflict_count.load(Ordering::SeqCst), threads - 1);
 
@@ -392,12 +475,27 @@ fn f18_atomic_single_execution_lock_prevents_concurrent_and_replay_execution() {
 #[test]
 fn f18_panic_during_execution_transitions_to_terminal_failed_without_replay() {
     let mut mgr = ApprovalManager::new(ApprovalPolicyConfig::default_enabled());
-    let alice = actor("alice", 3, AdminInterface::WebPanel, Some("s-a"), Some("tok-a"));
-    let bob = actor("bob", 3, AdminInterface::WebPanel, Some("s-b"), Some("tok-b"));
+    let alice = actor(
+        "alice",
+        3,
+        AdminInterface::WebPanel,
+        Some("s-a"),
+        Some("tok-a"),
+    );
+    let bob = actor(
+        "bob",
+        3,
+        AdminInterface::WebPanel,
+        Some("s-b"),
+        Some("tok-b"),
+    );
     let spec = ban_spec("55", "panic test");
 
-    let prop = mgr.create_proposal(&alice, spec.clone(), 1_700_000_000).unwrap();
-    mgr.approve_proposal(&prop.id, &bob, None, "ok", 1_700_000_005).unwrap();
+    let prop = mgr
+        .create_proposal(&alice, spec.clone(), 1_700_000_000)
+        .unwrap();
+    mgr.approve_proposal(&prop.id, &bob, None, "ok", 1_700_000_005)
+        .unwrap();
 
     let shared = Arc::new(SharedApprovalManager::new(mgr));
     let shared_c = Arc::clone(&shared);
@@ -405,9 +503,15 @@ fn f18_panic_during_execution_transitions_to_terminal_failed_without_replay() {
     let spec_c = spec.clone();
     let alice_c = alice.clone();
     let panicked = thread::spawn(move || {
-        let _ = shared_c.execute_approved(&prop_id, &alice_c, &spec_c, 1_700_000_010, || -> Result<String, String> {
-            panic!("simulated crash mid-execution");
-        });
+        let _ = shared_c.execute_approved(
+            &prop_id,
+            &alice_c,
+            &spec_c,
+            1_700_000_010,
+            || -> Result<String, String> {
+                panic!("simulated crash mid-execution");
+            },
+        );
     })
     .join();
     assert!(panicked.is_err());
@@ -419,7 +523,9 @@ fn f18_panic_during_execution_transitions_to_terminal_failed_without_replay() {
     drop(guard);
 
     assert_eq!(
-        shared.execute_approved(&prop.id, &alice, &spec, 1_700_000_012, || Ok("nope".to_owned())),
+        shared.execute_approved(&prop.id, &alice, &spec, 1_700_000_012, || Ok(
+            "nope".to_owned()
+        )),
         Err(ApprovalError::AlreadyFailed)
     );
 }
@@ -439,9 +545,27 @@ fn f18_expiration_cancellation_denial_and_rbac_enforcement() {
     );
     let mut mgr = ApprovalManager::new(policy);
 
-    let alice = actor("alice", 3, AdminInterface::WebPanel, Some("s-a"), Some("tok-a"));
-    let mod_user = actor("mod_joe", 2, AdminInterface::WebPanel, Some("s-m"), Some("tok-m"));
-    let bob = actor("bob", 3, AdminInterface::WebPanel, Some("s-b"), Some("tok-b"));
+    let alice = actor(
+        "alice",
+        3,
+        AdminInterface::WebPanel,
+        Some("s-a"),
+        Some("tok-a"),
+    );
+    let mod_user = actor(
+        "mod_joe",
+        2,
+        AdminInterface::WebPanel,
+        Some("s-m"),
+        Some("tok-m"),
+    );
+    let bob = actor(
+        "bob",
+        3,
+        AdminInterface::WebPanel,
+        Some("s-b"),
+        Some("tok-b"),
+    );
     let carol = actor("carol", 4, AdminInterface::AdminHttp, None, Some("tok-c"));
 
     // 1. Expiration on Pending proposal (eager check without sweep).
@@ -460,7 +584,12 @@ fn f18_expiration_cancellation_denial_and_rbac_enforcement() {
     mgr.approve_proposal(&p_exp_exec.id, &bob, None, "ok", 1_700_000_030)
         .unwrap();
     assert_eq!(
-        mgr.claim_for_execution(&p_exp_exec.id, &alice, &ban_spec("2", "exp-exec"), 1_700_000_125),
+        mgr.claim_for_execution(
+            &p_exp_exec.id,
+            &alice,
+            &ban_spec("2", "exp-exec"),
+            1_700_000_125
+        ),
         Err(ApprovalError::Expired)
     );
 
@@ -539,7 +668,13 @@ fn f18_consistent_enforcement_across_all_interfaces_and_policy_self_protection()
     let web_alice = actor("alice", 4, AdminInterface::WebPanel, Some("s1"), Some("t1"));
     let http_alice = actor("alice", 4, AdminInterface::AdminHttp, None, Some("t2"));
     let rcon_alice = actor("alice", 4, AdminInterface::Rcon, None, Some("t3"));
-    let ingame_alice = actor("cta:alice999", 4, AdminInterface::InGameAdmin, None, Some("t4"));
+    let ingame_alice = actor(
+        "cta:alice999",
+        4,
+        AdminInterface::InGameAdmin,
+        None,
+        Some("t4"),
+    );
     let bob = actor("bob", 4, AdminInterface::WebPanel, Some("s2"), Some("t5"));
 
     let cmd_spec = ApprovalProposalSpec::new(
@@ -566,32 +701,60 @@ fn f18_consistent_enforcement_across_all_interfaces_and_policy_self_protection()
         GateOutcome::ApprovalRequired(p) => p,
         other => panic!("disabling active dual-control must require approval, got {other:?}"),
     };
-    assert!(mgr.policy().enabled, "policy must stay enabled until second admin approves");
+    assert!(
+        mgr.policy().enabled,
+        "policy must stay enabled until second admin approves"
+    );
 
     // Once Bob approves, applying the policy update succeeds.
-    mgr.approve_proposal(&policy_prop.id, &bob, Some(&policy_prop.proposal_hash_hex), "approved disable", 1_700_000_020)
-        .unwrap();
-    mgr.apply_approved_policy_update(&policy_prop.id, &web_alice, weakened, "disable it", 1_700_000_025)
-        .expect("approved policy update must succeed");
+    mgr.approve_proposal(
+        &policy_prop.id,
+        &bob,
+        Some(&policy_prop.proposal_hash_hex),
+        "approved disable",
+        1_700_000_020,
+    )
+    .unwrap();
+    mgr.apply_approved_policy_update(
+        &policy_prop.id,
+        &web_alice,
+        weakened,
+        "disable it",
+        1_700_000_025,
+    )
+    .expect("approved policy update must succeed");
     assert!(!mgr.policy().enabled);
 }
 
 #[test]
 fn f18_persistence_roundtrip_and_crash_recovery_of_executing_state() {
-    let dir = std::env::temp_dir().join(format!(
-        "americasm_f18_persist_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("americasm_f18_persist_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let store_path = dir.join("approvals_state.tsv");
 
     let mut mgr = ApprovalManager::new(ApprovalPolicyConfig::default_enabled());
-    let alice = actor("alice", 3, AdminInterface::WebPanel, Some("s-a"), Some("tok-a"));
-    let bob = actor("bob", 3, AdminInterface::WebPanel, Some("s-b"), Some("tok-b"));
+    let alice = actor(
+        "alice",
+        3,
+        AdminInterface::WebPanel,
+        Some("s-a"),
+        Some("tok-a"),
+    );
+    let bob = actor(
+        "bob",
+        3,
+        AdminInterface::WebPanel,
+        Some("s-b"),
+        Some("tok-b"),
+    );
 
     let p1 = mgr
-        .create_proposal(&alice, ban_spec("101", "pending across restart"), 1_700_000_000)
+        .create_proposal(
+            &alice,
+            ban_spec("101", "pending across restart"),
+            1_700_000_000,
+        )
         .unwrap();
     let p2 = mgr
         .create_proposal(&alice, ban_spec("102", "crashed mid-exec"), 1_700_000_001)
@@ -599,14 +762,20 @@ fn f18_persistence_roundtrip_and_crash_recovery_of_executing_state() {
     mgr.approve_proposal(&p2.id, &bob, None, "approved", 1_700_000_002)
         .unwrap();
     let _claim = mgr
-        .claim_for_execution(&p2.id, &alice, &ban_spec("102", "crashed mid-exec"), 1_700_000_003)
+        .claim_for_execution(
+            &p2.id,
+            &alice,
+            &ban_spec("102", "crashed mid-exec"),
+            1_700_000_003,
+        )
         .unwrap();
 
-    mgr.save_to_file(&store_path).expect("atomic save must succeed");
+    mgr.save_to_file(&store_path)
+        .expect("atomic save must succeed");
 
     // Reload into a brand-new manager simulating server restart.
-    let reloaded = ApprovalManager::load_from_file(&store_path, 1_700_000_010)
-        .expect("reload must succeed");
+    let reloaded =
+        ApprovalManager::load_from_file(&store_path, 1_700_000_010).expect("reload must succeed");
     assert!(reloaded.policy().enabled);
 
     let r1 = reloaded.get_proposal(&p1.id, 1_700_000_010).unwrap();
@@ -663,7 +832,10 @@ fn f20_temp_role_and_individual_permission_grants_with_mid_session_utc_expiratio
             1_700_000_000,
         )
         .expect("valid temp role grant");
-    assert_eq!(role_grant.status_at(1_700_000_050), TempGrantStatus::Scheduled);
+    assert_eq!(
+        role_grant.status_at(1_700_000_050),
+        TempGrantStatus::Scheduled
+    );
 
     // 2. Grant individual permission `command.kick` for [1_700_000_100, 1_700_000_400) UTC.
     let perm_grant = mgr
@@ -685,24 +857,38 @@ fn f20_temp_role_and_individual_permission_grants_with_mid_session_utc_expiratio
     let base_role = 1u8;
 
     // Before start: still base Viewer, no command.kick.
-    assert_eq!(mgr.effective_role_at("staff_alex", base_role, 1_700_000_099), 1);
+    assert_eq!(
+        mgr.effective_role_at("staff_alex", base_role, 1_700_000_099),
+        1
+    );
     assert!(!mgr.check_permission_at("staff_alex", base_role, None, "command.kick", 1_700_000_099));
 
     // At exact start: elevated to Moderator (2) and has command.kick!
-    assert_eq!(mgr.effective_role_at("staff_alex", base_role, 1_700_000_100), 2);
+    assert_eq!(
+        mgr.effective_role_at("staff_alex", base_role, 1_700_000_100),
+        2
+    );
     assert!(mgr.check_permission_at("staff_alex", base_role, None, "command.kick", 1_700_000_100));
     assert!(mgr.check_role_at("staff_alex", base_role, 2, 1_700_000_399));
 
     // At T=400 (mid-session, NO logout!): individual permission expires automatically while role remains active!
     assert!(!mgr.check_permission_at("staff_alex", base_role, None, "command.kick", 1_700_000_400));
-    assert_eq!(mgr.effective_role_at("staff_alex", base_role, 1_700_000_400), 2);
     assert_eq!(
-        mgr.get_grant(&perm_grant.id).unwrap().status_at(1_700_000_400),
+        mgr.effective_role_at("staff_alex", base_role, 1_700_000_400),
+        2
+    );
+    assert_eq!(
+        mgr.get_grant(&perm_grant.id)
+            .unwrap()
+            .status_at(1_700_000_400),
         TempGrantStatus::Expired
     );
 
     // At T=700 (mid-session, NO logout!): temporary Moderator role expires automatically; drops back to base Viewer!
-    assert_eq!(mgr.effective_role_at("staff_alex", base_role, 1_700_000_700), 1);
+    assert_eq!(
+        mgr.effective_role_at("staff_alex", base_role, 1_700_000_700),
+        1
+    );
     assert!(!mgr.check_role_at("staff_alex", base_role, 2, 1_700_000_700));
     assert!(mgr.check_role_at("staff_alex", base_role, 1, 1_700_000_700));
 }
@@ -740,13 +926,25 @@ fn f20_recurring_staff_shifts_daytime_and_overnight_utc() {
     .unwrap();
 
     // Mon 13:59 -> off shift; Mon 14:00 -> on shift; Mon 18:00 -> off shift; Tue 15:00 -> off shift; Wed 15:00 -> on shift.
-    assert_eq!(mgr.effective_role_at("day_mod", 1, mon_0000 + 14 * hour - 60), 1);
+    assert_eq!(
+        mgr.effective_role_at("day_mod", 1, mon_0000 + 14 * hour - 60),
+        1
+    );
     assert_eq!(mgr.effective_role_at("day_mod", 1, mon_0000 + 14 * hour), 2);
     assert_eq!(mgr.effective_role_at("day_mod", 1, mon_0000 + 18 * hour), 1);
-    assert_eq!(mgr.effective_role_at("day_mod", 1, mon_0000 + day + 15 * hour), 1);
-    assert_eq!(mgr.effective_role_at("day_mod", 1, mon_0000 + 2 * day + 15 * hour), 2);
+    assert_eq!(
+        mgr.effective_role_at("day_mod", 1, mon_0000 + day + 15 * hour),
+        1
+    );
+    assert_eq!(
+        mgr.effective_role_at("day_mod", 1, mon_0000 + 2 * day + 15 * hour),
+        2
+    );
     // Past outer window (day 14 Monday 15:00) -> expired permanently!
-    assert_eq!(mgr.effective_role_at("day_mod", 1, mon_0000 + 14 * day + 15 * hour), 1);
+    assert_eq!(
+        mgr.effective_role_at("day_mod", 1, mon_0000 + 14 * day + 15 * hour),
+        1
+    );
 
     // Overnight shift: Friday (bit 4) 22:00..06:00 UTC (crosses midnight into Saturday morning!).
     let overnight = RecurringShiftUtc::new(1 << 4, 22 * 60, 6 * 60).expect("valid overnight shift");
@@ -766,7 +964,13 @@ fn f20_recurring_staff_shifts_daytime_and_overnight_utc() {
 
     let fri_0000 = mon_0000 + 4 * day;
     let sat_0000 = mon_0000 + 5 * day;
-    assert!(!mgr.check_permission_at("night_mod", 1, None, "command.warn", fri_0000 + 21 * hour + 30 * 60));
+    assert!(!mgr.check_permission_at(
+        "night_mod",
+        1,
+        None,
+        "command.warn",
+        fri_0000 + 21 * hour + 30 * 60
+    ));
     assert!(mgr.check_permission_at("night_mod", 1, None, "command.warn", fri_0000 + 22 * hour));
     assert!(mgr.check_permission_at("night_mod", 1, None, "command.warn", sat_0000 + 3 * hour));
     assert!(!mgr.check_permission_at("night_mod", 1, None, "command.warn", sat_0000 + 6 * hour));
@@ -804,7 +1008,11 @@ fn f20_immediate_revocation_takes_effect_on_next_action_without_logout() {
     assert!(!mgr.check_role_at("temp_admin", 1, 3, 1_700_000_061));
     assert_eq!(mgr.effective_role_at("temp_admin", 1, 1_700_000_061), 1);
 
-    let actions: Vec<&str> = mgr.audit_history().iter().map(|e| e.action.as_str()).collect();
+    let actions: Vec<&str> = mgr
+        .audit_history()
+        .iter()
+        .map(|e| e.action.as_str())
+        .collect();
     assert!(actions.contains(&"temp_grant_created"));
     assert!(actions.contains(&"temp_grant_revoked"));
 }
@@ -812,11 +1020,13 @@ fn f20_immediate_revocation_takes_effect_on_next_action_without_logout() {
 #[test]
 fn f20_strict_anti_privilege_escalation_blocks_owner_permanent_lacked_self_and_laundering() {
     let mut mgr = TempPermissionManager::new();
-    mgr.register_identity_alias("cta:alice_ingame", "alice").unwrap();
+    mgr.register_identity_alias("cta:alice_ingame", "alice")
+        .unwrap();
 
     let owner = superadmin_granter("owner");
     let admin_limited = admin_granter("alice", &["command.kick", "command.warn"]);
-    let mod_actor = GranterAuthority::permanent("mod_sam", 2, std::collections::BTreeSet::new()).unwrap();
+    let mod_actor =
+        GranterAuthority::permanent("mod_sam", 2, std::collections::BTreeSet::new()).unwrap();
     let temp_admin_granter = GranterAuthority::from_temporary_session("bob", 1, 3);
 
     // 1. Cannot parse or grant Superadmin/Owner as a temporary role.
@@ -837,7 +1047,11 @@ fn f20_strict_anti_privilege_escalation_blocks_owner_permanent_lacked_self_and_l
             },
             1_700_000_000,
         );
-        assert_eq!(res, Err(TempPermError::OwnerElevationForbidden), "must reject {forbidden}");
+        assert_eq!(
+            res,
+            Err(TempPermError::OwnerElevationForbidden),
+            "must reject {forbidden}"
+        );
     }
 
     // 3. Cannot create permanent / zero-end / inverted / >30-day grant.
@@ -904,8 +1118,8 @@ fn f20_strict_anti_privilege_escalation_blocks_owner_permanent_lacked_self_and_l
         Err(TempPermError::PrivilegeEscalationForbidden)
     );
     // Admin CAN grant a permission they genuinely hold (`command.kick`).
-    assert!(mgr
-        .grant(
+    assert!(
+        mgr.grant(
             &admin_limited,
             TempGrantRequest {
                 grantee: "bob".to_owned(),
@@ -917,7 +1131,8 @@ fn f20_strict_anti_privilege_escalation_blocks_owner_permanent_lacked_self_and_l
             },
             1_700_000_000,
         )
-        .is_ok());
+        .is_ok()
+    );
 
     // 5. Moderator cannot grant Admin (or mint staff grants).
     assert_eq!(
@@ -1010,10 +1225,7 @@ fn f20_execution_time_recheck_integrates_with_ace_and_respects_explicit_deny() {
 
 #[test]
 fn f20_persistence_across_server_restart_and_tamper_rejection() {
-    let dir = std::env::temp_dir().join(format!(
-        "americasm_f20_persist_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("americasm_f20_persist_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("temp_permissions.tsv");
@@ -1055,9 +1267,12 @@ fn f20_persistence_across_server_restart_and_tamper_rejection() {
     mgr.save_to_file(&path).expect("save temp perms");
 
     // Simulate server restart: reload into fresh manager.
-    let reloaded = TempPermissionManager::load_from_file(&path, 1_700_000_200)
-        .expect("reload temp perms");
-    assert_eq!(reloaded.get_grant(&g1.id).unwrap().recurring_shift, Some(shift));
+    let reloaded =
+        TempPermissionManager::load_from_file(&path, 1_700_000_200).expect("reload temp perms");
+    assert_eq!(
+        reloaded.get_grant(&g1.id).unwrap().recurring_shift,
+        Some(shift)
+    );
     assert_eq!(
         reloaded.get_grant(&g2.id).unwrap().status_at(1_700_000_200),
         TempGrantStatus::Revoked
@@ -1083,7 +1298,13 @@ fn f20_persistence_across_server_restart_and_tamper_rejection() {
 #[test]
 fn f18_regression_default_action_rule_weakening_requires_approval() {
     let mut mgr = ApprovalManager::new(ApprovalPolicyConfig::default_enabled());
-    let owner = actor("owner", 4, AdminInterface::WebPanel, Some("s-o"), Some("tok-o"));
+    let owner = actor(
+        "owner",
+        4,
+        AdminInterface::WebPanel,
+        Some("s-o"),
+        Some("tok-o"),
+    );
 
     // StopResource is in required_actions using implicit default rule (required_approver_role = 3).
     // Adding an explicit per_action_rules entry lowering it to role 2 (Moderator) MUST be treated as weakening!
@@ -1100,14 +1321,21 @@ fn f18_regression_default_action_rule_weakening_requires_approval() {
     assert!(mgr.policy().is_weakening_change(&lowered));
 
     let gate = mgr
-        .request_policy_update(&owner, lowered, "try lowering stop_resource approver tier", 1_700_000_000)
+        .request_policy_update(
+            &owner,
+            lowered,
+            "try lowering stop_resource approver tier",
+            1_700_000_000,
+        )
         .expect("should queue proposal");
     assert!(
         matches!(gate, GateOutcome::ApprovalRequired(_)),
         "lowering an implicit default action rule must require second-person approval"
     );
     assert!(
-        !mgr.policy().per_action_rules.contains_key(&SensitiveAction::StopResource),
+        !mgr.policy()
+            .per_action_rules
+            .contains_key(&SensitiveAction::StopResource),
         "policy must remain unchanged until approved"
     );
 }
@@ -1115,8 +1343,20 @@ fn f18_regression_default_action_rule_weakening_requires_approval() {
 #[test]
 fn f18_regression_late_registered_alias_and_tampered_reload_invariants() {
     let mut mgr = ApprovalManager::new(ApprovalPolicyConfig::default_enabled());
-    let alice = actor("alice", 3, AdminInterface::WebPanel, Some("s-1"), Some("tok-1"));
-    let person_alice = actor("person_alice", 3, AdminInterface::AdminHttp, None, Some("tok-2"));
+    let alice = actor(
+        "alice",
+        3,
+        AdminInterface::WebPanel,
+        Some("s-1"),
+        Some("tok-1"),
+    );
+    let person_alice = actor(
+        "person_alice",
+        3,
+        AdminInterface::AdminHttp,
+        None,
+        Some("tok-2"),
+    );
 
     // Proposal created BEFORE alias is registered.
     let prop = mgr
@@ -1129,15 +1369,18 @@ fn f18_regression_late_registered_alias_and_tampered_reload_invariants() {
 
     // person_alice MUST be blocked from approving alice's earlier proposal!
     assert_eq!(
-        mgr.approve_proposal(&prop.id, &person_alice, None, "late alias self-approve", 1_700_000_010),
+        mgr.approve_proposal(
+            &prop.id,
+            &person_alice,
+            None,
+            "late alias self-approve",
+            1_700_000_010
+        ),
         Err(ApprovalError::SelfApprovalForbidden)
     );
 
     // Tampered persistence reload checks.
-    let dir = std::env::temp_dir().join(format!(
-        "americasm_f18_tamper_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("americasm_f18_tamper_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -1167,7 +1410,13 @@ fn f18_regression_late_registered_alias_and_tampered_reload_invariants() {
         },
     );
     let mut mgr2 = ApprovalManager::new(policy2);
-    let bob = actor("bob", 3, AdminInterface::WebPanel, Some("s-b"), Some("tok-b"));
+    let bob = actor(
+        "bob",
+        3,
+        AdminInterface::WebPanel,
+        Some("s-b"),
+        Some("tok-b"),
+    );
     let stop_spec = ApprovalProposalSpec::new(
         SensitiveAction::StopResource,
         "americasm-economy",
@@ -1175,8 +1424,11 @@ fn f18_regression_late_registered_alias_and_tampered_reload_invariants() {
         "multi-sig test",
     )
     .unwrap();
-    let p2 = mgr2.create_proposal(&alice, stop_spec, 1_700_000_000).unwrap();
-    mgr2.approve_proposal(&p2.id, &bob, None, "sig1", 1_700_000_005).unwrap();
+    let p2 = mgr2
+        .create_proposal(&alice, stop_spec, 1_700_000_000)
+        .unwrap();
+    mgr2.approve_proposal(&p2.id, &bob, None, "sig1", 1_700_000_005)
+        .unwrap();
     let path_b_src = dir.join("multi_src.tsv");
     mgr2.save_to_file(&path_b_src).unwrap();
     let src_text = std::fs::read_to_string(&path_b_src).unwrap();
@@ -1187,7 +1439,9 @@ fn f18_regression_late_registered_alias_and_tampered_reload_invariants() {
         .to_owned();
     let dup_sig_text = format!(
         "{}\n{sig_line}\n",
-        src_text.replace("\tpending\t0\t\t", "\tapproved\t0\t\t").trim_end()
+        src_text
+            .replace("\tpending\t0\t\t", "\tapproved\t0\t\t")
+            .trim_end()
     );
     let path_b = dir.join("forged_dup_sig.tsv");
     std::fs::write(&path_b, dup_sig_text).unwrap();
@@ -1197,7 +1451,11 @@ fn f18_regression_late_registered_alias_and_tampered_reload_invariants() {
     );
 
     // Variant C: Forged PARAM with whitespace in key MUST fail reload!
-    let bad_param_text = format!("{}\nPARAM\t{}\tbad key\tval\n", valid_text.trim_end(), prop.id);
+    let bad_param_text = format!(
+        "{}\nPARAM\t{}\tbad key\tval\n",
+        valid_text.trim_end(),
+        prop.id
+    );
     let path_c = dir.join("forged_param.tsv");
     std::fs::write(&path_c, bad_param_text).unwrap();
     assert!(
@@ -1211,9 +1469,27 @@ fn f18_regression_late_registered_alias_and_tampered_reload_invariants() {
 #[test]
 fn f18_regression_moderator_cannot_propose_or_execute_admin_or_superadmin_actions() {
     let mut mgr = ApprovalManager::new(ApprovalPolicyConfig::default_enabled());
-    let mod_user = actor("mod_joe", 2, AdminInterface::WebPanel, Some("s-m"), Some("tok-m"));
-    let admin_a = actor("alice", 3, AdminInterface::WebPanel, Some("s-a"), Some("tok-a"));
-    let admin_b = actor("bob", 3, AdminInterface::WebPanel, Some("s-b"), Some("tok-b"));
+    let mod_user = actor(
+        "mod_joe",
+        2,
+        AdminInterface::WebPanel,
+        Some("s-m"),
+        Some("tok-m"),
+    );
+    let admin_a = actor(
+        "alice",
+        3,
+        AdminInterface::WebPanel,
+        Some("s-a"),
+        Some("tok-a"),
+    );
+    let admin_b = actor(
+        "bob",
+        3,
+        AdminInterface::WebPanel,
+        Some("s-b"),
+        Some("tok-b"),
+    );
 
     let stop_spec = ApprovalProposalSpec::new(
         SensitiveAction::StopResource,
@@ -1247,8 +1523,11 @@ fn f18_regression_moderator_cannot_propose_or_execute_admin_or_superadmin_action
     );
 
     // Even once two Admins propose & approve StopResource, a Moderator cannot execute it!
-    let prop = mgr.create_proposal(&admin_a, stop_spec.clone(), 1_700_000_005).unwrap();
-    mgr.approve_proposal(&prop.id, &admin_b, None, "ok", 1_700_000_010).unwrap();
+    let prop = mgr
+        .create_proposal(&admin_a, stop_spec.clone(), 1_700_000_005)
+        .unwrap();
+    mgr.approve_proposal(&prop.id, &admin_b, None, "ok", 1_700_000_010)
+        .unwrap();
     assert_eq!(
         mgr.claim_for_execution(&prop.id, &mod_user, &stop_spec, 1_700_000_015),
         Err(ApprovalError::InsufficientRole {
@@ -1269,7 +1548,9 @@ fn f20_regression_trailing_wildcard_prefix_cannot_bypass_owner_or_superadmin_gua
     let admin_broad = admin_granter("admin_sue", &["admin.*", "ace.*", "command.*"]);
 
     // 1. Trailing-wildcard owner/superadmin/root prefixes MUST fail on grant.
-    for pat in ["o*", "ow*", "own*", "s*", "su*", "super*", "r*", "ro*", "root*"] {
+    for pat in [
+        "o*", "ow*", "own*", "s*", "su*", "super*", "r*", "ro*", "root*",
+    ] {
         let res = mgr.grant(
             &owner,
             TempGrantRequest {
@@ -1311,10 +1592,7 @@ fn f20_regression_trailing_wildcard_prefix_cannot_bypass_owner_or_superadmin_gua
     }
 
     // 3. Tampered persistence file smuggling "o*" or "su*" or "root*" MUST fail reload.
-    let dir = std::env::temp_dir().join(format!(
-        "americasm_f20_wc_tamper_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("americasm_f20_wc_tamper_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     for (idx, pat) in ["o*", "su*", "root*"].iter().enumerate() {
@@ -1387,7 +1665,9 @@ fn f18_and_f20_admin_http_server_enforces_dual_approval_and_temp_shift_window() 
     use americasm_server::{AdminApiRequest, AdminHttpServer};
 
     let mut policy = ApprovalPolicyConfig::default_enabled();
-    policy.required_actions.insert(SensitiveAction::PermanentBan);
+    policy
+        .required_actions
+        .insert(SensitiveAction::PermanentBan);
     let approvals = Arc::new(SharedApprovalManager::new(ApprovalManager::new(policy)));
     let temp_perms = Arc::new(Mutex::new(TempPermissionManager::new()));
 
@@ -1460,8 +1740,16 @@ fn f18_and_f20_admin_http_server_enforces_dual_approval_and_temp_shift_window() 
     assert_eq!(ban_executions.load(Ordering::SeqCst), 0);
 
     // Propose & get second-admin approval from Bob; then execute ONCE via AdminHttpServer!
-    let alice = ActorContext::new("alice", 3, AdminInterface::AdminHttp, Some("s1".into()), None).unwrap();
-    let bob = ActorContext::new("bob", 3, AdminInterface::AdminHttp, Some("s2".into()), None).unwrap();
+    let alice = ActorContext::new(
+        "alice",
+        3,
+        AdminInterface::AdminHttp,
+        Some("s1".into()),
+        None,
+    )
+    .unwrap();
+    let bob =
+        ActorContext::new("bob", 3, AdminInterface::AdminHttp, Some("s2".into()), None).unwrap();
     let mut params = BTreeMap::new();
     params.insert("player_id".to_owned(), "7".to_owned());
     let spec = ApprovalProposalSpec::new(
@@ -1497,20 +1785,32 @@ fn f18_and_f20_admin_http_server_enforces_dual_approval_and_temp_shift_window() 
     // F20: Temp shift headers allowed during UTC window [100, 700), denied after 700!
     let shift_hdrs = "X-AmericasM-Actor: dana\r\nX-AmericasM-Permanent-Role: viewer\r\nX-AmericasM-Required-Role: moderator\r\n";
     let kick_body = r#"{"player_id":7,"actor":"dana","reason":"rule check"}"#;
-    let (st, _) = send(&mut http, "/v1/kick", shift_hdrs, kick_body, &ban_executions);
+    let (st, _) = send(
+        &mut http,
+        "/v1/kick",
+        shift_hdrs,
+        kick_body,
+        &ban_executions,
+    );
     assert_eq!(st, 200);
 
     // Advance UTC clock past shift end -> immediate 403!
     http.set_clock_override(Some(1_700_000_700));
-    let (st, resp) = send(&mut http, "/v1/kick", shift_hdrs, kick_body, &ban_executions);
+    let (st, resp) = send(
+        &mut http,
+        "/v1/kick",
+        shift_hdrs,
+        kick_body,
+        &ban_executions,
+    );
     assert_eq!(st, 403, "expired shift must fail immediately: {resp}");
 }
 
 #[test]
 fn f18_and_f20_admin_http_authoritative_endpoints_and_feature_route_gating() {
     use std::net::{IpAddr, Ipv4Addr};
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
     use americasm_server::{AdminApiRequest, AdminHttpServer};
@@ -1592,7 +1892,10 @@ fn f18_and_f20_admin_http_authoritative_endpoints_and_feature_route_gating() {
         r#"{"actor":"alice","actor_role":"admin","enabled":true}"#,
         &ban_count,
     );
-    assert_eq!(st, 409, "/v1/whitelist/applications/config must be gated: {w_err}");
+    assert_eq!(
+        st, 409,
+        "/v1/whitelist/applications/config must be gated: {w_err}"
+    );
 
     let (st, c_err) = call(
         &mut http,
@@ -1602,7 +1905,10 @@ fn f18_and_f20_admin_http_authoritative_endpoints_and_feature_route_gating() {
         r#"{"resource":"americasm-economy","actor":"alice","actor_role":"admin","values":{"starting_cash":500}}"#,
         &ban_count,
     );
-    assert_eq!(st, 409, "/v1/ops/resource-config/apply must be gated: {c_err}");
+    assert_eq!(
+        st, 409,
+        "/v1/ops/resource-config/apply must be gated: {c_err}"
+    );
 
     // 3. Full authoritative F18 lifecycle via /v1/approvals/{propose,approve,amend,execute}.
     let (st, prop_body) = call(
@@ -1729,7 +2035,10 @@ fn f18_and_f20_admin_http_authoritative_endpoints_and_feature_route_gating() {
         &ban_count,
     );
     assert_eq!(st, 200);
-    assert!(chk_body.contains(r#""effective_role_name":"moderator""#), "{chk_body}");
+    assert!(
+        chk_body.contains(r#""effective_role_name":"moderator""#),
+        "{chk_body}"
+    );
     assert!(chk_body.contains(r#""allowed":true"#), "{chk_body}");
 
     // Revoke -> immediate denial on next check & inside shared TempPermissionManager!
@@ -1753,11 +2062,13 @@ fn f18_and_f20_admin_http_authoritative_endpoints_and_feature_route_gating() {
     );
     assert_eq!(st, 200);
     assert!(chk_after.contains(r#""allowed":false"#), "{chk_after}");
-    assert!(!http
-        .temp_permissions()
-        .lock()
-        .unwrap()
-        .check_role_at("dana", 1, 2, 1_700_000_200));
+    assert!(
+        !http
+            .temp_permissions()
+            .lock()
+            .unwrap()
+            .check_role_at("dana", 1, 2, 1_700_000_200)
+    );
 }
 
 // ============================================================================
@@ -1767,15 +2078,19 @@ fn f18_and_f20_admin_http_authoritative_endpoints_and_feature_route_gating() {
 #[test]
 fn sec_crit_04_f18_payload_swap_blocked_for_switches_world_upload_and_feature_routes() {
     use std::net::{IpAddr, Ipv4Addr};
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
     use americasm_server::{AdminApiRequest, AdminHttpServer};
 
     let mut policy = ApprovalPolicyConfig::default_enabled();
-    policy.required_actions.insert(SensitiveAction::ModifyServerPolicy);
-    policy.required_actions.insert(SensitiveAction::UploadResource);
+    policy
+        .required_actions
+        .insert(SensitiveAction::ModifyServerPolicy);
+    policy
+        .required_actions
+        .insert(SensitiveAction::UploadResource);
     let approvals = Arc::new(SharedApprovalManager::new(ApprovalManager::new(policy)));
 
     let mut http = AdminHttpServer::bind("127.0.0.1:0", "crit04-token").unwrap();
@@ -1784,8 +2099,20 @@ fn sec_crit_04_f18_payload_swap_blocked_for_switches_world_upload_and_feature_ro
     let host = http.local_addr().to_string();
     let executed = Arc::new(AtomicUsize::new(0));
 
-    let alice = actor("alice", 3, AdminInterface::AdminHttp, Some("s-a"), Some("t-a"));
-    let bob = actor("bob", 3, AdminInterface::AdminHttp, Some("s-b"), Some("t-b"));
+    let alice = actor(
+        "alice",
+        3,
+        AdminInterface::AdminHttp,
+        Some("s-a"),
+        Some("t-a"),
+    );
+    let bob = actor(
+        "bob",
+        3,
+        AdminInterface::AdminHttp,
+        Some("s-b"),
+        Some("t-b"),
+    );
 
     // 1. Approve benign SetWorldPolicy (empty params in unpatched code!) -> attempt payload swap to POST /v1/switches!
     let mut benign_world = BTreeMap::new();
@@ -1889,7 +2216,10 @@ fn sec_crit_04_f18_payload_swap_blocked_for_switches_world_upload_and_feature_ro
         "application/json",
         &executed,
     );
-    assert_eq!(st, 409, "SEC-CRIT-04: empty-params proposal must NOT execute /v1/switches: {resp}");
+    assert_eq!(
+        st, 409,
+        "SEC-CRIT-04: empty-params proposal must NOT execute /v1/switches: {resp}"
+    );
     assert_eq!(executed.load(Ordering::SeqCst), 0);
 
     // 2. UploadResource: approving `{"resource":"demo"}` (without pack content digest) MUST NOT upload arbitrary files!
@@ -1931,7 +2261,10 @@ fn sec_crit_04_f18_payload_swap_blocked_for_switches_world_upload_and_feature_ro
         "application/octet-stream",
         &executed,
     );
-    assert_eq!(st, 409, "SEC-CRIT-04: name-only upload proposal must NOT accept arbitrary pack bytes: {resp}");
+    assert_eq!(
+        st, 409,
+        "SEC-CRIT-04: name-only upload proposal must NOT accept arbitrary pack bytes: {resp}"
+    );
     assert_eq!(executed.load(Ordering::SeqCst), 0);
 
     // 3. Feature POST route: approving `{"route":"/v1/rules/config"}` without body digest MUST NOT accept swapped body!
@@ -1970,7 +2303,10 @@ fn sec_crit_04_f18_payload_swap_blocked_for_switches_world_upload_and_feature_ro
         "application/json",
         &executed,
     );
-    assert_eq!(st, 409, "SEC-CRIT-04: route-only feature proposal must NOT accept swapped body: {resp}");
+    assert_eq!(
+        st, 409,
+        "SEC-CRIT-04: route-only feature proposal must NOT accept swapped body: {resp}"
+    );
 }
 
 #[test]
@@ -1985,9 +2321,16 @@ fn sec_crit_05_direct_admin_http_single_token_self_approval_and_default_superadm
     let host = http.local_addr().to_string();
 
     // Pre-enable F18 directly in store.
-    http.approvals().lock().bootstrap_policy(ApprovalPolicyConfig::default_enabled());
+    http.approvals()
+        .lock()
+        .bootstrap_policy(ApprovalPolicyConfig::default_enabled());
 
-    let call = |http: &mut AdminHttpServer, method: &str, path: &str, extra: &str, body: &str| -> (u16, String) {
+    let call = |http: &mut AdminHttpServer,
+                method: &str,
+                path: &str,
+                extra: &str,
+                body: &str|
+     -> (u16, String) {
         let raw = format!(
             "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer single-shared-secret\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
@@ -2000,7 +2343,15 @@ fn sec_crit_05_direct_admin_http_single_token_self_approval_and_default_superadm
         );
         let text = String::from_utf8(resp).unwrap();
         let (head, b) = text.split_once("\r\n\r\n").unwrap();
-        let st = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+        let st = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
         (st, b.to_owned())
     };
 
@@ -2012,7 +2363,10 @@ fn sec_crit_05_direct_admin_http_single_token_self_approval_and_default_superadm
         "",
         r#"{"actor":"attacker","enabled":false,"reason":"disable"}"#,
     );
-    assert_eq!(st, 403, "SEC-CRIT-05: missing role headers must NOT default to Superadmin: {body}");
+    assert_eq!(
+        st, 403,
+        "SEC-CRIT-05: missing role headers must NOT default to Superadmin: {body}"
+    );
 
     // 2. Single-token holder proposing as "alice" and approving as "bob" (even with forged X-AmericasM-Interface: webpanel + fake Cred-Fp!) MUST be rejected!
     let (st, prop_body) = call(
@@ -2033,7 +2387,10 @@ fn sec_crit_05_direct_admin_http_single_token_self_approval_and_default_superadm
         "X-AmericasM-Actor: bob\r\nX-AmericasM-Actor-Role: admin\r\nX-AmericasM-Permanent-Role: admin\r\nX-AmericasM-Interface: webpanel\r\nX-AmericasM-Cred-Fp: 2222222222222222222222222222222222222222222222222222222222222222\r\n",
         &format!(r#"{{"proposal_id":"{prop_id}"}}"#),
     );
-    assert_eq!(st, 403, "SEC-CRIT-05: single bearer token must NEVER self-approve even with forged actor/cred-fp headers: {app_body}");
+    assert_eq!(
+        st, 403,
+        "SEC-CRIT-05: single bearer token must NEVER self-approve even with forged actor/cred-fp headers: {app_body}"
+    );
 }
 
 #[test]
@@ -2051,7 +2408,10 @@ fn sec_high_05_console_command_requires_superadmin_not_admin() {
     let spec = ApprovalProposalSpec::new(
         SensitiveAction::ConsoleCommand,
         "server",
-        BTreeMap::from([("command".to_owned(), "add_ace identifier.x command.ban allow".to_owned())]),
+        BTreeMap::from([(
+            "command".to_owned(),
+            "add_ace identifier.x command.ban allow".to_owned(),
+        )]),
         "escalate",
     )
     .unwrap();
@@ -2059,33 +2419,51 @@ fn sec_high_05_console_command_requires_superadmin_not_admin() {
     // Tier-3 Admin MUST NOT be able to propose ConsoleCommand!
     assert!(matches!(
         mgr.create_proposal(&admin_alice, spec.clone(), 1_700_000_000),
-        Err(ApprovalError::InsufficientRole { required: 4, actual: 3 })
+        Err(ApprovalError::InsufficientRole {
+            required: 4,
+            actual: 3
+        })
     ));
 
     // Even if a Superadmin proposes ConsoleCommand, a tier-3 Admin MUST NOT be able to approve it!
     let prop = mgr.create_proposal(&owner_a, spec, 1_700_000_000).unwrap();
     assert!(matches!(
-        mgr.approve_proposal(&prop.id, &admin_bob, Some(&prop.proposal_hash_hex), "lgtm", 1_700_000_005),
-        Err(ApprovalError::InsufficientRole { required: 4, actual: 3 })
+        mgr.approve_proposal(
+            &prop.id,
+            &admin_bob,
+            Some(&prop.proposal_hash_hex),
+            "lgtm",
+            1_700_000_005
+        ),
+        Err(ApprovalError::InsufficientRole {
+            required: 4,
+            actual: 3
+        })
     ));
 }
 
 #[test]
 fn sec_high_06_ungated_whitelist_review_supervisor_stage_starter_and_long_ban_blocked() {
     use std::net::{IpAddr, Ipv4Addr};
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
     use americasm_server::AdminHttpServer;
 
     let mut http = AdminHttpServer::bind("127.0.0.1:0", "high06-token").unwrap();
     http.set_clock_override(Some(1_700_000_000));
-    http.approvals().lock().bootstrap_policy(ApprovalPolicyConfig::default_enabled());
+    http.approvals()
+        .lock()
+        .bootstrap_policy(ApprovalPolicyConfig::default_enabled());
     let host = http.local_addr().to_string();
     let calls = Arc::new(AtomicUsize::new(0));
 
-    let post = |http: &mut AdminHttpServer, path: &str, body: &str, c: &Arc<AtomicUsize>| -> (u16, String) {
+    let post = |http: &mut AdminHttpServer,
+                path: &str,
+                body: &str,
+                c: &Arc<AtomicUsize>|
+     -> (u16, String) {
         let raw = format!(
             "POST {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer high06-token\r\nX-AmericasM-Actor: alice\r\nX-AmericasM-Actor-Role: superadmin\r\nX-AmericasM-Permanent-Role: superadmin\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
@@ -2101,7 +2479,15 @@ fn sec_high_06_ungated_whitelist_review_supervisor_stage_starter_and_long_ban_bl
         );
         let text = String::from_utf8(resp).unwrap();
         let (head, b) = text.split_once("\r\n\r\n").unwrap();
-        let st = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+        let st = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
         (st, b.to_owned())
     };
 
@@ -2112,7 +2498,10 @@ fn sec_high_06_ungated_whitelist_review_supervisor_stage_starter_and_long_ban_bl
         r#"{"application_id":"app_1","decision":"accept","note":"welcome"}"#,
         &calls,
     );
-    assert_eq!(st, 409, "SEC-HIGH-06: whitelist review accept must be gated: {body}");
+    assert_eq!(
+        st, 409,
+        "SEC-HIGH-06: whitelist review accept must be gated: {body}"
+    );
 
     // 2. POST /v1/supervisor MUST be gated with 409!
     let (st, body) = post(&mut http, "/v1/supervisor", r#"{"enabled":false}"#, &calls);
@@ -2129,7 +2518,10 @@ fn sec_high_06_ungated_whitelist_review_supervisor_stage_starter_and_long_ban_bl
         r#"{"player_id":7,"reason":"bypass","minutes":525600}"#,
         &calls,
     );
-    assert_eq!(st, 409, "SEC-HIGH-06: 1-year ban must be gated as PermanentBan: {body}");
+    assert_eq!(
+        st, 409,
+        "SEC-HIGH-06: 1-year ban must be gated as PermanentBan: {body}"
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
@@ -2140,8 +2532,14 @@ fn sec_high_08_approval_record_to_json_unconditionally_redacts_sensitive_param_k
     let mut params = BTreeMap::new();
     params.insert("username".to_owned(), "new_admin".to_owned());
     params.insert("role".to_owned(), "admin".to_owned());
-    params.insert("token".to_owned(), "raw-plaintext-secret-xyz-999".to_owned());
-    params.insert("webhook_url".to_owned(), "https://discord.com/api/webhooks/123/secret".to_owned());
+    params.insert(
+        "token".to_owned(),
+        "raw-plaintext-secret-xyz-999".to_owned(),
+    );
+    params.insert(
+        "webhook_url".to_owned(),
+        "https://discord.com/api/webhooks/123/secret".to_owned(),
+    );
     params.insert(
         "token_blake3".to_owned(),
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
@@ -2192,7 +2590,12 @@ fn sec_high_07_f20_ace_explicit_deny_and_granular_permission_enforcement_on_admi
     http.set_clock_override(Some(1_700_000_200));
     let host = http.local_addr().to_string();
 
-    let call = |http: &mut AdminHttpServer, method: &str, path: &str, extra: &str, body: &str| -> (u16, String) {
+    let call = |http: &mut AdminHttpServer,
+                method: &str,
+                path: &str,
+                extra: &str,
+                body: &str|
+     -> (u16, String) {
         let raw = format!(
             "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer high07-token\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
@@ -2205,7 +2608,15 @@ fn sec_high_07_f20_ace_explicit_deny_and_granular_permission_enforcement_on_admi
         );
         let text = String::from_utf8(resp).unwrap();
         let (head, b) = text.split_once("\r\n\r\n").unwrap();
-        let st = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+        let st = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
         (st, b.to_owned())
     };
 
@@ -2231,7 +2642,10 @@ fn sec_high_07_f20_ace_explicit_deny_and_granular_permission_enforcement_on_admi
         alice_hdrs,
         r#"{"grantee":"erin","kind":"permission","value":"command.kick","starts_at_unix_secs":1700000100,"ends_at_unix_secs":1700000700,"reason":"event"}"#,
     );
-    assert_eq!(st, 200, "SEC-HIGH-07: permanent Admin holding ACE perm must be able to grant it: {b}");
+    assert_eq!(
+        st, 200,
+        "SEC-HIGH-07: permanent Admin holding ACE perm must be able to grant it: {b}"
+    );
 
     let (st, b) = call(
         &mut http,
@@ -2240,7 +2654,10 @@ fn sec_high_07_f20_ace_explicit_deny_and_granular_permission_enforcement_on_admi
         alice_hdrs,
         r#"{"grantee":"erin","kind":"permission","value":"command.ban","starts_at_unix_secs":1700000100,"ends_at_unix_secs":1700000700,"reason":"escalate"}"#,
     );
-    assert_eq!(st, 403, "SEC-HIGH-07: permanent Admin without ACE perm must NOT grant it: {b}");
+    assert_eq!(
+        st, 403,
+        "SEC-HIGH-07: permanent Admin without ACE perm must NOT grant it: {b}"
+    );
 
     // 3. `/v1/temp-permissions/check` for `dana` on `command.kick` MUST enforce explicit ACE `deny` (`allowed:false`, `explicitly_denied:true`)!
     let (st, chk) = call(
@@ -2251,8 +2668,14 @@ fn sec_high_07_f20_ace_explicit_deny_and_granular_permission_enforcement_on_admi
         r#"{"subject":"dana","permanent_role":"viewer","required_role":"moderator","permission":"command.kick"}"#,
     );
     assert_eq!(st, 200);
-    assert!(chk.contains(r#""explicitly_denied":true"#), "SEC-HIGH-07: explicit ACE deny not surfaced: {chk}");
-    assert!(chk.contains(r#""allowed":false"#), "SEC-HIGH-07: explicit ACE deny must override temp role: {chk}");
+    assert!(
+        chk.contains(r#""explicitly_denied":true"#),
+        "SEC-HIGH-07: explicit ACE deny not surfaced: {chk}"
+    );
+    assert!(
+        chk.contains(r#""allowed":false"#),
+        "SEC-HIGH-07: explicit ACE deny must override temp role: {chk}"
+    );
 
     // 4. `POST /v1/kick` with `X-AmericasM-Required-Perm: command.kick`:
     //    - `dana` (explicitly ACE denied) -> 403!
@@ -2264,7 +2687,10 @@ fn sec_high_07_f20_ace_explicit_deny_and_granular_permission_enforcement_on_admi
         "X-AmericasM-Actor: dana\r\nX-AmericasM-Permanent-Role: viewer\r\nX-AmericasM-Required-Role: moderator\r\nX-AmericasM-Required-Perm: command.kick\r\n",
         r#"{"player_id":5,"reason":"test"}"#,
     );
-    assert_eq!(st, 403, "SEC-HIGH-07: explicit ACE deny must block /v1/kick: {resp}");
+    assert_eq!(
+        st, 403,
+        "SEC-HIGH-07: explicit ACE deny must block /v1/kick: {resp}"
+    );
 
     let (st, resp) = call(
         &mut http,
@@ -2273,14 +2699,26 @@ fn sec_high_07_f20_ace_explicit_deny_and_granular_permission_enforcement_on_admi
         "X-AmericasM-Actor: erin\r\nX-AmericasM-Permanent-Role: viewer\r\nX-AmericasM-Required-Role: moderator\r\nX-AmericasM-Required-Perm: command.kick\r\n",
         r#"{"player_id":5,"reason":"test"}"#,
     );
-    assert_eq!(st, 200, "SEC-HIGH-07: granular temp permission grant must authorize /v1/kick: {resp}");
+    assert_eq!(
+        st, 200,
+        "SEC-HIGH-07: granular temp permission grant must authorize /v1/kick: {resp}"
+    );
 }
 
 #[test]
 fn sec_authz_r2_02_temp_permission_blocks_command_console_and_console_sentinels() {
     let mut mgr = TempPermissionManager::new();
-    let admin = admin_granter("alice", &["command.console", "command.*", "console", "console.exec"]);
-    for forbidden_perm in ["command.console", "command.console.run", "console", "console.exec", "command.*"] {
+    let admin = admin_granter(
+        "alice",
+        &["command.console", "command.*", "console", "console.exec"],
+    );
+    for forbidden_perm in [
+        "command.console",
+        "command.console.run",
+        "console",
+        "console.exec",
+        "command.*",
+    ] {
         let res = mgr.grant(
             &admin,
             TempGrantRequest {

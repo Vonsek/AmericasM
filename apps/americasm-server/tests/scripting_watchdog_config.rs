@@ -16,11 +16,7 @@ fn unique_tmp_dir(tag: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "am_t006b_{tag}_{}_{}",
-        std::process::id(),
-        nanos
-    ));
+    let dir = std::env::temp_dir().join(format!("am_t006b_{tag}_{}_{}", std::process::id(), nanos));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -46,7 +42,9 @@ fn default_watchdog_hard_us_is_2000() {
 fn valid_watchdog_hard_us_values_wire_into_lua_sandbox() {
     let dir = unique_tmp_dir("valid");
     for budget in [2_000u64, 5_000, 20_000] {
-        let toml = format!("[server]\nname = \"Budget {budget}\"\n\n[scripting]\nwatchdog_hard_us = {budget}\n");
+        let toml = format!(
+            "[server]\nname = \"Budget {budget}\"\n\n[scripting]\nwatchdog_hard_us = {budget}\n"
+        );
 
         let validated = validate_server_toml("server.toml", &toml)
             .unwrap_or_else(|e| panic!("watchdog_hard_us = {budget} must validate: {e}"));

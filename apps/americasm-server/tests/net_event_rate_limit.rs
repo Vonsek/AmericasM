@@ -70,7 +70,8 @@ struct Fixture {
 
 impl Fixture {
     fn new(tag: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("am_event_limit_{tag}_{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("am_event_limit_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         write_resource(&root, "shop", "lua", "main.lua", SHOP_LUA);
         write_resource(&root, "guard", "lua", "main.lua", GUARD_LUA);
@@ -181,7 +182,11 @@ fn a_limited_event_reaches_handlers_exactly_count_times_per_window() {
     f.send(b, "shop:buy", 2);
     assert_eq!(f.calls("shop:buy", a_id), 3, "the first three of eight");
     assert_eq!(f.reports("shop:buy", a_id), 1, "scripts hear of it once");
-    assert_eq!(f.calls("shop:buy", b_id), 2, "the other player is unaffected");
+    assert_eq!(
+        f.calls("shop:buy", b_id),
+        2,
+        "the other player is unaffected"
+    );
     assert_eq!(f.reports("shop:buy", b_id), 0);
 
     // Events the server raises itself are neither counted nor dropped.

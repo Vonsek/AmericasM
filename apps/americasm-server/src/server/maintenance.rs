@@ -1,5 +1,5 @@
 //! Opt-in policies shared by the server worker and its supervising process.
-use super::{escape_json_str, BanList, Server};
+use super::{BanList, Server, escape_json_str};
 use crate::config::write_config_atomically;
 use americasm_scripting::ScriptValue as Value;
 use std::collections::BTreeMap;

@@ -173,7 +173,8 @@ fn is_script_table(name: &str) -> bool {
 }
 
 fn script_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
-    let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")?;
+    let mut stmt =
+        conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")?;
     let names = stmt
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
@@ -630,7 +631,11 @@ pub fn startup_sync(
         }
         Start::Pull => {
             let rows = restore(sqlite, &fetch(&mut pg)?)?;
-            tracing::info!(rows, database = name, "loaded script data from the database");
+            tracing::info!(
+                rows,
+                database = name,
+                "loaded script data from the database"
+            );
         }
         Start::Upload => {}
     }
@@ -676,11 +681,7 @@ pub struct PgScriptMirror {
 }
 
 impl PgScriptMirror {
-    pub fn spawn(
-        db_path: &Path,
-        cfg: RemoteConfig,
-        synced: SyncedScripts,
-    ) -> Result<Self, String> {
+    pub fn spawn(db_path: &Path, cfg: RemoteConfig, synced: SyncedScripts) -> Result<Self, String> {
         let sqlite = Connection::open(db_path)
             .map_err(|e| format!("open {} for script data: {e}", db_path.display()))?;
         let _ = sqlite.busy_timeout(Duration::from_secs(2));
@@ -900,7 +901,10 @@ mod tests {
         .unwrap();
         let sent = plan(&from, None).unwrap();
         assert!(sent.full);
-        assert!(!sent.next.contains_key("characters"), "core tables are not script data");
+        assert!(
+            !sent.next.contains_key("characters"),
+            "core tables are not script data"
+        );
 
         let to = db();
         to.execute_batch("CREATE TABLE res_old__t (x); INSERT INTO characters VALUES ('cta:2');")
@@ -923,7 +927,11 @@ mod tests {
         }
         to.execute("INSERT INTO res_a__parent (n) VALUES (1)", [])
             .unwrap();
-        assert_eq!(to.last_insert_rowid(), 4, "the id of a deleted row is not reused");
+        assert_eq!(
+            to.last_insert_rowid(),
+            4,
+            "the id of a deleted row is not reused"
+        );
     }
 
     #[test]

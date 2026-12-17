@@ -235,7 +235,9 @@ fn classify_worker_exit(
 
     if exit_code == Some(CONFIG_USAGE_EXIT) {
         return ExitDecision::StopPermanent {
-            cause: format!("worker exited with permanent CLI/config error (code {CONFIG_USAGE_EXIT})"),
+            cause: format!(
+                "worker exited with permanent CLI/config error (code {CONFIG_USAGE_EXIT})"
+            ),
             next_action: "fix command-line arguments or server configuration before restarting",
         };
     }
@@ -346,7 +348,10 @@ pub(super) fn run(config: &Path) -> Result<()> {
         };
         let runtime = started_at.elapsed();
         let post_fp = config_fingerprint(config);
-        if !status.success() && status.code() != Some(RESTART_EXIT) && runtime < IMMEDIATE_CRASH_THRESHOLD {
+        if !status.success()
+            && status.code() != Some(RESTART_EXIT)
+            && runtime < IMMEDIATE_CRASH_THRESHOLD
+        {
             if last_fingerprint == Some(current_fp) && post_fp == current_fp {
                 consecutive_immediate_failures = consecutive_immediate_failures.saturating_add(1);
             } else {
@@ -480,19 +485,51 @@ mod tests {
         let now = Instant::now();
 
         // 1. Clean exit -> StopClean
-        let clean = classify_worker_exit(Some(0), false, Duration::from_secs(10), &cfg, 0, &mut budget, now);
+        let clean = classify_worker_exit(
+            Some(0),
+            false,
+            Duration::from_secs(10),
+            &cfg,
+            0,
+            &mut budget,
+            now,
+        );
         assert_eq!(clean.kind(), FailureKind::CleanExit);
 
         // 2. Scheduled restart (exit 75) with valid sidecars -> RestartImmediately
-        let sched = classify_worker_exit(Some(RESTART_EXIT), false, Duration::from_secs(60), &cfg, 0, &mut budget, now);
+        let sched = classify_worker_exit(
+            Some(RESTART_EXIT),
+            false,
+            Duration::from_secs(60),
+            &cfg,
+            0,
+            &mut budget,
+            now,
+        );
         assert_eq!(sched.kind(), FailureKind::ScheduledRestart);
 
         // 3. Transient crash after healthy uptime -> RestartAfterBackoff
-        let transient = classify_worker_exit(Some(1), false, Duration::from_secs(30), &cfg, 0, &mut budget, now);
+        let transient = classify_worker_exit(
+            Some(1),
+            false,
+            Duration::from_secs(30),
+            &cfg,
+            0,
+            &mut budget,
+            now,
+        );
         assert_eq!(transient.kind(), FailureKind::TransientCrash);
 
         // 4. CLI / usage error (exit 2) -> PermanentConfig (no retry loop!)
-        let cli_err = classify_worker_exit(Some(2), false, Duration::from_millis(50), &cfg, 0, &mut budget, now);
+        let cli_err = classify_worker_exit(
+            Some(2),
+            false,
+            Duration::from_millis(50),
+            &cfg,
+            0,
+            &mut budget,
+            now,
+        );
         assert_eq!(cli_err.kind(), FailureKind::PermanentConfig);
 
         // 5. Repeated immediate crash with unchanged config -> PermanentConfig (stops loop!)
@@ -509,7 +546,15 @@ mod tests {
 
         // 6. Malformed schedule sidecar introduced before restart -> PermanentConfig!
         fs::write(sidecar_path(&cfg, ".schedule.json"), "{broken json").unwrap();
-        let bad_sidecar = classify_worker_exit(Some(1), false, Duration::from_secs(30), &cfg, 0, &mut budget, now);
+        let bad_sidecar = classify_worker_exit(
+            Some(1),
+            false,
+            Duration::from_secs(30),
+            &cfg,
+            0,
+            &mut budget,
+            now,
+        );
         assert_eq!(bad_sidecar.kind(), FailureKind::PermanentConfig);
 
         let _ = fs::remove_dir_all(cfg.parent().unwrap());

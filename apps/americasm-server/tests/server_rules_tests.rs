@@ -80,7 +80,10 @@ fn disabled_rules_allow_immediate_spawn_without_prompt() {
         }
     ));
     assert!(mgr.can_player_spawn(pid));
-    assert!(mgr.assert_gameplay_allowed(pid, GameplayAction::Spawn).is_ok());
+    assert!(
+        mgr.assert_gameplay_allowed(pid, GameplayAction::Spawn)
+            .is_ok()
+    );
     assert!(
         mgr.assert_gameplay_allowed(pid, GameplayAction::MovementUpdate)
             .is_ok()
@@ -157,7 +160,10 @@ fn strict_no_spawn_gate_blocks_all_gameplay_until_explicit_acceptance() {
         } if player_id == pid
     ));
     assert!(mgr.can_player_spawn(pid));
-    assert!(mgr.assert_gameplay_allowed(pid, GameplayAction::Spawn).is_ok());
+    assert!(
+        mgr.assert_gameplay_allowed(pid, GameplayAction::Spawn)
+            .is_ok()
+    );
     assert!(
         mgr.assert_gameplay_allowed(pid, GameplayAction::WeaponFire)
             .is_ok()
@@ -200,7 +206,9 @@ fn unchanged_version_skips_prompt_for_same_ed25519_identity_but_prompts_new_iden
 
     // Bob (different Ed25519 key) still must accept!
     let bob_join = mgr.on_player_authenticated(PlayerId(43), &bob, 1_700_000_105);
-    assert!(matches!(bob_join, JoinGateOutcome::RequireAcceptance(p) if p.content_hash == pub1.version.content_hash));
+    assert!(
+        matches!(bob_join, JoinGateOutcome::RequireAcceptance(p) if p.content_hash == pub1.version.content_hash)
+    );
     assert!(!mgr.can_player_spawn(PlayerId(43)));
 }
 
@@ -256,7 +264,12 @@ fn mid_read_version_update_invalidates_old_accept_and_delivers_updated_diff() {
 
     // Alice clicks "Accept" on her stale v1 screen -> MUST BE REJECTED!
     let stale_res = mgr
-        .submit_acceptance(pid, v1_prompt.version, &v1_prompt.content_hash, 1_700_000_030)
+        .submit_acceptance(
+            pid,
+            v1_prompt.version,
+            &v1_prompt.content_hash,
+            1_700_000_030,
+        )
         .expect("stale accept check");
     let refreshed = match stale_res {
         AcceptanceOutcome::StaleVersion {
@@ -283,7 +296,12 @@ fn mid_read_version_update_invalidates_old_accept_and_delivers_updated_diff() {
 
     // Now Alice accepts v2 -> spawn unlocks!
     let ok = mgr
-        .submit_acceptance(pid, refreshed.version, &refreshed.content_hash, 1_700_000_040)
+        .submit_acceptance(
+            pid,
+            refreshed.version,
+            &refreshed.content_hash,
+            1_700_000_040,
+        )
         .expect("accept v2");
     assert!(matches!(
         ok,
@@ -575,18 +593,15 @@ fn rules_gate_nui_assets_enforce_strict_csp_and_flat_industrial_design() {
         .unwrap()
         .parent()
         .unwrap();
-    let html = std::fs::read_to_string(
-        root.join("resources/americasm-loadingscreen/ui/rules_gate.html"),
-    )
-    .expect("read rules_gate.html");
-    let css = std::fs::read_to_string(
-        root.join("resources/americasm-loadingscreen/ui/rules_gate.css"),
-    )
-    .expect("read rules_gate.css");
-    let js = std::fs::read_to_string(
-        root.join("resources/americasm-loadingscreen/ui/rules_gate.js"),
-    )
-    .expect("read rules_gate.js");
+    let html =
+        std::fs::read_to_string(root.join("resources/americasm-loadingscreen/ui/rules_gate.html"))
+            .expect("read rules_gate.html");
+    let css =
+        std::fs::read_to_string(root.join("resources/americasm-loadingscreen/ui/rules_gate.css"))
+            .expect("read rules_gate.css");
+    let js =
+        std::fs::read_to_string(root.join("resources/americasm-loadingscreen/ui/rules_gate.js"))
+            .expect("read rules_gate.js");
 
     // Zero CSS gradients or neon box-shadow glows.
     for forbidden_css in [
@@ -644,10 +659,9 @@ fn rules_gate_nui_assets_enforce_strict_csp_and_flat_industrial_design() {
     }
 
     // Loading screen page (`loading.html`) MUST actually mount rules_gate.css, rules_gate.js, and #rg-root!
-    let loading_html = std::fs::read_to_string(
-        root.join("resources/americasm-loadingscreen/ui/loading.html"),
-    )
-    .expect("read loading.html");
+    let loading_html =
+        std::fs::read_to_string(root.join("resources/americasm-loadingscreen/ui/loading.html"))
+            .expect("read loading.html");
     assert!(loading_html.contains(r#"href="rules_gate.css""#));
     assert!(loading_html.contains(r#"src="rules_gate.js""#));
     assert!(loading_html.contains(r#"id="rg-root""#));
@@ -655,10 +669,9 @@ fn rules_gate_nui_assets_enforce_strict_csp_and_flat_industrial_design() {
     assert!(css.contains("position: fixed"));
 
     // M2-F08-02: client/main.lua MUST pull any pending rules prompt on onResourceStart.
-    let client_lua = std::fs::read_to_string(
-        root.join("resources/americasm-loadingscreen/client/main.lua"),
-    )
-    .expect("read client/main.lua");
+    let client_lua =
+        std::fs::read_to_string(root.join("resources/americasm-loadingscreen/client/main.lua"))
+            .expect("read client/main.lua");
     assert!(client_lua.contains(americasm_server::server_rules::EVENT_RULES_FETCH));
     assert!(client_lua.contains(r#"TriggerServerEvent("americasm:rules:fetch")"#));
 }
@@ -732,25 +745,35 @@ fn f08_admin_http_end_to_end_revision_invalidation_and_spawn_gate() {
     // 2. Player 1 joins -> blocked from spawning/movement/chat until accepting v1.
     let p1 = PlayerId(11);
     let p1_id = id_from_seed(11);
-    let prompt_v1 = match rules.lock().unwrap().on_player_authenticated(p1, &p1_id, 1_700_000_010) {
+    let prompt_v1 = match rules
+        .lock()
+        .unwrap()
+        .on_player_authenticated(p1, &p1_id, 1_700_000_010)
+    {
         JoinGateOutcome::RequireAcceptance(p) => p,
         other => panic!("expected RequireAcceptance, got {other:?}"),
     };
-    assert!(rules
-        .lock()
-        .unwrap()
-        .assert_gameplay_allowed(p1, GameplayAction::MovementUpdate)
-        .is_err());
-    assert!(rules
-        .lock()
-        .unwrap()
-        .assert_gameplay_allowed(p1, GameplayAction::VoiceFrame)
-        .is_err());
-    assert!(rules
-        .lock()
-        .unwrap()
-        .assert_gameplay_allowed(p1, GameplayAction::RpcCall)
-        .is_err());
+    assert!(
+        rules
+            .lock()
+            .unwrap()
+            .assert_gameplay_allowed(p1, GameplayAction::MovementUpdate)
+            .is_err()
+    );
+    assert!(
+        rules
+            .lock()
+            .unwrap()
+            .assert_gameplay_allowed(p1, GameplayAction::VoiceFrame)
+            .is_err()
+    );
+    assert!(
+        rules
+            .lock()
+            .unwrap()
+            .assert_gameplay_allowed(p1, GameplayAction::RpcCall)
+            .is_err()
+    );
     // M2-F08-02: Startup EVENT_RULES_FETCH pulls fresh pending prompt if Welcome arrived pre-load.
     let fetched = rules
         .lock()
@@ -770,43 +793,70 @@ fn f08_admin_http_end_to_end_revision_invalidation_and_spawn_gate() {
     let stale_res = rules
         .lock()
         .unwrap()
-        .submit_acceptance(p1, prompt_v1.version, &prompt_v1.content_hash, 1_700_000_020)
+        .submit_acceptance(
+            p1,
+            prompt_v1.version,
+            &prompt_v1.content_hash,
+            1_700_000_020,
+        )
         .unwrap();
     let v2_prompt = match stale_res {
-        AcceptanceOutcome::StaleVersion { refreshed_prompt, .. } => refreshed_prompt,
+        AcceptanceOutcome::StaleVersion {
+            refreshed_prompt, ..
+        } => refreshed_prompt,
         other => panic!("expected StaleVersion, got {other:?}"),
     };
-    assert!(rules
-        .lock()
-        .unwrap()
-        .assert_gameplay_allowed(p1, GameplayAction::ChatMessage)
-        .is_err());
+    assert!(
+        rules
+            .lock()
+            .unwrap()
+            .assert_gameplay_allowed(p1, GameplayAction::ChatMessage)
+            .is_err()
+    );
 
     // Accepting exact v2 hash unlocks spawn/gameplay!
     let ok_res = rules
         .lock()
         .unwrap()
-        .submit_acceptance(p1, v2_prompt.version, &v2_prompt.content_hash, 1_700_000_025)
+        .submit_acceptance(
+            p1,
+            v2_prompt.version,
+            &v2_prompt.content_hash,
+            1_700_000_025,
+        )
         .unwrap();
-    assert!(matches!(ok_res, AcceptanceOutcome::AcceptedAndUnlocked { .. }));
-    assert!(rules
-        .lock()
-        .unwrap()
-        .assert_gameplay_allowed(p1, GameplayAction::MovementUpdate)
-        .is_ok());
+    assert!(matches!(
+        ok_res,
+        AcceptanceOutcome::AcceptedAndUnlocked { .. }
+    ));
+    assert!(
+        rules
+            .lock()
+            .unwrap()
+            .assert_gameplay_allowed(p1, GameplayAction::MovementUpdate)
+            .is_ok()
+    );
 
     // 4. Player 2 declines -> clean Disconnect outcome and zero recorded acceptance.
     let p2 = PlayerId(12);
     let p2_id = id_from_seed(12);
     assert!(matches!(
-        rules.lock().unwrap().on_player_authenticated(p2, &p2_id, 1_700_000_030),
+        rules
+            .lock()
+            .unwrap()
+            .on_player_authenticated(p2, &p2_id, 1_700_000_030),
         JoinGateOutcome::RequireAcceptance(_)
     ));
-    let dec = rules.lock().unwrap().submit_decline(p2, None, 1_700_000_035);
-    assert!(matches!(dec, DeclineOutcome::Disconnect { .. }));
-    assert!(rules
+    let dec = rules
         .lock()
         .unwrap()
-        .assert_gameplay_allowed(p2, GameplayAction::MovementUpdate)
-        .is_err());
+        .submit_decline(p2, None, 1_700_000_035);
+    assert!(matches!(dec, DeclineOutcome::Disconnect { .. }));
+    assert!(
+        rules
+            .lock()
+            .unwrap()
+            .assert_gameplay_allowed(p2, GameplayAction::MovementUpdate)
+            .is_err()
+    );
 }

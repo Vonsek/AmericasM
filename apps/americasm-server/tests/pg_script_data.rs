@@ -207,7 +207,11 @@ fn script_data_moves_to_postgres_and_to_a_new_machine() {
     let orphan = "INSERT INTO res_bank__accounts (owner, iban) VALUES (77, 'O')";
     assert!(h.execute(BANK, orphan, &[]).is_err(), "foreign key is back");
     // Ids of deleted rows are not handed out again.
-    exec(&db, "INSERT INTO res_bank__owners (name) VALUES ('Bo')", &[]);
+    exec(
+        &db,
+        "INSERT INTO res_bank__owners (name) VALUES ('Bo')",
+        &[],
+    );
     assert_eq!(
         rows(&db, "SELECT id FROM res_bank__owners WHERE name = 'Bo'"),
         [[DbValue::Int(4)]]
@@ -259,7 +263,9 @@ fn local_changes_made_without_postgres_are_uploaded_not_replaced() {
 
 #[test]
 fn a_second_server_never_loses_its_own_script_data() {
-    let Some(cfg) = database("shared") else { return };
+    let Some(cfg) = database("shared") else {
+        return;
+    };
     let dir = dir("shared");
     let (a_path, b_path) = (dir.join("a.db"), dir.join("b.db"));
     let mut b = open(&b_path, None);

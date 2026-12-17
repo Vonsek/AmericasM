@@ -620,7 +620,8 @@ impl ClientGuard {
         if !in_world_bounds(state.pos) {
             return Err(AnticheatViolation::OutOfWorldBounds { pos: state.pos });
         }
-        if (state.veh_model != 0 || state.veh_net_id.is_valid()) && !in_world_bounds(state.veh_pos) {
+        if (state.veh_model != 0 || state.veh_net_id.is_valid()) && !in_world_bounds(state.veh_pos)
+        {
             return Err(AnticheatViolation::OutOfWorldBounds { pos: state.veh_pos });
         }
 
@@ -1058,7 +1059,10 @@ mod tests {
                 read + Duration::from_millis(1),
             )
         };
-        assert!(run(Duration::ZERO).is_err(), "without the lag the burst reads as a blink");
+        assert!(
+            run(Duration::ZERO).is_err(),
+            "without the lag the burst reads as a blink"
+        );
         run(Duration::from_millis(1_500)).expect("judged by arrival time the walk is honest");
     }
 
@@ -1255,7 +1259,11 @@ mod suspicious_hook_gate_tests {
         let mut g = SuspiciousHookGate::default();
         let t0 = Instant::now();
         for id in 0..10_000u16 {
-            assert!(g.admit(PlayerId(id), "flood", t0 + Duration::from_secs(u64::from(id))));
+            assert!(g.admit(
+                PlayerId(id),
+                "flood",
+                t0 + Duration::from_secs(u64::from(id))
+            ));
         }
         assert!(g.last.len() <= SUSPICIOUS_HOOK_MAX_TRACKED);
     }

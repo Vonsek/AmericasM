@@ -456,13 +456,11 @@ impl SpatialHashGrid {
     /// Returns `true` if `entity_id` is currently in `observer`'s active scope (O(log K)).
     #[inline]
     pub fn is_visible(&self, observer: PlayerId, entity_id: u32) -> bool {
-        self.observer_visible
-            .get(&observer)
-            .is_some_and(|st| {
-                st.members
-                    .binary_search_by_key(&entity_id, |m| m.entity_id)
-                    .is_ok()
-            })
+        self.observer_visible.get(&observer).is_some_and(|st| {
+            st.members
+                .binary_search_by_key(&entity_id, |m| m.entity_id)
+                .is_ok()
+        })
     }
 
     /// Returns the number of currently scoped entities tracked for `observer`.
@@ -962,7 +960,10 @@ mod tests {
             &mut delta,
         );
         assert_eq!(visible.len(), 1);
-        assert!(delta.is_empty(), "350 m must remain in 320/360 hysteresis band");
+        assert!(
+            delta.is_empty(),
+            "350 m must remain in 320/360 hysteresis band"
+        );
 
         // Now test 10 s minimum dwell: fresh entity enters at t=30 s, moves to 400 m at t=35 s
         // (beyond 360 m, within 640 m hard cutoff) -> stays due to 10 s dwell!
@@ -1381,9 +1382,20 @@ mod tests {
             .collect();
         grid.rebuild(&batch);
         let mut scratch = Vec::new();
-        grid.query_untracked_scope(PlayerId(1), [0.0, 0.0, 0.0], 0, caps, &mut scratch, &mut vis);
+        grid.query_untracked_scope(
+            PlayerId(1),
+            [0.0, 0.0, 0.0],
+            0,
+            caps,
+            &mut scratch,
+            &mut vis,
+        );
         let ids: Vec<u32> = vis.iter().map(|e| e.entity_id).collect();
-        assert_eq!(ids, vec![3, 4], "untracked scope must pick the 2 closest entities");
+        assert_eq!(
+            ids,
+            vec![3, 4],
+            "untracked scope must pick the 2 closest entities"
+        );
     }
 
     /// Scope changes over 200 steps of a 128-player crowd within 5-25 m of the observer, every

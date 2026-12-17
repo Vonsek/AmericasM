@@ -120,7 +120,10 @@ fn first_run_generates_default_server_cfg_prints_join_info_and_keeps_running() {
 
     let cfg_path = dir.join("server.cfg");
     assert!(cfg_path.exists(), "first run must create server.cfg");
-    assert!(!dir.join("server.toml").exists(), "first run writes server.cfg only");
+    assert!(
+        !dir.join("server.toml").exists(),
+        "first run writes server.cfg only"
+    );
     let cfg_text = fs::read_to_string(&cfg_path).unwrap();
     assert!(
         cfg_text.contains("sv_hostname \"AmericasM 3.0 Official Server\""),
@@ -130,17 +133,27 @@ fn first_run_generates_default_server_cfg_prints_join_info_and_keeps_running() {
         cfg_text.contains("ensure americasm-map-markers"),
         "default server.cfg must ensure americasm-map-markers:\n{cfg_text}"
     );
-    assert!(cfg_text.contains("\n# "), "the generated file explains itself");
+    assert!(
+        cfg_text.contains("\n# "),
+        "the generated file explains itself"
+    );
 
     // Reload generated config cleanly, with the default resources.
     let loaded = ServerConfig::load_checked(&cfg_path).expect("generated server.cfg must load");
     assert_eq!(loaded.name, "AmericasM 3.0 Official Server");
-    assert!(loaded.ensured_resources.contains(&"americasm-lib".to_owned()));
+    assert!(
+        loaded
+            .ensured_resources
+            .contains(&"americasm-lib".to_owned())
+    );
     assert!(
         stdout.contains("Resources Loaded : ") && !stdout.contains("Resources Loaded : 0 running"),
         "the default resources start:\n{stdout}"
     );
-    assert!(stderr.contains("server.cfg") || stdout.contains("server.cfg"), "logs which file is used");
+    assert!(
+        stderr.contains("server.cfg") || stdout.contains("server.cfg"),
+        "logs which file is used"
+    );
 
     assert!(
         stdout.contains(&format!("127.0.0.1:{port}")),
@@ -198,7 +211,14 @@ fn startup_error_bad_toml_reports_file_line_column_and_key() {
     .unwrap();
 
     let mut cmd = server_cmd(&dir);
-    cmd.args(["--bind", "127.0.0.1:0", "--asset-http-bind", "off", "--web-panel-bind", "off"]);
+    cmd.args([
+        "--bind",
+        "127.0.0.1:0",
+        "--asset-http-bind",
+        "off",
+        "--web-panel-bind",
+        "off",
+    ]);
     let output = run_expect_quick_exit(cmd, Duration::from_secs(4))
         .expect("startup error must exit immediately instead of running");
 
@@ -227,7 +247,14 @@ fn startup_error_unknown_key_suggests_closest_valid_key() {
     .unwrap();
 
     let mut cmd = server_cmd(&dir);
-    cmd.args(["--bind", "127.0.0.1:0", "--asset-http-bind", "off", "--web-panel-bind", "off"]);
+    cmd.args([
+        "--bind",
+        "127.0.0.1:0",
+        "--asset-http-bind",
+        "off",
+        "--web-panel-bind",
+        "off",
+    ]);
     let output = run_expect_quick_exit(cmd, Duration::from_secs(4))
         .expect("startup error must exit immediately instead of running");
 
@@ -264,7 +291,11 @@ fn startup_public_ip_hint_respects_existing_privacy_setting() {
         let mut cmd = server_cmd(&dir);
         cmd.env("RUST_LOG", "warn");
         let output = run_expect_quick_exit(cmd, Duration::from_secs(5)).unwrap();
-        let log = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert!(log.contains("missing"), "{log}");
         assert_eq!(log.matches(hint).count(), expected, "{log}");
         assert_eq!(fs::read_to_string(path).unwrap(), config);

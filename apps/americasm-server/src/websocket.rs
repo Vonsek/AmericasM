@@ -103,7 +103,10 @@ pub fn is_private_backend(host: &str, port: u16, private_backends: &[String]) ->
         let Some((h, p)) = rule.rsplit_once(':') else {
             return false;
         };
-        let h = h.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+        let h = h
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.');
         !h.is_empty() && !h.contains('*') && h == host && p.parse::<u16>().ok() == Some(port)
     })
 }
@@ -158,10 +161,17 @@ pub(crate) fn parse_backend_url(
 ) -> Result<ParsedWsUrl, String> {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_WEBHOOK_URL_LEN {
-        return Err(format!("{label} URL must be 1..={MAX_WEBHOOK_URL_LEN} bytes"));
+        return Err(format!(
+            "{label} URL must be 1..={MAX_WEBHOOK_URL_LEN} bytes"
+        ));
     }
-    if trimmed.bytes().any(|b| !(0x21..=0x7E).contains(&b) || b == b'\\') {
-        return Err(format!("{label} URL must contain only printable ASCII characters"));
+    if trimmed
+        .bytes()
+        .any(|b| !(0x21..=0x7E).contains(&b) || b == b'\\')
+    {
+        return Err(format!(
+            "{label} URL must contain only printable ASCII characters"
+        ));
     }
     let lower = trimmed.to_ascii_lowercase();
     let (tls, default_port, rest) = if lower.starts_with(schemes.0) {
@@ -169,7 +179,10 @@ pub(crate) fn parse_backend_url(
     } else if lower.starts_with(schemes.1) {
         (false, 80u16, &trimmed[schemes.1.len()..])
     } else {
-        return Err(format!("{label} URL scheme must be {} or {}", schemes.0, schemes.1));
+        return Err(format!(
+            "{label} URL scheme must be {} or {}",
+            schemes.0, schemes.1
+        ));
     };
     if rest.contains('#') {
         return Err(format!("{label} URL must not contain a fragment"));
@@ -187,7 +200,9 @@ pub(crate) fn parse_backend_url(
         None => (rest, "/".to_owned()),
     };
     if authority.is_empty() || authority.contains('@') {
-        return Err(format!("{label} URL authority is empty or contains credentials"));
+        return Err(format!(
+            "{label} URL authority is empty or contains credentials"
+        ));
     }
     let parse_port = |p: &str| {
         p.parse::<u16>()
@@ -219,7 +234,11 @@ pub(crate) fn parse_backend_url(
         return Err(format!("{label} URL host contains invalid characters"));
     }
     let private = is_private_backend(&host, port, private_backends);
-    let guard = if private { is_never_allowed_ip } else { ip_forbidden };
+    let guard = if private {
+        is_never_allowed_ip
+    } else {
+        ip_forbidden
+    };
     if let Ok(ip) = host.parse::<IpAddr>()
         && guard(ip)
     {
@@ -255,7 +274,13 @@ pub fn validate_ws_headers(headers: &[(String, String)]) -> Result<(), String> {
 // ---- Small self-contained SHA-1 / base64 for the handshake accept key ----
 
 fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
     let mut msg = data.to_vec();
     let bit_len = (data.len() as u64).wrapping_mul(8);
     msg.push(0x80);
@@ -316,8 +341,16 @@ fn base64(data: &[u8]) -> String {
             | u32::from(*c.get(2).unwrap_or(&0));
         out.push(T[(n >> 18) as usize & 63] as char);
         out.push(T[(n >> 12) as usize & 63] as char);
-        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if c.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -537,7 +570,11 @@ pub struct WebSocketManager {
 impl WebSocketManager {
     /// Creates a manager for `allowed_hosts` (empty = every connect is refused).
     pub fn new(allowed_hosts: Vec<String>, private_backends: Vec<String>) -> Self {
-        let m = Self::with_guard(allowed_hosts, is_forbidden_webhook_ip, Box::new(system_resolve));
+        let m = Self::with_guard(
+            allowed_hosts,
+            is_forbidden_webhook_ip,
+            Box::new(system_resolve),
+        );
         m.with_private_backends(private_backends)
     }
 
@@ -758,11 +795,18 @@ impl Write for Stream {
 }
 
 fn is_timeout(e: &io::Error) -> bool {
-    matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
 }
 
 fn open_stream(shared: &Shared, p: &ParsedWsUrl) -> Result<Stream, String> {
-    let guard = if p.private { is_never_allowed_ip } else { shared.ip_forbidden };
+    let guard = if p.private {
+        is_never_allowed_ip
+    } else {
+        shared.ip_forbidden
+    };
     connect_pinned(&*shared.resolver, guard, &p.host, p.port, p.tls)
 }
 
@@ -784,7 +828,10 @@ pub(crate) fn connect_pinned(
     };
     let addrs = resolver(&p.host, p.port)?;
     if addrs.is_empty() {
-        return Err(format!("DNS resolution returned no addresses for '{}'", p.host));
+        return Err(format!(
+            "DNS resolution returned no addresses for '{}'",
+            p.host
+        ));
     }
     if let Some(bad) = addrs.iter().find(|a| ip_forbidden(a.ip())) {
         return Err(format!(
@@ -928,7 +975,8 @@ fn run_connection(
     stop: &AtomicBool,
     open: &AtomicBool,
 ) {
-    let setup = open_stream(shared, p).and_then(|mut s| handshake(&mut s, p, headers).map(|rest| (s, rest)));
+    let setup = open_stream(shared, p)
+        .and_then(|mut s| handshake(&mut s, p, headers).map(|rest| (s, rest)));
     let (mut stream, mut buf) = match setup {
         Ok(v) => v,
         Err(message) => {
@@ -999,7 +1047,15 @@ fn pump(
                 match rx.try_recv() {
                     Ok(Outbound::Msg { data, binary }) => {
                         if let Err(e) = send(stream, if binary { 2 } else { 1 }, &data) {
-                            shared.push(id, resource, WebSocketEvent::Error { id, message: format!("send failed: {e}") }, true);
+                            shared.push(
+                                id,
+                                resource,
+                                WebSocketEvent::Error {
+                                    id,
+                                    message: format!("send failed: {e}"),
+                                },
+                                true,
+                            );
                             return (1006, "send failed".to_owned());
                         }
                     }
@@ -1043,7 +1099,15 @@ fn pump(
                 if closing_since.is_some() {
                     return our_close;
                 }
-                shared.push(id, resource, WebSocketEvent::Error { id, message: format!("read failed: {e}") }, true);
+                shared.push(
+                    id,
+                    resource,
+                    WebSocketEvent::Error {
+                        id,
+                        message: format!("read failed: {e}"),
+                    },
+                    true,
+                );
                 return (1006, "connection lost".to_owned());
             }
         }
@@ -1180,8 +1244,10 @@ mod tests {
             )
             .unwrap();
             // Fragmented "hel" + "lo" and a ping, before reading anything.
-            s.write_all(&[0x01, 3, b'h', b'e', b'l', 0x80, 2, b'l', b'o', 0x89, 1, b'x'])
-                .unwrap();
+            s.write_all(&[
+                0x01, 3, b'h', b'e', b'l', 0x80, 2, b'l', b'o', 0x89, 1, b'x',
+            ])
+            .unwrap();
             let mut seen = Vec::new();
             let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
@@ -1199,8 +1265,11 @@ mod tests {
                         break;
                     }
                     let mask = [buf[2], buf[3], buf[4], buf[5]];
-                    let payload: Vec<u8> =
-                        buf[6..6 + len].iter().enumerate().map(|(i, b)| b ^ mask[i % 4]).collect();
+                    let payload: Vec<u8> = buf[6..6 + len]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, b)| b ^ mask[i % 4])
+                        .collect();
                     buf.drain(..6 + len);
                     match op {
                         1 => {
@@ -1241,11 +1310,11 @@ mod tests {
 
     #[test]
     fn sha1_and_accept_key_match_rfc_6455() {
+        assert_eq!(base64(&sha1(b"abc")), "qZk+NkcGgWq6PiVxeFDCbJzQ2J0=");
         assert_eq!(
-            base64(&sha1(b"abc")),
-            "qZk+NkcGgWq6PiVxeFDCbJzQ2J0="
+            ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
-        assert_eq!(ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
         assert_eq!(base64(b""), "");
         assert_eq!(base64(b"f"), "Zg==");
         assert_eq!(base64(b"fo"), "Zm8=");
@@ -1253,21 +1322,114 @@ mod tests {
 
     #[test]
     fn url_parsing_enforces_allowlist_ports_and_ssrf() {
-        let allowed = vec!["backend.example.com".to_owned(), "*.rp.example.net:8443".to_owned()];
-        let p = parse_ws_url("wss://backend.example.com/socket?x=1", &allowed, &[], is_forbidden_webhook_ip).unwrap();
+        let allowed = vec![
+            "backend.example.com".to_owned(),
+            "*.rp.example.net:8443".to_owned(),
+        ];
+        let p = parse_ws_url(
+            "wss://backend.example.com/socket?x=1",
+            &allowed,
+            &[],
+            is_forbidden_webhook_ip,
+        )
+        .unwrap();
         assert!(p.tls);
-        assert_eq!((p.host.as_str(), p.port, p.path_and_query.as_str()), ("backend.example.com", 443, "/socket?x=1"));
-        assert!(parse_ws_url("ws://backend.example.com", &allowed, &[], is_forbidden_webhook_ip).is_ok());
-        assert!(parse_ws_url("wss://backend.example.com:8443/", &allowed, &[], is_forbidden_webhook_ip).is_err());
-        assert!(parse_ws_url("wss://a.rp.example.net:8443/", &allowed, &[], is_forbidden_webhook_ip).is_ok());
-        assert!(parse_ws_url("wss://a.rp.example.net/", &allowed, &[], is_forbidden_webhook_ip).is_err());
-        assert!(parse_ws_url("wss://evil.example.com/", &allowed, &[], is_forbidden_webhook_ip).is_err());
-        assert!(parse_ws_url("https://backend.example.com/", &allowed, &[], is_forbidden_webhook_ip).is_err());
-        assert!(parse_ws_url("wss://user@backend.example.com/", &allowed, &[], is_forbidden_webhook_ip).is_err());
-        assert!(parse_ws_url("wss://backend.example.com/#x", &allowed, &[], is_forbidden_webhook_ip).is_err());
-        assert!(parse_ws_url("wss://backend.example.com/", &[], &[], is_forbidden_webhook_ip).is_err());
-        let ips = vec!["127.0.0.1".to_owned(), "169.254.169.254".to_owned(), "[::1]".to_owned()];
-        for url in ["ws://127.0.0.1/", "ws://169.254.169.254/", "ws://[::1]/", "ws://[::ffff:10.0.0.1]/"] {
+        assert_eq!(
+            (p.host.as_str(), p.port, p.path_and_query.as_str()),
+            ("backend.example.com", 443, "/socket?x=1")
+        );
+        assert!(
+            parse_ws_url(
+                "ws://backend.example.com",
+                &allowed,
+                &[],
+                is_forbidden_webhook_ip
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_ws_url(
+                "wss://backend.example.com:8443/",
+                &allowed,
+                &[],
+                is_forbidden_webhook_ip
+            )
+            .is_err()
+        );
+        assert!(
+            parse_ws_url(
+                "wss://a.rp.example.net:8443/",
+                &allowed,
+                &[],
+                is_forbidden_webhook_ip
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_ws_url(
+                "wss://a.rp.example.net/",
+                &allowed,
+                &[],
+                is_forbidden_webhook_ip
+            )
+            .is_err()
+        );
+        assert!(
+            parse_ws_url(
+                "wss://evil.example.com/",
+                &allowed,
+                &[],
+                is_forbidden_webhook_ip
+            )
+            .is_err()
+        );
+        assert!(
+            parse_ws_url(
+                "https://backend.example.com/",
+                &allowed,
+                &[],
+                is_forbidden_webhook_ip
+            )
+            .is_err()
+        );
+        assert!(
+            parse_ws_url(
+                "wss://user@backend.example.com/",
+                &allowed,
+                &[],
+                is_forbidden_webhook_ip
+            )
+            .is_err()
+        );
+        assert!(
+            parse_ws_url(
+                "wss://backend.example.com/#x",
+                &allowed,
+                &[],
+                is_forbidden_webhook_ip
+            )
+            .is_err()
+        );
+        assert!(
+            parse_ws_url(
+                "wss://backend.example.com/",
+                &[],
+                &[],
+                is_forbidden_webhook_ip
+            )
+            .is_err()
+        );
+        let ips = vec![
+            "127.0.0.1".to_owned(),
+            "169.254.169.254".to_owned(),
+            "[::1]".to_owned(),
+        ];
+        for url in [
+            "ws://127.0.0.1/",
+            "ws://169.254.169.254/",
+            "ws://[::1]/",
+            "ws://[::ffff:10.0.0.1]/",
+        ] {
             let err = parse_ws_url(url, &ips, &[], is_forbidden_webhook_ip).unwrap_err();
             assert!(err.contains("SSRF"), "{url}: {err}");
         }
@@ -1282,18 +1444,36 @@ mod tests {
         );
         let id = m.connect("rp", "wss://backend.example.com/", &[]).unwrap();
         let events = wait_events(&m, 2);
-        assert!(matches!(&events[0].1, WebSocketEvent::Error { id: i, message } if *i == id && message.contains("SSRF")));
-        assert!(matches!(&events[1].1, WebSocketEvent::Close { code: 1006, .. }));
+        assert!(
+            matches!(&events[0].1, WebSocketEvent::Error { id: i, message } if *i == id && message.contains("SSRF"))
+        );
+        assert!(matches!(
+            &events[1].1,
+            WebSocketEvent::Close { code: 1006, .. }
+        ));
         assert_eq!(m.connection_count(), 0);
     }
 
     #[test]
     fn headers_cannot_override_the_upgrade() {
-        for k in ["Host", "Upgrade", "Connection", "Sec-WebSocket-Key", "Sec-WebSocket-Version"] {
-            assert!(validate_ws_headers(&[(k.to_owned(), "x".to_owned())]).is_err(), "{k}");
+        for k in [
+            "Host",
+            "Upgrade",
+            "Connection",
+            "Sec-WebSocket-Key",
+            "Sec-WebSocket-Version",
+        ] {
+            assert!(
+                validate_ws_headers(&[(k.to_owned(), "x".to_owned())]).is_err(),
+                "{k}"
+            );
         }
-        assert!(validate_ws_headers(&[("Authorization".to_owned(), "Bearer x".to_owned())]).is_ok());
-        assert!(validate_ws_headers(&[("Sec-WebSocket-Protocol".to_owned(), "v1".to_owned())]).is_ok());
+        assert!(
+            validate_ws_headers(&[("Authorization".to_owned(), "Bearer x".to_owned())]).is_ok()
+        );
+        assert!(
+            validate_ws_headers(&[("Sec-WebSocket-Protocol".to_owned(), "v1".to_owned())]).is_ok()
+        );
         assert!(validate_ws_headers(&[("X-Key".to_owned(), "a\r\nb".to_owned())]).is_err());
     }
 
@@ -1303,9 +1483,21 @@ mod tests {
         assert_eq!(f, vec![0x81, 0x82, 1, 2, 3, 4, b'h' ^ 1, b'i' ^ 2]);
         let big = encode_frame(2, &vec![0u8; 300], [0; 4]);
         assert_eq!(&big[..4], &[0x82, 0x80 | 126, 1, 44]);
-        assert_eq!(decode_frame(&[0x81, 2, b'o', b'k'], 10).unwrap().unwrap().0.payload, b"ok");
+        assert_eq!(
+            decode_frame(&[0x81, 2, b'o', b'k'], 10)
+                .unwrap()
+                .unwrap()
+                .0
+                .payload,
+            b"ok"
+        );
         assert!(decode_frame(&[0x81, 2, b'o'], 10).unwrap().is_none());
-        assert_eq!(decode_frame(&[0x81, 0x82, 0, 0, 0, 0, 1, 1], 10).unwrap_err().0, 1002);
+        assert_eq!(
+            decode_frame(&[0x81, 0x82, 0, 0, 0, 0, 1, 1], 10)
+                .unwrap_err()
+                .0,
+            1002
+        );
         assert_eq!(decode_frame(&[0x82, 126, 0, 200], 100).unwrap_err().0, 1009);
         assert_eq!(decode_frame(&[0x09, 0], 10).unwrap_err().0, 1002);
         assert_eq!(decode_frame(&[0xC1, 0], 10).unwrap_err().0, 1002);
@@ -1316,25 +1508,48 @@ mod tests {
         let (port, server) = spawn_echo_server();
         let m = local_manager(&format!("127.0.0.1:{port}"));
         let hdrs = vec![("Authorization".to_owned(), "Bearer t0k".to_owned())];
-        let id = m.connect("rp", &format!("ws://127.0.0.1:{port}/live"), &hdrs).unwrap();
+        let id = m
+            .connect("rp", &format!("ws://127.0.0.1:{port}/live"), &hdrs)
+            .unwrap();
         assert!(m.send("rp", id, b"early", false).is_err(), "not open yet");
         let ev = wait_events(&m, 2);
         assert_eq!(ev[0], ("rp".to_owned(), WebSocketEvent::Open { id }));
         assert_eq!(
             ev[1].1,
-            WebSocketEvent::Message { id, data: b"hello".to_vec(), binary: false }
+            WebSocketEvent::Message {
+                id,
+                data: b"hello".to_vec(),
+                binary: false
+            }
         );
-        assert!(m.send("other", id, b"x", false).is_err(), "only the owner can send");
+        assert!(
+            m.send("other", id, b"x", false).is_err(),
+            "only the owner can send"
+        );
         m.send("rp", id, b"ping-me", false).unwrap();
         let ev = wait_events(&m, 1);
         assert_eq!(
             ev[0].1,
-            WebSocketEvent::Message { id, data: b"echo:ping-me".to_vec(), binary: false }
+            WebSocketEvent::Message {
+                id,
+                data: b"echo:ping-me".to_vec(),
+                binary: false
+            }
         );
-        assert!(m.send("rp", id, &vec![b'a'; WS_MAX_MESSAGE_BYTES + 1], false).is_err());
+        assert!(
+            m.send("rp", id, &vec![b'a'; WS_MAX_MESSAGE_BYTES + 1], false)
+                .is_err()
+        );
         m.close("rp", id, 1000, "bye").unwrap();
         let ev = wait_events(&m, 1);
-        assert_eq!(ev[0].1, WebSocketEvent::Close { id, code: 1000, reason: String::new() });
+        assert_eq!(
+            ev[0].1,
+            WebSocketEvent::Close {
+                id,
+                code: 1000,
+                reason: String::new()
+            }
+        );
         let seen = server.join().unwrap();
         assert_eq!(seen, vec!["pong:x", "text:ping-me", "close:1000"]);
         assert_eq!(m.connection_count(), 0);
@@ -1345,14 +1560,19 @@ mod tests {
         let (port, server) = spawn_echo_server();
         let m = local_manager(&format!("127.0.0.1:{port}"));
         let hdrs = vec![("Authorization".to_owned(), "Bearer t0k".to_owned())];
-        let _id = m.connect("rp", &format!("ws://127.0.0.1:{port}/"), &hdrs).unwrap();
+        let _id = m
+            .connect("rp", &format!("ws://127.0.0.1:{port}/"), &hdrs)
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while lock(&m.shared.events).len() < 2 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         m.close_resource("rp");
         assert_eq!(m.connection_count(), 0);
-        assert!(m.drain_events(64).is_empty(), "stopped resource gets nothing");
+        assert!(
+            m.drain_events(64).is_empty(),
+            "stopped resource gets nothing"
+        );
         let seen = server.join().unwrap();
         assert_eq!(seen.last().map(String::as_str), Some("close:1001"));
         std::thread::sleep(Duration::from_millis(100));
@@ -1373,9 +1593,14 @@ mod tests {
         for _ in 0..WS_MAX_CONNECTIONS_PER_RESOURCE {
             m.connect("rp", "wss://backend.example.com/", &[]).unwrap();
         }
-        let err = m.connect("rp", "wss://backend.example.com/", &[]).unwrap_err();
+        let err = m
+            .connect("rp", "wss://backend.example.com/", &[])
+            .unwrap_err();
         assert!(err.contains("this resource"), "{err}");
-        assert!(m.connect("other", "wss://backend.example.com/", &[]).is_ok());
+        assert!(
+            m.connect("other", "wss://backend.example.com/", &[])
+                .is_ok()
+        );
         m.close_resource("rp");
         m.close_resource("other");
     }

@@ -228,7 +228,9 @@ fn exploit_anticheat_v2_rejects_out_of_world_initial_anchor_and_overflow_coords(
     ] {
         let err = ac
             .validate_movement(pid, bad_pos, MovementMode::OnFoot, 30, false, t0)
-            .expect_err(&format!("out-of-world/non-finite {bad_pos:?} must be rejected"));
+            .expect_err(&format!(
+                "out-of-world/non-finite {bad_pos:?} must be rejected"
+            ));
         assert_eq!(err.rule, AntiCheatRule::Teleport);
     }
 
@@ -356,13 +358,8 @@ fn exploit_three_shot_burst_reset_rapid_fire_bypass_is_caught() {
     for burst in 0..4u64 {
         let base = t0 + Duration::from_millis(burst * 210);
         for s in 0..3u64 {
-            let res = ac.validate_weapon_shot(
-                pid,
-                200,
-                120.0,
-                25.0,
-                base + Duration::from_millis(s),
-            );
+            let res =
+                ac.validate_weapon_shot(pid, 200, 120.0, 25.0, base + Duration::from_millis(s));
             if let Err(finding) = res {
                 assert_eq!(finding.rule, AntiCheatRule::FireRate);
                 caught = true;
@@ -619,10 +616,18 @@ fn live_server_blocks_state_bag_spoofing_reserved_events_admin_case_bypass_and_u
                 if ack.shot_seq == 1 && !ack.accepted && ack.damage == 0.0
         )
     });
-    assert!(rejected_ack, "unowned weapon shot must receive rejected DamageAck");
+    assert!(
+        rejected_ack,
+        "unowned weapon shot must receive rejected DamageAck"
+    );
 
     // Server must NOT have applied any of the spoofed state bags.
-    assert!(sim.server.state_bags().get(BagTarget::Global, "world_weather").is_none());
+    assert!(
+        sim.server
+            .state_bags()
+            .get(BagTarget::Global, "world_weather")
+            .is_none()
+    );
     assert!(
         sim.server
             .state_bags()
@@ -845,10 +850,19 @@ fn exploit_payload_envelope_and_state_bag_policy_validators_block_all_forgery_ve
         validate_state_bag_write_policy(p1, false, BagTarget::Player(p1), "player:anim\0", None),
         Err(StateBagViolation::InvalidKey)
     );
-    assert!(validate_state_bag_write_policy(p1, false, BagTarget::Player(p1), "player:anim", None).is_ok());
     assert!(
-        validate_state_bag_write_policy(p1, false, BagTarget::Player(p1), "player:custom:emote", None)
+        validate_state_bag_write_policy(p1, false, BagTarget::Player(p1), "player:anim", None)
             .is_ok()
+    );
+    assert!(
+        validate_state_bag_write_policy(
+            p1,
+            false,
+            BagTarget::Player(p1),
+            "player:custom:emote",
+            None
+        )
+        .is_ok()
     );
     assert!(
         validate_state_bag_write_policy(
@@ -909,7 +923,9 @@ fn exploit_payload_envelope_and_state_bag_policy_validators_block_all_forgery_ve
             key: "entity:radio".to_owned()
         })
     );
-    assert!(validate_state_bag_write_policy(p1, true, BagTarget::Global, "world_weather", None).is_ok());
+    assert!(
+        validate_state_bag_write_policy(p1, true, BagTarget::Global, "world_weather", None).is_ok()
+    );
 }
 
 #[test]
@@ -956,17 +972,41 @@ fn exploit_weapon_damage_multiplier_and_vehicle_warp_hijack_are_caught() {
         .is_err()
     );
     assert!(
-        ac.validate_vehicle_state(pid, veh, [10.0, 10.0, 10.0], [900.0, 0.0, 0.0], 0.05, true, false)
-            .is_err()
+        ac.validate_vehicle_state(
+            pid,
+            veh,
+            [10.0, 10.0, 10.0],
+            [900.0, 0.0, 0.0],
+            0.05,
+            true,
+            false
+        )
+        .is_err()
     );
     // Legitimate driving anchor + normal step -> Ok!
     assert!(
-        ac.validate_vehicle_state(pid, veh, [10.0, 10.0, 10.0], [50.0, 0.0, 0.0], 0.05, true, false)
-            .is_ok()
+        ac.validate_vehicle_state(
+            pid,
+            veh,
+            [10.0, 10.0, 10.0],
+            [50.0, 0.0, 0.0],
+            0.05,
+            true,
+            false
+        )
+        .is_ok()
     );
     assert!(
-        ac.validate_vehicle_state(pid, veh, [12.5, 10.0, 10.0], [50.0, 0.0, 0.0], 0.05, true, false)
-            .is_ok()
+        ac.validate_vehicle_state(
+            pid,
+            veh,
+            [12.5, 10.0, 10.0],
+            [50.0, 0.0, 0.0],
+            0.05,
+            true,
+            false
+        )
+        .is_ok()
     );
     // Single-tick 2000 m vehicle warp -> caught!
     assert!(
@@ -1045,7 +1085,9 @@ fn exploit_owned_lua_resources_reject_out_of_world_tp_spawn_and_unauth_admin() {
     );
     let welcome_shows = sim.events[user]
         .iter()
-        .filter(|e| matches!(e, ClientEvent::NetEvent { name, .. } if name == "americasm:welcome:show"))
+        .filter(
+            |e| matches!(e, ClientEvent::NetEvent { name, .. } if name == "americasm:welcome:show"),
+        )
         .count();
     assert!(
         welcome_shows <= 2,
@@ -1514,23 +1556,25 @@ fn sec_high_02_raw_shop_appearance_without_paid_order_is_rejected_when_shops_act
         .expect("identity")
         .as_str()
         .to_owned();
-    let _ = sim.clients[paid_buyer].send_character_create(&americasm_proto::CharacterCreateRequest {
-        appearance: americasm_proto::CharacterAppearance {
-            first_name: "Paid".to_owned(),
-            last_name: "Styler".to_owned(),
-            ped_model: 0x682F_7549_0EDA_43FB,
-            ..americasm_proto::CharacterAppearance::default()
-        },
-    });
+    let _ =
+        sim.clients[paid_buyer].send_character_create(&americasm_proto::CharacterCreateRequest {
+            appearance: americasm_proto::CharacterAppearance {
+                first_name: "Paid".to_owned(),
+                last_name: "Styler".to_owned(),
+                ped_model: 0x682F_7549_0EDA_43FB,
+                ..americasm_proto::CharacterAppearance::default()
+            },
+        });
     // Place player inside default `americasm-shops` clothing zone (`clothing_downtown` at
     // `-5099.4, 3538.4, 72.1`) AND add matching server shop zone so both Lua & Rust accept.
     sim.send_pos(paid_buyer, [75.5, -1392.9, 29.4]);
     sim.pump(Duration::from_millis(120));
     // Give player $500 cash via console `/givecash` and place authorized styling token via
     // server-side authoritative bag (matching what `americasm-shops` writes on `cta:shops:buy`).
-    let give_cmd = americasm_server::ServerCommand::parse(&format!("givecash {} 500", paid_pid.raw()))
-        .unwrap()
-        .unwrap();
+    let give_cmd =
+        americasm_server::ServerCommand::parse(&format!("givecash {} 500", paid_pid.raw()))
+            .unwrap()
+            .unwrap();
     let _ = sim.server.execute_command(give_cmd);
     sim.pump(Duration::from_millis(150));
     let parse_cash_bag = |server: &Server, pid: PlayerId| -> i64 {
@@ -1551,7 +1595,10 @@ fn sec_high_02_raw_shop_appearance_without_paid_order_is_rejected_when_shops_act
         digits.parse::<i64>().expect("parse cash int")
     };
     let before_cash = parse_cash_bag(&sim.server, paid_pid);
-    assert!(before_cash >= 500, "expected >= 500 cash, got {before_cash}");
+    assert!(
+        before_cash >= 500,
+        "expected >= 500 cash, got {before_cash}"
+    );
 
     // Authorize a $150 styling order via the REAL Lua `cta:shops:buy` NetEvent (`outfit_street`),
     // then send ShopAppearance and skip Lua confirmation / disconnect immediately!
@@ -1651,9 +1698,9 @@ fn sec_high_03_lethal_pvp_hit_in_flight_non_dead_packet_does_not_false_kick_godm
         });
         sim.pump(Duration::from_millis(260));
     }
-    let saw_lethal = sim.world_events[victim].iter().any(|e| {
-        matches!(e, WorldSyncEvent::DamageAck(ack) if ack.accepted && ack.lethal)
-    });
+    let saw_lethal = sim.world_events[victim]
+        .iter()
+        .any(|e| matches!(e, WorldSyncEvent::DamageAck(ack) if ack.accepted && ack.lethal));
     assert!(
         saw_lethal,
         "SEC-HIGH-03 setup must actually land a lethal PvP hit before testing in-flight LocalState"
@@ -1854,7 +1901,8 @@ fn sec_med_05_06_07_native_ace_deny_ems_revive_cmd_and_creator_escape_blocked() 
     sim.pump(Duration::from_millis(150));
     let chat = sim.chat_lines(patient);
     assert!(
-        chat.iter().any(|l| l.to_ascii_lowercase().contains("denied")),
+        chat.iter()
+            .any(|l| l.to_ascii_lowercase().contains("denied")),
         "SEC-MED-05: native ACE explicit deny must override americasm-permissions admin group: {chat:?}"
     );
 }
@@ -1924,11 +1972,7 @@ fn sec_crit_02_r2_zigzag_helical_flyhack_and_spoofed_model_speedhack_are_caught(
         hpos[0] = center[0] + radius * theta.cos();
         hpos[1] = center[1] + radius * theta.sin();
         hpos[2] += 0.49;
-        let vel = [
-            (hpos[0] - prev[0]) / 0.05,
-            (hpos[1] - prev[1]) / 0.05,
-            9.8,
-        ];
+        let vel = [(hpos[0] - prev[0]) / 0.05, (hpos[1] - prev[1]) / 0.05, 9.8];
         sim.seq[helix] = sim.seq[helix].wrapping_add(1);
         let st = PlayerState {
             player_id: helix_pid,

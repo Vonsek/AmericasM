@@ -23,9 +23,9 @@ use americasm_script_wasm::{WasmSandboxConfig, WasmScriptRuntime};
 use americasm_scripting::{
     AceEngine, CapabilityPolicy, DbBridge, DeferralAction, EVENT_NET_EVENT_RATE_LIMITED,
     EconomyBridge, HttpBridge, InMemoryHostApi, NetEventVerdict, OutboundEvent,
-    PersistentTaskBridge, ResourceMetrics, RoutingBucketOp,
-    ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp,
-    TypedEventRegistry, decode_script_args, resource_db_table_prefix,
+    PersistentTaskBridge, ResourceMetrics, RoutingBucketOp, ScriptError, ScriptEvent,
+    ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp, TypedEventRegistry,
+    decode_script_args, resource_db_table_prefix,
 };
 
 pub use americasm_resources::bundle_tree::compute_bundle_tree_manifest_bytes;
@@ -217,7 +217,11 @@ impl TypeScriptStep {
         let Ok(mut bundle) = ResourceBundle::load_from_dir(root) else {
             return;
         };
-        let others = self.others.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let others = self
+            .others
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         // Errors are reported by the restart itself.
         let _ = self.compile(&mut bundle, &others, false);
     }
@@ -319,7 +323,10 @@ pub fn file_hash_cache_path(resources_dir: &Path) -> PathBuf {
 impl ResourceManager {
     /// Keeps resource file hashes in `cache` between runs (see
     /// [`americasm_resources::file_hash_cache`]).
-    pub fn set_file_hash_cache(&mut self, cache: americasm_resources::file_hash_cache::FileHashCache) {
+    pub fn set_file_hash_cache(
+        &mut self,
+        cache: americasm_resources::file_hash_cache::FileHashCache,
+    ) {
         self.catalog.set_file_hash_cache(cache);
     }
 
@@ -446,9 +453,9 @@ impl ResourceManager {
                         }),
                     }
                 };
-            if let Err(e) = self
-                .js_runtime
-                .dispatch_event_with_bridge(js_ev, host, Some(&mut bridge))
+            if let Err(e) =
+                self.js_runtime
+                    .dispatch_event_with_bridge(js_ev, host, Some(&mut bridge))
                 && first_err.is_none()
                 && relevant(&e)
             {
@@ -484,11 +491,10 @@ impl ResourceManager {
                         }),
                     }
                 };
-            if let Err(e) = self.wasm_runtime.dispatch_event_with_bridge(
-                lua_wasm_ev,
-                host,
-                Some(&mut bridge),
-            ) && first_err.is_none()
+            if let Err(e) =
+                self.wasm_runtime
+                    .dispatch_event_with_bridge(lua_wasm_ev, host, Some(&mut bridge))
+                && first_err.is_none()
                 && relevant(&e)
             {
                 first_err = Some(e);
@@ -631,7 +637,8 @@ impl ResourceManager {
     }
 
     pub(crate) fn reload_snapshot(&self) -> ResourceCatalog {
-        self.catalog.reload_snapshot(self.typescript.clone().catalog_step())
+        self.catalog
+            .reload_snapshot(self.typescript.clone().catalog_step())
     }
 
     /// Compiles the TypeScript of the resource in a folder, for a thread other than the game
@@ -1014,10 +1021,7 @@ impl ResourceManager {
         let _ = self.dispatch_event_all(&ScriptEvent {
             name: "onResourceConfigChanged".to_owned(),
             source: None,
-            args: vec![
-                ScriptValue::Str(resource.to_owned()),
-                ScriptValue::Map(map),
-            ],
+            args: vec![ScriptValue::Str(resource.to_owned()), ScriptValue::Map(map)],
         });
     }
 
@@ -1246,18 +1250,19 @@ impl ResourceManager {
         authority: &crate::entity_authority::EntityAuthority,
         connected: impl FnMut(PlayerId) -> bool,
     ) {
-        self.runtime.sync_server_peds(authority.server_peds().map(|p| {
-            (
-                p.net_id,
-                americasm_script_lua::ScriptServerPed {
-                    resource: Arc::from(p.owner_resource.as_str()),
-                    health: p.health,
-                    max_health: p.max_health,
-                    dead: p.dead,
-                    invincible: p.invincible,
-                },
-            )
-        }));
+        self.runtime
+            .sync_server_peds(authority.server_peds().map(|p| {
+                (
+                    p.net_id,
+                    americasm_script_lua::ScriptServerPed {
+                        resource: Arc::from(p.owner_resource.as_str()),
+                        health: p.health,
+                        max_health: p.max_health,
+                        dead: p.dead,
+                        invincible: p.invincible,
+                    },
+                )
+            }));
         self.runtime.retain_player_audio(connected);
     }
 
@@ -1279,7 +1284,9 @@ impl ResourceManager {
             }
             return;
         }
-        let _ = self.runtime.dispatch_event_to_resource(resource, ev, &self.host);
+        let _ = self
+            .runtime
+            .dispatch_event_to_resource(resource, ev, &self.host);
     }
 
     /// Whether running `resource` ships `file` to clients as a page file (`[nui] files`) or a
@@ -1428,11 +1435,9 @@ impl ResourceManager {
             }
         };
         let host = &self.host;
-        let validated = self
-            .typed_events
-            .validate_inbound_c2s(name, &args, |perm| {
-                host.is_player_ace_allowed(sender_id, perm)
-            });
+        let validated = self.typed_events.validate_inbound_c2s(name, &args, |perm| {
+            host.is_player_ace_allowed(sender_id, perm)
+        });
         match validated {
             Err(err) => {
                 self.host.log(&err.resource, &err.to_string());
@@ -2425,10 +2430,8 @@ end)
 
     #[test]
     fn sync_snapshot_prunes_departed_players_over_1200_reconnect_cycles() {
-        let root = std::env::temp_dir().join(format!(
-            "am_resmgr_bag_cache_soak_{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("am_resmgr_bag_cache_soak_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&root);
         let mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
         let mut bags = StateBagStore::new();
@@ -2613,15 +2616,13 @@ end)
             .join("resources");
         assert!(res_root.is_dir(), "workspace resources/ missing");
 
-        let db_dir = std::env::temp_dir().join(format!(
-            "am_resmgr_char_creator_f1_{}",
-            std::process::id()
-        ));
+        let db_dir =
+            std::env::temp_dir().join(format!("am_resmgr_char_creator_f1_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&db_dir);
         std::fs::create_dir_all(&db_dir).unwrap();
         let db_path = db_dir.join("creator_f1.sqlite");
-        let (mut db, _snap) = crate::db::ServerDb::open(&db_path, None, None, None)
-            .expect("open temp ServerDb");
+        let (mut db, _snap) =
+            crate::db::ServerDb::open(&db_path, None, None, None).expect("open temp ServerDb");
 
         let mut mgr = ResourceManager::new(
             &res_root,
@@ -2785,7 +2786,11 @@ end)
             ScriptValue::Str("v1".to_owned()),
             "v1 runtime must still serve active callers after malformed manifest reload"
         );
-        assert!(mgr.catalog().lookup_client_asset_by_hash(&v1_hash).is_some());
+        assert!(
+            mgr.catalog()
+                .lookup_client_asset_by_hash(&v1_hash)
+                .is_some()
+        );
 
         // 2. Missing dependency on hot reload must also keep v1 serving untouched!
         std::fs::write(
@@ -2828,7 +2833,10 @@ end)
         let hook_err = mgr
             .restart("svc")
             .expect_err("failed onResourceStart hook must fail hot reload");
-        assert!(hook_err.to_string().contains("v2 start hook failed"), "got {hook_err}");
+        assert!(
+            hook_err.to_string().contains("v2 start hook failed"),
+            "got {hook_err}"
+        );
         assert!(
             !mgr.catalog().is_running("svc"),
             "catalog must explicitly report stopped after failed start hook"
@@ -2838,7 +2846,9 @@ end)
             "failed v2 runtime must be unloaded"
         );
         assert!(
-            mgr.catalog().lookup_client_asset_by_hash(&v1_hash).is_none(),
+            mgr.catalog()
+                .lookup_client_asset_by_hash(&v1_hash)
+                .is_none(),
             "stopped resource assets must be cleared from client index"
         );
 

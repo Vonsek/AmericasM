@@ -142,7 +142,9 @@ end)
 
     // Startup hydration seeds defaults as ServerOnly ConVars.
     assert_eq!(
-        server.get_convar("f16-live-test.paycheck_amount").as_deref(),
+        server
+            .get_convar("f16-live-test.paycheck_amount")
+            .as_deref(),
         Some("250")
     );
     assert_eq!(
@@ -180,7 +182,9 @@ end)
     }
 
     assert_eq!(
-        server.get_convar("f16-live-test.paycheck_amount").as_deref(),
+        server
+            .get_convar("f16-live-test.paycheck_amount")
+            .as_deref(),
         Some("777"),
         "F16 live apply must update ServerOnly ConVar immediately"
     );
@@ -216,7 +220,9 @@ end)
         server.step(Instant::now());
     }
     assert_eq!(
-        server.get_convar("f16-live-test.paycheck_amount").as_deref(),
+        server
+            .get_convar("f16-live-test.paycheck_amount")
+            .as_deref(),
         Some("250")
     );
     assert_eq!(

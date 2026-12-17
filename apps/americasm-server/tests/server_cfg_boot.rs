@@ -48,7 +48,10 @@ fn server_folder(tag: &str) -> PathBuf {
     let dir = temp_dir(tag);
     let res = dir.join("resources");
     add_resource(&res.join("[gameplay]").join("race"), "race");
-    add_resource(&res.join("[gameplay]").join("[nested]").join("drift"), "drift");
+    add_resource(
+        &res.join("[gameplay]").join("[nested]").join("drift"),
+        "drift",
+    );
     add_resource(&res.join("shop"), "shop");
     add_resource(&res.join("extra"), "extra");
     fs::write(
@@ -85,14 +88,22 @@ fn a_server_boots_from_server_cfg_and_ensure_folder_starts_the_folder() {
     assert_eq!(server.get_convar("game_mode").as_deref(), Some("racing"));
     assert_eq!(server.get_convar("my_script_option").as_deref(), Some("5"));
     assert_eq!(running(&server), vec!["drift", "race", "shop"]);
-    assert_eq!(server.config().ensured_resources, vec!["drift", "race", "shop"]);
+    assert_eq!(
+        server.config().ensured_resources,
+        vec!["drift", "race", "shop"]
+    );
 
     // The console reads `[folder]` the same way.
-    let (out, quit) = server.execute_command(ServerCommand::parse("stop [gameplay]").unwrap().unwrap());
+    let (out, quit) =
+        server.execute_command(ServerCommand::parse("stop [gameplay]").unwrap().unwrap());
     assert!(!quit);
     assert!(out.contains("race") && out.contains("drift"), "{out}");
     assert_eq!(running(&server), vec!["shop"]);
-    let (out, _) = server.execute_command(ServerCommand::parse("ensure \"[gameplay]\"").unwrap().unwrap());
+    let (out, _) = server.execute_command(
+        ServerCommand::parse("ensure \"[gameplay]\"")
+            .unwrap()
+            .unwrap(),
+    );
     assert!(out.contains("race"), "{out}");
     assert_eq!(running(&server), vec!["drift", "race", "shop"]);
     server.shutdown();
@@ -114,23 +125,38 @@ fn console_exec_runs_a_cfg_inside_the_server_folder_only() {
          exec cfg/live.cfg\n",
     )
     .unwrap();
-    fs::write(dir.parent().unwrap().join("outside_cfg_boot.cfg"), "ensure extra\n").unwrap();
+    fs::write(
+        dir.parent().unwrap().join("outside_cfg_boot.cfg"),
+        "ensure extra\n",
+    )
+    .unwrap();
     let mut cfg = ServerConfig::load_checked(&dir.join("server.cfg")).unwrap();
     cfg.config_path = Some(dir.join("server.cfg"));
     let mut server = Server::bind(cfg).unwrap();
 
-    let (out, quit) = server.execute_command(ServerCommand::parse("exec cfg/live.cfg").unwrap().unwrap());
+    let (out, quit) =
+        server.execute_command(ServerCommand::parse("exec cfg/live.cfg").unwrap().unwrap());
     assert!(!quit, "a bare stop inside exec must not stop the server");
     assert!(!server.quit_requested());
     assert!(running(&server).contains(&"extra".to_owned()), "{out}");
-    assert_eq!(server.get_convar("another_option").as_deref(), Some("two words"));
+    assert_eq!(
+        server.get_convar("another_option").as_deref(),
+        Some("two words")
+    );
     assert!(out.contains("looks like a secret"), "{out}");
     assert!(out.contains("startup setting"), "{out}");
     assert!(out.contains("would stop the server"), "{out}");
     assert!(out.contains("already being read"), "{out}");
-    assert_eq!(server.config().max_players, 12, "startup settings wait for a restart");
+    assert_eq!(
+        server.config().max_players,
+        12,
+        "startup settings wait for a restart"
+    );
 
-    for bad in ["exec ../outside_cfg_boot.cfg", "exec cfg/../../outside_cfg_boot.cfg"] {
+    for bad in [
+        "exec ../outside_cfg_boot.cfg",
+        "exec cfg/../../outside_cfg_boot.cfg",
+    ] {
         let (out, _) = server.execute_command(ServerCommand::parse(bad).unwrap().unwrap());
         assert!(out.contains("inside the server folder"), "{bad}: {out}");
     }
@@ -176,7 +202,10 @@ fn console_exec_never_shows_the_text_of_a_file() {
     let out = exec("exec odd.cfg");
     assert!(!out.contains("TOPSECRET"), "{out}");
     for line in 1..=7 {
-        assert!(out.contains(&format!("odd.cfg line {line}: ")), "line {line}: {out}");
+        assert!(
+            out.contains(&format!("odd.cfg line {line}: ")),
+            "line {line}: {out}"
+        );
     }
     // The lines that are commands still ran.
     assert!(running(&server).contains(&"extra".to_owned()), "{out}");
@@ -191,12 +220,21 @@ fn console_exec_never_shows_the_text_of_a_file() {
 #[test]
 fn console_and_cfg_parse_the_shared_commands_alike() {
     let parse = |line: &str| ServerCommand::parse(line).unwrap().unwrap();
-    assert_eq!(parse("ensure my-res # comment"), ServerCommand::Ensure("my-res".to_owned()));
-    assert_eq!(parse("start [maps]"), ServerCommand::Start("[maps]".to_owned()));
+    assert_eq!(
+        parse("ensure my-res # comment"),
+        ServerCommand::Ensure("my-res".to_owned())
+    );
+    assert_eq!(
+        parse("start [maps]"),
+        ServerCommand::Start("[maps]".to_owned())
+    );
     assert_eq!(parse("restart a"), ServerCommand::Restart("a".to_owned()));
     assert_eq!(parse("stop a"), ServerCommand::Stop("a".to_owned()));
     assert_eq!(parse("refresh"), ServerCommand::Refresh);
-    assert_eq!(parse("exec \"cfg/a b.cfg\""), ServerCommand::Exec("cfg/a b.cfg".to_owned()));
+    assert_eq!(
+        parse("exec \"cfg/a b.cfg\""),
+        ServerCommand::Exec("cfg/a b.cfg".to_owned())
+    );
     assert_eq!(
         parse("remove_ace group.mod command.kick allow"),
         ServerCommand::RemoveAce {
@@ -217,7 +255,10 @@ fn console_and_cfg_parse_the_shared_commands_alike() {
         ("setr greeting hello world", "hello world"),
         ("sets greeting \"\"", ""),
     ] {
-        let ServerCommand::SetConvar { key, value: got, .. } = parse(line) else {
+        let ServerCommand::SetConvar {
+            key, value: got, ..
+        } = parse(line)
+        else {
             panic!("{line}");
         };
         assert_eq!((key.as_str(), got.as_str()), ("greeting", value), "{line}");

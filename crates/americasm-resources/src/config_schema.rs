@@ -179,7 +179,9 @@ impl TextPatternRule {
     pub fn matches(&self, value: &str) -> bool {
         match self {
             Self::NonEmpty => !value.trim().is_empty(),
-            Self::Alphanumeric => !value.is_empty() && value.chars().all(|c| c.is_ascii_alphanumeric()),
+            Self::Alphanumeric => {
+                !value.is_empty() && value.chars().all(|c| c.is_ascii_alphanumeric())
+            }
             Self::Identifier => {
                 !value.is_empty()
                     && value
@@ -320,10 +322,7 @@ impl ConfigFieldDef {
         };
         match (&self.kind, value) {
             (ConfigFieldKind::Bool { .. }, ConfigValue::Bool(_)) => Ok(()),
-            (
-                ConfigFieldKind::Integer { min, max, step, .. },
-                ConfigValue::Integer(v),
-            ) => {
+            (ConfigFieldKind::Integer { min, max, step, .. }, ConfigValue::Integer(v)) => {
                 if let Some(lo) = min
                     && v < lo
                 {
@@ -340,7 +339,9 @@ impl ConfigFieldDef {
                     let base = min.unwrap_or(0);
                     let delta = v.wrapping_sub(base);
                     if delta.rem_euclid(*st) != 0 {
-                        return Err(err(format!("value {v} must align to step {st} from {base}")));
+                        return Err(err(format!(
+                            "value {v} must align to step {st} from {base}"
+                        )));
                     }
                 }
                 Ok(())
@@ -403,9 +404,7 @@ impl ConfigFieldDef {
                 if let Some(hi) = max_len
                     && char_len > *hi
                 {
-                    return Err(err(format!(
-                        "text length {char_len} exceeds maximum {hi}"
-                    )));
+                    return Err(err(format!("text length {char_len} exceeds maximum {hi}")));
                 }
                 if let Some(rule) = pattern
                     && !rule.matches(s)
@@ -466,9 +465,7 @@ impl ConfigFieldDef {
                 }
                 let mut seen = HashSet::new();
                 for (idx, item) in items.iter().enumerate() {
-                    if item.len() > MAX_TEXT_VALUE_BYTES
-                        || item.chars().any(|c| c.is_control())
-                    {
+                    if item.len() > MAX_TEXT_VALUE_BYTES || item.chars().any(|c| c.is_control()) {
                         return Err(err(format!(
                             "list item #{idx} contains invalid control characters or exceeds size cap"
                         )));
@@ -640,11 +637,18 @@ impl ResourceConfigSchema {
     }
 
     /// Validates a single key-value pair against this schema.
-    pub fn validate_value(&self, key: &str, value: &ConfigValue) -> Result<(), ConfigValidationError> {
+    pub fn validate_value(
+        &self,
+        key: &str,
+        value: &ConfigValue,
+    ) -> Result<(), ConfigValidationError> {
         let Some(field) = self.field(key) else {
             return Err(ConfigValidationError {
                 field: key.to_owned(),
-                message: format!("unknown config key '{key}' for resource '{}'", self.resource),
+                message: format!(
+                    "unknown config key '{key}' for resource '{}'",
+                    self.resource
+                ),
             });
         };
         field.validate(value)
@@ -663,7 +667,10 @@ impl ResourceConfigSchema {
             match self.field(key) {
                 None => errors.push(ConfigValidationError {
                     field: key.clone(),
-                    message: format!("unknown config key '{key}' for resource '{}'", self.resource),
+                    message: format!(
+                        "unknown config key '{key}' for resource '{}'",
+                        self.resource
+                    ),
                 }),
                 Some(field) => {
                     if let Err(e) = field.validate(value) {
@@ -1048,16 +1055,18 @@ fn build_field_def(
     let apply_mode = match map.get("apply").or_else(|| map.get("apply_mode")) {
         Some(v) => {
             let s = parse_toml_string(v).map_err(&err)?;
-            ConfigApplyMode::parse(&s)
-                .ok_or_else(|| err(format!("invalid apply mode '{s}' (expected live or restart_required)")))?
+            ConfigApplyMode::parse(&s).ok_or_else(|| {
+                err(format!(
+                    "invalid apply mode '{s}' (expected live or restart_required)"
+                ))
+            })?
         }
         None => ConfigApplyMode::Live,
     };
     let required_role = match map.get("role").or_else(|| map.get("required_role")) {
         Some(v) => {
             let s = parse_toml_string(v).map_err(&err)?;
-            ConfigAdminRole::parse(&s)
-                .ok_or_else(|| err(format!("invalid role '{s}'")))?
+            ConfigAdminRole::parse(&s).ok_or_else(|| err(format!("invalid role '{s}'")))?
         }
         None => ConfigAdminRole::Admin,
     };
@@ -1190,7 +1199,9 @@ fn build_field_def(
             if let (Some(lo), Some(hi)) = (min_len, max_len)
                 && lo > hi
             {
-                return Err(err(format!("field '{key}' has min_len ({lo}) > max_len ({hi})")));
+                return Err(err(format!(
+                    "field '{key}' has min_len ({lo}) > max_len ({hi})"
+                )));
             }
             let pattern = map
                 .get("pattern")
@@ -1526,8 +1537,8 @@ role = "admin"
 
     #[test]
     fn parses_all_six_field_types_and_redacts_sensitive_schema_defaults() {
-        let schema = parse_config_schema_toml("americasm-economy", SAMPLE_SCHEMA)
-            .expect("valid schema");
+        let schema =
+            parse_config_schema_toml("americasm-economy", SAMPLE_SCHEMA).expect("valid schema");
         assert_eq!(schema.resource, "americasm-economy");
         assert_eq!(schema.schema_version, 2);
         assert_eq!(schema.fields.len(), 6);
@@ -1538,7 +1549,10 @@ role = "admin"
         assert_eq!(secret_field.required_role, ConfigAdminRole::Superadmin);
 
         let json = schema.to_json();
-        assert!(!json.contains("change-me-now"), "sensitive default must be redacted in JSON");
+        assert!(
+            !json.contains("change-me-now"),
+            "sensitive default must be redacted in JSON"
+        );
         assert!(json.contains(REDACTED_VALUE));
         assert!(json.contains(r#""apply_mode":"restart_required""#));
     }
@@ -1547,26 +1561,57 @@ role = "admin"
     fn validates_bounds_steps_patterns_dropdown_and_list_constraints() {
         let schema = parse_config_schema_toml("americasm-economy", SAMPLE_SCHEMA).unwrap();
 
-        assert!(schema.validate_value("starting_cash", &ConfigValue::Integer(1000)).is_ok());
-        assert!(schema.validate_value("starting_cash", &ConfigValue::Integer(-50)).is_err());
-        assert!(schema.validate_value("starting_cash", &ConfigValue::Integer(525)).is_err());
-        assert!(schema.validate_value("tax_rate", &ConfigValue::Float(0.75)).is_err());
-        assert!(schema.validate_value("tax_rate", &ConfigValue::Float(f64::NAN)).is_err());
-        assert!(schema
-            .validate_value("api_secret", &ConfigValue::Text("has space here".to_owned()))
-            .is_err());
-        assert!(schema
-            .validate_value("currency_mode", &ConfigValue::Dropdown("gbp".to_owned()))
-            .is_err());
-        assert!(schema
-            .validate_value(
-                "allowed_zones",
-                &ConfigValue::List(vec!["dup".to_owned(), "dup".to_owned()])
-            )
-            .is_err());
-        assert!(schema
-            .validate_value("allowed_zones", &ConfigValue::List(vec![]))
-            .is_err());
+        assert!(
+            schema
+                .validate_value("starting_cash", &ConfigValue::Integer(1000))
+                .is_ok()
+        );
+        assert!(
+            schema
+                .validate_value("starting_cash", &ConfigValue::Integer(-50))
+                .is_err()
+        );
+        assert!(
+            schema
+                .validate_value("starting_cash", &ConfigValue::Integer(525))
+                .is_err()
+        );
+        assert!(
+            schema
+                .validate_value("tax_rate", &ConfigValue::Float(0.75))
+                .is_err()
+        );
+        assert!(
+            schema
+                .validate_value("tax_rate", &ConfigValue::Float(f64::NAN))
+                .is_err()
+        );
+        assert!(
+            schema
+                .validate_value(
+                    "api_secret",
+                    &ConfigValue::Text("has space here".to_owned())
+                )
+                .is_err()
+        );
+        assert!(
+            schema
+                .validate_value("currency_mode", &ConfigValue::Dropdown("gbp".to_owned()))
+                .is_err()
+        );
+        assert!(
+            schema
+                .validate_value(
+                    "allowed_zones",
+                    &ConfigValue::List(vec!["dup".to_owned(), "dup".to_owned()])
+                )
+                .is_err()
+        );
+        assert!(
+            schema
+                .validate_value("allowed_zones", &ConfigValue::List(vec![]))
+                .is_err()
+        );
     }
 
     #[test]

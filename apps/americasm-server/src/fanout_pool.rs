@@ -257,7 +257,11 @@ mod tests {
     #[test]
     fn persistent_pool_reuses_same_threads_across_100_ticks() {
         let mut pool = FanoutWorkerPool::new(4);
-        assert_eq!(pool.spawned_bg_workers(), 0, "lazy start until first dispatch");
+        assert_eq!(
+            pool.spawned_bg_workers(),
+            0,
+            "lazy start until first dispatch"
+        );
 
         let mut seen_ids: HashSet<thread::ThreadId> = HashSet::new();
         let mut sum = 0u64;

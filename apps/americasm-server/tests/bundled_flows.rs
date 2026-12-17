@@ -9,10 +9,10 @@ use americasm_proto::combat_sync::{EVENT_VITALS, Vitals};
 use americasm_proto::{
     ClientEvent, ClientTransport, ConnectionStatus, EventTarget, PlayerIdentity, PlayerState,
 };
+use americasm_script_lua::sandbox::LuaSandboxConfig;
 use americasm_scripting::{
     EVENT_RPC_REQUEST, EVENT_RPC_RESPONSE, ScriptValue, decode_script_args, encode_script_args,
 };
-use americasm_script_lua::sandbox::LuaSandboxConfig;
 use americasm_server::{Server, ServerConfig, SetupWizardConfig, WorldPreset, render_server_toml};
 
 const RESOURCES: &[&str] = &[
@@ -134,9 +134,7 @@ impl Player {
         self.log
             .iter()
             .filter_map(|e| match e {
-                ClientEvent::NetEvent { name, payload, .. }
-                    if name == EVENT_RPC_RESPONSE =>
-                {
+                ClientEvent::NetEvent { name, payload, .. } if name == EVENT_RPC_RESPONSE => {
                     decode_script_args(payload).ok()
                 }
                 _ => None,
@@ -203,9 +201,10 @@ fn command(
     let before = me.chat_from(title).len();
     me.client.send_chat(line).unwrap();
     assert!(
-        pump_until(server, &mut [me, other], Duration::from_secs(5), |_, ps| ps[0]
-            .chat_from(title)
-            .len()
+        pump_until(server, &mut [me, other], Duration::from_secs(5), |_, ps| ps
+            [0]
+        .chat_from(title)
+        .len()
             > before),
         "no {title} reply to {line:?}; chat so far: {:?}",
         me.chat()
@@ -392,20 +391,45 @@ fn check_roleplay(boot: fn(&Path) -> Server, full_starter: bool) {
 
         // Shop: two waters and a burger at the 24/7 market, paid once each.
         alice.stand_at(MARKET);
-        pump(&mut server, &mut [&mut alice, &mut bob], Duration::from_millis(300));
-        let r = command(&mut server, &mut alice, &mut bob, "/buy item_water 2", "Shops");
+        pump(
+            &mut server,
+            &mut [&mut alice, &mut bob],
+            Duration::from_millis(300),
+        );
+        let r = command(
+            &mut server,
+            &mut alice,
+            &mut bob,
+            "/buy item_water 2",
+            "Shops",
+        );
         assert!(r.starts_with("[OK]"), "{r}");
-        let r = command(&mut server, &mut alice, &mut bob, "/buy item_burger", "Shops");
+        let r = command(
+            &mut server,
+            &mut alice,
+            &mut bob,
+            "/buy item_burger",
+            "Shops",
+        );
         assert!(r.starts_with("[OK]"), "{r}");
         assert_eq!(
             server.economy().get_money(&alice_cta, "cash").unwrap(),
             cash0 - 2 * 10 - 25
         );
         let r = command(&mut server, &mut alice, &mut bob, "/inv", "Inventory");
-        assert!(r.contains("Water Bottle x2") && r.contains("Harbor Burger x1"), "{r}");
+        assert!(
+            r.contains("Water Bottle x2") && r.contains("Harbor Burger x1"),
+            "{r}"
+        );
 
         // Use: full health refuses and keeps the item; one burger heals and is gone.
-        let r = command(&mut server, &mut alice, &mut bob, "/use water_bottle", "Inventory");
+        let r = command(
+            &mut server,
+            &mut alice,
+            &mut bob,
+            "/use water_bottle",
+            "Inventory",
+        );
         assert!(r.contains("already at full health"), "{r}");
         let hurt = Vitals {
             health: 50.0,
@@ -415,13 +439,32 @@ fn check_roleplay(boot: fn(&Path) -> Server, full_starter: bool) {
             .client
             .send_net_event_to(EventTarget::Server, EVENT_VITALS, &hurt.encode())
             .unwrap();
-        pump(&mut server, &mut [&mut alice, &mut bob], Duration::from_millis(300));
-        let r = command(&mut server, &mut alice, &mut bob, "/use harbor_burger", "Inventory");
+        pump(
+            &mut server,
+            &mut [&mut alice, &mut bob],
+            Duration::from_millis(300),
+        );
+        let r = command(
+            &mut server,
+            &mut alice,
+            &mut bob,
+            "/use harbor_burger",
+            "Inventory",
+        );
         assert!(r.starts_with("Used Harbor Burger: health 65"), "{r}");
-        let r = command(&mut server, &mut alice, &mut bob, "/use harbor_burger", "Inventory");
+        let r = command(
+            &mut server,
+            &mut alice,
+            &mut bob,
+            "/use harbor_burger",
+            "Inventory",
+        );
         assert!(r.contains("you have no Harbor Burger"), "{r}");
         let r = command(&mut server, &mut alice, &mut bob, "/inv", "Inventory");
-        assert!(r.contains("Water Bottle x2") && !r.contains("Burger"), "{r}");
+        assert!(
+            r.contains("Water Bottle x2") && !r.contains("Burger"),
+            "{r}"
+        );
 
         // Job: Bob picks delivery at the Job Center, goes on duty and completes stop 1 once.
         let payload = encode_script_args(&[
@@ -449,7 +492,11 @@ fn check_roleplay(boot: fn(&Path) -> Server, full_starter: bool) {
         let r = command(&mut server, &mut bob, &mut alice, "/duty", "Jobs");
         assert!(r.contains("ON DUTY as Parcel Delivery"), "{r}");
         bob.stand_at(DELIVERY_STOP_1);
-        pump(&mut server, &mut [&mut bob, &mut alice], Duration::from_millis(300));
+        pump(
+            &mut server,
+            &mut [&mut bob, &mut alice],
+            Duration::from_millis(300),
+        );
         let before = bob.chat_from("Jobs").len();
         for _ in 0..3 {
             // A double-tapped [E] (or a replayed event) must still pay once.
@@ -457,13 +504,22 @@ fn check_roleplay(boot: fn(&Path) -> Server, full_starter: bool) {
                 .send_net_event_to(EventTarget::Server, "cta:jobs:checkpointReached", &[])
                 .unwrap();
         }
-        pump(&mut server, &mut [&mut bob, &mut alice], Duration::from_secs(1));
+        pump(
+            &mut server,
+            &mut [&mut bob, &mut alice],
+            Duration::from_secs(1),
+        );
         let jobs = bob.chat_from("Jobs");
         let paid: Vec<_> = jobs[before..]
             .iter()
             .filter(|m| m.starts_with("Completed"))
             .collect();
-        assert_eq!(paid.len(), 1, "one stop, one payment: {:?}", &jobs[before..]);
+        assert_eq!(
+            paid.len(),
+            1,
+            "one stop, one payment: {:?}",
+            &jobs[before..]
+        );
         assert_eq!(
             server.economy().get_money(&bob_cta, "bank").unwrap(),
             bob_bank0 + 125
@@ -471,8 +527,18 @@ fn check_roleplay(boot: fn(&Path) -> Server, full_starter: bool) {
 
         // Garage: Alice buys a car, takes it out and puts it back; one row, one charge.
         alice.stand_at(HARBOR_GARAGE);
-        pump(&mut server, &mut [&mut alice, &mut bob], Duration::from_millis(300));
-        let r = command(&mut server, &mut alice, &mut bob, "/garage buy sultan", "Garage");
+        pump(
+            &mut server,
+            &mut [&mut alice, &mut bob],
+            Duration::from_millis(300),
+        );
+        let r = command(
+            &mut server,
+            &mut alice,
+            &mut bob,
+            "/garage buy sultan",
+            "Garage",
+        );
         assert!(r.starts_with("Bought sultan for $2500"), "{r}");
         plate = plate_from(&r);
         assert_eq!(
@@ -489,7 +555,11 @@ fn check_roleplay(boot: fn(&Path) -> Server, full_starter: bool) {
         assert!(r.starts_with("Spawned sultan"), "{r}");
         // Bob cannot take or store Alice's car.
         bob.stand_at(HARBOR_GARAGE);
-        pump(&mut server, &mut [&mut bob, &mut alice], Duration::from_millis(300));
+        pump(
+            &mut server,
+            &mut [&mut bob, &mut alice],
+            Duration::from_millis(300),
+        );
         let r = command(
             &mut server,
             &mut bob,
@@ -515,7 +585,11 @@ fn check_roleplay(boot: fn(&Path) -> Server, full_starter: bool) {
         server.flush_db().unwrap();
         alice.client.disconnect("restart");
         bob.client.disconnect("restart");
-        pump(&mut server, &mut [&mut alice, &mut bob], Duration::from_millis(200));
+        pump(
+            &mut server,
+            &mut [&mut alice, &mut bob],
+            Duration::from_millis(200),
+        );
         server.shutdown();
     }
 
@@ -530,12 +604,24 @@ fn check_roleplay(boot: fn(&Path) -> Server, full_starter: bool) {
             assert_eq!(alice.client.character().unwrap().first_name, "Rosa");
             assert!(!bob.client.character_locked());
         }
-        assert_eq!(server.economy().get_money(&alice_cta, "cash").unwrap(), alice_cash);
-        assert_eq!(server.economy().get_money(&alice_cta, "bank").unwrap(), alice_bank);
-        assert_eq!(server.economy().get_money(&bob_cta, "bank").unwrap(), bob_bank);
+        assert_eq!(
+            server.economy().get_money(&alice_cta, "cash").unwrap(),
+            alice_cash
+        );
+        assert_eq!(
+            server.economy().get_money(&alice_cta, "bank").unwrap(),
+            alice_bank
+        );
+        assert_eq!(
+            server.economy().get_money(&bob_cta, "bank").unwrap(),
+            bob_bank
+        );
 
         let r = command(&mut server, &mut alice, &mut bob, "/inv", "Inventory");
-        assert!(r.contains("Water Bottle x2") && !r.contains("Burger"), "{r}");
+        assert!(
+            r.contains("Water Bottle x2") && !r.contains("Burger"),
+            "{r}"
+        );
         let r = command(&mut server, &mut alice, &mut bob, "/garage list", "Garage");
         assert_eq!(r, format!("{plate} (sultan, stored, locked)"));
         let r = command(&mut server, &mut bob, &mut alice, "/garage list", "Garage");
@@ -547,7 +633,11 @@ fn check_roleplay(boot: fn(&Path) -> Server, full_starter: bool) {
 
         // The stored car still comes out exactly once.
         alice.stand_at(HARBOR_GARAGE);
-        pump(&mut server, &mut [&mut alice, &mut bob], Duration::from_millis(300));
+        pump(
+            &mut server,
+            &mut [&mut alice, &mut bob],
+            Duration::from_millis(300),
+        );
         let r = command(
             &mut server,
             &mut alice,
@@ -713,11 +803,23 @@ fn backup_restores_into_a_fresh_data_dir_with_the_same_player_state() {
         ));
         alice.stand_at(MARKET);
         pump(&mut server, &mut [&mut alice], Duration::from_millis(300));
-        let r = command(&mut server, &mut alice, &mut idle, "/buy item_water 2", "Shops");
+        let r = command(
+            &mut server,
+            &mut alice,
+            &mut idle,
+            "/buy item_water 2",
+            "Shops",
+        );
         assert!(r.starts_with("[OK]"), "{r}");
         alice.stand_at(HARBOR_GARAGE);
         pump(&mut server, &mut [&mut alice], Duration::from_millis(300));
-        let r = command(&mut server, &mut alice, &mut idle, "/garage buy sanchez", "Garage");
+        let r = command(
+            &mut server,
+            &mut alice,
+            &mut idle,
+            "/garage buy sanchez",
+            "Garage",
+        );
         assert!(r.starts_with("Bought sanchez"), "{r}");
         plate = plate_from(&r);
         cash = server.economy().get_money(&alice_cta, "cash").unwrap();
@@ -730,12 +832,21 @@ fn backup_restores_into_a_fresh_data_dir_with_the_same_player_state() {
                 .unwrap()
                 .starts_with(old_dir.join("backups").canonicalize().unwrap())
         );
-        assert!(!backup_path.to_string_lossy().starts_with(r"\\?\"), "{backup_path:?}");
+        assert!(
+            !backup_path.to_string_lossy().starts_with(r"\\?\"),
+            "{backup_path:?}"
+        );
 
         // After the backup: one more water. The restore must not have it.
         alice.stand_at(MARKET);
         pump(&mut server, &mut [&mut alice], Duration::from_millis(300));
-        let r = command(&mut server, &mut alice, &mut idle, "/buy item_water", "Shops");
+        let r = command(
+            &mut server,
+            &mut alice,
+            &mut idle,
+            "/buy item_water",
+            "Shops",
+        );
         assert!(r.starts_with("[OK]"), "{r}");
         alice.client.disconnect("server moves");
         pump(&mut server, &mut [&mut alice], Duration::from_millis(200));
@@ -750,15 +861,31 @@ fn backup_restores_into_a_fresh_data_dir_with_the_same_player_state() {
     )
     .unwrap();
     let mut server = boot_in(&new_dir);
-    assert_eq!(server.server_ed_pub(), server_pub, "players' pin must still match");
-    assert!(server.whitelist_ids().contains(&alice_cta), "whitelist restored");
-    let restored = server.character_store().get(&alice_cta).expect("character restored");
+    assert_eq!(
+        server.server_ed_pub(),
+        server_pub,
+        "players' pin must still match"
+    );
+    assert!(
+        server.whitelist_ids().contains(&alice_cta),
+        "whitelist restored"
+    );
+    let restored = server
+        .character_store()
+        .get(&alice_cta)
+        .expect("character restored");
     assert!(restored.locked);
     assert_eq!(restored.appearance.first_name, "Rosa");
     assert_eq!(restored.appearance.hair_style, 3);
     assert_eq!(restored.appearance.top_drawable, 7);
-    assert_eq!(server.economy().get_money(&alice_cta, "cash").unwrap(), cash);
-    assert_eq!(server.economy().get_money(&alice_cta, "bank").unwrap(), bank);
+    assert_eq!(
+        server.economy().get_money(&alice_cta, "cash").unwrap(),
+        cash
+    );
+    assert_eq!(
+        server.economy().get_money(&alice_cta, "bank").unwrap(),
+        bank
+    );
 
     // The same identity joins with its old pin; a stranger is still refused by the whitelist.
     let mut alice = Player::new(&alice_id);
@@ -777,10 +904,23 @@ fn backup_restores_into_a_fresh_data_dir_with_the_same_player_state() {
             && ps[1].client.status() == ConnectionStatus::Disconnected
     ));
     assert!(stranger.client.local_player_id().is_none());
-    pump(&mut server, &mut [&mut alice, &mut stranger], Duration::from_millis(500));
+    pump(
+        &mut server,
+        &mut [&mut alice, &mut stranger],
+        Duration::from_millis(500),
+    );
     let r = command(&mut server, &mut alice, &mut stranger, "/inv", "Inventory");
-    assert!(r.contains("Water Bottle x2"), "state at the backup, not after: {r}");
-    let r = command(&mut server, &mut alice, &mut stranger, "/garage list", "Garage");
+    assert!(
+        r.contains("Water Bottle x2"),
+        "state at the backup, not after: {r}"
+    );
+    let r = command(
+        &mut server,
+        &mut alice,
+        &mut stranger,
+        "/garage list",
+        "Garage",
+    );
     assert_eq!(r, format!("{plate} (sanchez, stored, locked)"));
     server.shutdown();
     let _ = std::fs::remove_dir_all(&root);
