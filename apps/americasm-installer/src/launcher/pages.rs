@@ -322,6 +322,8 @@ pub fn paint(st: &mut State, g: &mut Gfx) {
     rail(st, g, h, rw);
     if st.bug_consent == americasm_installer::bug_report::Consent::Ask && st.installed() {
         bug_consent_popup(st, g, w, h);
+    } else if st.crash_notice.is_some() {
+        crash_notice_popup(st, g, w, h);
     }
     toasts(st, g);
 }
@@ -407,6 +409,130 @@ server address, passwords or tokens.";
         y,
         44.0,
         "No thanks",
+        None,
+        BtnKind::Secondary,
+    );
+}
+
+/// After a session that ended badly: what happened, its crash ID, and Copy / Send / Close.
+fn crash_notice_popup(st: &mut State, g: &mut Gfx, w: f32, h: f32) {
+    let Some(n) = st.crash_notice.clone() else {
+        return;
+    };
+    st.hits.clear();
+    g.fill(R::new(0.0, 0.0, w, h), BG_INSET.a(0.78));
+
+    let cw = (w - 64.0).clamp(320.0, 600.0);
+    let pad = 30.0;
+    let iw = cw - pad * 2.0;
+    let title = if n.error_text.is_empty() {
+        "AmericasM closed unexpectedly"
+    } else {
+        "AmericasM stopped last time"
+    };
+    let what = if !n.error_text.is_empty() {
+        n.error_text.clone()
+    } else if n.crash_id.is_empty() {
+        format!(
+            "The game closed {} without a crash report. If it froze and you closed it, that counts too.",
+            n.stage_words()
+        )
+    } else {
+        format!("The game crashed {}.", n.stage_words())
+    };
+    let help = if n.crash_id.is_empty() {
+        "Sending it helps the developers see how often this happens."
+    } else {
+        "Mention the crash ID when you ask for help on Discord. Players with the same crash \
+         get the same ID."
+    };
+    let auto_sent = n.sent && st.bug_consent == americasm_installer::bug_report::Consent::Yes;
+    let foot = if auto_sent {
+        "Already sent with your anonymous bug reports."
+    } else if n.sent {
+        "Sent. Thank you!"
+    } else {
+        "Send this crash shares the crash report and the game's log lines from that session, \
+         anonymised the same way as bug reports."
+    };
+    let body_t = ts::BODY.wrap(1.5);
+    let small_t = ts::SMALL.wrap(1.45);
+    let h_what = g.measure(&what, body_t, iw).1;
+    let h_help = g.measure(help, small_t, iw).1;
+    let h_foot = g.measure(foot, small_t, iw).1;
+    let id_h = if n.crash_id.is_empty() { 0.0 } else { 22.0 + 34.0 + 14.0 };
+    let card_h = pad + 30.0 + 16.0 + h_what + 14.0 + id_h + h_help + 14.0 + h_foot + 24.0 + 44.0
+        + pad;
+    let card_r = R::new(
+        ((w - cw) / 2.0).round(),
+        ((h - card_h) / 2.0).max(16.0).round(),
+        cw,
+        card_h,
+    );
+    ui::paint_card(g, card_r, 16.0);
+    g.round(R::new(card_r.x, card_r.y + 18.0, 4.0, card_h - 36.0), 2.0, WARN);
+
+    let x = card_r.x + pad;
+    let mut y = card_r.y + pad;
+    icon(g, Icon::Alert, x, y + 3.0, 24.0, WARN);
+    g.text(title, R::new(x + 36.0, y, iw - 36.0, 30.0), left(ts::H2), TEXT);
+    y += 30.0 + 16.0;
+    g.text(&what, R::new(x, y, iw, h_what + 4.0), body_t, TEXT_2);
+    y += h_what + 14.0;
+    if !n.crash_id.is_empty() {
+        g.text("CRASH ID", R::new(x, y, iw, 18.0), left(ts::EYEBROW), TEXT_3);
+        y += 22.0;
+        g.round(R::new(x, y, iw, 34.0), 8.0, BG_INSET);
+        g.text(
+            &n.crash_id,
+            R::new(x + 12.0, y, iw - 24.0, 34.0),
+            left(T::new(16.0, Weight::Semi)),
+            TEXT,
+        );
+        y += 34.0 + 14.0;
+    }
+    g.text(help, R::new(x, y, iw, h_help + 4.0), small_t, TEXT_3);
+    y += h_help + 14.0;
+    g.text(foot, R::new(x, y, iw, h_foot + 4.0), small_t, if n.sent { OK } else { TEXT_3 });
+    y += h_foot + 24.0;
+
+    let right = card_r.right() - pad;
+    let mut r = right;
+    if !n.sent {
+        let label = if st.crash_sending() { "Sending\u{2026}" } else { "Send this crash" };
+        r = button_rtl(
+            st,
+            g,
+            Id::CrashNoticeSend,
+            r,
+            y,
+            44.0,
+            label,
+            Some(Icon::Download),
+            BtnKind::Primary,
+        ) - 10.0;
+    }
+    if !n.crash_id.is_empty() {
+        r = button_rtl(
+            st,
+            g,
+            Id::CrashNoticeCopy,
+            r,
+            y,
+            44.0,
+            "Copy crash ID",
+            Some(Icon::FileText),
+            BtnKind::Secondary,
+        ) - 10.0;
+    }
+    button_rtl(
+        st,
+        g,
+        Id::CrashNoticeClose,
+        r,
+        y,
+        44.0,
+        "Close",
         None,
         BtnKind::Secondary,
     );
