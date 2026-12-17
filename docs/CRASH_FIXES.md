@@ -11,6 +11,7 @@ A crash signature is `<module>-<version or build>+0x<offset>` of the first frame
 | [script-tick-thread](#script-tick-thread) | #229 | `no crash signature: SyncInvokeError::WrongThread on ~80% of native calls, stall watcher on a wrong thread` | The script tick runs on several worker threads, but only the first one was allowed to call natives. |
 | [story-restart](#story-restart) | N5 | `title-<build>+0x03de5d73 (game assert, 0x80000003)` | The main story script restarts while the shaders build at about 2 fps before world_ready, and the game asserts. |
 | [seat-index](#seat-index) | - | `title-<build>+<SET_PED_INTO_VEHICLE handler> (ACCESS_VIOLATION reading past the seat array)` | A script seats a ped in a seat number the car doesn't have. |
+| [hang-kill](#hang-kill) | #257 | `title-<build>+0x02215c35 (write to 0, kind HANG_KILL)` | The game's own watchdog ends the process on purpose when its main loop has not ticked for 30 s. |
 
 ## ped-ptr-array
 
@@ -61,3 +62,13 @@ A crash signature is `<module>-<version or build>+0x<offset>` of the first frame
 - **Engine site:** native handler SET_PED_INTO_VEHICLE 0x61E3F9C208A4F29D
 - **Fix:** `crash_fixes::seat_index::seat_verdict (called from crash_fixes::door::check)`
 - **Test:** `crash_fixes::seat_index::tests::seat_numbers_outside_the_car_are_refused`
+
+## hang-kill
+
+- **Issue:** #257
+- **Signature:** `title-<build>+0x02215c35 (write to 0, kind HANG_KILL)`
+- **What crashed:** The game's own watchdog ends the process on purpose when its main loop has not ticked for 30 s.
+- **Reproduce:** Stall the main thread for more than 30 s (seen at 9-20 fps with long Lua and world-sync ticks).
+- **Engine site:** hang watchdog thread 0x2215A60, kill at 0x2215C35, heartbeat g_hang_heartbeat 0x71B6338 set by 0x22159F0
+- **Fix:** `crash::build_report (verdict: hang_kill line via crash_context::is_hang_kill); installer crash_id kind HANG_KILL`
+- **Test:** `crash_context::tests::hang_kill_is_recognised_by_its_bytes, crash_id::tests::game_hang_watchdog_kill_is_its_own_kind`

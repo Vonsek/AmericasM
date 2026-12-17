@@ -13,6 +13,7 @@
 
 pub mod door;
 pub mod gearbox_natives;
+pub mod hang_kill;
 pub mod ped_ptr_array;
 pub mod script_tick_thread;
 pub mod seat_index;
@@ -47,6 +48,7 @@ pub const CATALOGUE: &[CrashFix] = &[
     script_tick_thread::FIX,
     story_restart::FIX,
     seat_index::FIX,
+    hang_kill::FIX,
 ];
 
 /// The catalogue as Markdown (`docs/CRASH_FIXES.md`).
