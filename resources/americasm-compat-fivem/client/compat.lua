@@ -1879,10 +1879,10 @@ Compat._registerSideInstaller(function(installIfMissing)
     end
     camShims.GetCamRot = function(cam, rotOrder)
         local r = getCamRot(cam, rotOrder or 2)
-        if type(r) ~= "table" and type(r) ~= "userdata" and type(r) ~= "vector3" then
+        if type(r) ~= "table" and type(r) ~= "userdata" then
             return r
         end
-        return vector3(math.deg(r.x or 0.0), math.deg(r.y or 0.0), math.deg(r.z or 0.0))
+        return Compat.vector3(math.deg(r.x or 0.0), math.deg(r.y or 0.0), math.deg(r.z or 0.0))
     end
     -- Scenario names go through the hash forms the game has.
     local isPedUsingScenarioHash = Compat.MakeNamedNative(0xA837DD93CB2953EE, "b", "eh")
