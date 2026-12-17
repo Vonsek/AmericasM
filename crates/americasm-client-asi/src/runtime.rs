@@ -8893,6 +8893,9 @@ fn run_script_tick_inner(paused: bool) {
         // SAFETY: inside the client tick on the game's script thread; the address comes from
         // the verified door map signature.
         unsafe { crate::open_interiors::tick(title.base + rva, want_open, now) };
+        // Streamed-in doors for FiveM's door system (idle unless a script looked one up).
+        // SAFETY: as above.
+        unsafe { crate::door_index::tick(title.base + rva, now) };
     }
     tick_mark(line!());
     // Test only: off unless AMERICASM_ABILITY_PROBE is set.

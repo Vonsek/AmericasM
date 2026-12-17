@@ -137,6 +137,61 @@ impl Opener {
     }
 }
 
+/// The keys of every door in the map at `map`, at most `limit` of them.
+pub fn door_keys(mem: &impl DoorMem, map: usize, limit: usize) -> Vec<u64> {
+    let mut keys = Vec::new();
+    let Some(groups) = mem.read_u32(map) else {
+        return keys;
+    };
+    if groups == 0 || groups > MAX_GROUPS || !groups.is_power_of_two() {
+        return keys;
+    }
+    let Some(base) = mem.read_u64(map + 8).map(|p| p as usize) else {
+        return keys;
+    };
+    if base == 0 {
+        return keys;
+    }
+    for g in 0..groups as usize {
+        let grp = base + g * GROUP_BYTES;
+        for i in 0..GROUP_SLOTS {
+            let Some(ctrl) = mem.read_u32(grp + (i & !3)) else {
+                break;
+            };
+            if (ctrl >> ((i & 3) * 8)) & 0x80 != 0 {
+                continue;
+            }
+            let slot = grp + 16 + 16 * i;
+            let (Some(key), Some(rec)) = (mem.read_u64(slot), mem.read_u64(slot + 8)) else {
+                continue;
+            };
+            if rec == 0 || mem.read_u64(rec as usize + REC_HASH) != Some(key) {
+                continue;
+            }
+            keys.push(key);
+            if keys.len() >= limit {
+                return keys;
+            }
+        }
+    }
+    keys
+}
+
+/// The game's door map, read only.
+pub(crate) struct GameMemRead;
+
+impl DoorMem for GameMemRead {
+    fn read_u32(&self, addr: usize) -> Option<u32> {
+        crate::world_sync::read_u32_safe(addr)
+    }
+    fn read_u64(&self, addr: usize) -> Option<u64> {
+        crate::world_sync::read_u64_safe(addr)
+    }
+    fn write_u32(&mut self, _addr: usize, _val: u32) -> bool {
+        false
+    }
+}
+
 static OPENER: Mutex<Option<Opener>> = Mutex::new(None);
 
 /// The game's own memory.
@@ -240,6 +295,20 @@ mod tests {
             m.put(rec + REC_FLAGS, &flags.to_le_bytes());
         }
         m
+    }
+
+    #[test]
+    fn door_keys_lists_every_door_up_to_the_limit() {
+        let m = world(&[
+            (0, 3, 0x69E8_EEC0_24F6_B258, 0x9000, 1),
+            (1, 15, 0xF2E2_66B2_0EA2_A426, 0x9100, 0),
+        ]);
+        assert_eq!(
+            door_keys(&m, MAP, 10),
+            vec![0x69E8_EEC0_24F6_B258, 0xF2E2_66B2_0EA2_A426]
+        );
+        assert_eq!(door_keys(&m, MAP, 1).len(), 1);
+        assert!(door_keys(&m, MAP + 0x100, 10).is_empty());
     }
 
     #[test]

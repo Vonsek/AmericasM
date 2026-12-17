@@ -99,7 +99,7 @@ fn is_live_address(v: u64, probe: &impl Fn(usize) -> Option<PageState>) -> bool 
 }
 
 /// Argument slots (native hash, 0-based slot) that engine research shows are plain 64-bit
-/// numbers, never pointers, so a value that happens to look like a live address is still passed.
+/// numbers (ints or floats), never pointers, so a value that happens to look like a live address is still passed.
 /// Door action flags are single bits up to `1 << 36`, door state words are bit masks (P10 world
 /// RE, 2026-12-17).
 pub const PLAIN_INT_SLOTS: &[(u64, usize)] = &[
@@ -110,6 +110,8 @@ pub const PLAIN_INT_SLOTS: &[(u64, usize)] = &[
     (0x3952_69F1_9E3F_424E, 2),
     (0x3952_69F1_9E3F_424E, 3),
     (0x3952_69F1_9E3F_424E, 4),
+    // door: set open ratio (key, ratio, bool, int); ratio 1.0 has the bits 0x3f80_0000.
+    (0xD861_1357_9EC7_9365, 1),
 ];
 
 /// Checks a call's packed `slots` (string and out-value slots still 0) of kinds `kinds` before
@@ -145,7 +147,7 @@ pub fn check_call(
     for (i, (&v, &kind)) in slots.iter().zip(kinds).enumerate() {
         let checked = match (kind, named) {
             (SlotKind::Str | SlotKind::Out, _) => false,
-            (SlotKind::Int, _) if PLAIN_INT_SLOTS.contains(&(hash, i)) => false,
+            (SlotKind::Int | SlotKind::Float, _) if PLAIN_INT_SLOTS.contains(&(hash, i)) => false,
             // Only this prompt's button name can overlap a writable page. Hash metadata
             // alone does not establish how another native uses its argument.
             (SlotKind::Int, Some((_, _, _, hashes))) => {
@@ -443,6 +445,12 @@ mod tests {
         call(SET_DOOR_FLAG, &[NativeArg::Int(7), NativeArg::Int(GAME), NativeArg::Int(1)]).unwrap();
         // The door key slot is still checked.
         assert!(call(SET_DOOR_FLAG, &[NativeArg::Int(GAME), NativeArg::Int(0x10), NativeArg::Int(1)]).is_err());
+        // The door open ratio is a float even when its bits look like a writable page.
+        const SET_DOOR_RATIO: u64 = 0xD861_1357_9EC7_9365;
+        let ratio = f32::from_bits(0x0040_0010);
+        let args = [NativeArg::Int(7), NativeArg::Float(ratio), NativeArg::Int(0), NativeArg::Int(0)];
+        call(SET_DOOR_RATIO, &args).unwrap();
+        assert!(call(UNKNOWN, &[NativeArg::Float(ratio)]).is_err());
     }
 
     #[test]

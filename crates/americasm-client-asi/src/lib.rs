@@ -124,6 +124,7 @@ pub mod model_sweep;
 pub mod wardrobe_sweep;
 pub mod weapon_drops;
 pub mod prop_sync;
+pub mod door_index;
 pub mod world_population;
 pub mod world_props;
 pub mod world_sync;

@@ -83,7 +83,20 @@ pub fn invoke(
     if crate::script_cameras::manages(hash) {
         return crate::script_cameras::invoke(hash, args);
     }
+    if crate::door_index::manages(hash) {
+        return crate::door_index::invoke(args);
+    }
     invoke_checked(hash, args, want_string, return_count)
+}
+
+// The door lookup calls game natives with the same checks, without re-entering the
+// AmericasM natives above.
+pub(crate) fn invoke_internal(
+    hash: u64,
+    args: &[NativeArg],
+    return_count: u32,
+) -> Result<NativeResult, String> {
+    invoke_checked(hash, args, false, return_count)
 }
 
 // Camera probes and cleanup use the same arena, argument checks and borrowed

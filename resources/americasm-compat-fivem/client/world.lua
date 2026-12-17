@@ -73,6 +73,8 @@ end
 -- position) is bound by finding the object there and asking for its key. Nothing like
 -- ADD_DOOR_TO_SYSTEM exists: the record is created on first use.
 Compat.DOOR_NATIVE = {
+    -- AmericasM's own: (model, x, y, z, radius) -> key of the nearest streamed-in door, or 0.
+    findDoorKey = 0x414D444F4F524B59,
     closestObjectOfType = 0xB6C9BC961EBC05DD, -- (vector, radius, model, bool, bool, bool) -> handle
     objectDoorKey = 0x00D31BCE46639701,       -- (entity) -> u64 key
     setOpenRatio = 0xD86113579EC79365,        -- (key, ratio, bool, int)
@@ -85,7 +87,7 @@ Compat.DOOR_LOCK_BIT = 0x80000
 --- Doors closer than this to the player are bound to the game's door and kept in their state.
 Compat.DOOR_BIND_RANGE = 60.0
 --- How far from the registered position the door object may be.
-Compat.DOOR_FIND_RADIUS = 1.5
+Compat.DOOR_FIND_RADIUS = 2.5
 
 local function gameNatives()
     return type(InvokeNative) == "function" and type(InvokeNativeHandle) == "function"
@@ -97,6 +99,12 @@ end
 function Compat.FindGameDoorKey(door)
     if not gameNatives() then
         return nil
+    end
+    -- The client's own list of streamed-in doors (the game's closest-object search skips doors).
+    local okF, found = pcall(InvokeNative, Compat.DOOR_NATIVE.findDoorKey, door.model,
+        door.x + 0.0, door.y + 0.0, door.z + 0.0, Compat.DOOR_FIND_RADIUS)
+    if okF and found ~= nil and found ~= 0 then
+        return found
     end
     local okH, handle = pcall(InvokeNativeHandle, Compat.DOOR_NATIVE.closestObjectOfType,
         { x = door.x, y = door.y, z = door.z }, Compat.DOOR_FIND_RADIUS, door.model, false, false, false)
