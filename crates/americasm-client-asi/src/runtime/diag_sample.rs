@@ -380,6 +380,7 @@ pub(super) fn body_tick(rt: &AsiRuntime, local: Option<&PlayerState>, now: Insta
         seen.retain(|k, _| t.remote_players().keys().any(|p| p.raw() == *k));
     }
 
+    let render_ms = t.peek_render_server_time_ms();
     for a in rt.world_sync.diag_avatars() {
         let id = u32::from(a.player.raw());
         let latest = t.remote_player(a.player).and_then(|p| p.latest_state());
@@ -413,7 +414,16 @@ pub(super) fn body_tick(rt: &AsiRuntime, local: Option<&PlayerState>, now: Insta
             seq: latest.map(|s| s.seq),
             ..Src::default()
         };
+        // The rendered target at the current render time (same sampling the live code uses).
+        let rendered = render_ms.and_then(|ms| {
+            t.remote_player(a.player)
+                .and_then(|p| p.sample_rendered(ms))
+                .map(|st| (ms, st.pos))
+        });
         sync::stage(Stage::RemoteInterpolate, &ent, &src, &target, |r| {
+            if let Some((ms, pos)) = rendered {
+                r.uint("render_ms", ms).v3("target_pos", pos);
+            }
             r.v3("written_pos", a.written_pos)
                 .num("written_yaw_rad", f64::from(a.written_heading))
                 .num("smoothed_yaw_rad", f64::from(loco.smoothed_heading))
