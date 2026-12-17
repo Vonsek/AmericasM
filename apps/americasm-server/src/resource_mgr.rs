@@ -1113,17 +1113,22 @@ impl ResourceManager {
             self.lifecycle
                 .insert(rname.clone(), ResourceLifecycle::Starting);
             // Any running Lua resource may veto the start with CancelEvent() (FiveM parity).
-            let vetoed = match self.runtime.dispatch_event_cancellable_detailed(
-                &ScriptEvent {
-                    name: "onResourceStarting".to_owned(),
-                    source: None,
-                    args: vec![ScriptValue::Str(rname.clone())],
-                },
-                &self.host,
-            ) {
-                Ok((canceled, _errors)) => canceled,
-                Err(_) => false,
+            let starting_ev = ScriptEvent {
+                name: "onResourceStarting".to_owned(),
+                source: None,
+                args: vec![ScriptValue::Str(rname.clone())],
             };
+            let lua_vetoed = matches!(
+                self.runtime
+                    .dispatch_event_cancellable_detailed(&starting_ev, &self.host),
+                Ok((true, _))
+            );
+            let js_vetoed = matches!(
+                self.js_runtime
+                    .dispatch_event_cancellable(&starting_ev, &self.host, None),
+                Ok(true)
+            );
+            let vetoed = lua_vetoed || js_vetoed;
             if vetoed {
                 return Err(ScriptError::Runtime {
                     resource: rname,
