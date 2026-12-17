@@ -68,14 +68,17 @@ fn validate_schedule_sidecar(config: &Path) -> Result<()> {
             path.display()
         );
     }
+    let daily_ok = matches!(map.get("daily_utc_mins"), Some(Value::Int(n)) if (0..1440).contains(n))
+        && !map.contains_key("interval_mins");
     if map.contains_key("in_secs")
-        || map
-            .get("interval_mins")
-            .and_then(|v| parse_positive_int(v, 10080))
-            .is_none()
+        || (!daily_ok
+            && map
+                .get("interval_mins")
+                .and_then(|v| parse_positive_int(v, 10080))
+                .is_none())
     {
         bail!(
-            "permanent config error: persisted schedule policy in {} must specify repeating interval_mins (1..=10080)",
+            "permanent config error: persisted schedule policy in {} must specify repeating interval_mins (1..=10080) or daily_utc_mins (0..=1439)",
             path.display()
         );
     }

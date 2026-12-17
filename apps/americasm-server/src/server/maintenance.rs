@@ -1,5 +1,5 @@
 //! Opt-in policies shared by the server worker and its supervising process.
-use super::{BanList, Server, escape_json_str};
+use super::{escape_json_str, BanList, Server};
 use crate::config::write_config_atomically;
 use americasm_scripting::ScriptValue as Value;
 use std::collections::BTreeMap;
@@ -87,6 +87,9 @@ impl Recovery {
 struct Schedule {
     delay: Option<u64>,
     repeating: bool,
+    /// Every day at this minute of the day (UTC, 0..1440). The panel turns the owner's local
+    /// time into UTC, so a clock change moves the restart by an hour until it is saved again.
+    daily_utc_mins: Option<u64>,
     warnings: Vec<u64>,
     reason: String,
 }
@@ -95,6 +98,7 @@ impl Default for Schedule {
         Self {
             delay: None,
             repeating: false,
+            daily_utc_mins: None,
             warnings: vec![900, 300, 60, 30],
             reason: "Scheduled maintenance".to_owned(),
         }
@@ -111,14 +115,22 @@ impl Schedule {
         if map.get("enabled") != Some(&Value::Bool(true)) {
             return None;
         }
-        let (delay, repeating) = match (map.get("in_secs"), map.get("interval_mins")) {
-            (Some(d), None) => (seconds(d, 604800).filter(|n| *n >= 3)?, false),
-            (None, Some(m)) => (seconds(m, 10080)? * 60, true),
+        let daily = match map.get("daily_utc_mins") {
+            Some(Value::Int(n)) if (0..1440).contains(n) => Some(*n as u64),
+            Some(_) => return None,
+            None => None,
+        };
+        let (delay, repeating) = match (map.get("in_secs"), map.get("interval_mins"), daily) {
+            (Some(d), None, None) => (seconds(d, 604800).filter(|n| *n >= 3)?, false),
+            (None, Some(m), None) => (seconds(m, 10080)? * 60, true),
+            // The real delay is worked out when the timer is armed; a day bounds the warnings.
+            (None, None, Some(_)) => (86400, true),
             _ => return None,
         };
         let mut schedule = Self {
             delay: Some(delay),
             repeating,
+            daily_utc_mins: daily,
             ..Self::default()
         };
         if let Some(reason) = map.get("reason") {
@@ -156,6 +168,9 @@ impl Schedule {
 
     fn json(&self) -> String {
         let timer = match self.delay {
+            Some(_) if self.daily_utc_mins.is_some() => {
+                format!(r#""daily_utc_mins":{}"#, self.daily_utc_mins.unwrap_or(0))
+            }
             Some(secs) if self.repeating => format!(r#""interval_mins":{}"#, secs / 60),
             Some(secs) => format!(r#""in_secs":{secs}"#),
             None => r#""interval_mins":360"#.to_owned(),
@@ -167,6 +182,18 @@ impl Schedule {
             escape_json_str(&self.reason)
         )
     }
+}
+
+/// Seconds from `now_unix` to the next `mins` past midnight UTC. A time less than two minutes
+/// away counts as tomorrow, so a server that just restarted for it doesn't restart again.
+fn secs_until_daily(now_unix: u64, mins: u64) -> u64 {
+    let today = now_unix % 86400;
+    let target = mins * 60;
+    let mut left = (target + 86400 - today) % 86400;
+    if left < 120 {
+        left += 86400;
+    }
+    left
 }
 
 pub(super) struct Maintenance {
@@ -186,7 +213,11 @@ enum Action {
 
 impl Maintenance {
     fn arm(&mut self, schedule: Schedule, now: Instant) {
-        self.deadline = schedule.delay.map(|s| now + Duration::from_secs(s));
+        let delay = match schedule.daily_utc_mins {
+            Some(mins) => Some(secs_until_daily(BanList::now_unix_secs(), mins)),
+            None => schedule.delay,
+        };
+        self.deadline = delay.map(|s| now + Duration::from_secs(s));
         self.schedule = schedule;
         self.sent = 0;
     }
@@ -394,6 +425,29 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daily_restart_time_is_kept_and_armed_for_the_next_day() {
+        let s =
+            Schedule::parse(r#"{"enabled":true,"daily_utc_mins":300,"countdown_secs":[300,60]}"#)
+                .unwrap();
+        assert!(s.repeating);
+        assert_eq!(s.daily_utc_mins, Some(300));
+        assert!(s.json().contains(r#""daily_utc_mins":300"#), "{}", s.json());
+        let again = Schedule::parse(&format!("{{{}}}", s.json())).unwrap();
+        assert_eq!(again.daily_utc_mins, Some(300));
+        assert!(Schedule::parse(r#"{"enabled":true,"daily_utc_mins":1440}"#).is_none());
+        assert!(Schedule::parse(r#"{"enabled":true,"daily_utc_mins":5,"in_secs":60}"#).is_none());
+        // 04:00 UTC now, restart at 05:00: one hour.
+        assert_eq!(secs_until_daily(86400 * 10 + 4 * 3600, 300), 3600);
+        // 05:00:30 now (just restarted for it): tomorrow.
+        assert_eq!(
+            secs_until_daily(86400 * 10 + 5 * 3600 + 30, 300),
+            86400 - 30
+        );
+        // 06:00 now, restart at 05:00: 23 hours.
+        assert_eq!(secs_until_daily(86400 * 10 + 6 * 3600, 300), 23 * 3600);
+    }
     fn state(config: PathBuf) -> Maintenance {
         Maintenance {
             config,
