@@ -1,10 +1,9 @@
 //! Radio object layout on build 1.0.2.1 (`b99f876b`), from GTA-VI-Spotify-Radio (MIT,
 //! Copyright (c) 2026 c4k3ss); see THIRD_PARTY_NOTICES.md. Every read checks that the memory is
 //! readable first.
+//!
+//! The radio global and vtable come from the signature table, see [`crate::game_radio`].
 
-/// Global holding the radio object, and the object's vtable (the build check).
-pub const GLOBAL_RVA: usize = 0xab5_cdf8;
-pub const VTABLE_RVA: usize = 0x61d_a110;
 /// Station pointer list (count at [`O_COUNT`]); the first [`O_WHEEL`] entries are the wheel.
 pub const O_LIST: usize = 0x40;
 pub const O_COUNT: usize = 0x840;
@@ -40,11 +39,7 @@ pub fn rd(a: usize) -> Option<u32> {
 
 /// The radio object, if the image at `image` has one with the known vtable.
 pub fn radio_object(image: usize, size: usize) -> Option<usize> {
-    if image == 0 || size <= GLOBAL_RVA + 8 {
-        return None;
-    }
-    let r = rq(image + GLOBAL_RVA)?;
-    (r != 0 && rq(r)? == image + VTABLE_RVA).then_some(r)
+    crate::game_radio::radio_object(image, size)
 }
 
 pub fn station_count(r: usize) -> Option<u32> {
