@@ -2686,6 +2686,10 @@ struct ClientSlot {
     client_env: Option<ClientEnv>,
     /// Set once the environment descriptor was taken (only the first one is kept).
     client_env_seen: bool,
+    /// When the client joined, for the `[compat]` descriptor grace.
+    joined_at: Instant,
+    /// The `[compat]` rules were applied to this client (allowed or refused).
+    compat_checked: bool,
     federated_identities: Vec<String>,
     /// Per-viewer shared NPC replication & damage rate-limit tracking (`V3_SHARED_NPCS`).
     viewer_npcs: ViewerNpcState,
@@ -3229,6 +3233,8 @@ struct TypeScriptRestart {
 
 pub struct Server {
     config: ServerConfig,
+    /// `[compat]` rules: who may join by build, host, Series X/S and game build (open by default).
+    compat_policy: crate::compat_policy::CompatPolicy,
     socket: Arc<UdpSocket>,
     local_addr: SocketAddr,
     resources: Vec<String>,
@@ -4382,7 +4388,18 @@ impl Server {
         let max_players = config.max_players;
         let weapon_drop_ttl_ms = config.weapon_drop_expiry_secs.saturating_mul(1_000);
 
+        let compat_policy = config
+            .config_path
+            .as_deref()
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("toml")))
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|text| crate::compat_policy::CompatPolicy::from_toml_text(&text))
+            .unwrap_or_default();
+        if let Some(rules) = compat_policy.summary() {
+            tracing::info!(%rules, "[compat] join rules");
+        }
         let mut server = Self {
+            compat_policy,
             config,
             socket: Arc::new(socket),
             local_addr,
@@ -10672,6 +10689,7 @@ impl Server {
             self.sync_onesync_zone_population_owners();
         }
 
+        self.enforce_compat_policy(now);
         phases[1] = take_lap_us(&mut lap);
         // 3. Broadcast tick (fixed-phase deadline prevents sawtooth jitter; clamp only on >2 tick overrun).
         if now.saturating_duration_since(self.last_broadcast) >= self.tick_interval {
@@ -12359,6 +12377,8 @@ impl Server {
                 build_info_seen: false,
                 client_env: None,
                 client_env_seen: false,
+                joined_at: now,
+                compat_checked: false,
                 federated_identities: Vec::new(),
                 viewer_npcs: ViewerNpcState::default(),
             },
@@ -18248,6 +18268,53 @@ impl Server {
         self.clients
             .get(&player_id)
             .and_then(|c| c.client_env.as_ref())
+    }
+
+    /// Replaces the `[compat]` join rules (tests, scripts, a config reload).
+    pub fn set_compat_policy(&mut self, policy: crate::compat_policy::CompatPolicy) {
+        self.compat_policy = policy;
+        for client in self.clients.values_mut() {
+            client.compat_checked = false;
+        }
+    }
+
+    /// The `[compat]` join rules in force.
+    pub fn compat_policy(&self) -> &crate::compat_policy::CompatPolicy {
+        &self.compat_policy
+    }
+
+    /// Applies the `[compat]` rules to clients not judged yet: once their build and environment
+    /// descriptors are in, or [`crate::compat_policy::DESCRIPTOR_GRACE`] after they joined.
+    /// Nothing runs while the rules are open (the default).
+    fn enforce_compat_policy(&mut self, now: Instant) {
+        if self.compat_policy.is_open() {
+            return;
+        }
+        use crate::compat_policy::{DESCRIPTOR_GRACE, Verdict};
+        let mut refused = Vec::new();
+        for client in self.clients.values_mut() {
+            let id = client.player_id;
+            if client.compat_checked {
+                continue;
+            }
+            let grace_over = now.saturating_duration_since(client.joined_at) >= DESCRIPTOR_GRACE;
+            match self.compat_policy.check(
+                client.build_info.as_ref(),
+                client.client_env.as_ref(),
+                grace_over,
+            ) {
+                Verdict::Wait => {}
+                Verdict::Allow => client.compat_checked = true,
+                Verdict::Refuse(reason) => {
+                    client.compat_checked = true;
+                    refused.push((id, reason));
+                }
+            }
+        }
+        for (id, reason) in refused {
+            tracing::info!(%id, %reason, "refused by [compat] join rules");
+            self.kick(id, &reason);
+        }
     }
 
     /// Build descriptor a connected client sent, or `None` when it predates the exchange.

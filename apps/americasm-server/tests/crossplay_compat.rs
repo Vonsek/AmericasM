@@ -436,3 +436,40 @@ fn client_environment_descriptor_is_stored_once() {
     assert_eq!(server.client_env(player_id), Some(&env));
     assert_eq!(client.status(), ConnectionStatus::Connected);
 }
+
+/// `[compat] min_client_release` refuses an older client with the version it needs; the
+/// default (open) rules keep it.
+#[test]
+fn compat_rules_refuse_an_older_client_with_a_clear_reason() {
+    use americasm_server::compat_policy::CompatPolicy;
+    for (min, kept) in [(None, true), (Some("99.0.0"), false)] {
+        let mut server = bind_server();
+        if let Some(min) = min {
+            let mut policy = CompatPolicy::default();
+            assert!(policy.apply_key("min_client_release", min));
+            server.set_compat_policy(policy);
+        }
+        let mut client = ClientTransport::new();
+        client
+            .connect(&server.local_addr().to_string(), "Compat", 0)
+            .expect("connect");
+        let mut reason = None;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && reason.is_none() {
+            server.step(Instant::now());
+            for ev in client.poll().events {
+                if let ClientEvent::Disconnected { reason: r } = ev {
+                    reason = Some(r);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if kept {
+            assert!(reason.is_none(), "{reason:?}");
+            assert_eq!(client.status(), ConnectionStatus::Connected);
+        } else {
+            let reason = reason.expect("refused");
+            assert!(reason.contains("99.0.0"), "{reason}");
+        }
+    }
+}

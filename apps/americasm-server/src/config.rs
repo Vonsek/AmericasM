@@ -1480,6 +1480,16 @@ pub(crate) const KNOWN_CHARACTERS_KEYS: &[&str] = &["game_characters", "locked_g
 
 pub(crate) const KNOWN_SCRIPTING_KEYS: &[&str] = &["watchdog_hard_us"];
 
+/// Keys of the `[compat]` table (see `compat_policy.rs`).
+pub(crate) const KNOWN_COMPAT_KEYS: &[&str] = &[
+    "min_client_release",
+    "allowed_forks",
+    "allowed_hosts",
+    "blocked_hosts",
+    "console_policy",
+    "title_policy",
+];
+
 pub(crate) const KNOWN_LOADING_SCREEN_KEYS: &[&str] = &[
     "enabled",
     "title",
@@ -2135,6 +2145,7 @@ pub fn validate_server_toml(file_label: &str, text: &str) -> Result<ServerConfig
             "loading_screen" => KNOWN_LOADING_SCREEN_KEYS,
             "scripting" => KNOWN_SCRIPTING_KEYS,
             "story" => americasm_proto::SpDisableSwitches::NAMES,
+            "compat" => KNOWN_COMPAT_KEYS,
             _ => KNOWN_SERVER_TOML_KEYS,
         };
 
@@ -3229,6 +3240,8 @@ impl ServerConfig {
             let unquoted = unquote(val);
 
             match section.as_str() {
+                // Read by `compat_policy::CompatPolicy::from_toml_text` when the server starts.
+                "compat" => continue,
                 "convars" => {
                     let k = unquote(raw_key.trim()).trim().to_owned();
                     if !k.is_empty() {
