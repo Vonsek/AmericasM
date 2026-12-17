@@ -94,10 +94,7 @@ pub fn check(level: PureLevel, modules: &[ClientModule]) -> Result<(), PureViola
         if is_allowed(m) {
             continue;
         }
-        let ok = match (level, m.kind) {
-            (PureLevel::Visual, ModKind::Graphics) => true,
-            _ => false,
-        };
+        let ok = matches!((level, m.kind), (PureLevel::Visual, ModKind::Graphics));
         if !ok {
             let file = m
                 .name

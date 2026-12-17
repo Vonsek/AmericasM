@@ -120,7 +120,7 @@ mod tests {
     #[test]
     fn request_and_answer_round_trip() {
         let h = player_ban_hash(&[1u8; 32]);
-        let body = build_check_body(&[h.clone()]).unwrap();
+        let body = build_check_body(std::slice::from_ref(&h)).unwrap();
         assert!(body.contains(&h));
         let answer = format!(
             r#"{{"banned":[{{"hash":"{h}","reason":"aimbot","expires_unix":0,"appeal":"https://americasm.tech/appeal"}}]}}"#
