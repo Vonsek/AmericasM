@@ -274,12 +274,9 @@ local d = lib.locale.t("shop." .. kind)
                 && d.locale.as_deref() == Some("fr")
                 && d.key.as_deref() == Some("shop.receipt"))
     );
-    assert!(
-        diags
-            .iter()
-            .any(|d| d.kind == I18nDiagnosticKind::EmptyTranslation
-                && d.locale.as_deref() == Some("fr"))
-    );
+    assert!(diags.iter().any(
+        |d| d.kind == I18nDiagnosticKind::EmptyTranslation && d.locale.as_deref() == Some("fr")
+    ));
     assert!(
         diags
             .iter()
@@ -313,7 +310,10 @@ fn lua_locale_api_runs_inside_real_americasm_lua_sandbox() {
         .unwrap();
 
     // Load init.lua FIRST, then shared/locale.lua (matching resource.toml order!)
-    lua.load(&init_src).set_name("init.lua").exec().expect("exec init.lua");
+    lua.load(&init_src)
+        .set_name("init.lua")
+        .exec()
+        .expect("exec init.lua");
     lua.load(&locale_src)
         .set_name("shared/locale.lua")
         .exec()
@@ -591,9 +591,7 @@ fn lua_and_rust_player_slot_reuse_cleans_up_prior_player_locale_and_state_bag() 
     // 1. Rust LocaleRegistry cleanup on disconnect & slot reuse.
     let mut reg = LocaleRegistry::new();
     let mut set = ResourceLocaleSet::new("shop").unwrap();
-    set.insert_catalog(
-        LocaleCatalog::from_json_str("en", r#"{"hi":"Hello"}"#, "en.json").unwrap(),
-    );
+    set.insert_catalog(LocaleCatalog::from_json_str("en", r#"{"hi":"Hello"}"#, "en.json").unwrap());
     set.insert_catalog(
         LocaleCatalog::from_json_str("pt-BR", r#"{"hi":"Olá"}"#, "pt-BR.json").unwrap(),
     );
@@ -634,8 +632,14 @@ fn lua_and_rust_player_slot_reuse_cleans_up_prior_player_locale_and_state_bag() 
             return _G.__bags[key]
         end
     "#;
-    lua.load(harness).set_name("reuse_harness.lua").exec().unwrap();
-    lua.load(&locale_lua_src).set_name("locale.lua").exec().unwrap();
+    lua.load(harness)
+        .set_name("reuse_harness.lua")
+        .exec()
+        .unwrap();
+    lua.load(&locale_lua_src)
+        .set_name("locale.lua")
+        .exec()
+        .unwrap();
 
     let verify = r#"
         assert(type(_G.__handlers["playerDropped"]) == "function", "playerDropped handler must register")

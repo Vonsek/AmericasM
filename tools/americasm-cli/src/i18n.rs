@@ -22,7 +22,10 @@ pub struct I18nCheckSummary {
 
 impl I18nCheckSummary {
     pub fn total_errors(&self) -> usize {
-        self.reports.iter().map(I18nValidationReport::error_count).sum()
+        self.reports
+            .iter()
+            .map(I18nValidationReport::error_count)
+            .sum()
     }
 
     pub fn total_warnings(&self) -> usize {

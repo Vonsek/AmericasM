@@ -35,7 +35,7 @@ macro_rules! fe {
     };
 }
 
-/// All known problems. 1xx = starting the server, 2xx = resources, 3xx = server list.
+/// All known problems. 1xx = starting the server, 2xx = resources, 3xx = server list, 4xx = platform features.
 pub const CATALOG: &[FriendlyError] = &[
     fe!(
         "AM-101",
@@ -141,6 +141,31 @@ pub const CATALOG: &[FriendlyError] = &[
         "AM-302",
         "The server can't reach the server list.",
         "Check this computer's internet connection and firewall. Players can still join with the address; the server keeps trying."
+    ),
+    fe!(
+        "AM-401",
+        "This player is banned from all AmericasM servers.",
+        "The player sees the reason and an appeal link. A server owner can switch the check off for a private server in the config. Only the AmericasM team adds or removes these bans."
+    ),
+    fe!(
+        "AM-402",
+        "This server blocks client mods and the player runs one.",
+        "The message names the file. The player removes it and joins again. A server owner can lower or switch off pure mode ([pure] level) in the config."
+    ),
+    fe!(
+        "AM-403",
+        "A screenshot request was refused.",
+        "Screenshots need the server's screenshot switch on, permission for the caller, an upload address on the server's allow list, and at least five seconds between requests for the same player."
+    ),
+    fe!(
+        "AM-410",
+        "This server has no licence for a protected resource.",
+        "Buy or request the licence from the resource's creator and give them this server's id. The creator grants it, then restart the resource."
+    ),
+    fe!(
+        "AM-411",
+        "A protected resource file is damaged or its key no longer fits.",
+        "Download the newest copy from the creator. If the creator replaced the key (to withdraw a leaked build), only the newest file works."
     ),
 ];
 
@@ -259,7 +284,7 @@ pub fn render_errors_md() -> String {
          a test checks this file matches. -->\n\n\
          When something goes wrong the server shows a code such as `AM-101` in its window, in the \
          control panel and in `americasm-cli doctor`. Find the code below.\n\n\
-         - 1xx: starting the server\n- 2xx: resources (scripts)\n- 3xx: the server list\n\n\
+         - 1xx: starting the server\n- 2xx: resources (scripts)\n- 3xx: the server list\n- 4xx: platform features (bans, pure mode, screenshots, protected resources)\n\n\
          Script errors inside a resource (a Lua or JavaScript error with a file and line) are \
          explained right under the error in the log.\n",
     );

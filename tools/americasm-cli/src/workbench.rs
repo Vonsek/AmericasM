@@ -130,18 +130,11 @@ impl WorkbenchServerHandle {
         watch: bool,
         poll_interval_ms: u64,
     ) -> Result<Self, String> {
-        Self::start_with_session_inner(
-            session,
-            port,
-            watch,
-            poll_interval_ms,
-            None,
-            |task| {
-                thread::Builder::new()
-                    .name("americasm-nui-workbench-watch".to_owned())
-                    .spawn(task)
-            },
-        )
+        Self::start_with_session_inner(session, port, watch, poll_interval_ms, None, |task| {
+            thread::Builder::new()
+                .name("americasm-nui-workbench-watch".to_owned())
+                .spawn(task)
+        })
     }
 
     fn start_with_session_inner<F>(
@@ -465,7 +458,9 @@ fn handle_http_connection(
         return;
     }
 
-    if method == "GET" && let Some(rel_after_nui) = path_only.strip_prefix("/nui/") {
+    if method == "GET"
+        && let Some(rel_after_nui) = path_only.strip_prefix("/nui/")
+    {
         serve_preview_nui_asset(&mut stream, bound_addr, rel_after_nui, session);
         return;
     }
@@ -681,11 +676,7 @@ fn serve_preview_nui_asset(
             } else {
                 workbench_frame_preview_csp(bound_addr.port())
             };
-            let body = adapt_preview_asset_for_loopback(
-                &lower,
-                &asset.body,
-                bound_addr.port(),
-            );
+            let body = adapt_preview_asset_for_loopback(&lower, &asset.body, bound_addr.port());
             write_http_response(stream, 200, "OK", asset.content_type, &csp, &body);
         }
         Err(err) => {
@@ -747,8 +738,8 @@ fn parse_simulated_input_json(body: &str) -> Result<SimulatedInputEvent, String>
         .ok_or_else(|| "missing 'kind' field in input event".to_owned())?;
     match kind.to_ascii_lowercase().as_str() {
         "key" => {
-            let key = json_extract_string(body, "key")
-                .ok_or_else(|| "missing 'key' field".to_owned())?;
+            let key =
+                json_extract_string(body, "key").ok_or_else(|| "missing 'key' field".to_owned())?;
             let code = json_extract_string(body, "code").unwrap_or_else(|| key.clone());
             Ok(SimulatedInputEvent::Key {
                 key,
@@ -852,9 +843,7 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)>
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| i + 4)
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
 fn write_json_ok(stream: &mut TcpStream, json: &str) {
@@ -2353,7 +2342,10 @@ mod tests {
         assert!(css_findings.is_empty(), "CSS lint failed: {css_findings:?}");
 
         let lower_css = WORKBENCH_CSS.to_ascii_lowercase();
-        assert!(!lower_css.contains("gradient"), "CSS must have zero gradients");
+        assert!(
+            !lower_css.contains("gradient"),
+            "CSS must have zero gradients"
+        );
         assert!(
             !lower_css.contains("box-shadow"),
             "CSS must have zero box-shadow glows"
@@ -2447,7 +2439,8 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "shutdown must wake sleeping poll thread immediately instead of waiting 60s (took {elapsed:?})"
         );
-        let rebound = TcpListener::bind(addr).expect("port must be free immediately after shutdown");
+        let rebound =
+            TcpListener::bind(addr).expect("port must be free immediately after shutdown");
         drop(rebound);
     }
 }

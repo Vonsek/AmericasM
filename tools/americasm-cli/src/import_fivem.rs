@@ -125,7 +125,8 @@ fn convert_one(dir: &Path, force: bool, dry_run: bool) -> ImportedResource {
             } else {
                 conv.generated_files.iter().try_for_each(|(rel, contents)| {
                     let path = dir.join(rel);
-                    fs::write(&path, contents).map_err(|e| format!("could not write {}: {e}", path.display()))
+                    fs::write(&path, contents)
+                        .map_err(|e| format!("could not write {}: {e}", path.display()))
                 })
             };
             if let Err(error) = extra {
@@ -183,6 +184,9 @@ pub fn import_fivem(path: &Path, force: bool, dry_run: bool) -> Result<ImportFiv
         ));
     }
     Ok(ImportFivemReport {
-        resources: dirs.iter().map(|d| convert_one(d, force, dry_run)).collect(),
+        resources: dirs
+            .iter()
+            .map(|d| convert_one(d, force, dry_run))
+            .collect(),
     })
 }

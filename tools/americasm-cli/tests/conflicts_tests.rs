@@ -363,7 +363,10 @@ client = [{ name = "OpenUi", params = [], returns = "boolean" }]
                 "server.lua",
                 "exports('Transfer', function() return true end)\n",
             ),
-            ("client.lua", "exports('OpenUi', function() return true end)\n"),
+            (
+                "client.lua",
+                "exports('OpenUi', function() return true end)\n",
+            ),
         ],
     );
 
@@ -416,7 +419,10 @@ server = ["server.lua"]
         .filter(|d| d.kind == ConflictKind::MissingExport)
         .map(|d| d.identifier.as_str())
         .collect();
-    assert!(missing.contains("bank:OpenUi"), "client-only export called from server");
+    assert!(
+        missing.contains("bank:OpenUi"),
+        "client-only export called from server"
+    );
     assert!(missing.contains("bank:DoesNotExist"));
     assert!(missing.contains("ghost-res:Ping"));
     assert!(!missing.contains("bank:GetBalance"));
@@ -425,12 +431,9 @@ server = ["server.lua"]
         !missing.contains("dyn-provider:RuntimeExport"),
         "dynamic export provider should emit UNKNOWN, not false-positive ERROR"
     );
-    assert!(
-        report.diagnostics.iter().any(|d| {
-            d.severity == ConflictSeverity::Unknown
-                && d.identifier == "dyn-provider:RuntimeExport"
-        })
-    );
+    assert!(report.diagnostics.iter().any(|d| {
+        d.severity == ConflictSeverity::Unknown && d.identifier == "dyn-provider:RuntimeExport"
+    }));
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -462,7 +465,10 @@ layer = "loading"
                 "RegisterNUICallback('submit', function(_, cb) cb({}) end)\n\
                  RegisterNUICallback('submit', function(_, cb) cb({}) end)\n",
             ),
-            ("ui/index.html", "<!doctype html><html><body>1</body></html>"),
+            (
+                "ui/index.html",
+                "<!doctype html><html><body>1</body></html>",
+            ),
         ],
     );
 
@@ -488,7 +494,10 @@ layer = "loading"
                 "client.lua",
                 "RegisterNUICallback('other_only', function(_, cb) cb({}) end)\n",
             ),
-            ("ui/index.html", "<!doctype html><html><body>2</body></html>"),
+            (
+                "ui/index.html",
+                "<!doctype html><html><body>2</body></html>",
+            ),
         ],
     );
 
@@ -514,7 +523,10 @@ layer = "modal"
                 "client.lua",
                 "RegisterNUICallback('other_only', function(_, cb) cb({}) end)\n",
             ),
-            ("ui/index.html", "<!doctype html><html><body>3</body></html>"),
+            (
+                "ui/index.html",
+                "<!doctype html><html><body>3</body></html>",
+            ),
         ],
     );
 
@@ -525,24 +537,19 @@ layer = "modal"
             .iter()
             .any(|d| d.kind == ConflictKind::ConflictingResourceName)
     );
+    assert!(report.diagnostics.iter().any(
+        |d| d.kind == ConflictKind::NuiRegistrationConflict && d.identifier == "nui:loadscreen"
+    ));
     assert!(
         report
             .diagnostics
             .iter()
-            .any(|d| d.kind == ConflictKind::NuiRegistrationConflict && d.identifier == "nui:loadscreen")
+            .any(|d| d.kind == ConflictKind::NuiRegistrationConflict
+                && d.identifier == "nui:layer:loading")
     );
-    assert!(
-        report
-            .diagnostics
-            .iter()
-            .any(|d| d.kind == ConflictKind::NuiRegistrationConflict && d.identifier == "nui:layer:loading")
-    );
-    assert!(
-        report.diagnostics.iter().any(|d| {
-            d.kind == ConflictKind::NuiRegistrationConflict
-                && d.identifier == "shared-ui:nui:submit"
-        })
-    );
+    assert!(report.diagnostics.iter().any(|d| {
+        d.kind == ConflictKind::NuiRegistrationConflict && d.identifier == "shared-ui:nui:submit"
+    }));
     assert!(
         !report
             .diagnostics
@@ -644,7 +651,10 @@ version = "1.0.0"
 [scripts]
 server = ["server.lua"]
 "#,
-        &[("server.lua", "RegisterCommand('clash', function() end, false)\n")],
+        &[(
+            "server.lua",
+            "RegisterCommand('clash', function() end, false)\n",
+        )],
     );
     let _ = dep_dir;
 
@@ -661,7 +671,10 @@ dependencies = ["base-dep"]
 [scripts]
 server = ["server.lua"]
 "#,
-        &[("server.lua", "RegisterCommand('clash', function() end, false)\n")],
+        &[(
+            "server.lua",
+            "RegisterCommand('clash', function() end, false)\n",
+        )],
     );
 
     // 1. validate_path must report the conflict error.
@@ -704,7 +717,10 @@ version = "1.0.0"
 [scripts]
 server = ["s.lua"]
 "#,
-        &[("s.lua", "RegisterCommand('unique_solo', function() end, false)\n")],
+        &[(
+            "s.lua",
+            "RegisterCommand('unique_solo', function() end, false)\n",
+        )],
     );
     let out_clean = Command::new(bin)
         .args(["conflicts", clean.to_str().unwrap(), "--json"])
@@ -744,7 +760,10 @@ server = ["s.lua"]
         &dyn_dir,
         "dyn1",
         "[resource]\napi_version = 2\nname = \"dyn1\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"s.lua\"]\n",
-        &[("s.lua", "local x = 'k'\nRegisterCommand(x, function() end, false)\n")],
+        &[(
+            "s.lua",
+            "local x = 'k'\nRegisterCommand(x, function() end, false)\n",
+        )],
     );
     let out_dyn_ok = Command::new(bin)
         .args(["conflicts", dyn_dir.to_str().unwrap()])
@@ -864,7 +883,10 @@ page = "ui/load.html"
 loadscreen = "ui/load.html"
 layer = "loading"
 "#,
-        &[("ui/load.html", "<!doctype html><html><body>Pool</body></html>")],
+        &[(
+            "ui/load.html",
+            "<!doctype html><html><body>Pool</body></html>",
+        )],
     );
 
     write_resource(
@@ -880,7 +902,10 @@ version = "1.0.0"
 page = "ui/chat.html"
 layer = "chat"
 "#,
-        &[("ui/chat.html", "<!doctype html><html><body>Chat</body></html>")],
+        &[(
+            "ui/chat.html",
+            "<!doctype html><html><body>Chat</body></html>",
+        )],
     );
 
     let target_loading = write_resource(
@@ -897,7 +922,10 @@ page = "ui/index.html"
 loadscreen = "ui/index.html"
 layer = "loading"
 "#,
-        &[("ui/index.html", "<!doctype html><html><body>Mine</body></html>")],
+        &[(
+            "ui/index.html",
+            "<!doctype html><html><body>Mine</body></html>",
+        )],
     );
 
     let target_chat = write_resource(
@@ -913,7 +941,10 @@ version = "1.0.0"
 page = "ui/chat.html"
 layer = "chat"
 "#,
-        &[("ui/chat.html", "<!doctype html><html><body>MyChat</body></html>")],
+        &[(
+            "ui/chat.html",
+            "<!doctype html><html><body>MyChat</body></html>",
+        )],
     );
 
     // Standalone single-resource `conflicts` against `--resources-dir pool` must catch both loadscreen & loading layer.
@@ -922,7 +953,8 @@ layer = "chat"
         rep_load
             .diagnostics
             .iter()
-            .any(|d| d.kind == ConflictKind::NuiRegistrationConflict && d.identifier == "nui:loadscreen"),
+            .any(|d| d.kind == ConflictKind::NuiRegistrationConflict
+                && d.identifier == "nui:loadscreen"),
         "expected nui:loadscreen conflict against pool, got {:?}",
         rep_load.diagnostics
     );
@@ -930,14 +962,18 @@ layer = "chat"
         rep_load
             .diagnostics
             .iter()
-            .any(|d| d.kind == ConflictKind::NuiRegistrationConflict && d.identifier == "nui:layer:loading"),
+            .any(|d| d.kind == ConflictKind::NuiRegistrationConflict
+                && d.identifier == "nui:layer:loading"),
         "expected nui:layer:loading conflict against pool, got {:?}",
         rep_load.diagnostics
     );
 
     // `validate_path` on a single resource must also catch the pool conflict.
     let val_load = validate_path(&target_loading, Some(&pool)).expect("validate_path");
-    assert!(!val_load.is_ok(), "validate_path must fail on pool loadscreen collision");
+    assert!(
+        !val_load.is_ok(),
+        "validate_path must fail on pool loadscreen collision"
+    );
 
     // Chat exclusive layer collision against pool must also be caught.
     let rep_chat = run_conflicts_check(&target_chat, Some(&pool)).expect("conflicts chat");
@@ -945,7 +981,8 @@ layer = "chat"
         rep_chat
             .diagnostics
             .iter()
-            .any(|d| d.kind == ConflictKind::NuiRegistrationConflict && d.identifier == "nui:layer:chat"),
+            .any(|d| d.kind == ConflictKind::NuiRegistrationConflict
+                && d.identifier == "nui:layer:chat"),
         "expected nui:layer:chat conflict against pool, got {:?}",
         rep_chat.diagnostics
     );
@@ -1026,7 +1063,9 @@ client = ["client.lua"]
         report.diagnostics
     );
     assert!(
-        report.diagnostics[0].identifier.starts_with("RegisterNUICallback@lua-real/client.lua:1")
+        report.diagnostics[0]
+            .identifier
+            .starts_with("RegisterNUICallback@lua-real/client.lua:1")
     );
 
     let _ = fs::remove_dir_all(&root);

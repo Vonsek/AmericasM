@@ -14,6 +14,7 @@ workspace = true
 americasm-aob.workspace = true
 americasm-api-docgen.workspace = true
 americasm-nui.workspace = true
+americasm-platform.workspace = true
 americasm-proto.workspace = true
 americasm-resources.workspace = true
 americasm-script-js.workspace = true

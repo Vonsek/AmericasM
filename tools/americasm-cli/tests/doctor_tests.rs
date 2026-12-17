@@ -102,7 +102,13 @@ fn cli_doctor_reports_one_line_per_check_for_port_resources_db_and_firewall() {
         "doctor should succeed on healthy server dir:\n{stdout}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    for needle in ["udp-port", "resources-dir", "resources", "database", "firewall"] {
+    for needle in [
+        "udp-port",
+        "resources-dir",
+        "resources",
+        "database",
+        "firewall",
+    ] {
         assert!(
             stdout.contains(needle),
             "doctor output missing '{needle}' check:\n{stdout}"
@@ -206,7 +212,10 @@ fn checks_to_json_reports_failure_and_escapes() {
     let checks = run_server_doctor(std::path::Path::new("definitely/missing\"dir"));
     let js = checks_to_json(&checks);
     assert!(js.starts_with("{\"ok\":false,"), "{js}");
-    assert!(js.contains("\"status\":\"fail\",\"name\":\"server-dir\""), "{js}");
+    assert!(
+        js.contains("\"status\":\"fail\",\"name\":\"server-dir\""),
+        "{js}"
+    );
     assert!(js.contains("missing\\\"dir"), "{js}");
 }
 
@@ -228,7 +237,9 @@ fn reports_data_file_entries_and_that_they_are_not_applied() {
     let all: Vec<String> = run_doctor(&r).iter().map(|f| f.to_string()).collect();
     let all = all.join("\n");
     assert!(
-        all.contains("1 handling entries parsed (MYCAR); applied: no, handling data is not loaded yet"),
+        all.contains(
+            "1 handling entries parsed (MYCAR); applied: no, handling data is not loaded yet"
+        ),
         "{all}"
     );
 }

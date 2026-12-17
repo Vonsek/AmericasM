@@ -222,8 +222,9 @@ fn copy_dir_as_is(src: &Path, dst: &Path, created: &mut Vec<PathBuf>) -> Result<
         if meta.is_dir() {
             copy_dir_as_is(&src_path, &dst_path, created)?;
         } else if meta.is_file() {
-            let bytes = fs::read(&src_path)
-                .map_err(|e| format!("failed to read template file '{}': {e}", src_path.display()))?;
+            let bytes = fs::read(&src_path).map_err(|e| {
+                format!("failed to read template file '{}': {e}", src_path.display())
+            })?;
             fs::write(&dst_path, bytes)
                 .map_err(|e| format!("failed to write '{}': {e}", dst_path.display()))?;
             created.push(dst_path);

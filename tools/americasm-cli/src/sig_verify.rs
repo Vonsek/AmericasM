@@ -42,8 +42,12 @@ impl SigVerifyReport {
 
 /// Verifies every `[[signatures]]` entry in `toml_path` against the `.text` section of `pe_path`.
 pub fn verify_signatures(pe_path: &Path, toml_path: &Path) -> Result<SigVerifyReport, String> {
-    let profile = SignatureProfile::from_toml_file(toml_path)
-        .map_err(|e| format!("failed to load signature profile {}: {e}", toml_path.display()))?;
+    let profile = SignatureProfile::from_toml_file(toml_path).map_err(|e| {
+        format!(
+            "failed to load signature profile {}: {e}",
+            toml_path.display()
+        )
+    })?;
     let pe_bytes =
         fs::read(pe_path).map_err(|e| format!("failed to read PE {}: {e}", pe_path.display()))?;
     verify_profile_against_pe_bytes(&profile, &pe_bytes)

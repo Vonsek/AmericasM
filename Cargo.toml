@@ -16,6 +16,7 @@ members = [
     "crates/americasm-typescript",
     "crates/americasm-vfs",
     "crates/americasm-voice",
+    "crates/americasm-platform",
     "crates/americasm-nui",
     "crates/americasm-browser",
     "apps/americasm-server",
@@ -54,6 +55,7 @@ americasm-script-wasm = { path = "crates/americasm-script-wasm" }
 americasm-typescript = { path = "crates/americasm-typescript" }
 americasm-vfs = { path = "crates/americasm-vfs" }
 americasm-voice = { path = "crates/americasm-voice" }
+americasm-platform = { path = "crates/americasm-platform" }
 
 # External crates
 anyhow = "1.0.104"

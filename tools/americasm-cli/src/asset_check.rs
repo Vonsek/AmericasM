@@ -199,7 +199,8 @@ fn collect_files_recursive(
     let entries = fs::read_dir(dir)
         .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
     for entry in entries {
-        let entry = entry.map_err(|e| format!("directory entry error in {}: {e}", dir.display()))?;
+        let entry =
+            entry.map_err(|e| format!("directory entry error in {}: {e}", dir.display()))?;
         let full = entry.path();
         if full.is_dir() {
             collect_files_recursive(root, &full, out)?;

@@ -128,7 +128,11 @@ impl DbBridge for MemorySqliteBridge {
         let changed = conn
             .execute(sql, rusqlite::params_from_iter(sql_params))
             .map_err(|e| e.to_string())?;
-        let id = if changed == 0 { 0 } else { conn.last_insert_rowid() };
+        let id = if changed == 0 {
+            0
+        } else {
+            conn.last_insert_rowid()
+        };
         Ok((changed as u64, id))
     }
 
@@ -533,7 +537,11 @@ impl DualVmState {
         Ok(())
     }
 
-    fn handle_rpc_request(&mut self, sender: PlayerId, args: Vec<ScriptValue>) -> Result<(), String> {
+    fn handle_rpc_request(
+        &mut self,
+        sender: PlayerId,
+        args: Vec<ScriptValue>,
+    ) -> Result<(), String> {
         let req_id = match args.first() {
             Some(ScriptValue::Int(i)) if *i >= 0 && *i <= u32::MAX as i64 => *i as u32,
             _ => return Err("malformed __am:rpc:req req_id".to_owned()),
@@ -587,10 +595,14 @@ impl DualVmState {
 
             for name in &self.loaded_order {
                 if self.server_rt.is_quarantined(name) {
-                    return Err(format!("server resource '{name}' was quarantined during test"));
+                    return Err(format!(
+                        "server resource '{name}' was quarantined during test"
+                    ));
                 }
                 if self.client_rt.is_quarantined(name) {
-                    return Err(format!("client resource '{name}' was quarantined during test"));
+                    return Err(format!(
+                        "client resource '{name}' was quarantined during test"
+                    ));
                 }
             }
         }
@@ -1078,22 +1090,20 @@ fn run_lua_test_file(path: &Path, state: Arc<Mutex<DualVmState>>) -> Result<(), 
         test_tbl
             .set(
                 "callServerExport",
-                lua.create_function(
-                    move |lua, (res, exp, rest): (String, String, MultiValue)| {
-                        let args = multi_to_script_values(rest)?;
-                        let mut st = st_arc.lock().expect("state lock");
-                        let DualVmState {
-                            server_rt,
-                            server_host,
-                            ..
-                        } = &mut *st;
-                        let ret = server_rt
-                            .call_export(&res, &exp, args, server_host)
-                            .map_err(mlua::Error::external)?;
-                        st.pump_bridges().map_err(mlua::Error::external)?;
-                        script_value_to_lua(lua, &ret)
-                    },
-                )
+                lua.create_function(move |lua, (res, exp, rest): (String, String, MultiValue)| {
+                    let args = multi_to_script_values(rest)?;
+                    let mut st = st_arc.lock().expect("state lock");
+                    let DualVmState {
+                        server_rt,
+                        server_host,
+                        ..
+                    } = &mut *st;
+                    let ret = server_rt
+                        .call_export(&res, &exp, args, server_host)
+                        .map_err(mlua::Error::external)?;
+                    st.pump_bridges().map_err(mlua::Error::external)?;
+                    script_value_to_lua(lua, &ret)
+                })
                 .map_err(|e| e.to_string())?,
             )
             .map_err(|e| e.to_string())?;
@@ -1105,22 +1115,20 @@ fn run_lua_test_file(path: &Path, state: Arc<Mutex<DualVmState>>) -> Result<(), 
         test_tbl
             .set(
                 "callClientExport",
-                lua.create_function(
-                    move |lua, (res, exp, rest): (String, String, MultiValue)| {
-                        let args = multi_to_script_values(rest)?;
-                        let mut st = st_arc.lock().expect("state lock");
-                        let DualVmState {
-                            client_rt,
-                            client_host,
-                            ..
-                        } = &mut *st;
-                        let ret = client_rt
-                            .call_export(&res, &exp, args, client_host)
-                            .map_err(mlua::Error::external)?;
-                        st.pump_bridges().map_err(mlua::Error::external)?;
-                        script_value_to_lua(lua, &ret)
-                    },
-                )
+                lua.create_function(move |lua, (res, exp, rest): (String, String, MultiValue)| {
+                    let args = multi_to_script_values(rest)?;
+                    let mut st = st_arc.lock().expect("state lock");
+                    let DualVmState {
+                        client_rt,
+                        client_host,
+                        ..
+                    } = &mut *st;
+                    let ret = client_rt
+                        .call_export(&res, &exp, args, client_host)
+                        .map_err(mlua::Error::external)?;
+                    st.pump_bridges().map_err(mlua::Error::external)?;
+                    script_value_to_lua(lua, &ret)
+                })
                 .map_err(|e| e.to_string())?,
             )
             .map_err(|e| e.to_string())?;
@@ -1165,17 +1173,19 @@ fn run_lua_test_file(path: &Path, state: Arc<Mutex<DualVmState>>) -> Result<(), 
     test_tbl
         .set(
             "assertEq",
-            lua.create_function(|_, (actual, expected, msg): (Value, Value, Option<String>)| {
-                let a = lua_to_script_value(actual)?;
-                let b = lua_to_script_value(expected)?;
-                if a != b {
-                    let prefix = msg.unwrap_or_else(|| "assertEq failed".to_owned());
-                    return Err(mlua::Error::external(format!(
-                        "{prefix}: expected {b:?}, got {a:?}"
-                    )));
-                }
-                Ok(())
-            })
+            lua.create_function(
+                |_, (actual, expected, msg): (Value, Value, Option<String>)| {
+                    let a = lua_to_script_value(actual)?;
+                    let b = lua_to_script_value(expected)?;
+                    if a != b {
+                        let prefix = msg.unwrap_or_else(|| "assertEq failed".to_owned());
+                        return Err(mlua::Error::external(format!(
+                            "{prefix}: expected {b:?}, got {a:?}"
+                        )));
+                    }
+                    Ok(())
+                },
+            )
             .map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
@@ -1295,8 +1305,8 @@ mod r08_client_tests {
 
     #[test]
     fn r08_client_callbacks_bound_lost_pending_expire_to_zero_and_ignore_late_replies() {
-        let lib_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../resources/americasm-lib");
+        let lib_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources/americasm-lib");
         let bundle = ResourceBundle::load_from_dir(&lib_dir).expect("load americasm-lib");
         let host = InMemoryHostApi::new();
         host.register_resource_capabilities(
@@ -1320,7 +1330,10 @@ mod r08_client_tests {
                 .call_export(
                     "americasm-lib",
                     "TriggerCallback",
-                    vec![ScriptValue::Str("test:lost".to_owned()), ScriptValue::Int(i)],
+                    vec![
+                        ScriptValue::Str("test:lost".to_owned()),
+                        ScriptValue::Int(i),
+                    ],
                     &host,
                 )
                 .unwrap();
@@ -1344,7 +1357,11 @@ mod r08_client_tests {
             &rt.call_export("americasm-lib", "GetCallbackStats", vec![], &host)
                 .unwrap(),
         );
-        assert_eq!((pending, completed), (0, 0), "expired pending must return to 0/0");
+        assert_eq!(
+            (pending, completed),
+            (0, 0),
+            "expired pending must return to 0/0"
+        );
 
         // 3. Trigger a fresh request, then send a late reply for the expired request -> ignored!
         let fresh_id = match rt
@@ -1418,8 +1435,8 @@ mod r08_client_tests {
         ));
         fs::create_dir_all(&root).unwrap();
 
-        let mysql_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../resources/americasm-mysql");
+        let mysql_src =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources/americasm-mysql");
         let mysql_bundle = ResourceBundle::load_from_dir(&mysql_src).expect("load americasm-mysql");
 
         let app_dir = root.join("r09-app");
@@ -1509,7 +1526,10 @@ end)
         server_host.set_db_bridge(Some(db.clone()));
 
         // --- Pass 1: migration #2 fails ---
-        write_schema("INSERT INTO definitely_missing_table_xyz (id) VALUES (1);", "h2_bad");
+        write_schema(
+            "INSERT INTO definitely_missing_table_xyz (id) VALUES (1);",
+            "h2_bad",
+        );
 
         let mut app_bundle = ResourceBundle::load_from_dir(&app_dir).unwrap();
         let mut deps = BTreeMap::new();
