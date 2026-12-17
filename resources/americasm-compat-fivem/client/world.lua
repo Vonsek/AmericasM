@@ -2,10 +2,9 @@
 -- and friends, used by ox_doorlock and qb-doorlock) and runtime textures from image files
 -- (CreateRuntimeTextureFromImage).
 --
--- Doors: the registry and states live here, per resource, with FiveM's rules. Applying a state to
--- the game's door goes through Compat.ApplyDoor, which uses the client host function
--- SetWorldDoorState when the build has it; without it a door keeps its state for scripts but the
--- game door is not held, and that is said once in the console.
+-- Doors: the registry and states live here, per resource, with FiveM's rules. Compat.ApplyDoor
+-- finds the game's door object at the registered model and position, takes its engine door key
+-- and sets the state there (see Compat.DOOR_NATIVE).
 --
 -- Images: each texture is a small page of this resource (nui/image.html) showing the image file,
 -- bound with CreateRuntimeTextureFromDuiHandle, so DrawSprite(txd, name, ...) draws it. The image
@@ -55,24 +54,120 @@ local function vec(x, y, z)
     return tonumber(x) or 0.0, tonumber(y) or 0.0, tonumber(z) or 0.0
 end
 
+-- The game's door system (engine research 2026-12-17, build 1.0.2.1). A door record is keyed by
+-- a u64 the engine derives from the door object's map placement, so a FiveM door (model and
+-- position) is bound by finding the object there and asking for its key. Nothing like
+-- ADD_DOOR_TO_SYSTEM exists: the record is created on first use.
+Compat.DOOR_NATIVE = {
+    closestObjectOfType = 0xB6C9BC961EBC05DD, -- (vector, radius, model, bool, bool, bool) -> handle
+    objectDoorKey = 0x00D31BCE46639701,       -- (entity) -> u64 key
+    setOpenRatio = 0xD86113579EC79365,        -- (key, ratio, bool, int)
+    setActionFlag = 0xE7B4FE10ADC1E3B8,       -- (key, u64 single-bit flag, bool), script layer
+    isLocked = 0xDD4AA653EA2F8271,            -- (key) -> bool
+}
+--- The action flag that locks a door. Not known from static reading: set from the live test
+--- (convar `amcompat_door_lock_flag`, a number). Without it a locked door is held shut.
+Compat.DOOR_LOCK_FLAG = nil
+--- Doors closer than this to the player are bound to the game's door and kept in their state.
+Compat.DOOR_BIND_RANGE = 60.0
+--- How far from the registered position the door object may be.
+Compat.DOOR_FIND_RADIUS = 1.5
+
+local function lockFlag()
+    if Compat.DOOR_LOCK_FLAG then
+        return Compat.DOOR_LOCK_FLAG
+    end
+    if type(GetConvar) == "function" then
+        local v = math.tointeger(tonumber(GetConvar("amcompat_door_lock_flag", "")))
+        if v and v > 0 then
+            return v
+        end
+    end
+    return nil
+end
+
+local function gameNatives()
+    return type(InvokeNative) == "function" and type(InvokeNativeHandle) == "function"
+end
+
+--- The engine key of the door object of `door.model` at its position, or nil when that door is
+--- not streamed in (or there is none).
+function Compat.FindGameDoorKey(door)
+    if not gameNatives() then
+        return nil
+    end
+    local okH, handle = pcall(InvokeNativeHandle, Compat.DOOR_NATIVE.closestObjectOfType,
+        { x = door.x, y = door.y, z = door.z }, Compat.DOOR_FIND_RADIUS, door.model, false, false, false)
+    if not okH or handle == nil then
+        return nil
+    end
+    local okK, key = pcall(InvokeNative, Compat.DOOR_NATIVE.objectDoorKey, handle)
+    if not okK or key == nil or key == 0 then
+        return nil
+    end
+    return key
+end
+
 --- Sends a door's state to the game. Returns true when the game door was set.
 function Compat.ApplyDoor(door)
-    if type(SetWorldDoorState) ~= "function" then
-        Compat.Unsupported("DoorSystemSetDoorState",
-            "the door state is kept for scripts, but this build cannot lock the game's door yet")
+    if not gameNatives() then
         return false
+    end
+    if door.key == nil then
+        door.key = Compat.FindGameDoorKey(door)
+        if door.key == nil then
+            return false -- applied when the door streams in (see the door thread)
+        end
     end
     local locked = door.state == Compat.DOOR_LOCKED
         or door.state == Compat.DOOR_FORCE_LOCKED_UNTIL_OUT_OF_AREA
         or door.state == Compat.DOOR_FORCE_LOCKED_THIS_FRAME
     local ratio = door.openRatio
-    if door.state == Compat.DOOR_FORCE_CLOSED_THIS_FRAME then
+    if door.state == Compat.DOOR_FORCE_CLOSED_THIS_FRAME or locked then
         ratio = 0.0
     elseif door.state == Compat.DOOR_FORCE_OPEN_THIS_FRAME then
         ratio = 1.0
     end
-    local ok, res = pcall(SetWorldDoorState, door.model, door.x, door.y, door.z, locked, ratio)
-    return ok and res ~= false
+    local flag = lockFlag()
+    if flag then
+        pcall(InvokeNative, Compat.DOOR_NATIVE.setActionFlag, door.key, flag, locked)
+    end
+    local touched = locked or ratio ~= 0.0 or door.state >= Compat.DOOR_FORCE_UNLOCKED_THIS_FRAME
+        or door.wasLocked
+    if touched then
+        -- Unlocking before the ratio: the engine refuses to move a locked door.
+        pcall(InvokeNative, Compat.DOOR_NATIVE.setOpenRatio, door.key, ratio, false, 0)
+    end
+    door.wasLocked = locked
+    return true
+end
+
+local doorThreadStarted = false
+--- Binds registered doors near the player to the game's doors as they stream in, and holds
+--- locked doors shut (a door that streams out and back in starts in the game's own state).
+local function startDoorThread()
+    if doorThreadStarted or type(CreateThread) ~= "function" or type(Wait) ~= "function" then
+        return
+    end
+    doorThreadStarted = true
+    CreateThread(function()
+        while true do
+            Wait(500)
+            local px, py, pz = Compat.GetEntityCoords(-1)
+            if px ~= nil then
+                local r2 = Compat.DOOR_BIND_RANGE * Compat.DOOR_BIND_RANGE
+                for _, door in pairs(doors) do
+                    local dx, dy, dz = door.x - px, door.y - py, door.z - pz
+                    local near = dx * dx + dy * dy + dz * dz <= r2
+                    if not near then
+                        door.key = nil -- streamed out: bind again when back
+                    elseif door.key == nil or door.wasLocked then
+                        Compat.ApplyDoor(door)
+                    end
+                end
+            end
+        end
+    end)
 end
 
 function Compat.AddDoorToSystem(doorHash, model, x, y, z)
@@ -92,6 +187,7 @@ function Compat.AddDoorToSystem(doorHash, model, x, y, z)
         end
         doorCount = doorCount + 1
     end
+    startDoorThread()
     doors[hash] = {
         hash = hash, model = m, x = px, y = py, z = pz,
         state = Compat.DOOR_UNLOCKED, pending = Compat.DOOR_UNLOCKED,
