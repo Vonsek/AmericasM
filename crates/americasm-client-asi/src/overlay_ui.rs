@@ -1186,7 +1186,8 @@ pub enum OverlayCommand {
     /// Run the custom-content mount/register proof on the next in-world tick
     /// (`F8 streamproof [engine-folder]`).
     StreamProof(Option<String>),
-    /// Spawn a streamed custom prop ahead of the local player (`F8 p1spawn <model>`).
+    /// Spawn a streamed custom prop ahead of the local player (`F8 p1spawn <model> [metres]`;
+    /// a negative distance places it behind the player).
     CustomSpawn(String),
     /// F8 `photo`: toggles photo mode.
     PhotoMode,
@@ -3853,7 +3854,7 @@ impl StandaloneOverlayUi {
             "p1spawn" => {
                 let model = rest.trim();
                 if model.is_empty() {
-                    self.push_console_log("USAGE: P1SPAWN <MODEL>");
+                    self.push_console_log("USAGE: P1SPAWN <MODEL> [METRES]");
                     None
                 } else {
                     Some(OverlayCommand::CustomSpawn(model.to_owned()))

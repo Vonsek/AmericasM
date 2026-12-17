@@ -1087,11 +1087,13 @@ pub unsafe fn queue_p1_spawn(
     ext: &mut V4CustomStreamExt,
     title: &DiscoveredTitle,
     model_name: &str,
+    distance_m: Option<f32>,
 ) -> String {
     let Some((pos, heading)) = read_local_player_pose(title) else {
         return "P1SPAWN ABORTED: local player pose unavailable".to_owned();
     };
-    let target = spawn_pos_in_front(pos, heading, P1_SPAWN_DISTANCE_M, 0.0);
+    let distance = distance_m.unwrap_or(P1_SPAWN_DISTANCE_M);
+    let target = spawn_pos_in_front(pos, heading, distance, 0.0);
     ext.queue_spawn(PendingSpawnKind::PropObject, model_name, target, heading)
 }
 

@@ -829,10 +829,16 @@ fn process_engine_stream(rt: &mut AsiRuntime, title: &DiscoveredTitle) {
             );
         }
     }
-    if let Some(model) = rt.custom_spawn_requested.take() {
+    if let Some(request) = rt.custom_spawn_requested.take() {
+        let mut parts = request.split_whitespace();
+        let model = parts.next().unwrap_or_default().to_owned();
+        let distance = parts
+            .next()
+            .and_then(|d| d.parse::<f32>().ok())
+            .filter(|d| d.is_finite() && d.abs() <= 200.0);
         // SAFETY: main script thread, live discovered title.
         let line = unsafe {
-            crate::custom_stream_bridge::queue_p1_spawn(&mut rt.custom_stream, title, &model)
+            crate::custom_stream_bridge::queue_p1_spawn(&mut rt.custom_stream, title, &model, distance)
         };
         crate::diag_log::log("custom_spawn", &line);
         crate::overlay_d3d12::push_console_log(format!("P1SPAWN {line}"));
