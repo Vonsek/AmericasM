@@ -85,6 +85,8 @@
     const root = byId("hud");
     if (!hud) {
       root.classList.add("hidden");
+      // The results card sits outside the HUD box: close it too when the lobby ends.
+      renderResults();
       return;
     }
     root.classList.remove("hidden");
