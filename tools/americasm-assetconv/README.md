@@ -23,6 +23,25 @@ It covers everything from one building up to tiled scenery with shared texture p
 
 Vehicles are next. The planned `vehicle` command extends this same tool: donor-based fragments, glTF and OBJ input first, then CodeWalker XML. See the converter design in the asset format spec.
 
+## Use converted models on a server
+
+Put the converted files in a resource's `stream/` folder and list them in `resource.toml`. A resource with `api_version = 2` must also turn on the `stream` capability, otherwise the client skips its stream files.
+
+```toml
+[resource]
+api_version = 2
+name = "my-building"
+version = "1.0.0"
+
+[capabilities]
+stream = true
+
+[stream]
+assets = ["stream/my_building.zdr", "stream/my_building.ztyp", "stream/my_building.ttpf"]
+```
+
+Each player decides per server whether its files may load. After that the client registers the `.ttpf` texture pools, loads the `.ztyp` archetypes and streams the models. A changed file under a name that is already loaded needs a game restart. To check a model in game, open F8 and run `p1spawn <model> [metres]`. It places the model that far ahead of your character, or behind it with a negative distance. The default is 12 metres.
+
 ## Offline resource inventory
 
 Run from the workspace with a read-only source tree and a fresh output directory outside the tree and repository.
