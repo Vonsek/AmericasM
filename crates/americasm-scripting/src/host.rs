@@ -144,6 +144,10 @@ pub enum LoadingScreenOp {
     Message(String),
     /// `ShutdownLoadingScreenNui()`: a page with `loadscreen_manual_shutdown` may close.
     Shutdown,
+    /// `SetManualShutdownLoadingScreenNui(manual)`: the page waits for `ShutdownLoadingScreenNui()`
+    /// (`true`) or closes on its own once the player is in the world (`false`), whatever the
+    /// manifest says.
+    SetManualShutdown(bool),
 }
 
 /// Most loading screen requests kept between two client ticks.

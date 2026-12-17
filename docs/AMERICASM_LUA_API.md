@@ -2041,6 +2041,19 @@ Lets a loading screen page with `loadscreen_manual_shutdown = true` close. It cl
 AddEventHandler('cta:client:onPlayerSpawned', function() ShutdownLoadingScreenNui() end)
 ```
 
+### `SetManualShutdownLoadingScreenNui(manual: boolean) -> nil` (`client`)
+
+Decides from a client script whether the server's loading screen page waits for ShutdownLoadingScreenNui() (`true`) or closes on its own once the player is in the world (`false`), whatever its manifest's `loadscreen_manual_shutdown` says. A waiting page still closes two minutes after the player is in the world. Call it while the page is up, for example when the script starts.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `manual` | `boolean` | `true`: wait for ShutdownLoadingScreenNui(); `false`: close on its own. |
+
+```lua
+SetManualShutdownLoadingScreenNui(true)
+AddEventHandler('cta:client:onPlayerSpawned', function() ShutdownLoadingScreenNui() end)
+```
+
 ### `SetNuiFocus(hasFocus: boolean, hasCursor: boolean) -> nil` (`client`)
 
 Acquires or releases the exclusive WebView2 NUI focus lease and OS cursor visibility (auto-released if the resource stops, restarts, or quarantines; unblockable Shift+Esc always releases).

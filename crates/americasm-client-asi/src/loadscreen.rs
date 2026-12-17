@@ -14,8 +14,9 @@
 //! });
 //! ```
 //!
-//! It closes once the player is in the world. With `loadscreen_manual_shutdown = true` it stays
-//! until a client script calls `ShutdownLoadingScreenNui()`, at most [`MANUAL_LONGEST`] more.
+//! It closes once the player is in the world. With `loadscreen_manual_shutdown = true` (or after
+//! a client script calls `SetManualShutdownLoadingScreenNui(true)`) it stays until a client
+//! script calls `ShutdownLoadingScreenNui()`, at most [`MANUAL_LONGEST`] more.
 
 use std::time::{Duration, Instant};
 
@@ -115,6 +116,13 @@ impl LoadScreen {
         self.shut = true;
     }
 
+    /// A script called `SetManualShutdownLoadingScreenNui(manual)`: from now on the page waits
+    /// for `ShutdownLoadingScreenNui()` (`true`, still at most [`MANUAL_LONGEST`] after the
+    /// player is in the world) or closes on its own (`false`), whatever the manifest says.
+    pub(crate) fn set_manual(&mut self, manual: bool) {
+        self.manual = manual;
+    }
+
     /// The messages to send now (`None` when nothing changed and the last send is recent).
     pub(crate) fn messages(&mut self, stage: Stage, now: Instant) -> Option<[String; 2]> {
         let name = stage.name();
@@ -209,6 +217,22 @@ mod tests {
         assert!(!never.should_close(true, t0 + Duration::from_secs(10)));
         assert!(!never.should_close(true, t0 + Duration::from_secs(60)));
         assert!(never.should_close(true, t0 + Duration::from_secs(10) + MANUAL_LONGEST));
+    }
+
+    #[test]
+    fn a_script_overrides_the_manifests_manual_setting() {
+        let t0 = Instant::now();
+        let mut waits = LoadScreen::new("load", false, None, t0);
+        waits.set_manual(true);
+        assert!(!waits.should_close(true, t0));
+        assert!(!waits.should_close(true, t0 + LINGER * 2));
+        waits.shutdown();
+        assert!(waits.should_close(true, t0 + LINGER * 2));
+
+        let mut free = LoadScreen::new("load", true, None, t0);
+        free.set_manual(false);
+        assert!(!free.should_close(true, t0));
+        assert!(free.should_close(true, t0 + LINGER));
     }
 
     #[test]

@@ -1280,6 +1280,10 @@ function SendLoadingScreenMessage(message) end
 --- [client] Lets a loading screen page with `loadscreen_manual_shutdown = true` close. It closes once the player is in the world; without this call it closes two minutes after that.
 function ShutdownLoadingScreenNui() end
 
+--- [client] Decides from a client script whether the server's loading screen page waits for ShutdownLoadingScreenNui() (`true`) or closes on its own once the player is in the world (`false`), whatever its manifest's `loadscreen_manual_shutdown` says. A waiting page still closes two minutes after the player is in the world. Call it while the page is up, for example when the script starts.
+---@param manual boolean `true`: wait for ShutdownLoadingScreenNui(); `false`: close on its own.
+function SetManualShutdownLoadingScreenNui(manual) end
+
 --- [client] Acquires or releases the exclusive WebView2 NUI focus lease and OS cursor visibility (auto-released if the resource stops, restarts, or quarantines; unblockable Shift+Esc always releases).
 ---@param hasFocus boolean True to route keyboard input to NUI.
 ---@param hasCursor boolean True to display the cursor and route mouse clicks to NUI.

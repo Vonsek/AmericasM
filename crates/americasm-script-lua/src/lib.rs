@@ -7516,6 +7516,19 @@ impl LuaScriptRuntime {
                     Ok(())
                 })?;
                 globals.set("ShutdownLoadingScreenNui", shutdown)?;
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                let set_manual = lua.create_function(move |_, manual: bool| {
+                    let mut br = bridge.lock_recover();
+                    if br.loading_screen_ops.len() < americasm_scripting::MAX_LOADING_SCREEN_OPS {
+                        br.loading_screen_ops.push((
+                            Arc::clone(&res),
+                            americasm_scripting::LoadingScreenOp::SetManualShutdown(manual),
+                        ));
+                    }
+                    Ok(())
+                })?;
+                globals.set("SetManualShutdownLoadingScreenNui", set_manual)?;
             }
             {
                 let bridge = self.bridge.clone();

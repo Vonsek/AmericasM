@@ -2430,6 +2430,19 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "AddEventHandler('cta:client:onPlayerSpawned', function() ShutdownLoadingScreenNui() end)",
     },
     ApiDocEntry {
+        name: "SetManualShutdownLoadingScreenNui",
+        category: "NUI",
+        side: "client",
+        summary: "Decides from a client script whether the server's loading screen page waits for ShutdownLoadingScreenNui() (`true`) or closes on its own once the player is in the world (`false`), whatever its manifest's `loadscreen_manual_shutdown` says. A waiting page still closes two minutes after the player is in the world. Call it while the page is up, for example when the script starts.",
+        params: &[ApiParamDoc {
+            name: "manual",
+            lua_type: "boolean",
+            description: "`true`: wait for ShutdownLoadingScreenNui(); `false`: close on its own.",
+        }],
+        returns: "nil",
+        example: "SetManualShutdownLoadingScreenNui(true)\nAddEventHandler('cta:client:onPlayerSpawned', function() ShutdownLoadingScreenNui() end)",
+    },
+    ApiDocEntry {
         name: "SetNuiFocus",
         category: "NUI",
         side: "client",
