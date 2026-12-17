@@ -167,7 +167,27 @@ fn main() -> ExitCode {
         Err(msg) => {
             let msg = americasm_server::friendly_errors::decorate(&msg);
             let _ = writeln!(io::stderr(), "{msg}");
+            pause_if_window_would_close();
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// A server started by a double click or from the launcher has a console window of its own,
+/// which closes the moment the process ends: the reason would flash by unread. Wait for Enter
+/// there. A server in a terminal, a service or under a supervisor ends at once as before.
+fn pause_if_window_would_close() {
+    #[cfg(windows)]
+    {
+        use std::io::IsTerminal;
+        use windows_sys::Win32::System::Console::GetConsoleProcessList;
+        let mut ids = [0u32; 4];
+        // SAFETY: the buffer holds the 4 ids passed as its length.
+        let attached = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), 4) };
+        if attached == 1 && io::stdin().is_terminal() {
+            let _ = writeln!(io::stderr(), "\nPress Enter to close this window.");
+            let mut line = String::new();
+            let _ = io::stdin().read_line(&mut line);
         }
     }
 }

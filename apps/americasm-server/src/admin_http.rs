@@ -1387,6 +1387,24 @@ impl AdminHttpServer {
             return err_resp;
         }
 
+        // A fresh one-time panel link for a token holder (the launcher's "Open control panel").
+        if method == "POST" && path == "/v1/panel/link" {
+            if session_ok {
+                return build_json_response(403, r#"{"error":"needs the admin token"}"#);
+            }
+            let addr = self.local_addr;
+            return match self.issue_panel_login_code(now) {
+                Some(code) => build_json_response(
+                    200,
+                    &format!(r#"{{"link":"http://{addr}/?code={code}"}}"#),
+                ),
+                None => build_json_response(
+                    409,
+                    r#"{"error":"the control panel only signs in from 127.0.0.1"}"#,
+                ),
+            };
+        }
+
         // Live hosted feature routes (F02 admin, F08 server rules, F16 resource config, F19 webhooks,
         // and authoritative F18 approvals / F20 temp-permissions).
         if let Some((status, resp_body)) = self.try_handle_feature_admin_route(
@@ -6789,6 +6807,33 @@ mod tests {
             let _ = send(login("AAAA-BBBB"));
         }
         assert!(send(login("AAAA-BBBB")).starts_with("HTTP/1.1 429"));
+    }
+
+    #[test]
+    fn panel_link_for_token_holders_only() {
+        use super::AdminHttpServer;
+        let mut http = AdminHttpServer::bind_web_panel("127.0.0.1:0", "test-admin").unwrap();
+        let now = std::time::Instant::now();
+        let addr = http.local_addr();
+        let mut send = |auth: &str| {
+            let req = format!(
+                "POST /v1/panel/link HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Length: 0\r\n\r\n"
+            );
+            let resp = http.process_request(
+                req.as_bytes(),
+                "127.0.0.1".parse().unwrap(),
+                now,
+                false,
+                false,
+                &mut |_| (200, r#"{"ok":true}"#.to_owned()),
+            );
+            String::from_utf8(resp).unwrap()
+        };
+        assert!(send("").starts_with("HTTP/1.1 401"));
+        assert!(send("Authorization: Bearer nope\r\n").starts_with("HTTP/1.1 401"));
+        let ok = send("Authorization: Bearer test-admin\r\n");
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        assert!(ok.contains(&format!(r#""link":"http://{addr}/?code="#)), "{ok}");
     }
 
     #[test]
