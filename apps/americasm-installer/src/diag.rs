@@ -153,7 +153,12 @@ pub fn install_diag_build(
         tools.push((*name).to_owned());
     }
 
-    let previous_version = read_installed_version(target_dir);
+    // Empty on a fresh game folder (the AppData record may name an earlier install elsewhere).
+    let previous_version = if target_dir.join(crate::MODS_SUBDIR).join(ASI_FILENAME).is_file() {
+        read_installed_version(target_dir)
+    } else {
+        String::new()
+    };
     install_verified(&InstallRequest {
         target_dir: target_dir.to_path_buf(),
         asi_path: kit_dir.join(ASI_FILENAME),
