@@ -280,8 +280,20 @@ impl americasm_script_lua::AssemblyLoader for NodeAllowList {
 }
 
 /// Manages discovered/running server resources and their sandboxed Lua 5.4, JS, and WASM VMs.
+/// Where a resource is in its lifecycle (4.0 E7). `Starting` and `Stopping` are only seen while a
+/// start or stop is running, for example from a script event handler.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ResourceLifecycle {
+    Stopped,
+    Starting,
+    Started,
+    Stopping,
+}
+
 pub struct ResourceManager {
     catalog: ResourceCatalog,
+    /// Resources that are not simply Started or Stopped right now.
+    lifecycle: HashMap<String, ResourceLifecycle>,
     runtime: LuaScriptRuntime,
     /// Fraction of a millisecond left after the last tick, in units of 1 / tick_rate_hz.
     script_ms_remainder: u32,
@@ -347,6 +359,7 @@ impl ResourceManager {
             resource_runtimes: HashMap::new(),
             host,
             require_signed_resources: false,
+            lifecycle: HashMap::new(),
             trusted_signing_pubkeys: Vec::new(),
             signed_version_floor: BTreeMap::new(),
             signed_version_floor_path: None,
@@ -1064,6 +1077,23 @@ impl ResourceManager {
 
     /// Starts missing dependencies in topological order, publishing only a successful group.
     pub fn start(&mut self, name: &str) -> Result<Vec<String>, ScriptError> {
+        let result = self.start_inner(name);
+        // A failed start leaves nothing in `Starting`; a successful one is Started.
+        self.lifecycle
+            .retain(|_, state| *state != ResourceLifecycle::Starting);
+        result
+    }
+
+    /// The lifecycle state of `name`.
+    pub fn lifecycle(&self, name: &str) -> ResourceLifecycle {
+        match self.lifecycle.get(name) {
+            Some(state) => *state,
+            None if self.catalog.is_running(name) => ResourceLifecycle::Started,
+            None => ResourceLifecycle::Stopped,
+        }
+    }
+
+    fn start_inner(&mut self, name: &str) -> Result<Vec<String>, ScriptError> {
         if !self.catalog.discovered().contains_key(name) {
             let _ = self.catalog.refresh();
         }
@@ -1078,6 +1108,16 @@ impl ResourceManager {
         }
 
         let mut started_names = Vec::with_capacity(staged.bundles().len());
+        for bundle in staged.bundles() {
+            let rname = bundle.name().to_owned();
+            self.lifecycle
+                .insert(rname.clone(), ResourceLifecycle::Starting);
+            let _ = self.dispatch_event_all(&ScriptEvent {
+                name: "onResourceStarting".to_owned(),
+                source: None,
+                args: vec![ScriptValue::Str(rname.clone())],
+            });
+        }
         for bundle in staged.bundles() {
             let rname = bundle.name().to_owned();
             self.host.register_resource_capabilities(
@@ -1124,6 +1164,13 @@ impl ResourceManager {
         if !self.catalog.is_running(name) {
             return Ok(false);
         }
+        self.lifecycle
+            .insert(name.to_owned(), ResourceLifecycle::Stopping);
+        let _ = self.dispatch_event_all(&ScriptEvent {
+            name: "onResourceStopping".to_owned(),
+            source: None,
+            args: vec![ScriptValue::Str(name.to_owned())],
+        });
         let _ = self.dispatch_event_all(&ScriptEvent {
             name: "onResourceStop".to_owned(),
             source: None,
@@ -1131,6 +1178,7 @@ impl ResourceManager {
         });
         self.unload_from_runtime(name);
         self.catalog.stop(name);
+        self.lifecycle.remove(name);
         Ok(true)
     }
 
@@ -2259,6 +2307,32 @@ end)
                 (PlayerId(2), "death:respawnPending")
             ]
         );
+    }
+
+    #[test]
+    fn lifecycle_states_follow_start_and_stop_and_a_failed_start_leaves_none() {
+        let root = std::env::temp_dir().join(format!("americasm_lifecycle_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        write_test_resource(&root, "life", &[], "print('hi')\n", None);
+        // Needs a newer server than this one, so its start must fail cleanly.
+        let new_dir = write_test_resource(&root, "toonew", &[], "print('hi')\n", None);
+        std::fs::write(
+            new_dir.join("resource.toml"),
+            "[resource]\nname = \"toonew\"\nversion = \"1.0.0\"\ndependencies = [\"/server:99.0.0\"]\n[scripts]\nserver = [\"server/main.lua\"]\n",
+        )
+        .unwrap();
+        let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        let _ = mgr.refresh();
+        assert_eq!(mgr.lifecycle("life"), ResourceLifecycle::Stopped);
+        mgr.start("life").unwrap();
+        assert_eq!(mgr.lifecycle("life"), ResourceLifecycle::Started);
+        let err = mgr.start("toonew").expect_err("needs server 99");
+        assert!(err.to_string().contains("needs server version 99.0.0"), "{err}");
+        assert_eq!(mgr.lifecycle("toonew"), ResourceLifecycle::Stopped);
+        assert!(mgr.stop("life").unwrap());
+        assert_eq!(mgr.lifecycle("life"), ResourceLifecycle::Stopped);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
