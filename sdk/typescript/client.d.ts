@@ -177,7 +177,7 @@ declare function GetOwnedWeapons(this: void): AmericasmOwnedWeapon[];
  * Sends a server-verified `ReliableMsg::ShopAppearance` clothing/barber patch for the specified shop zone.
  * @param shopId - Registered ShopZone ID.
  * @param kind - `'clothing'` (0) or `'barber'` (1).
- * @param patchTable - Optional appearance fields `{ hair_style, hair_color, beard_style, top_drawable, top_texture, pants_drawable, pants_texture, shoes_drawable, shoes_texture, accessories_drawable, accessories_texture }`.
+ * @param patchTable - The appearance fields to change, each optional: `{ hair_style, hair_color, beard_style, top_drawable, top_texture, pants_drawable, pants_texture, shoes_drawable, shoes_texture, accessories_drawable, accessories_texture }`. The table itself is required.
  */
 declare function SubmitShopAppearance(
   this: void,
