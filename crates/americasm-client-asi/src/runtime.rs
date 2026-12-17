@@ -7923,6 +7923,8 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
     for ev in rt.transport.drain_world_events() {
         match ev {
             WorldSyncEvent::CharacterResult(res) => {
+                // Already playing a saved character this session (a shop or script change).
+                let was_locked = rt.character_locked;
                 rt.character_locked = res.locked;
                 if res.accepted && res.locked {
                     rt.pending_open_creator = false;
@@ -7937,7 +7939,14 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                         }
                         rt.world_sync
                             .set_local_outfit_pref(app.ped_model, app.outfit);
-                        if rt.world_ready && app.ped_model != 0 {
+                        // A shop or script change of clothes keeps the model: the bag re-dresses
+                        // the ped. Swapping anyway respawned it (black world while it streamed).
+                        // The first result of a session always swaps, as before.
+                        let (worn_model, worn_outfit) = rt.world_sync.local_outfit();
+                        let new_body = !was_locked
+                            || worn_model != app.ped_model
+                            || (app.outfit != 0 && worn_outfit != app.outfit);
+                        if rt.world_ready && app.ped_model != 0 && new_body {
                             rt.world_sync.queue_local_model_swap(app.ped_model);
                         }
                     }
