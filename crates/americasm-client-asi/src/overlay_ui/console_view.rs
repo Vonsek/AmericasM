@@ -1,11 +1,13 @@
 //! How the F8 console looks: a menu bar, the log on a see-through panel with a scroll bar, and the
-//! entry line with the "Open log" button. Menu entries run the same commands a player can type.
+//! entry line with the "Copy all" and "Open log" buttons. Menu entries run the same commands a
+//! player can type. Pressing and dragging over the log picks lines; `Ctrl+C` copies them.
 
 use super::{
     COL_ACCENT_BLUE, COL_DANGER, COL_STATUS_WARN, COL_TEXT_MUTED, COL_TEXT_PRIMARY, HitAction,
     HitRect, OverlayCanvas, OverlayCommand, OverlayFont, OverlayScreen, StandaloneOverlayUi,
 };
 use crate::dev_console::{LogLevel, classify_line};
+use std::time::{Duration, Instant};
 
 const BAR_H: i32 = 24;
 const PROMPT_H: i32 = 28;
@@ -24,6 +26,32 @@ const COL_HOVER: [u8; 4] = [0x2F, 0x5F, 0x92, 0xFF];
 const COL_BUTTON: [u8; 4] = [0x28, 0x4F, 0x7A, 0xFF];
 const COL_TRACK: [u8; 4] = [0x0A, 0x0B, 0x0D, 0x90];
 const COL_THUMB: [u8; 4] = [0x5A, 0x60, 0x6A, 0xE0];
+/// Behind log lines picked for copying.
+const COL_PICKED: [u8; 4] = [0x28, 0x4F, 0x7A, 0xC0];
+
+/// How long the copy button reads "Copied" after a copy.
+const COPIED_FOR: Duration = Duration::from_secs(2);
+
+#[cfg(test)]
+thread_local! {
+    /// What the console last put on the clipboard in this test.
+    pub(crate) static TEST_CLIPBOARD: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Puts `text` on the Windows clipboard. Tests keep it in this thread instead, so a test run
+/// never touches the clipboard of the person running it.
+fn set_clipboard(text: &str) -> bool {
+    #[cfg(test)]
+    {
+        TEST_CLIPBOARD.with(|c| *c.borrow_mut() = Some(text.to_owned()));
+        true
+    }
+    #[cfg(not(test))]
+    {
+        crate::overlay_input::write_clipboard_text(text)
+    }
+}
 
 /// What a menu entry does.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -160,6 +188,95 @@ impl StandaloneOverlayUi {
         r.contains(self.cursor_x, self.cursor_y)
     }
 
+    /// The log line drawn at height `y`; above or below the drawn lines gives the first or last.
+    fn console_line_at(&self, y: i32) -> Option<usize> {
+        let (top, first, count) = self.console_log_rows;
+        if count == 0 {
+            return None;
+        }
+        let row = (y - top).div_euclid(LINE_H).clamp(0, count as i32 - 1) as usize;
+        Some(first + row)
+    }
+
+    /// The left button went down on the log: picks the line under it and starts a drag.
+    pub(super) fn start_console_selection(&mut self, y: i32) {
+        self.console_sel = self.console_line_at(y).map(|i| (i, i));
+        self.console_sel_drag = self.console_sel.is_some();
+    }
+
+    /// The mouse moved with the button down: the pick runs from where it started to here.
+    pub(super) fn drag_console_selection(&mut self, y: i32) {
+        if let (Some((anchor, _)), Some(end)) = (self.console_sel, self.console_line_at(y)) {
+            self.console_sel = Some((anchor, end));
+        }
+    }
+
+    /// The oldest log line was dropped: the picked lines move up by one with the rest.
+    pub(super) fn shift_console_selection(&mut self) {
+        self.console_sel = match self.console_sel {
+            Some((a, b)) if a.min(b) > 0 => Some((a - 1, b - 1)),
+            Some((a, b)) if a.max(b) > 0 => Some((a.saturating_sub(1), b.saturating_sub(1))),
+            _ => None,
+        };
+    }
+
+    /// The picked lines, oldest first, as indexes into the log.
+    fn console_selection(&self) -> Option<std::ops::RangeInclusive<usize>> {
+        let (a, b) = self.console_sel?;
+        let last = self.console_logs.len().checked_sub(1)?;
+        let (lo, hi) = (a.min(b), a.max(b).min(last));
+        (lo <= hi).then_some(lo..=hi)
+    }
+
+    /// A log line as the console shows it, hidden parts hidden too.
+    fn console_line_text(&self, line: &str) -> String {
+        let style = classify_line(line);
+        let body = self.display_redacted_text(style.body);
+        match (style.is_input, style.source.is_empty()) {
+            (true, _) => format!("> {body}"),
+            (false, true) => body.into_owned(),
+            (false, false) => format!("[{}] {body}", style.source),
+        }
+    }
+
+    /// The lines `range` of the log as text, one line each, ready for the clipboard.
+    fn console_text(&self, range: std::ops::RangeInclusive<usize>) -> String {
+        self.console_logs[range]
+            .iter()
+            .map(|line| self.console_line_text(line))
+            .collect::<Vec<_>>()
+            .join("\r\n")
+    }
+
+    fn copy_console_text(&mut self, text: &str, now: Instant) {
+        if !text.is_empty() && set_clipboard(text) {
+            self.console_copied_until = Some(now + COPIED_FOR);
+        }
+    }
+
+    /// The copy button: the whole log goes to the clipboard.
+    pub(super) fn copy_console_all(&mut self, now: Instant) {
+        let Some(last) = self.console_logs.len().checked_sub(1) else {
+            return;
+        };
+        let text = self.console_text(0..=last);
+        self.copy_console_text(&text, now);
+    }
+
+    /// `Ctrl+C`: copies the picked log lines, or else the entry line when it is all selected.
+    pub fn on_copy(&mut self, now: Instant) {
+        if !self.console_open {
+            return;
+        }
+        if let Some(range) = self.console_selection() {
+            let text = self.console_text(range);
+            self.copy_console_text(&text, now);
+        } else if self.console_select_all {
+            let text = self.console_input.clone();
+            self.copy_console_text(&text, now);
+        }
+    }
+
     pub(super) fn render_console_overlay(&mut self, canvas: &mut OverlayCanvas) {
         let w = canvas.width as i32;
         let h = canvas.height as i32;
@@ -198,7 +315,16 @@ impl StandaloneOverlayUi {
         let right = w - SCROLL_W - 8;
         // The newest line sits just above the entry line.
         let mut y = top + height - 5 - (end - start) as i32 * LINE_H;
-        for line in &self.console_logs[start..end] {
+        self.console_log_rows = (y, start, end - start);
+        self.hit_rects.push((
+            HitRect::new(0, top, right + 4, height),
+            HitAction::ConsoleLog,
+        ));
+        let picked = self.console_selection();
+        for (i, line) in self.console_logs[start..end].iter().enumerate() {
+            if picked.as_ref().is_some_and(|r| r.contains(&(start + i))) {
+                canvas.blend_rect(PAD_X - 4, y - 1, right - PAD_X + 4, LINE_H, COL_PICKED);
+            }
             let style = classify_line(line);
             let mut x = PAD_X;
             if style.is_input {
@@ -273,26 +399,20 @@ impl StandaloneOverlayUi {
         canvas.fill_rect(0, y + PROMPT_H - 1, w, 1, COL_EDGE);
 
         let label = "Open log";
-        let (tw, th) = OverlayCanvas::measure_text(label, OverlayFont::Consolas, FONT_PX, 400);
+        let (tw, _) = OverlayCanvas::measure_text(label, OverlayFont::Consolas, FONT_PX, 400);
         let btn = HitRect::new(w - tw - 18, y + 3, tw + 12, PROMPT_H - 6);
-        let bg = if self.console_hover(btn) {
-            COL_HOVER
-        } else {
-            COL_BUTTON
-        };
-        canvas.fill_rect(btn.x, btn.y, btn.w, btn.h, bg);
-        canvas.draw_text_styled(
-            btn.x + 6,
-            btn.y + (btn.h - th) / 2,
-            label,
-            OverlayFont::Consolas,
-            FONT_PX,
-            400,
-            COL_TEXT_PRIMARY,
-        );
-        self.hit_rects.push((btn, HitAction::ClickOpenLog));
+        self.console_button(canvas, btn, label, HitAction::ClickOpenLog);
 
-        let max_w = (btn.x - PAD_X - 12).max(40);
+        // As wide as its longer label, so it keeps its place while it reads "Copied".
+        let copied = self
+            .console_copied_until
+            .is_some_and(|until| Instant::now() < until);
+        let copy_label = if copied { "Copied" } else { "Copy all" };
+        let (cw, _) = OverlayCanvas::measure_text("Copy all", OverlayFont::Consolas, FONT_PX, 400);
+        let copy = HitRect::new(btn.x - cw - 18, y + 3, cw + 12, PROMPT_H - 6);
+        self.console_button(canvas, copy, copy_label, HitAction::ConsoleCopyAll);
+
+        let max_w = (copy.x - PAD_X - 12).max(40);
         let shown = visible_tail(&self.console_input, max_w).to_owned();
         let (sw, sh) = OverlayCanvas::measure_text(&shown, OverlayFont::Consolas, FONT_PX, 400);
         let text_y = y + (PROMPT_H - sh) / 2;
@@ -314,6 +434,32 @@ impl StandaloneOverlayUi {
         if caret_on {
             canvas.fill_rect(PAD_X + sw + 1, y + 6, 1, PROMPT_H - 12, COL_TEXT_PRIMARY);
         }
+    }
+
+    fn console_button(
+        &mut self,
+        canvas: &mut OverlayCanvas,
+        btn: HitRect,
+        label: &str,
+        action: HitAction,
+    ) {
+        let th = OverlayCanvas::measure_text(label, OverlayFont::Consolas, FONT_PX, 400).1;
+        let bg = if self.console_hover(btn) {
+            COL_HOVER
+        } else {
+            COL_BUTTON
+        };
+        canvas.fill_rect(btn.x, btn.y, btn.w, btn.h, bg);
+        canvas.draw_text_styled(
+            btn.x + 6,
+            btn.y + (btn.h - th) / 2,
+            label,
+            OverlayFont::Consolas,
+            FONT_PX,
+            400,
+            COL_TEXT_PRIMARY,
+        );
+        self.hit_rects.push((btn, action));
     }
 
     fn render_console_menus(&mut self, canvas: &mut OverlayCanvas, w: i32) {
@@ -421,7 +567,10 @@ impl StandaloneOverlayUi {
 mod tests {
     use super::*;
     use crate::overlay_ui::InWorldHudSnapshot;
-    use std::time::Instant;
+
+    fn clipboard() -> Option<String> {
+        TEST_CLIPBOARD.with(|c| c.borrow_mut().take())
+    }
 
     fn open_console() -> (StandaloneOverlayUi, OverlayCanvas) {
         let mut ui = StandaloneOverlayUi::new("https://example.invalid");
@@ -615,6 +764,142 @@ mod tests {
         let alpha = |x: usize, y: usize| canvas.pixels[(y * 1280 + x) * 4 + 3];
         assert_eq!(alpha(640, 150), COL_PANEL[3]);
         assert!(alpha(900, 10) > 0xF0);
+    }
+
+    /// The middle of the drawn log line `index`.
+    fn line_y(ui: &StandaloneOverlayUi, index: usize) -> i32 {
+        let (top, first, count) = ui.console_log_rows;
+        assert!(
+            (first..first + count).contains(&index),
+            "line {index} is not shown"
+        );
+        top + (index - first) as i32 * LINE_H + LINE_H / 2
+    }
+
+    fn log_with_lines(n: usize) -> (StandaloneOverlayUi, OverlayCanvas) {
+        let (mut ui, mut canvas) = open_console();
+        ui.console_logs.clear();
+        for i in 0..n {
+            ui.push_console_log(format!("line {i}"));
+        }
+        draw(&mut ui, &mut canvas);
+        (ui, canvas)
+    }
+
+    #[test]
+    fn dragging_over_the_log_picks_lines_and_ctrl_c_copies_them() {
+        let (mut ui, mut canvas) = log_with_lines(6);
+        let now = Instant::now();
+        ui.push_console_log("[shop] ERROR: attempt to index a nil value");
+        ui.push_console_log("> echo hi");
+        draw(&mut ui, &mut canvas);
+        let x = 200;
+        ui.on_left_click(x, line_y(&ui, 2), now);
+        ui.on_mouse_move(x, line_y(&ui, 4));
+        ui.on_left_release();
+        ui.on_mouse_move(x, line_y(&ui, 0));
+        assert_eq!(
+            ui.console_sel,
+            Some((2, 4)),
+            "moving after the release changes nothing"
+        );
+        ui.on_copy(now);
+        assert_eq!(clipboard().as_deref(), Some("line 2\r\nline 3\r\nline 4"));
+
+        // Picked upwards, the lines still come out oldest first, as they are shown.
+        let last = ui.console_logs.len() - 1;
+        ui.on_left_click(x, line_y(&ui, last), now);
+        ui.on_mouse_move(x, line_y(&ui, 6));
+        ui.on_copy(now);
+        let text = clipboard().unwrap();
+        assert!(
+            text.starts_with("[shop] ERROR: attempt to index a nil value\r\n> echo hi"),
+            "{text}"
+        );
+        // Past the drawn lines the pick stops at the first one.
+        ui.on_mouse_move(x, -500);
+        assert_eq!(ui.console_sel, Some((last, 0)));
+    }
+
+    #[test]
+    fn a_pick_draws_behind_its_lines_and_closing_drops_it() {
+        let (mut ui, mut canvas) = log_with_lines(3);
+        let alpha =
+            |c: &OverlayCanvas, y: i32| c.pixels[(y as usize * 1280 + 600) * 4..][..3].to_vec();
+        let before = alpha(&canvas, line_y(&ui, 1));
+        ui.on_left_click(600, line_y(&ui, 1), Instant::now());
+        ui.on_left_release();
+        draw(&mut ui, &mut canvas);
+        assert_ne!(alpha(&canvas, line_y(&ui, 1)), before);
+        ui.on_escape();
+        assert_eq!(ui.console_sel, None);
+        ui.toggle_console();
+        ui.on_copy(Instant::now());
+        assert_eq!(clipboard(), None, "nothing picked, nothing copied");
+    }
+
+    #[test]
+    fn the_copy_button_copies_the_whole_log_and_says_so() {
+        let (mut ui, mut canvas) = log_with_lines(40);
+        ui.push_console_log("> echo done");
+        assert_eq!(click(&mut ui, &mut canvas, HitAction::ConsoleCopyAll), None);
+        let text = clipboard().unwrap();
+        let lines: Vec<&str> = text.split("\r\n").collect();
+        assert_eq!(
+            lines.len(),
+            ui.console_logs.len(),
+            "lines scrolled away are copied too"
+        );
+        assert_eq!(lines[0], "line 0");
+        assert!(lines.contains(&"> echo done"), "{lines:?}");
+        assert!(ui.console_copied_until.is_some());
+        ui.console_copied_until = Some(Instant::now() - Duration::from_secs(1));
+        draw(&mut ui, &mut canvas);
+    }
+
+    #[test]
+    fn ctrl_c_copies_the_entry_line_when_it_is_all_selected() {
+        let (mut ui, _) = log_with_lines(2);
+        ui.console_input = "bind keyboard F6 \"do test\"".to_owned();
+        ui.on_copy(Instant::now());
+        assert_eq!(
+            clipboard(),
+            None,
+            "the entry line is copied only once selected"
+        );
+        ui.on_select_all();
+        ui.on_copy(Instant::now());
+        assert_eq!(clipboard().as_deref(), Some("bind keyboard F6 \"do test\""));
+        assert_eq!(
+            ui.console_input, "bind keyboard F6 \"do test\"",
+            "copying keeps the text"
+        );
+    }
+
+    #[test]
+    fn a_pick_follows_its_lines_when_the_oldest_are_dropped() {
+        let (mut ui, mut canvas) = log_with_lines(crate::overlay_ui::MAX_CONSOLE_LOGS);
+        let last = ui.console_logs.len() - 1;
+        ui.on_left_click(200, line_y(&ui, last - 1), Instant::now());
+        ui.on_mouse_move(200, line_y(&ui, last));
+        ui.on_left_release();
+        ui.push_console_log("newer");
+        draw(&mut ui, &mut canvas);
+        ui.on_copy(Instant::now());
+        assert_eq!(
+            clipboard().as_deref(),
+            Some(
+                format!(
+                    "line {}\r\nline {}",
+                    crate::overlay_ui::MAX_CONSOLE_LOGS - 2,
+                    crate::overlay_ui::MAX_CONSOLE_LOGS - 1
+                )
+                .as_str()
+            )
+        );
+        ui.console_sel = Some((0, 0));
+        ui.shift_console_selection();
+        assert_eq!(ui.console_sel, None, "a pick of dropped lines is gone");
     }
 
     #[test]

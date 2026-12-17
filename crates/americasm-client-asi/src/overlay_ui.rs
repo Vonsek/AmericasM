@@ -142,6 +142,8 @@ pub const MAX_DIRECT_CONNECT_LEN: usize = 128;
 mod chat;
 mod console_cmds;
 mod console_view;
+#[cfg(test)]
+pub(crate) use console_view::TEST_CLIPBOARD;
 pub mod hud_editor;
 pub mod notifications;
 pub mod palette;
@@ -1094,6 +1096,10 @@ pub enum HitAction {
     },
     /// F8 console: the rest of the panel, so nothing under it is clicked.
     ConsoleBackdrop,
+    /// F8 console: the log lines; pressing and dragging picks lines to copy.
+    ConsoleLog,
+    /// F8 console: copies the whole log.
+    ConsoleCopyAll,
     /// Resource monitor: close, fold, grab the title bar, sort by a column, anything else.
     ResmonClose,
     ResmonFold,
@@ -3198,6 +3204,15 @@ pub struct StandaloneOverlayUi {
     console_visible_lines: usize,
     /// The open menu of the console's menu bar.
     console_menu: Option<u8>,
+    /// Log lines picked with the mouse to copy: (where the pick started, where it ends), as
+    /// indexes into `console_logs`.
+    console_sel: Option<(usize, usize)>,
+    /// The left button went down on the log and is still down: moving the mouse extends the pick.
+    console_sel_drag: bool,
+    /// Where the log lines were last drawn: (top of the first line, its index, how many).
+    console_log_rows: (i32, usize, usize),
+    /// Until when the copy button reads "Copied".
+    console_copied_until: Option<Instant>,
     /// The console's commands, variables, binds and developer mode (`crate::dev_console`).
     pub dev: crate::dev_console::DevConsole,
     pub cached_status_summary: String,
@@ -3333,6 +3348,10 @@ impl StandaloneOverlayUi {
             console_scroll: 0,
             console_visible_lines: 1,
             console_menu: None,
+            console_sel: None,
+            console_sel_drag: false,
+            console_log_rows: (0, 0, 0),
+            console_copied_until: None,
             dev: crate::dev_console::DevConsole::new(crate::dev_console::local_dev_flag_from_env()),
             cached_status_summary: "STATUS: DISCONNECTED | PING: 0 MS | ID: 0 | VOICE: OFF"
                 .to_owned(),
@@ -3693,6 +3712,9 @@ impl StandaloneOverlayUi {
         self.console_history_idx = None;
         if self.console_open {
             self.console_scroll = 0;
+        } else {
+            self.console_sel = None;
+            self.console_sel_drag = false;
         }
     }
 
@@ -3704,6 +3726,7 @@ impl StandaloneOverlayUi {
         }
         if self.console_logs.len() >= MAX_CONSOLE_LOGS {
             self.console_logs.remove(0);
+            self.shift_console_selection();
         }
         self.console_logs.push(text);
     }
@@ -4467,11 +4490,15 @@ impl StandaloneOverlayUi {
         if let Some((dx, dy)) = self.resmon_window.grab {
             self.resmon_window.pos = Some((x - dx, y - dy));
         }
+        if self.console_sel_drag {
+            self.drag_console_selection(y);
+        }
     }
 
     /// The left button went up: lets go of a dragged window.
     pub fn on_left_release(&mut self) {
         self.resmon_window.grab = None;
+        self.console_sel_drag = false;
     }
 
     /// Handles mouse wheel scrolling inside the `F8` console or Startup Server Browser.
@@ -4586,6 +4613,14 @@ impl StandaloneOverlayUi {
                 None
             }
             HitAction::ConsoleMenuGap | HitAction::ConsoleBackdrop | HitAction::ResmonBackdrop => {
+                None
+            }
+            HitAction::ConsoleLog => {
+                self.start_console_selection(y);
+                None
+            }
+            HitAction::ConsoleCopyAll => {
+                self.copy_console_all(now);
                 None
             }
             HitAction::ResmonClose => self.execute_console_command("resmon false"),
@@ -5725,6 +5760,8 @@ impl StandaloneOverlayUi {
             }
             self.console_open = false;
             self.console_select_all = false;
+            self.console_sel = None;
+            self.console_sel_drag = false;
             return None;
         }
         if self.streamer_ui.panel_open {
@@ -5911,6 +5948,14 @@ impl StandaloneOverlayUi {
         if self.console_open {
             h.str(&self.console_input);
             h.bool(self.console_select_all);
+            if let Some((a, b)) = self.console_sel {
+                h.usize(a);
+                h.usize(b);
+            }
+            h.bool(
+                self.console_copied_until
+                    .is_some_and(|until| Instant::now() < until),
+            );
             h.usize(self.console_scroll);
             h.u8(self.console_menu.unwrap_or(255));
             h.usize(self.console_logs.len());
@@ -8757,6 +8802,8 @@ impl FnvHasher64 {
                 self.str(s.label());
             }
             Some(HitAction::ResmonBackdrop) => self.u8(120),
+            Some(HitAction::ConsoleLog) => self.u8(121),
+            Some(HitAction::ConsoleCopyAll) => self.u8(122),
             Some(HitAction::CreatorPrevModel) => self.u8(15),
             Some(HitAction::CreatorNextModel) => self.u8(16),
             Some(HitAction::CreatorSubmit) => self.u8(17),
