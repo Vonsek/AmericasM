@@ -223,6 +223,7 @@ setTick(async () => { await Wait(1000); });
 ```
 
 - `on`/`AddEventHandler`, `onNet`/`RegisterNetEvent`, `emit`/`TriggerEvent`, `emitNet`/`TriggerClientEvent`, `exports`, `setTick`/`clearTick`, `Wait`/`Delay` and the global `source` work as in FiveM. Every other server function from the [Lua API](./AMERICASM_LUA_API.md) is a global with the same name (`GetPlayerName`, `DropPlayer`, `PerformHttpRequest`, ...). A Lua function with several results gives an array.
+- For tools that build types: in `sdk.json` (`docs/americasm-api.json`), each function's `runtimes` lists `node` when Node resources get it, and `nodeGlobals` describes Node's own globals (`on`, `onNet`, `emit`, `emitNet`, `setTick`, `clearTick`, the promise `Wait`/`Delay`, `source`, `exports`, `Citizen`). `CreateThread`, `SetTimeout` and Lua's `Wait` are Lua only.
 - npm: put a `package.json` in the resource folder. On first start the server runs `npm ci` (or `npm install`) with `--omit=dev` if `node_modules` is missing. `require` resolves from the resource folder.
 - Each Node resource runs in its own `node` process, which stops when the resource stops. Files in one resource share one global scope, as in FiveM. `.mjs` files load as ES modules.
 - TypeScript: see [TypeScript on Node](#typescript-on-node) below.

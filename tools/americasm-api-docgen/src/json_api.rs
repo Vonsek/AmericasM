@@ -19,7 +19,8 @@ pub const SCHEMA_VERSION: u32 = 1;
 
 /// Fields added without changing existing ones (readers of `schemaVersion` 1 keep working).
 /// `schemaRevision` counts these additions.
-pub const SCHEMA_REVISION: u32 = 2;
+/// Revision 3: `runtimes` on each function and the `nodeGlobals` list.
+pub const SCHEMA_REVISION: u32 = 3;
 
 /// `returnValues` entries for a `returns` string, with names and table types where known.
 fn return_values(owner: &str, returns: &str) -> Vec<Value> {
@@ -138,6 +139,7 @@ pub fn render_json(
                 "name": e.name,
                 "category": e.category,
                 "side": e.side,
+                "runtimes": crate::node_api::runtimes(e.name, e.side),
                 "summary": e.summary,
                 "params": e.params.iter().map(|p| {
                     let mut v = json!({
@@ -239,6 +241,26 @@ pub fn render_json(
             })
         })
         .collect();
+    let node_globals: Vec<Value> = crate::node_api::NODE_GLOBALS
+        .iter()
+        .map(|g| {
+            json!({
+                "name": g.name,
+                "kind": g.kind,
+                "aliases": g.aliases,
+                "summary": g.summary,
+                "params": g.params.iter().map(|(name, ty, optional, description)| json!({
+                    "name": name,
+                    "type": ty,
+                    "description": description,
+                    "optional": optional,
+                })).collect::<Vec<_>>(),
+                "returns": g.returns,
+                "returnValues": return_values("", g.returns),
+                "example": g.example,
+            })
+        })
+        .collect();
     let sdk: serde_json::Map<String, Value> = SDK_FILES
         .iter()
         .map(|(key, path)| {
@@ -261,6 +283,7 @@ pub fn render_json(
             "resources": resources.len(),
             "natives": natives.len(),
             "types": shapes::TYPES.len(),
+            "nodeGlobals": node_globals.len(),
         },
         "sdk": sdk,
         "types": types_json(),
@@ -268,6 +291,7 @@ pub fn render_json(
         "events": events,
         "resourceExports": resources,
         "natives": natives,
+        "nodeGlobals": node_globals,
     });
     let mut out = serde_json::to_string_pretty(&doc).expect("JSON values always serialize");
     out.push('\n');
@@ -413,6 +437,30 @@ mod tests {
         assert_eq!(field("WorldMarkerOptions", "kind"), "integer");
         assert_eq!(field("WorldMarkerOptions", "scale"), "table");
         assert_eq!(field("ServerVehicleOptions", "color_primary"), "integer");
+        // What Node scripts get: the same server functions, and their own globals.
+        assert_eq!(
+            find("TriggerClientEvent")["runtimes"],
+            json!(["lua", "node"])
+        );
+        assert_eq!(find("CreateThread")["runtimes"], json!(["lua"]));
+        assert_eq!(find("Wait")["runtimes"], json!(["lua"]));
+        let node = v["nodeGlobals"].as_array().unwrap();
+        assert_eq!(v["counts"]["nodeGlobals"], node.len());
+        let global = |name: &str| node.iter().find(|g| g["name"] == name).unwrap().clone();
+        assert_eq!(global("on")["aliases"][0], "AddEventHandler");
+        assert_eq!(global("Wait")["returns"], "promise");
+        assert_eq!(global("Wait")["params"][0]["optional"], true);
+        assert_eq!(global("source")["kind"], "value");
+        for name in [
+            "onNet",
+            "emit",
+            "emitNet",
+            "setTick",
+            "clearTick",
+            "exports",
+        ] {
+            assert_eq!(global(name)["kind"], "function", "{name}");
+        }
 
         let published = publish_files(&text);
         assert_eq!(published.len(), 3);
