@@ -82,183 +82,190 @@ local function raceTime(ms)
     return string.format("%d:%04.1f", math.floor(secs / 60), secs % 60)
 end
 
-local race = {
-    id = "race",
-    label = "Race",
-    description = "Get in the car and drive through every checkpoint. First over the line wins.",
-    minPlayers = 1,
-    maxPlayers = 16,
-    durationSecs = 300,
-    track = "motel_sprint",
-    goalText = "Drive through the checkpoints",
-}
+-- One race mode per track: the built-in "race" and every track Studio publishes.
+local function makeRace(id, label, trackId, description)
+    local race = {
+        id = id,
+        label = label,
+        description = description or "Get in the car and drive through every checkpoint. First over the line wins.",
+        minPlayers = 1,
+        maxPlayers = 16,
+        durationSecs = 300,
+        track = trackId,
+        goalText = "Drive through the checkpoints",
+    }
 
-function race.onPrepare(lobby)
-    local track = cfg.tracks[race.track] or select(2, next(cfg.tracks))
-    local cars = cfg.raceCars or {}
-    lobby.data.track = track
-    lobby.data.car = cars[math.random(math.max(1, #cars))] or "0x17E47FD641C94862"
-    lobby.data.cars, lobby.data.next, lobby.data.passedAt = {}, {}, {}
-    lobby.data.finished, lobby.data.grid, lobby.data.finishCount = {}, {}, 0
-    local i = 0
-    local list = {}
-    for pid in pairs(lobby.players) do
-        list[#list + 1] = pid
+    function race.onPrepare(lobby)
+        local track = cfg.tracks[race.track] or select(2, next(cfg.tracks))
+        local cars = cfg.raceCars or {}
+        lobby.data.track = track
+        lobby.data.car = cars[math.random(math.max(1, #cars))] or "0x17E47FD641C94862"
+        lobby.data.cars, lobby.data.next, lobby.data.passedAt = {}, {}, {}
+        lobby.data.finished, lobby.data.grid, lobby.data.finishCount = {}, {}, 0
+        local i = 0
+        local list = {}
+        for pid in pairs(lobby.players) do
+            list[#list + 1] = pid
+        end
+        table.sort(list)
+        for _, pid in ipairs(list) do
+            i = i + 1
+            lobby.data.grid[pid] = i
+            local spot = gridSpot(track, i)
+            giveCar(lobby, pid, spot)
+            Kit.place(pid, sideOf(spot, 2.8))
+            lobby.notes[pid] = "Grid " .. i
+        end
+        return true
     end
-    table.sort(list)
-    for _, pid in ipairs(list) do
-        i = i + 1
-        lobby.data.grid[pid] = i
-        local spot = gridSpot(track, i)
-        giveCar(lobby, pid, spot)
-        Kit.place(pid, sideOf(spot, 2.8))
-        lobby.notes[pid] = "Grid " .. i
-    end
-    return true
-end
 
--- Late joiners in the countdown get the next grid slot; a dead racer restarts at the last
--- checkpoint they passed, in a fresh car.
-function race.spawnFor(lobby, pid)
-    local track = lobby.data.track
-    if track == nil then
-        return nil
-    end
-    local spot
-    local nextIdx = lobby.data.next[pid]
-    if nextIdx and nextIdx > 1 then
-        local cp = track.checkpoints[nextIdx - 1]
-        local to = track.checkpoints[nextIdx] or cp
-        local heading = math.deg(math.atan(-(to.x - cp.x), to.y - cp.y))
-        spot = { x = cp.x, y = cp.y, z = cp.z, heading = heading }
-    else
-        if lobby.data.grid[pid] == nil then
-            local n = 0
-            for _ in pairs(lobby.data.grid) do
-                n = n + 1
+    -- Late joiners in the countdown get the next grid slot; a dead racer restarts at the last
+    -- checkpoint they passed, in a fresh car.
+    function race.spawnFor(lobby, pid)
+        local track = lobby.data.track
+        if track == nil then
+            return nil
+        end
+        local spot
+        local nextIdx = lobby.data.next[pid]
+        if nextIdx and nextIdx > 1 then
+            local cp = track.checkpoints[nextIdx - 1]
+            local to = track.checkpoints[nextIdx] or cp
+            local heading = math.deg(math.atan(-(to.x - cp.x), to.y - cp.y))
+            spot = { x = cp.x, y = cp.y, z = cp.z, heading = heading }
+        else
+            if lobby.data.grid[pid] == nil then
+                local n = 0
+                for _ in pairs(lobby.data.grid) do
+                    n = n + 1
+                end
+                lobby.data.grid[pid] = n + 1
             end
-            lobby.data.grid[pid] = n + 1
+            spot = gridSpot(track, lobby.data.grid[pid])
         end
-        spot = gridSpot(track, lobby.data.grid[pid])
+        giveCar(lobby, pid, spot)
+        return sideOf(spot, 2.8)
     end
-    giveCar(lobby, pid, spot)
-    return sideOf(spot, 2.8)
-end
 
-function race.onStart(lobby)
-    for pid in pairs(lobby.players) do
-        if lobby.data.grid[pid] then
-            lobby.data.next[pid] = 1
-            lobby.data.passedAt[pid] = lobby.startedAt
-            lobby.notes[pid] = "0/" .. #lobby.data.track.checkpoints
-            sendCheckpoint(lobby, pid)
+    function race.onStart(lobby)
+        for pid in pairs(lobby.players) do
+            if lobby.data.grid[pid] then
+                lobby.data.next[pid] = 1
+                lobby.data.passedAt[pid] = lobby.startedAt
+                lobby.notes[pid] = "0/" .. #lobby.data.track.checkpoints
+                sendCheckpoint(lobby, pid)
+            end
         end
     end
-end
 
-function race.onTick(lobby, now)
-    local track = lobby.data.track
-    local total = #track.checkpoints
-    local changed = false
-    local racing = 0
-    for pid in pairs(lobby.players) do
-        local idx = lobby.data.next[pid]
-        if idx and not lobby.data.finished[pid] then
-            racing = racing + 1
-            local cp = track.checkpoints[idx]
-            local x, y, z = GetPlayerCoords(pid)
-            if cp and type(x) == "number" and not lobby.dead[pid] then
-                local flat = math.sqrt((x - cp.x) ^ 2 + (y - cp.y) ^ 2)
-                if flat <= track.radius and math.abs(z - cp.z) <= 12.0 then
-                    local prev = track.checkpoints[idx - 1] or gridSpot(track, lobby.data.grid[pid] or 1)
-                    local length = math.sqrt((cp.x - prev.x) ^ 2 + (cp.y - prev.y) ^ 2) - track.radius
-                    local minMs = math.max(0, length / MAX_RACE_SPEED * 1000)
-                    if now - (lobby.data.passedAt[pid] or 0) >= minMs then
-                        lobby.data.passedAt[pid] = now
-                        lobby.data.next[pid] = idx + 1
-                        changed = true
-                        if idx >= total then
-                            lobby.data.finishCount = lobby.data.finishCount + 1
-                            local place = lobby.data.finishCount
-                            local took = now - lobby.startedAt
-                            lobby.data.finished[pid] = { place = place, ms = took }
-                            lobby.scores[pid] = math.max(0, 100 - place)
-                            lobby.notes[pid] = raceTime(took)
-                            racing = racing - 1
-                            Kit.tell(pid, "Finished in place " .. place .. " (" .. raceTime(took) .. ").", "success")
-                            TriggerClientEvent("gamemodes:checkpoint", pid, false)
-                            if place == 1 then
-                                -- Everyone else has a minute to get home.
-                                Kit.endSoon(lobby, 60)
+    function race.onTick(lobby, now)
+        local track = lobby.data.track
+        local total = #track.checkpoints
+        local changed = false
+        local racing = 0
+        for pid in pairs(lobby.players) do
+            local idx = lobby.data.next[pid]
+            if idx and not lobby.data.finished[pid] then
+                racing = racing + 1
+                local cp = track.checkpoints[idx]
+                local x, y, z = GetPlayerCoords(pid)
+                if cp and type(x) == "number" and not lobby.dead[pid] then
+                    local flat = math.sqrt((x - cp.x) ^ 2 + (y - cp.y) ^ 2)
+                    if flat <= track.radius and math.abs(z - cp.z) <= 12.0 then
+                        local prev = track.checkpoints[idx - 1] or gridSpot(track, lobby.data.grid[pid] or 1)
+                        local length = math.sqrt((cp.x - prev.x) ^ 2 + (cp.y - prev.y) ^ 2) - track.radius
+                        local minMs = math.max(0, length / MAX_RACE_SPEED * 1000)
+                        if now - (lobby.data.passedAt[pid] or 0) >= minMs then
+                            lobby.data.passedAt[pid] = now
+                            lobby.data.next[pid] = idx + 1
+                            changed = true
+                            if idx >= total then
+                                lobby.data.finishCount = lobby.data.finishCount + 1
+                                local place = lobby.data.finishCount
+                                local took = now - lobby.startedAt
+                                lobby.data.finished[pid] = { place = place, ms = took }
+                                lobby.scores[pid] = math.max(0, 100 - place)
+                                lobby.notes[pid] = raceTime(took)
+                                racing = racing - 1
+                                Kit.tell(pid, "Finished in place " .. place .. " (" .. raceTime(took) .. ").", "success")
+                                TriggerClientEvent("gamemodes:checkpoint", pid, false)
+                                if place == 1 then
+                                    -- Everyone else has a minute to get home.
+                                    Kit.endSoon(lobby, 60)
+                                end
+                            else
+                                lobby.notes[pid] = idx .. "/" .. total
+                                sendCheckpoint(lobby, pid)
                             end
-                        else
-                            lobby.notes[pid] = idx .. "/" .. total
-                            sendCheckpoint(lobby, pid)
                         end
                     end
                 end
             end
         end
-    end
-    if lobby.data.finishCount > 0 and racing == 0 then
-        Kit.endSoon(lobby, 3)
-    end
-    if changed then
-        Kit.push(lobby)
-    end
-end
-
-function race.rank(lobby)
-    local track = lobby.data.track
-    local list = {}
-    for pid in pairs(lobby.players) do
-        list[#list + 1] = pid
-    end
-    local function progress(pid)
-        local f = lobby.data.finished and lobby.data.finished[pid]
-        if f then
-            return 1e9 - f.place
+        if lobby.data.finishCount > 0 and racing == 0 then
+            Kit.endSoon(lobby, 3)
         end
-        local idx = lobby.data.next and lobby.data.next[pid] or 0
-        local cp = track and track.checkpoints[idx]
-        local left = 0
-        if cp then
-            local x, y = GetPlayerCoords(pid)
-            if type(x) == "number" then
-                left = math.min(9999, math.sqrt((x - cp.x) ^ 2 + (y - cp.y) ^ 2))
+        if changed then
+            Kit.push(lobby)
+        end
+    end
+
+    function race.rank(lobby)
+        local track = lobby.data.track
+        local list = {}
+        for pid in pairs(lobby.players) do
+            list[#list + 1] = pid
+        end
+        local function progress(pid)
+            local f = lobby.data.finished and lobby.data.finished[pid]
+            if f then
+                return 1e9 - f.place
             end
+            local idx = lobby.data.next and lobby.data.next[pid] or 0
+            local cp = track and track.checkpoints[idx]
+            local left = 0
+            if cp then
+                local x, y = GetPlayerCoords(pid)
+                if type(x) == "number" then
+                    left = math.min(9999, math.sqrt((x - cp.x) ^ 2 + (y - cp.y) ^ 2))
+                end
+            end
+            return idx * 10000 - left
         end
-        return idx * 10000 - left
-    end
-    local p = {}
-    for _, pid in ipairs(list) do
-        p[pid] = progress(pid)
-    end
-    table.sort(list, function(a, b)
-        if p[a] ~= p[b] then
-            return p[a] > p[b]
+        local p = {}
+        for _, pid in ipairs(list) do
+            p[pid] = progress(pid)
         end
-        return a < b
-    end)
-    return list
-end
+        table.sort(list, function(a, b)
+            if p[a] ~= p[b] then
+                return p[a] > p[b]
+            end
+            return a < b
+        end)
+        return list
+    end
 
-function race.onEnd(lobby)
-    for pid in pairs(lobby.players) do
-        if lobby.data.finished and not lobby.data.finished[pid] and lobby.data.next and lobby.data.next[pid] then
-            lobby.notes[pid] = "Did not finish"
+    function race.onEnd(lobby)
+        for pid in pairs(lobby.players) do
+            if lobby.data.finished and not lobby.data.finished[pid] and lobby.data.next and lobby.data.next[pid] then
+                lobby.notes[pid] = "Did not finish"
+            end
+            TriggerClientEvent("gamemodes:checkpoint", pid, false)
         end
+        for pid in pairs(lobby.data.cars or {}) do
+            deleteCar(lobby, pid)
+        end
+    end
+
+    function race.onLeave(lobby, pid)
+        deleteCar(lobby, pid)
         TriggerClientEvent("gamemodes:checkpoint", pid, false)
     end
-    for pid in pairs(lobby.data.cars or {}) do
-        deleteCar(lobby, pid)
-    end
+
+    return race
 end
 
-function race.onLeave(lobby, pid)
-    deleteCar(lobby, pid)
-    TriggerClientEvent("gamemodes:checkpoint", pid, false)
-end
+Modes = { makeRace = makeRace }
 
 ------------------------------------------------------------------------------------------------
 -- Deathmatch: everyone for themselves.
@@ -319,6 +326,6 @@ function teamDeathmatch.onPrepare(lobby)
     return true
 end
 
-Kit.registerMode(race)
+Kit.registerMode(makeRace("race", "Race", "motel_sprint"))
 Kit.registerMode(deathmatch)
 Kit.registerMode(teamDeathmatch)

@@ -128,6 +128,26 @@ function Kit.registerMode(def)
     return true
 end
 
+-- Takes a mode out of the menu and the vote. A lobby playing it finishes its round first.
+function Kit.removeMode(id)
+    if modes[id] == nil then
+        return false
+    end
+    for _, l in pairs(lobbies) do
+        if l.modeId == id and (l.state == "running" or l.state == "countdown") then
+            return false, "a round of this mode is running"
+        end
+    end
+    modes[id] = nil
+    for i, v in ipairs(modeOrder) do
+        if v == id then
+            table.remove(modeOrder, i)
+            break
+        end
+    end
+    return true
+end
+
 function Kit.getMode(id)
     return modes[id]
 end
@@ -651,13 +671,16 @@ local function finishVote(lobby)
             winner, best = id, tally[id] or 0
         end
     end
+    if modes[winner] == nil then
+        winner = playlist()[1]
+    end
     lobby.modeId = winner
     local mode = modes[winner]
-    if count(lobby.players) >= mode.minPlayers then
+    if mode and count(lobby.players) >= mode.minPlayers then
         startCountdown(lobby)
     else
         for pid in pairs(lobby.players) do
-            tell(pid, "Not enough players for " .. mode.label .. ". Back to the open world.")
+            tell(pid, "Not enough players for " .. (mode and mode.label or "the next round") .. ". Back to the open world.")
         end
         closeLobby(lobby)
     end

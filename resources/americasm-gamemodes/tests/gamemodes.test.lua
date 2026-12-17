@@ -116,3 +116,28 @@ Test.assertEq(lobby(dm).state, "results", "a deathmatch with one player left end
 
 Test.assert(Test.callServerExport(RES, "LeaveLobby", 4) == true, "LeaveLobby export")
 Test.assertEq(lobby(dm), nil, "an empty lobby is removed")
+
+------------------------------------------------------------------------------------------------
+-- A track from Studio becomes its own race mode.
+------------------------------------------------------------------------------------------------
+
+local added = Test.callServerExport(RES, "RegisterRaceTrack", "harbor_loop", "Harbor Loop", {
+    grid = { { x = -5340.0, y = 3495.0, z = 66.8, heading = 0.0 } },
+    checkpoints = { { x = -5364.0, y = 3456.1, z = 66.8 }, { x = -5340.0, y = 3495.0, z = 66.8 } },
+})
+Test.assert(added == true, "a Studio track registers")
+local found = false
+for _, m in ipairs(Test.callServerExport(RES, "ListModes")) do
+    found = found or m.id == "race_harbor_loop"
+end
+Test.assert(found, "the track shows as a mode")
+Test.assert(Test.callServerExport(RES, "RegisterRaceTrack", "bad", "Bad", { grid = {}, checkpoints = {} }) == false,
+    "a track without grid and checkpoints is refused")
+Test.triggerServerEvent(3, "gamemodes:join", "race_harbor_loop")
+Test.advanceTicks(2)
+local hl = lobbyOf(3)
+Test.assert(hl ~= nil and lobby(hl).mode == "race_harbor_loop", "players can race the new track")
+Test.assert(Test.callServerExport(RES, "RemoveMode", "race_harbor_loop") == false, "a mode in use can't be removed")
+Test.triggerServerEvent(3, "gamemodes:leave")
+Test.advanceTicks(2)
+Test.assert(Test.callServerExport(RES, "RemoveMode", "race_harbor_loop") == true, "then it can")

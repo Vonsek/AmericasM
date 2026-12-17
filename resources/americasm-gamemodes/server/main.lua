@@ -187,3 +187,75 @@ exports("ListModes", function()
     return Kit.listModes()
 end)
 
+
+-- A race track built in Studio (or any script): becomes its own race mode `race_<id>` and joins
+-- the vote. track = { label?, radius?, grid = { {x, y, z, heading}, ... }, checkpoints = { {x, y, z, label?}, ... } }
+exports("RegisterRaceTrack", function(id, label, track)
+    if type(id) ~= "string" or not id:match("^[%w_%-]+$") or #id > 24 or type(track) ~= "table" then
+        return false, "id must be 1-24 letters, digits, _ or -, and track a table"
+    end
+    local function point(p, needHeading)
+        if type(p) ~= "table" then
+            return nil
+        end
+        local x, y, z = tonumber(p.x), tonumber(p.y), tonumber(p.z)
+        if not (x and y and z) or x ~= x or y ~= y or z ~= z or math.abs(x) > 50000 or math.abs(y) > 50000 then
+            return nil
+        end
+        local out = { x = x, y = y, z = z, label = p.label and tostring(p.label):sub(1, 32) or nil }
+        if needHeading then
+            out.heading = tonumber(p.heading) or 0.0
+        end
+        return out
+    end
+    local grid, cps = {}, {}
+    for i, p in ipairs(type(track.grid) == "table" and track.grid or {}) do
+        grid[i] = point(p, true)
+        if grid[i] == nil or i > 32 then
+            return false, "bad grid point " .. i
+        end
+    end
+    for i, p in ipairs(type(track.checkpoints) == "table" and track.checkpoints or {}) do
+        cps[i] = point(p, false)
+        if cps[i] == nil or i > 100 then
+            return false, "bad checkpoint " .. i
+        end
+        cps[i].label = cps[i].label or ("Checkpoint " .. i)
+    end
+    if #grid < 1 or #cps < 2 then
+        return false, "a race needs at least 1 grid spot and 2 checkpoints"
+    end
+    cps[#cps].label = "Finish"
+    local trackId = "studio_" .. id
+    local radius = math.max(4.0, math.min(40.0, tonumber(track.radius) or 14.0))
+    GameModesConfig.tracks[trackId] = { label = tostring(label or id):sub(1, 40), radius = radius, laps = 1, grid = grid, checkpoints = cps }
+    local modeId = "race_" .. id
+    local ok, err = Kit.registerMode(Modes.makeRace(modeId, tostring(label or id):sub(1, 40), trackId,
+        "A race built in Studio: " .. #cps .. " checkpoints."))
+    if ok and type(GameModesConfig.playlist) == "table" and #GameModesConfig.playlist > 0 then
+        local listed = false
+        for _, v in ipairs(GameModesConfig.playlist) do
+            listed = listed or v == modeId
+        end
+        if not listed then
+            GameModesConfig.playlist[#GameModesConfig.playlist + 1] = modeId
+        end
+    end
+    return ok, ok and modeId or err
+end)
+
+exports("RemoveMode", function(modeId)
+    if type(modeId) ~= "string" then
+        return false
+    end
+    local ok, err = Kit.removeMode(modeId)
+    if ok and type(GameModesConfig.playlist) == "table" then
+        for i, v in ipairs(GameModesConfig.playlist) do
+            if v == modeId then
+                table.remove(GameModesConfig.playlist, i)
+                break
+            end
+        end
+    end
+    return ok, err
+end)
