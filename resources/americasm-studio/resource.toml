@@ -1,0 +1,39 @@
+[resource]
+api_version = 2
+name = "americasm-studio"
+version = "1.0.0"
+author = "AmericasM Core"
+description = "Build the world in game: place props and vehicles, build race tracks, save scenes on the server and publish them for everyone. Players with the ACE studio.edit open it with /studio."
+dependencies = ["americasm-lib", "americasm-vehicles"]
+
+[imports]
+shared = ["@americasm-lib/init.lua", "@americasm-vehicles/shared/vehicles.lua"]
+
+[capabilities]
+nui = true
+entity_spawn = true
+routing_buckets = true
+
+[scripts]
+shared = ["shared/config.lua"]
+server = ["server/storage.lua", "server/main.lua"]
+client = ["client/main.lua"]
+
+[nui]
+page = "ui/index.html"
+layer = "modal"
+cursor_allowed = true
+privacy = "public"
+files = [
+    "ui/index.html",
+    "ui/style.css",
+    "ui/app.js",
+]
+
+[exports]
+server = [
+    { name = "ListScenes", params = [], returns = "table[]", description = "Saved scenes: { id, name, kind, author, objects, published }." },
+    { name = "GetScene", params = ["id: string"], returns = "table?", description = "A saved scene: { id, name, kind, objects = { {t, m, x, y, z, h} }, grid, checkpoints, published }." },
+    { name = "PublishScene", params = ["id: string"], returns = "boolean, string?", description = "Shows a scene to everyone (and a race in game modes). Survives restarts." },
+    { name = "UnpublishScene", params = ["id: string"], returns = "boolean", description = "Takes a published scene away again." },
+]
