@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use americasm_diagrun::{self as dr, Every};
-use americasm_proto::PlayerState;
+use americasm_proto::{PlayerId, PlayerState};
 
 use super::AsiRuntime;
 use crate::diag_probes;
@@ -231,27 +231,92 @@ pub(super) fn tick(rt: &mut AsiRuntime, local: Option<&PlayerState>, now: Instan
     });
 }
 
-/// Last physical position and time per traced instance, for body speed.
-static BODY_PREV: Mutex<Option<std::collections::HashMap<usize, ([f32; 3], Instant)>>> =
-    Mutex::new(None);
-/// Newest received sequence per remote player, for `sync.remote.receive`.
+/// Last physical position for a single traced entity, only while its body is continuous.
+struct BodyPoint {
+    instance: u32,
+    generation: Option<u32>,
+    model: Option<u64>,
+    frame: u64,
+    pos: [f32; 3],
+    at: Instant,
+}
+
+#[derive(Default)]
+struct SampleHistory {
+    session: Option<Instant>,
+    // A replacement body can keep receiving the same peer's buffered poses.
+    // The source cursor belongs to the peer visit, not to the physical body.
+    sources: std::collections::HashMap<u16, (u32, u32)>,
+    bodies: std::collections::HashMap<(dr::sync::Kind, u32), BodyPoint>,
+}
+
+static HISTORY: Mutex<Option<SampleHistory>> = Mutex::new(None);
 static REPLAY_CFG: Mutex<Option<u64>> = Mutex::new(None);
 
-static SEEN_SEQ: Mutex<Option<std::collections::HashMap<u16, u32>>> = Mutex::new(None);
+impl SampleHistory {
+    fn begin_session(&mut self, session: Option<Instant>) {
+        if self.session != session {
+            self.sources.clear();
+            self.bodies.clear();
+            self.session = session;
+        }
+    }
 
-fn body_vel(ptr: usize, pos: [f32; 3], now: Instant) -> Option<[f32; 3]> {
-    let mut g = BODY_PREV.lock().ok()?;
-    let map = g.get_or_insert_with(Default::default);
-    let prev = map.insert(ptr, (pos, now));
-    let (p, at) = prev?;
-    let dt = now.saturating_duration_since(at).as_secs_f32();
-    (dt > 1e-3 && dt < 1.0).then(|| {
-        [
-            (pos[0] - p[0]) / dt,
-            (pos[1] - p[1]) / dt,
-            (pos[2] - p[2]) / dt,
-        ]
-    })
+    fn observe_source(&mut self, id: u16, generation: u32, seq: u32) -> bool {
+        if let Some(&(visit, previous)) = self.sources.get(&id)
+            && visit == generation
+        {
+            // Compact snapshots wrap through zero. Interpolation also inserts
+            // synthetic idle holds carrying the previous source sequence.
+            let delta = seq.wrapping_sub(previous);
+            if delta == 0 || delta >= 1 << 31 {
+                return false;
+            }
+        }
+        self.sources.insert(id, (generation, seq));
+        true
+    }
+
+    fn velocity(
+        &mut self,
+        e: &dr::sync::Ent,
+        pos: [f32; 3],
+        now: Instant,
+        frame: u64,
+    ) -> Option<[f32; 3]> {
+        let instance = e.instance?;
+        let prev = self.bodies.insert(
+            (e.kind, e.net_id),
+            BodyPoint {
+                instance,
+                generation: e.generation,
+                model: e.model,
+                frame,
+                pos,
+                at: now,
+            },
+        )?;
+        if prev.instance != instance
+            || prev.generation != e.generation
+            || prev.model != e.model
+            || prev.frame.wrapping_add(1) != frame
+        {
+            return None;
+        }
+        let dt = now.saturating_duration_since(prev.at).as_secs_f32();
+        (dt > 1e-3 && dt < 1.0).then(|| {
+            [
+                (pos[0] - prev.pos[0]) / dt,
+                (pos[1] - prev.pos[1]) / dt,
+                (pos[2] - prev.pos[2]) / dt,
+            ]
+        })
+    }
+
+    fn finish_frame(&mut self, frame: u64, tracked: impl Fn(u16) -> bool) {
+        self.sources.retain(|id, _| tracked(*id));
+        self.bodies.retain(|_, point| point.frame == frame);
+    }
 }
 
 /// Per-game-tick sync trace (every tick, traced entities only; `AMERICASM_DIAG_TRACE`):
@@ -263,7 +328,7 @@ pub(super) fn body_tick(rt: &AsiRuntime, local: Option<&PlayerState>, now: Insta
     if !dr::enabled() {
         return;
     }
-    sync::next_frame();
+    let frame = sync::next_frame();
     let t = &rt.transport;
     let me = t.local_player_id().map(|p| u32::from(p.raw()));
 
@@ -310,19 +375,20 @@ pub(super) fn body_tick(rt: &AsiRuntime, local: Option<&PlayerState>, now: Insta
         }
     }
 
-    // New states from the server, per peer (all buffered ones newer than the last seen).
-    if let Ok(mut g) = SEEN_SEQ.lock() {
-        let seen = g.get_or_insert_with(Default::default);
+    let mut guard = HISTORY.lock().unwrap_or_else(|p| p.into_inner());
+    let history = guard.get_or_insert_with(SampleHistory::default);
+    history.begin_session(rt.connected_at);
+    // Observe each source pose exactly once, including multiple arrivals in one frame.
+    {
         for (pid, p) in t.remote_players() {
             let key = pid.raw();
-            let last = seen.get(&key).copied();
-            let mut newest = last;
+            let generation = t.peer_visibility_gen(*pid);
             for (recv_ms, server_ms, s) in p.snapshots_iter() {
-                if last.is_some_and(|l| s.seq <= l) {
+                if !history.observe_source(key, generation, s.seq) {
                     continue;
                 }
-                newest = Some(newest.map_or(s.seq, |n| n.max(s.seq)));
                 let ent = Ent {
+                    generation: Some(generation),
                     model: Some(s.ped_model),
                     ..Ent::player(u32::from(key))
                 };
@@ -373,29 +439,29 @@ pub(super) fn body_tick(rt: &AsiRuntime, local: Option<&PlayerState>, now: Insta
                         .int("seat_idx", i64::from(s.seat_idx));
                 });
             }
-            if let Some(n) = newest {
-                seen.insert(key, n);
-            }
         }
-        seen.retain(|k, _| t.remote_players().keys().any(|p| p.raw() == *k));
     }
 
     let render_ms = t.peek_render_server_time_ms();
     for a in rt.world_sync.diag_avatars() {
         let id = u32::from(a.player.raw());
-        let latest = t.remote_player(a.player).and_then(|p| p.latest_state());
-        let ent = Ent {
+        let peer = t.remote_player(a.player);
+        let latest = peer.and_then(|p| p.latest_state());
+        let mut ent = Ent {
             model: Some(a.model),
-            instance: sync::instance_id(a.ped_ptr),
+            generation: Some(t.peer_visibility_gen(a.player)),
             entity_valid: Some(a.ped_ptr != 0),
             ..Ent::player(id)
         };
         if !sync::traced(&ent) {
             continue;
         }
+        ent.instance = sync::instance_id(a.ped_ptr);
         let body_pos = crate::world_sync::read_entity_pos(a.ped_ptr);
         let body_yaw = crate::world_sync::read_entity_heading(a.ped_ptr);
-        let body_v = body_pos.and_then(|p| body_vel(a.ped_ptr, p, now));
+        let body_v = body_pos
+            .filter(|_| peer.is_some())
+            .and_then(|p| history.velocity(&ent, p, now, frame));
         let loco = a.loco;
         let gait = format!("{:?}", loco.last_gait).to_ascii_lowercase();
         let command = if loco.active_move_task {
@@ -453,18 +519,20 @@ pub(super) fn body_tick(rt: &AsiRuntime, local: Option<&PlayerState>, now: Insta
     }
 
     for v in rt.world_sync.diag_vehicles() {
-        let ent = Ent {
+        let mut ent = Ent {
             model: Some(v.model),
-            instance: sync::instance_id(v.veh_ptr),
             entity_valid: Some(v.veh_ptr != 0),
             ..Ent::vehicle(v.net_id.0)
         };
         if !sync::traced(&ent) {
             continue;
         }
+        ent.instance = sync::instance_id(v.veh_ptr);
         let net = t.vehicles().get(&v.net_id);
         let body_pos = crate::world_sync::read_entity_pos(v.veh_ptr);
-        let body_v = body_pos.and_then(|p| body_vel(v.veh_ptr, p, now));
+        let body_v = body_pos
+            .filter(|_| net.is_some())
+            .and_then(|p| history.velocity(&ent, p, now, frame));
         sync::vehicle(
             &ent,
             &sync::VehBody {
@@ -503,5 +571,84 @@ pub(super) fn body_tick(rt: &AsiRuntime, local: Option<&PlayerState>, now: Insta
                 }
             },
         );
+    }
+    history.finish_frame(frame, |id| t.remote_players().contains_key(&PlayerId(id)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dr::sync::Ent;
+    use std::time::Duration;
+
+    #[test]
+    fn source_observations_advance_inside_each_poll_and_across_wrap() {
+        let mut history = SampleHistory::default();
+        let mut accept = |batch: &[u32]| {
+            batch
+                .iter()
+                .copied()
+                .filter(|&seq| history.observe_source(7, 2, seq))
+                .collect::<Vec<_>>()
+        };
+        let m = u32::MAX;
+        assert_eq!(accept(&[m - 2, m - 2, m, m - 1]), [m - 2, m]);
+        assert_eq!(accept(&[m, 0, 0, 1, m, 2]), [0, 1, 2]);
+        assert!(accept(&[2, 1, 2 + (1 << 31)]).is_empty());
+    }
+
+    #[test]
+    fn peer_rejoin_departure_and_reconnect_reset_only_the_correct_sources() {
+        let mut h = SampleHistory::default();
+        assert!(h.observe_source(7, 2, 84));
+        assert!(h.observe_source(8, 2, 84));
+        assert!(h.observe_source(7, 4, 1));
+        assert!(!h.observe_source(8, 2, 1));
+        h.finish_frame(1, |id| id == 8);
+        assert_eq!(h.sources.len(), 1);
+        assert!(h.observe_source(7, 4, 0));
+        assert!(!h.observe_source(8, 2, 84));
+        h.begin_session(Some(Instant::now()));
+        assert!(h.sources.is_empty());
+        assert!(h.observe_source(8, 2, 1));
+    }
+
+    #[test]
+    fn velocity_requires_one_continuous_traced_body() {
+        let mut h = SampleHistory::default();
+        let t = Instant::now();
+        let mut e = Ent {
+            instance: Some(11),
+            generation: Some(2),
+            model: Some(6),
+            ..Ent::player(7)
+        };
+        let sample = |h: &mut SampleHistory, e: &Ent, frame: u64| {
+            h.velocity(
+                e,
+                [frame as f32 * 0.25, 0., 0.],
+                t + Duration::from_millis(frame * 50),
+                frame,
+            )
+        };
+        assert_eq!(sample(&mut h, &e, 1), None);
+        assert_eq!(sample(&mut h, &e, 2), Some([5., 0., 0.]));
+        e.instance = Some(12);
+        assert_eq!(sample(&mut h, &e, 3), None);
+        e.generation = Some(4);
+        assert_eq!(sample(&mut h, &e, 4), None);
+        e.model = Some(9);
+        assert_eq!(sample(&mut h, &e, 5), None);
+        assert_eq!(h.bodies.len(), 1);
+        let car = Ent {
+            kind: dr::sync::Kind::Vehicle,
+            ..e
+        };
+        assert_eq!(sample(&mut h, &car, 6), None);
+        h.finish_frame(6, |_| true);
+        assert_eq!(h.bodies.len(), 1);
+        assert_eq!(sample(&mut h, &e, 7), None);
+        h.finish_frame(8, |_| false);
+        assert!(h.bodies.is_empty());
     }
 }
