@@ -113,6 +113,8 @@ fn converts_globs_imports_and_dependencies() {
     let named =
         at("@americasm-compat-fivem/client/natives_named.lua").expect("named natives import");
     let install = at("@americasm-compat-fivem/client/install.lua").expect("client install import");
+    let world = at("@americasm-compat-fivem/client/world.lua").expect("world controls import");
+    assert!(shims < world && world < named, "{client_imports:?}");
     assert!(shims < named && named < install, "{client_imports:?}");
     assert_eq!(m.exports.server[0].name, "GetGarage");
 

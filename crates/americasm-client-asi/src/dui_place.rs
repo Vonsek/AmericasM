@@ -14,6 +14,10 @@ use crate::overlay_ui::CameraProjectionSnapshot;
 
 /// DUIs at once, all resources together (the NUI manager mounts up to 256).
 const MAX_DUIS: usize = 256;
+/// Placements a `DrawSprite` / `DrawSpritePoly` draw stays up for. A script that draws every
+/// frame with `Wait(0)` is not resumed on every script tick, so one tick of grace keeps its
+/// sprite from blinking (seen live: shown/hidden every other 33 ms tick).
+const DRAW_GRACE_PLACEMENTS: u8 = 2;
 
 #[derive(Debug)]
 struct Dui {
@@ -26,6 +30,8 @@ struct Dui {
     sprite: Option<([f32; 4], f32)>,
     /// Shown this tick on a `DrawSpritePoly` quad (corners by texture coordinate).
     poly: Option<[[f32; 3]; 4]>,
+    /// Placements since the sprite or quad was last drawn.
+    drawn_age: u8,
     /// The last placement sent (`None` = hidden).
     sent: Option<String>,
 }
@@ -67,6 +73,7 @@ impl DuiPlacer {
                         world: None,
                         sprite: None,
                         poly: None,
+                        drawn_age: 0,
                         sent: None,
                     },
                 );
@@ -88,6 +95,8 @@ impl DuiPlacer {
             DuiOp::Sprite { id, rect, heading } if mine(&self.duis, id) => {
                 if let Some(d) = self.duis.get_mut(&id) {
                     d.sprite = Some((rect, heading));
+                    d.poly = None;
+                    d.drawn_age = 0;
                 }
                 Vec::new()
             }
@@ -106,6 +115,8 @@ impl DuiPlacer {
             DuiOp::Poly { id, corners } if mine(&self.duis, id) => {
                 if let Some(d) = self.duis.get_mut(&id) {
                     d.poly = Some(corners);
+                    d.sprite = None;
+                    d.drawn_age = 0;
                 }
                 Vec::new()
             }
@@ -167,8 +178,12 @@ impl DuiPlacer {
     ) -> Vec<(NuiHostCmd, bool)> {
         let mut out = Vec::new();
         for (id, d) in &mut self.duis {
-            let poly = d.poly.take();
-            let quad: Option<Quad> = match (d.sprite.take(), poly.or(d.world)) {
+            d.drawn_age = d.drawn_age.saturating_add(1);
+            if d.drawn_age > DRAW_GRACE_PLACEMENTS {
+                d.sprite = None;
+                d.poly = None;
+            }
+            let quad: Option<Quad> = match (d.sprite, d.poly.or(d.world)) {
                 (Some(([x, y, w, h], heading)), _) => {
                     Some(sprite_quad(x - w / 2.0, y - h / 2.0, w, h, heading))
                 }
@@ -233,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sprite_shows_for_one_tick_then_hides() {
+    fn a_sprite_shows_for_its_tick_and_one_more_then_hides() {
         let mut p = DuiPlacer::default();
         created(&mut p);
         p.apply(
@@ -252,7 +267,9 @@ mod tests {
                 matrix: Some(_)
             }]
         ));
-        // Same placement next tick is not sent again; no sprite call hides it.
+        // Same placement next tick is not sent again (one tick of grace for scripts that are
+        // not resumed every tick); with no sprite call after that it hides.
+        assert!(p.place(|_| None).is_empty());
         let hidden = p.place(|_| None);
         assert!(matches!(
             &hidden[..],
@@ -372,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn sprite_beats_poly_beats_world_and_poly_lasts_one_tick() {
+    fn the_latest_draw_wins_over_the_world_quad_and_lasts_its_grace() {
         let flat = |c: [f32; 3]| Some([0.1 + c[0] * 0.2, 0.1 - c[2] * 0.2]);
         let world = [
             [0.0, 0.0, 0.0],
@@ -400,6 +417,7 @@ mod tests {
         alone.apply("tv", DuiOp::Poly { id: 7, corners: poly });
         let poly_m = placed_matrix(&alone.place(flat));
         alone.apply("tv", DuiOp::World { id: 7, corners: world });
+        assert!(alone.place(flat).is_empty(), "the poly's grace tick");
         let world_m = placed_matrix(&alone.place(flat));
         assert!(sprite_m.is_some() && poly_m.is_some() && world_m.is_some());
         assert!(sprite_m != poly_m && poly_m != world_m);
@@ -412,7 +430,8 @@ mod tests {
         assert_eq!(placed_matrix(&p.place(flat)), sprite_m, "sprite first");
         p.apply("tv", DuiOp::Poly { id: 7, corners: poly });
         assert_eq!(placed_matrix(&p.place(flat)), poly_m, "then poly");
-        // No poly drawn this tick: back to the world quad.
+        // No poly drawn for longer than the grace tick: back to the world quad.
+        assert!(p.place(flat).is_empty(), "grace tick");
         assert_eq!(placed_matrix(&p.place(flat)), world_m, "then world");
         // Another resource cannot place a poly on this DUI.
         p.apply("other", DuiOp::Poly { id: 7, corners: poly });

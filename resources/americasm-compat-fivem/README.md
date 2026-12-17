@@ -86,6 +86,9 @@ local allowed = exports["americasm-compat-fivem"].IsAceAllowed(source, "admin.me
 | `Compat.TriggerLatentServerEvent(name, bps, ...)` | Client | Same, client to server. |
 | `Compat.TaskPlayAnim(ped, dict, clip, ..., flag)` / `Compat.ClearPedTasks(ped)` | Client | Local ped only; plays through the synced emote system so other players see it. |
 | `RequestModel`, `HasModelLoaded`, `RequestAnimDict`, `HasAnimDictLoaded` | Client | Installed as ready-at-once globals: assets stream in when used. |
+| `AddDoorToSystem`, `DoorSystemSetDoorState`, `DoorSystemFindExistingDoor` and the other `DoorSystem*` natives, `SetStateOfClosestDoorOfType` | Client | FiveM's door system (`client/world.lua`) for `ox_doorlock` / `qb-doorlock`: doors and their states are kept per resource with FiveM's rules and sent to the game through `SetWorldDoorState` where the build has it. |
+| `CreateRuntimeTextureFromImage(txd, name, path)` | Client | An image file of the resource (listed in `files`) as a texture for `DrawSprite(txd, name, ...)`. Each texture uses one of the resource's 16 DUIs. `AddReplaceTexture` (swapping the game's own textures) is not supported. |
+| `SetRoutingBucketPopulationEnabled(bucket, enabled)` | Server | Empties a routing bucket's streets (no traffic, no pedestrians) or gives it back the server's `[world]` densities (`SetInstancePopulation`). |
 | `Compat.InstallGlobals()` | Shared | Opt-in installer for missing global aliases (`Citizen`, `Player`, `Entity`, `LocalPlayer`, `GetPlayers`, `GetPlayerPed`, `IsAceAllowed`). |
 
 See [`docs/MIGRATING_FROM_FIVEM.md`](../../docs/MIGRATING_FROM_FIVEM.md) for the full migration guide.

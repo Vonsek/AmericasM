@@ -94,6 +94,17 @@ pub use sandbox::{
 /// Maximum queued events/logs buffered inside a single VM execution turn.
 const MAX_PENDING_OPS: usize = 512;
 
+/// Maps `SetInstancePopulation(bucket, enabled, density)` to the bucket's population override
+/// `(server_controls_population, population_density)`. `None` means "inherit the server's".
+/// Off is density 0; on with no density hands the bucket back to the server's `[world]` values.
+pub fn population_override(enabled: bool, density: Option<f32>) -> (Option<bool>, Option<f32>) {
+    match (enabled, density) {
+        (false, _) => (Some(true), Some(0.0)),
+        (true, None) => (None, None),
+        (true, Some(d)) => (Some(true), Some(d.clamp(0.0, 1.0))),
+    }
+}
+
 /// WebSocket events handed to resources per tick (the rest wait for the next tick).
 const MAX_WEBSOCKET_EVENTS_PER_TICK: usize = 256;
 
@@ -3146,6 +3157,45 @@ impl LuaScriptRuntime {
                         }
                         Ok(true)
                     })?,
+                )?;
+            }
+            {
+                // Ambient population of one routing bucket: `enabled` false empties the streets
+                // (no traffic, no pedestrians), true hands control back to the server's
+                // `[world]` densities. `density` (0.0..=1.0) scales both when given.
+                let res = Arc::clone(res_arc);
+                let br = self.bridge.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "SetInstancePopulation",
+                    lua.create_function(
+                        move |_, (bucket, enabled, density): (u32, bool, Option<f32>)| {
+                            wd.check_budget()?;
+                            if let Some(d) = density
+                                && (!d.is_finite() || !(0.0..=1.0).contains(&d))
+                            {
+                                return Err(mlua::Error::RuntimeError(
+                                    "population density must be finite in 0.0..=1.0".to_owned(),
+                                ));
+                            }
+                            let (controls, density) = population_override(enabled, density);
+                            let mut g = br.lock_recover();
+                            if g.instance_env_ops.len() >= MAX_PENDING_OPS {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "SetInstancePopulation: more than {MAX_PENDING_OPS} instance changes this tick"
+                                )));
+                            }
+                            g.instance_env_ops.push((
+                                Arc::clone(&res),
+                                americasm_scripting::instance_world_api::InstanceEnvOp::SetPopulation {
+                                    bucket,
+                                    server_controls_population: controls,
+                                    population_density: density,
+                                },
+                            ));
+                            Ok(true)
+                        },
+                    )?,
                 )?;
             }
             {

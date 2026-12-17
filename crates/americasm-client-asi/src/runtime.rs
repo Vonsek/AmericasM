@@ -2722,6 +2722,7 @@ pub struct AsiRuntime {
     dead_threshold: f32,
     dead_threshold_at: Option<Instant>,
     police_quiet: crate::police_quiet::PoliceQuiet,
+    world_population: crate::world_population::PopulationLog,
     car_radio_suppressor: crate::streamer_mode::CarRadioSuppressor,
     car_radio_block_controls: bool,
     minimap_force: crate::minimap::MinimapForce,
@@ -3827,6 +3828,7 @@ impl AsiRuntime {
             dead_threshold: 100.0,
             dead_threshold_at: None,
             police_quiet: crate::police_quiet::PoliceQuiet::default(),
+            world_population: crate::world_population::PopulationLog::default(),
             car_radio_suppressor: crate::streamer_mode::CarRadioSuppressor::default(),
             car_radio_block_controls: false,
             minimap_force: crate::minimap::MinimapForce::default(),
@@ -8751,6 +8753,19 @@ fn run_script_tick_inner(paused: bool) {
         let minimap_dynamic =
             crate::police_quiet::convar_on(bag("__convar:minimap_dynamic").as_deref());
         let hide_story_hud = rt.config.switches.disable_sp_story_hud;
+        // Ambient traffic and pedestrians: the server's [world] densities, scaled by the routing
+        // bucket's population override. Held every frame (the game's values last one frame).
+        {
+            let traffic = crate::world_population::parse_density(
+                bag(crate::world_population::CONVAR_TRAFFIC).as_deref(),
+            );
+            let peds = crate::world_population::parse_density(
+                bag(crate::world_population::CONVAR_PEDS).as_deref(),
+            );
+            let d =
+                crate::world_population::densities(traffic, peds, rt.transport.world_env());
+            crate::world_population::apply(d, &mut rt.world_population);
+        }
         let calls = rt.police_quiet.step(chatter_on, wanted_on, now);
         if calls != crate::police_quiet::PoliceCalls::default() {
             unsafe {
@@ -8878,6 +8893,9 @@ fn run_script_tick_inner(paused: bool) {
         // SAFETY: inside the client tick on the game's script thread; the address comes from
         // the verified door map signature.
         unsafe { crate::open_interiors::tick(title.base + rva, want_open, now) };
+        // Streamed-in doors for FiveM's door system (idle unless a script looked one up).
+        // SAFETY: as above.
+        unsafe { crate::door_index::tick(title.base + rva, now) };
     }
     tick_mark(line!());
     // Test only: off unless AMERICASM_ABILITY_PROBE is set.

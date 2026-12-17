@@ -12,12 +12,12 @@ nui = true
 [scripts]
 shared = ["shared/compat.lua"]
 server = ["server/compat.lua", "server/install.lua"]
-client = ["client/compat.lua", "client/natives_named.lua", "client/install.lua"]
+client = ["client/compat.lua", "client/world.lua", "client/natives_named.lua", "client/install.lua"]
 
 [nui]
 layer = "hud"
 cursor_allowed = false
-files = ["nui/fivem-nui.js"]
+files = ["nui/fivem-nui.js", "nui/image.html", "nui/image.css", "nui/image.js"]
 
 [exports]
 server = [
