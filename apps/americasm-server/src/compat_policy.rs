@@ -79,6 +79,14 @@ impl TitlePolicy {
             _ => None,
         }
     }
+
+    /// The `title_policy` value as written in `server.toml`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Warn => "warn",
+            Self::RequireKnown => "require-known",
+        }
+    }
 }
 
 /// The `[compat]` settings of a server.
@@ -266,6 +274,28 @@ impl CompatPolicy {
         Verdict::Allow
     }
 
+    /// What the masterlist heartbeat (v3 ext) tells launchers about this server.
+    pub fn heartbeat_ext(&self) -> americasm_proto::HeartbeatExt {
+        let local = americasm_proto::BuildInfo::local();
+        americasm_proto::HeartbeatExt {
+            release: Some(local.release),
+            protocol_min: Some(local.protocol_min),
+            protocol_max: Some(local.protocol_max),
+            caps: Some(local.caps.bits()),
+            min_client_release: self.min_client_release.clone(),
+            console_policy: Some(self.console.as_str().to_owned()),
+            host_policy: Some(
+                if self.allowed_hosts.is_empty() && self.blocked_hosts.is_empty() {
+                    "open"
+                } else {
+                    "restricted"
+                }
+                .to_owned(),
+            ),
+            title_policy: Some(self.title.as_str().to_owned()),
+        }
+    }
+
     /// One line for the server log at start, `None` when open.
     pub fn summary(&self) -> Option<String> {
         if self.is_open() {
@@ -382,6 +412,24 @@ mod tests {
             title_name: title.to_owned(),
             ..ClientEnv::default()
         }
+    }
+
+    #[test]
+    fn heartbeat_ext_carries_the_release_rule() {
+        let mut p = CompatPolicy::default();
+        let open = p.heartbeat_ext();
+        assert_eq!(open.min_client_release, None);
+        assert_eq!(open.host_policy.as_deref(), Some("open"));
+        assert_eq!(open.release.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        assert!(p.apply_key("min_client_release", "\"4.0.0\""));
+        assert!(p.apply_key("blocked_hosts", "[\"xenia\"]"));
+        assert!(p.apply_key("title_policy", "require-known"));
+        let ext = p.heartbeat_ext();
+        assert_eq!(ext.min_client_release.as_deref(), Some("4.0.0"));
+        assert_eq!(ext.host_policy.as_deref(), Some("restricted"));
+        assert_eq!(ext.title_policy.as_deref(), Some("require-known"));
+        // What goes out reads back the same on the masterlist side.
+        assert_eq!(americasm_proto::HeartbeatExt::parse_lenient(&ext.to_json()), Ok(ext));
     }
 
     #[test]

@@ -365,6 +365,79 @@ pub fn parse_masterlist_locale_json(body: &str) -> HashMap<String, String> {
     out
 }
 
+/// Each listed server's heartbeat v3 `min_client_release` by canonical endpoint. Servers that
+/// don't set one (and every v1/v2 server) are missing.
+pub fn parse_masterlist_min_client_json(body: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let mut r = JsonSliceReader::new(body);
+    r.skip_ws();
+    if r.peek() != Some('[') {
+        return out;
+    }
+    r.advance();
+    let mut seen = 0usize;
+    while seen < 4096 {
+        r.skip_ws();
+        if r.peek() != Some('{') {
+            break;
+        }
+        let Some(obj_str) = r.read_balanced_object() else {
+            break;
+        };
+        seen += 1;
+        if let Some((endpoint, min)) = parse_single_server_min_client(obj_str) {
+            out.insert(crate::hub::catalog::canonical_endpoint_key(&endpoint), min);
+        }
+        r.skip_ws();
+        match r.peek() {
+            Some(',') => r.advance(),
+            _ => break,
+        }
+    }
+    out
+}
+
+fn parse_single_server_min_client(obj_json: &str) -> Option<(String, String)> {
+    let mut r = JsonSliceReader::new(obj_json);
+    r.skip_ws();
+    if r.peek() != Some('{') {
+        return None;
+    }
+    r.advance();
+    let mut endpoint = None;
+    let mut min = None;
+    loop {
+        r.skip_ws();
+        if matches!(r.peek(), Some('}') | None) {
+            break;
+        }
+        let key = r.read_string()?;
+        r.skip_ws();
+        if r.peek() != Some(':') {
+            return None;
+        }
+        r.advance();
+        r.skip_ws();
+        match key.as_str() {
+            "endpoint" => endpoint = r.read_string(),
+            "min_client_release" if r.peek() == Some('"') => min = r.read_string(),
+            _ => {
+                if !r.skip_value() {
+                    return None;
+                }
+            }
+        }
+        r.skip_ws();
+        match r.peek() {
+            Some(',') => r.advance(),
+            Some('}') => break,
+            _ => return None,
+        }
+    }
+    let min = min.filter(|m| m.len() <= 32 && americasm_proto::parse_release_triple(m).is_some())?;
+    Some((endpoint?, min))
+}
+
 fn parse_single_server_locale(obj_json: &str) -> Option<(String, String)> {
     let mut r = JsonSliceReader::new(obj_json);
     r.skip_ws();
@@ -841,6 +914,21 @@ mod tests {
         // The trust of the same body still reads.
         assert!(parse_masterlist_trust_json(body).contains_key(&key("203.0.113.5:30120")));
         assert!(parse_masterlist_locale_json("not json").is_empty());
+    }
+
+    #[test]
+    fn directory_min_client_release_is_read_by_endpoint() {
+        let body = r#"[
+            {"server_id":"cta:a","name":"New","endpoint":"203.0.113.5:30120","release":"4.0.0","min_client_release":"4.0.0"},
+            {"server_id":"cta:b","name":"Old","endpoint":"203.0.113.6:30120"},
+            {"server_id":"cta:c","name":"Odd","endpoint":"203.0.113.7:30120","min_client_release":"soon"},
+            {"server_id":"cta:d","name":"Num","endpoint":"203.0.113.8:30120","min_client_release":4}
+        ]"#;
+        let map = parse_masterlist_min_client_json(body);
+        let key = |ep: &str| crate::hub::catalog::canonical_endpoint_key(ep);
+        assert_eq!(map.get(&key("203.0.113.5:30120")).map(String::as_str), Some("4.0.0"));
+        assert_eq!(map.len(), 1);
+        assert!(parse_masterlist_min_client_json("not json").is_empty());
     }
     use std::time::{SystemTime, UNIX_EPOCH};
 

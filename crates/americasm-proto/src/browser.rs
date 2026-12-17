@@ -233,6 +233,11 @@ pub struct SignedHeartbeat {
     /// `sets locale`: one BCP 47 tag, empty when not set.
     pub locale: String,
     pub signature_hex: String,
+    /// Heartbeat v3 ext: exact JSON object text, signed apart from the v2 digest
+    /// (see [`crate::heartbeat_ext`]). `None` on v1/v2 heartbeats.
+    pub ext: Option<String>,
+    /// Ed25519 signature over `ext` (hex).
+    pub ext_sig_hex: Option<String>,
 }
 
 /// LAN UDP server discovered via `LMP2` `Discover` broadcast.
@@ -424,6 +429,8 @@ impl SignedHeartbeat {
             join_id_epoch: privacy.join_id_epoch,
             locale: locale.tag,
             signature_hex: encode_hex(&sig),
+            ext: None,
+            ext_sig_hex: None,
         }
     }
 
@@ -584,6 +591,11 @@ impl SignedHeartbeat {
             out.push_str(",\"locale\":");
             push_json_str(&mut out, &self.locale);
         }
+        // v3 ext: older masterlists skip both keys and verify the v2 signature as before.
+        if let (Some(ext), Some(sig)) = (&self.ext, &self.ext_sig_hex) {
+            push_kv_str(&mut out, "ext", ext, false);
+            push_kv_str(&mut out, "ext_sig_hex", sig, false);
+        }
         push_kv_str(&mut out, "signature_hex", &self.signature_hex, false);
         out.push('}');
         out
@@ -614,6 +626,8 @@ impl SignedHeartbeat {
         let mut join_id_epoch = 0u32;
         let mut locale = String::new();
         let mut signature_hex = String::new();
+        let mut ext = None;
+        let mut ext_sig_hex = None;
 
         p.skip_ws();
         if p.peek() != Some('}') {
@@ -656,6 +670,8 @@ impl SignedHeartbeat {
                     }
                     "locale" => locale = p.read_string()?,
                     "signature_hex" => signature_hex = p.read_string()?,
+                    "ext" => ext = p.read_optional_string()?,
+                    "ext_sig_hex" => ext_sig_hex = p.read_optional_string()?,
                     _ => p.skip_value()?,
                 }
                 p.skip_ws();
@@ -688,6 +704,8 @@ impl SignedHeartbeat {
             join_id_epoch,
             locale,
             signature_hex,
+            ext,
+            ext_sig_hex,
         })
     }
 }

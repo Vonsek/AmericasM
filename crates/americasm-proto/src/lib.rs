@@ -9,6 +9,7 @@
 pub mod action_sync;
 pub mod asi_sign;
 pub mod browser;
+pub mod heartbeat_ext;
 pub mod client;
 pub mod client_env;
 pub mod codec;
@@ -57,6 +58,9 @@ pub use asi_sign::{
     ASI_RELEASE_DOMAIN, AsiReleaseSignature, AsiSignError, MAX_ASI_FILENAME_LEN,
     MAX_ASI_SIDECAR_BYTES, MAX_ASI_VERSION_LEN, asi_release_transcript, sign_asi_bytes,
     sign_asi_file, verify_asi_bytes, verify_asi_file_with_sidecar,
+};
+pub use heartbeat_ext::{
+    HeartbeatExt, MAX_HEARTBEAT_EXT_BYTES, client_needs_update, parse_release_triple,
 };
 pub use browser::{
     DEFAULT_MASTERLIST_PORT, HEARTBEAT_MAX_SKEW_SECS, LanServerEntry, MAX_SERVER_DESCRIPTION_CHARS,

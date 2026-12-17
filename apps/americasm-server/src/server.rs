@@ -8781,7 +8781,7 @@ impl Server {
             .find(|(k, _)| k.eq_ignore_ascii_case("locale"))
             .map(|(_, v)| v);
         let (locale, _) = crate::config::server_locale_from(locale_setting.as_deref());
-        SignedHeartbeat::sign_with_locale(
+        let mut hb = SignedHeartbeat::sign_with_locale(
             &self.server_identity,
             self.config.name.clone(),
             endpoint,
@@ -8794,7 +8794,13 @@ impl Server {
             self.config.server_privacy(),
             locale,
             self.heartbeat_clock.next(BanList::now_unix_secs()),
-        )
+        );
+        // v3 ext: signed apart from the v2 fields, so older masterlists still list us.
+        hb.attach_ext(
+            &self.server_identity,
+            &self.compat_policy.heartbeat_ext(),
+        );
+        hb
     }
 
     /// Every resource the server knows (started and stopped) and one entry per connected
