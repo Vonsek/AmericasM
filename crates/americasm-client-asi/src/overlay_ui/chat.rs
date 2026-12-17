@@ -1,6 +1,177 @@
 use super::*;
 use std::ops::Range;
 
+/// Starts a colour run in a chat line: this mark, then the colour as six hex digits. Lines get
+/// marks from `^0`-`^9` codes and from a script message's `color`.
+pub(crate) const COLOR_MARK: char = '\u{E000}';
+/// Bytes a colour mark takes.
+const MARK_LEN: usize = 3 + 6;
+/// The colours of the `^0`-`^9` codes.
+const CODE_COLORS: [[u8; 3]; 10] = [
+    [255, 255, 255],
+    [245, 65, 65],
+    [97, 201, 89],
+    [255, 214, 66],
+    [72, 140, 255],
+    [90, 200, 250],
+    [196, 112, 255],
+    [255, 255, 255],
+    [190, 40, 40],
+    [255, 105, 180],
+];
+/// The chat window: grey-blue and see-through, text at the top. Below it a solid dark input
+/// bar with a thin orange top line and an arrow.
+const CHAT_WINDOW: [u8; 4] = [52, 73, 94, 166];
+const CHAT_INPUT: [u8; 4] = [44, 62, 80, 245];
+const CHAT_INPUT_LINE: [u8; 4] = [230, 126, 34, 255];
+/// Text shadow under every chat line.
+const CHAT_SHADOW: [u8; 4] = [0, 0, 0, 170];
+
+/// The input bar with its orange top line and the arrow. Returns the text's x.
+fn draw_input_bar(canvas: &mut OverlayCanvas, x: i32, iy: i32, width: i32, opacity: f32) -> i32 {
+    canvas.fill_rect(x, iy, width, 30, apply_hud_opacity(CHAT_INPUT, opacity));
+    canvas.fill_rect(x, iy, width, 1, apply_hud_opacity(CHAT_INPUT_LINE, opacity));
+    // A right-pointing arrow, 9 px wide and 13 px tall.
+    let arrow = apply_hud_opacity([240, 240, 240, 255], opacity);
+    for row in 0..13 {
+        let w = 9 - (row - 6i32).abs() * 3 / 2;
+        canvas.fill_rect(x + 9, iy + 9 + row, w.max(1), 1, arrow);
+    }
+    x + 28
+}
+
+static BUILTIN_CHAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Shows or hides the built-in chat (the server's `defaultchat`). Hidden, its key does not
+/// open it and a server's own chat resource takes its place.
+pub(crate) fn set_builtin_chat(on: bool) {
+    BUILTIN_CHAT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the built-in chat is shown (on unless the server turned it off).
+pub(crate) fn builtin_chat() -> bool {
+    BUILTIN_CHAT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The mark that starts a run of colour `rgb`.
+pub(crate) fn color_mark(rgb: [u8; 3]) -> String {
+    format!("{COLOR_MARK}{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
+/// The colour of a mark at `text[at..]`, if one starts there.
+fn mark_at(text: &str, at: usize) -> Option<[u8; 3]> {
+    let hex = text.get(at..)?.strip_prefix(COLOR_MARK)?.get(..6)?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let v = u32::from_str_radix(hex, 16).ok()?;
+    Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
+}
+
+/// `text` with its `^0`-`^9` colour codes turned into colour marks. `^r` goes back to the
+/// line's first colour; the style codes `^*`, `^_`, `^~` and `^=` are dropped.
+pub(crate) fn with_color_codes(text: &str) -> String {
+    if !text.contains('^') {
+        return text.to_owned();
+    }
+    let base = mark_at(text, 0).unwrap_or(CODE_COLORS[0]);
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '^' {
+            match chars.peek().copied() {
+                Some(d @ '0'..='9') => {
+                    out.push_str(&color_mark(CODE_COLORS[d as usize - '0' as usize]));
+                    chars.next();
+                    continue;
+                }
+                Some('r') => {
+                    out.push_str(&color_mark(base));
+                    chars.next();
+                    continue;
+                }
+                Some('*' | '_' | '~' | '=') => {
+                    chars.next();
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// What a chat line reads, without its colour marks.
+pub(crate) fn plain_text(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut at = 0;
+    while let Some(ch) = line[at..].chars().next() {
+        if mark_at(line, at).is_some() {
+            at += MARK_LEN;
+            continue;
+        }
+        out.push(ch);
+        at += ch.len_utf8();
+    }
+    out
+}
+
+/// The colour in force at `line[end..]`: the last mark before it.
+fn color_before(line: &str, end: usize) -> Option<[u8; 3]> {
+    let mut color = None;
+    let mut at = 0;
+    while at < end {
+        if let Some(c) = mark_at(line, at) {
+            color = Some(c);
+            at += MARK_LEN;
+            continue;
+        }
+        at += line[at..].chars().next().map_or(1, char::len_utf8);
+    }
+    color
+}
+
+/// Draws the part `range` of a chat `line` with its colours; text before any mark uses `text_col`.
+#[allow(clippy::too_many_arguments)]
+fn draw_chat_row(
+    canvas: &mut OverlayCanvas,
+    x: i32,
+    y: i32,
+    width: i32,
+    line: &str,
+    range: Range<usize>,
+    text_col: [u8; 4],
+    opacity: f32,
+) {
+    let end = range.start + line[range.clone()].trim_end().len();
+    let mut color = color_before(line, range.start);
+    let mut pen = x;
+    let draw = |canvas: &mut OverlayCanvas, pen: &mut i32, seg: &str, color: Option<[u8; 3]>| {
+        if seg.is_empty() || *pen >= x + width {
+            return;
+        }
+        let col = color.map_or(text_col, |[r, g, b]| apply_hud_opacity([r, g, b, 255], opacity));
+        let shadow = apply_hud_opacity(CHAT_SHADOW, opacity);
+        canvas.draw_text_clipped(*pen + 1, y + 1, x + width - *pen, seg, OverlayFont::SegoeUi, 15, 400, shadow);
+        canvas.draw_text_clipped(*pen, y, x + width - *pen, seg, OverlayFont::SegoeUi, 15, 400, col);
+        *pen += canvas.text_size(seg, OverlayFont::SegoeUi, 15, 400).0;
+    };
+    let mut seg_start = range.start;
+    let mut at = range.start;
+    while at < end {
+        if let Some(c) = mark_at(line, at) {
+            draw(canvas, &mut pen, &line[seg_start..at], color);
+            color = Some(c);
+            at += MARK_LEN;
+            seg_start = at;
+            continue;
+        }
+        at += line[at..].chars().next().map_or(1, char::len_utf8);
+    }
+    draw(canvas, &mut pen, &line[seg_start..end.max(seg_start)], color);
+}
+
 /// The cached ranges refer to the bounded history. A new message or a changed
 /// physical text width invalidates them, moving the camera does not.
 #[derive(Default)]
@@ -52,8 +223,18 @@ impl TextMetrics {
             let mut width = 0;
             let mut word_break = None;
             let mut end = text.len();
+            let mut skip = 0;
             for (offset, ch) in text[start..].char_indices() {
                 let at = start + offset;
+                // A colour mark takes no room and never splits.
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                if ch == COLOR_MARK && mark_at(text, at).is_some() {
+                    skip = 6;
+                    continue;
+                }
                 if ch == '\n' {
                     end = at + 1;
                     break;
@@ -67,7 +248,7 @@ impl TextMetrics {
                     word_break = Some(at + ch.len_utf8());
                 }
             }
-            if !text[start..end].trim_end().is_empty() {
+            if !plain_text(&text[start..end]).trim_end().is_empty() {
                 emit(start..end);
             }
             start = end;
@@ -187,60 +368,37 @@ impl StandaloneOverlayUi {
         let end = layout.rows.len() - layout.scroll;
         let visible = &layout.rows[end.saturating_sub(count)..end];
         let lines_h = visible.len() as i32 * 20;
-        let height = lines_h + extra;
-        let surface = apply_hud_opacity(COL_BG_SURFACE, opacity);
-        let border = apply_hud_opacity(COL_BORDER, opacity);
+        // Open, the window keeps its full size with the text at the top.
+        let rows_h = if self.chat_open { lines_h.max(usual.min(room_rows) as i32 * 20) } else { lines_h };
+        let height = rows_h + extra;
         let text_col = apply_hud_opacity(COL_TEXT_PRIMARY, opacity);
-        canvas.fill_rect(x, y, width, height, surface);
-        canvas.stroke_rect(x, y, width, height, 1, border);
         // A message taller than the viewport gets a sender row and an explicit
         // gap. Keep two rows at the tail so one wheel step reaches the gap.
         // Scrolling always uses the original, contiguous history.
         let show_gap = latest > count && count >= 4;
+        canvas.round_rect(x, y, width, rows_h + 10, 4, Some(apply_hud_opacity(CHAT_WINDOW, opacity)), None);
         for (row, entry) in visible.iter().enumerate() {
             let (index, range) = if show_gap && row == 0 {
                 &layout.rows[end - latest]
             } else {
                 entry
             };
-            let text = if show_gap && row == 1 {
-                "…"
+            let ty = y + 6 + row as i32 * 20;
+            if show_gap && row == 1 {
+                canvas.draw_text_clipped(x + 10, ty, width - 20, "…", OverlayFont::SegoeUi, 15, 400, text_col);
             } else {
-                self.chat_history[*index][range.clone()].trim_end()
-            };
-            canvas.draw_text_clipped(
-                x + 10,
-                y + 6 + row as i32 * 20,
-                width - 20,
-                text,
-                OverlayFont::SegoeUi,
-                15,
-                400,
-                text_col,
-            );
+                let line = &self.chat_history[*index];
+                draw_chat_row(canvas, x + 10, ty, width - 20, line, range.clone(), text_col, opacity);
+            }
         }
         if self.chat_open {
-            let iy = y + lines_h + 8;
-            canvas.fill_rect(
-                x + 8,
-                iy,
-                width - 16,
-                28,
-                apply_hud_opacity(COL_BG_ROW_ALT, opacity),
-            );
-            canvas.stroke_rect(
-                x + 8,
-                iy,
-                width - 16,
-                28,
-                1,
-                apply_hud_opacity(COL_ACCENT_BLUE, opacity),
-            );
-            let prompt = TextMetrics::new(canvas, width - 28, 15, 400).prompt(&self.chat_input);
+            let iy = y + rows_h + 12;
+            let text_x = draw_input_bar(canvas, x, iy, width, opacity);
+            let prompt = TextMetrics::new(canvas, x + width - text_x - 8, 15, 400).prompt(&self.chat_input);
             canvas.draw_text_clipped(
-                x + 14,
+                text_x,
                 iy + 6,
-                width - 28,
+                x + width - text_x - 8,
                 &prompt,
                 OverlayFont::SegoeUi,
                 15,
@@ -325,52 +483,28 @@ impl StandaloneOverlayUi {
         let end = rows.len() - scroll;
         let visible = &rows[end.saturating_sub(count)..end];
         let lines_h = visible.len() as i32 * 20;
-        let height = lines_h + extra;
-        let surface = apply_hud_opacity(COL_BG_SURFACE, opacity);
-        let border = apply_hud_opacity(COL_BORDER, opacity);
+        // Open, the window keeps its full size with the text at the top.
+        let rows_h = if self.chat_open { lines_h.max(usual.min(room_rows) as i32 * 20) } else { lines_h };
+        let height = rows_h + extra;
         let text_col = apply_hud_opacity(COL_TEXT_PRIMARY, opacity);
-        canvas.fill_rect(x, y, width, height, surface);
-        canvas.stroke_rect(x, y, width, height, 1, border);
         let show_gap = latest > count && count >= 4;
+        canvas.round_rect(x, y, width, rows_h + 10, 4, Some(apply_hud_opacity(CHAT_WINDOW, opacity)), None);
         for (row, entry) in visible.iter().enumerate() {
             let (index, range) = if show_gap && row == 0 {
                 &rows[end - latest]
             } else {
                 entry
             };
-            let text = if show_gap && row == 1 {
-                "…"
+            let ty = y + 6 + row as i32 * 20;
+            if show_gap && row == 1 {
+                canvas.draw_text_clipped(x + 10, ty, width - 20, "…", OverlayFont::SegoeUi, 15, 400, text_col);
             } else {
-                lines[*index][range.clone()].trim_end()
-            };
-            canvas.draw_text_clipped(
-                x + 10,
-                y + 6 + row as i32 * 20,
-                width - 20,
-                text,
-                OverlayFont::SegoeUi,
-                15,
-                400,
-                text_col,
-            );
+                draw_chat_row(canvas, x + 10, ty, width - 20, &lines[*index], range.clone(), text_col, opacity);
+            }
         }
         if self.chat_open {
-            let iy = y + lines_h + 8;
-            canvas.fill_rect(
-                x + 8,
-                iy,
-                width - 16,
-                28,
-                apply_hud_opacity(COL_BG_ROW_ALT, opacity),
-            );
-            canvas.stroke_rect(
-                x + 8,
-                iy,
-                width - 16,
-                28,
-                1,
-                apply_hud_opacity(COL_ACCENT_BLUE, opacity),
-            );
+            let iy = y + rows_h + 12;
+            let text_x = draw_input_bar(canvas, x, iy, width, opacity);
             let input_shown = if is_private_chat_line(&self.chat_input)
                 && policy != PrivateChatPrivacyPolicy::Show
             {
@@ -380,11 +514,11 @@ impl StandaloneOverlayUi {
                     .redact_freeform_text(&self.chat_input)
                     .into_owned()
             };
-            let prompt = TextMetrics::new(canvas, width - 28, 15, 400).prompt(&input_shown);
+            let prompt = TextMetrics::new(canvas, x + width - text_x - 8, 15, 400).prompt(&input_shown);
             canvas.draw_text_clipped(
-                x + 14,
+                text_x,
                 iy + 6,
-                width - 28,
+                x + width - text_x - 8,
                 &prompt,
                 OverlayFont::SegoeUi,
                 15,
@@ -524,6 +658,29 @@ impl ChatLayout {
         self.revision = self.revision.wrapping_add(1);
         self.pending = self.pending.saturating_add(1);
     }
+}
+
+#[test]
+fn color_codes_become_marks_that_take_no_room() {
+    let line = with_color_codes("^1Red ^*bold^r plain");
+    assert_eq!(plain_text(&line), "Red bold plain");
+    assert_eq!(mark_at(&line, 0), Some(CODE_COLORS[1]));
+    assert_eq!(color_before(&line, line.len()), Some(CODE_COLORS[0]));
+    let based = format!("{}Ann: ^2hi", color_mark([1, 2, 3]));
+    let based = with_color_codes(&based);
+    assert_eq!(color_before(&based, based.find("Ann").unwrap()), Some([1, 2, 3]));
+    assert_eq!(plain_text(&based), "Ann: hi");
+    // Only a mark with six hex digits counts.
+    assert_eq!(plain_text("\u{E000}zz"), "\u{E000}zz");
+
+    let metrics = TextMetrics {
+        width: 10_000,
+        px: 15,
+        weight: 400,
+    };
+    let mut rows = Vec::new();
+    metrics.rows(&line, |r| rows.push(r));
+    assert_eq!(rows, vec![0..line.len()]);
 }
 
 #[test]

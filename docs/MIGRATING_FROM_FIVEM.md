@@ -8,7 +8,7 @@ Each resource gets its own Lua 5.4 environment. Converted resources import the [
 
 Use `provide 'legacy'` to satisfy a dependency on `legacy` with a replacement resource. The converter writes `provides = ["legacy"]` under `[resource]`. An installed resource with the exact name takes priority. If two replacements claim a missing name, startup reports the ambiguity. Exports still use the resource's own name.
 
-On the client, `Citizen.InvokeNative` shares the same binding and restrictions as `InvokeNative`. The chat overlay accepts local and server-sent `chat:addMessage` (plain text or a table with string `args`), `chat:addSuggestion` and `chat:removeSuggestion`. Suggestions only supply help text. Register the command separately. HTML templates and custom chat styling are unsupported.
+On the client, `Citizen.InvokeNative` shares the same binding and restrictions as `InvokeNative`. The client has a chat built in, so a server needs no chat resource. It takes local and server-sent `chat:addMessage` (text, or a table with `args`, `color`, `template` or `templateId`), `chat:addSuggestion(s)`, `chat:removeSuggestion`, `chat:addTemplate`, `chat:clear` and the deprecated `chatMessage`. The server fires `chatMessage(source, author, text)`, which `CancelEvent()` stops. Lua resources get `exports.chat` (`addMessage`, `registerMessageHook` and `registerMode` on the server; `addMessage` and `addSuggestion` on the client). See [Chat](./MODDING_SDK.md#7-chat). The chat draws text only: a template's HTML tags are dropped and `^0`-`^9` colour codes work. A server running its own chat resource sets `defaultchat false`. Suggestions only supply help text. Register the command separately.
 
 ### At a glance
 

@@ -4,6 +4,7 @@
 
 - **Character creator.** Adjust upper and lower body parts separately on supported models, undo or redo edits and save up to three looks on this computer. Copy a look code to share it. Paste the whole look or, when the models match, just the hair, body or clothes.
 - **Other players.** The game now shares reloads, knock-downs and health with nearby players. Cars share indicators, hazard lights, brake lights, steering and engine shutdown. Nearby players also receive updates for dents, vehicle fires and broken map objects.
+- **Chat.** New look: a see-through window with shadowed text in `^0`-`^9` colours, and a new input bar.
 - **F8 console.** Select and copy lines from the log. Commands that require developer mode stay hidden until you enable it.
 - **Server files.** Run `streamreset` in F8 to forget your choice for the current server. The next join asks again unless the server is verified. Restart the game to unload files already in use.
 - **ASX.** A new character starts with the default look. Screens such as garages now handle empty lists.
@@ -26,10 +27,12 @@
 - **Projectiles.** Nearby players see short-lived markers for thrown or fired items. The markers do no damage. Use `setr sync_projectiles false` to disable them.
 - **New roleplay servers.** `americasm-cli init --template roleplay` now sets `[scripting] watchdog_hard_us = 8000`, so building the database on the first start no longer stops asx-core on a slow machine. If a new roleplay server says asx-core was quarantined on its first start, add that setting to its `server.toml`.
 - **NUI pages.** Players load up to 64 resource NUI pages at once (was 16). Change the limit with `setr nui_max_frames <1-256>`. A resource over the limit shows a warning in F8.
+- **Chat.** The game has a chat built in, with an API for scripts, so a server needs no chat resource. Running your own chat resource? Set `setr defaultchat false` (or `defaultchat = false` under `[world]` in `server.toml`). Players' games then hide the built-in chat.
 - **Upgrading.** The character changes update the database schema from 11 to 12. Before it upgrades, the server saves a copy of the old database next to it as `americasm.db.before-v12.bak`, and it does not start if it cannot save that copy. Keep your own backups too.
 
 ## Resource developers
 
+- **Chat API.** The server fires `chatMessage(source, author, text)`, which `CancelEvent()` stops. Lua resources get `exports.chat` (`addMessage`, `registerMessageHook`, `registerMode` on the server; `addMessage`, `addSuggestion` on the client). The client takes `chat:addMessage` with `color`, `template` and `templateId`, plus `chat:addSuggestions`, `chat:addTemplate`, `chat:clear` and the deprecated `chatMessage`. See [Chat](./MODDING_SDK.md#7-chat).
 - **Signed TypeScript resources.** Console, panel and hot reload restarts compile in the background. The old version keeps running until its replacement passes validation. A panel response of HTTP 202 means the restart is queued. Check the server log for the result.
 - **Lua scripts.** A single slow step that finishes no longer puts a resource in quarantine. Repeated overruns still count.
 - **FiveM compatibility.** Use `provide` in an imported manifest to satisfy a dependency under another name. Client Lua supports `Citizen.InvokeNative` with the same restrictions as `InvokeNative`. Chat accepts plain messages and command suggestions.

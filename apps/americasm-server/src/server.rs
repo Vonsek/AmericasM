@@ -1309,6 +1309,35 @@ pub const VOICE_CALL_BAG_KEY: &str = "voice:call";
 
 /// State Bag keys that steer voice routing. Clients cannot write them (`voice:*` is not on the
 /// client allowlist); scripts and admins can.
+/// A typed chat line as the built-in chat's scripts see it: `{ args = { author, text } }`.
+fn chat_message_value(author: &str, text: &str) -> ScriptValue {
+    ScriptValue::Map(BTreeMap::from([(
+        "args".to_owned(),
+        ScriptValue::Array(vec![
+            ScriptValue::Str(author.to_owned()),
+            ScriptValue::Str(text.to_owned()),
+        ]),
+    )]))
+}
+
+/// The players a message hook's `setRouting` names: one server id or a list of them; -1
+/// means everyone (`None`).
+fn chat_routing_players(routing: &ScriptValue) -> Option<Vec<PlayerId>> {
+    fn id(value: &ScriptValue) -> Option<PlayerId> {
+        match value {
+            ScriptValue::Int(n) => u16::try_from(*n).ok().map(PlayerId),
+            ScriptValue::Float(f) if f.fract() == 0.0 => u16::try_from(*f as i64).ok().map(PlayerId),
+            _ => None,
+        }
+    }
+    match routing {
+        ScriptValue::Int(-1) | ScriptValue::Null => None,
+        ScriptValue::Float(f) if *f == -1.0 => None,
+        ScriptValue::Array(list) => Some(list.iter().filter_map(id).collect()),
+        other => Some(id(other).into_iter().collect()),
+    }
+}
+
 fn is_voice_route_bag_key(key: &str) -> bool {
     key == VOICE_RADIO_FREQ_BAG_KEY || key == VOICE_RANGE_BAG_KEY || key == VOICE_CALL_BAG_KEY
 }
@@ -14344,11 +14373,71 @@ impl Server {
                     }
                 }
                 tracing::info!(%client_id, %sender_name, %message, "[Chat]");
-                let mut recipients: Vec<PlayerId> = self.clients.keys().collect();
+                // The built-in chat (`defaultchat`, on by default): scripts may cancel the
+                // message in `chatMessage` and change, route or drop it in message hooks.
+                let mut hooked = None;
+                if self.resource_mgr.sync_default_chat() {
+                    let canceled = self
+                        .resource_mgr
+                        .dispatch_server_hook(
+                            "chatMessage",
+                            None,
+                            vec![
+                                ScriptValue::Int(i64::from(client_id.0)),
+                                ScriptValue::Str(sender_name.clone()),
+                                ScriptValue::Str(message.clone()),
+                            ],
+                        )
+                        .unwrap_or(false);
+                    if canceled {
+                        tracing::info!(%client_id, "[Chat] canceled by a chatMessage handler");
+                        return;
+                    }
+                    let typed = chat_message_value(&sender_name, &message);
+                    let outcome = self.resource_mgr.run_chat_hooks(client_id, typed.clone());
+                    if outcome.canceled {
+                        tracing::info!(%client_id, "[Chat] dropped by a message hook");
+                        return;
+                    }
+                    if outcome.message != typed || outcome.routing.is_some() {
+                        hooked = Some(outcome);
+                    }
+                }
+                let routed = hooked
+                    .as_ref()
+                    .and_then(|o| o.routing.as_ref())
+                    .and_then(chat_routing_players);
+                let mut recipients: Vec<PlayerId> = match routed {
+                    Some(list) => list
+                        .into_iter()
+                        .filter(|id| self.clients.contains_key(id))
+                        .collect(),
+                    None => self.clients.keys().collect(),
+                };
                 self.player_blocks.filter_text_recipients(
                     americasm_proto::MessageOrigin::Player(client_id),
                     &mut recipients,
                 );
+                if let Some(outcome) = hooked {
+                    // A hook changed the message: it goes out as `chat:addMessage`.
+                    let payload = match encode_script_args(std::slice::from_ref(&outcome.message)) {
+                        Ok(payload) => payload,
+                        Err(err) => {
+                            tracing::warn!(%client_id, %err, "[Chat] a message hook made a message that does not encode");
+                            return;
+                        }
+                    };
+                    for dest_id in recipients {
+                        let msg = ReliableMsg::NetEvent {
+                            target: EventTarget::Player(dest_id),
+                            sender_id: PlayerId::SERVER,
+                            name: "chat:addMessage".to_owned(),
+                            payload: payload.clone(),
+                        };
+                        self.queue_script_event(dest_id, msg, now);
+                    }
+                    return;
+                }
                 let everyone = recipients.len() == self.clients.len();
                 recipients.sort_unstable();
                 self.fan_out_reliable(
@@ -29878,6 +29967,108 @@ discord = "https://discord.gg/portwatch2"
         let plain_hb = review_server().build_signed_heartbeat();
         assert_eq!(plain_hb.verify(BanList::now_unix_secs()), Ok(()));
         assert!(!plain_hb.to_json().contains("icon_url"));
+    }
+
+    #[test]
+    fn defaultchat_lets_scripts_cancel_change_and_route_typed_chat() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm_defaultchat_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let res_dir = root.join("chat-hooks");
+        std::fs::create_dir_all(res_dir.join("server")).unwrap();
+        std::fs::write(
+            res_dir.join("resource.toml"),
+            "[resource]\nname = \"chat-hooks\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server/main.lua\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            res_dir.join("server/main.lua"),
+            r#"
+AddEventHandler("chatMessage", function(src, author, text)
+    if text == "secret" and source == src then
+        CancelEvent()
+    end
+end)
+exports.chat:registerMessageHook(function(src, message, hook)
+    if message.args[2] == "loud" then
+        hook.updateMessage({ args = { message.args[1], "LOUD" } })
+    end
+end)
+"#,
+        )
+        .unwrap();
+        let mut cfg = ServerConfig::parse_toml("[server]\nbind = \"127.0.0.1:0\"\n");
+        cfg.resources_dir = root.clone();
+        let mut server = Server::bind(cfg).expect("bind server");
+        let _ = server.resource_mgr.refresh();
+        server.resource_mgr.start("chat-hooks").unwrap();
+        let (pid, _client) = review_connect(&mut server);
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+        let c = server.clients.get_mut(&pid).unwrap();
+        c.addr = rx.local_addr().unwrap();
+        c.cipher = SessionCipher::from_keys(0x5e77, [7u8; 32], [9u8; 32]);
+        let mut peer = SessionCipher::from_keys(0x5e77, [9u8; 32], [7u8; 32]);
+
+        let mut now = Instant::now();
+        let mut say = |server: &mut Server, text: &str| {
+            now += Duration::from_secs(5);
+            server.handle_client_reliable(
+                pid,
+                ReliableMsg::Chat {
+                    sender_id: pid,
+                    sender_name: String::new(),
+                    message: text.to_owned(),
+                },
+                now,
+            );
+            let mut got = Vec::new();
+            let mut buf = [0u8; MAX_WIRE_PACKET_SIZE + 64];
+            let mut plain = Vec::new();
+            while let Ok((len, _)) = rx.recv_from(&mut buf) {
+                peer.decrypt_into(&buf[..len], &mut plain).unwrap();
+                match americasm_proto::decode_packet(&plain).map(|p| p.payload) {
+                    Ok(PacketPayload::Reliable(ReliableMsg::Chat { message, .. })) => {
+                        got.push(format!("chat {message}"));
+                    }
+                    Ok(PacketPayload::Reliable(ReliableMsg::NetEvent { name, payload, .. }))
+                        if name == "chat:addMessage" =>
+                    {
+                        let args = decode_script_args(&payload).unwrap();
+                        let [ScriptValue::Map(m)] = args.as_slice() else {
+                            panic!("{args:?}");
+                        };
+                        let Some(ScriptValue::Array(parts)) = m.get("args") else {
+                            panic!("{m:?}");
+                        };
+                        got.push(format!("event {:?}", parts.get(1)));
+                    }
+                    _ => {}
+                }
+            }
+            got
+        };
+
+        assert_eq!(say(&mut server, "hello"), vec!["chat hello"]);
+        assert!(say(&mut server, "secret").is_empty(), "chatMessage canceled it");
+        assert_eq!(
+            say(&mut server, "loud"),
+            vec![format!("event {:?}", Some(ScriptValue::Str("LOUD".into())))],
+            "a message hook changed it"
+        );
+
+        server.set_convar("defaultchat", "false", true).unwrap();
+        assert_eq!(
+            say(&mut server, "secret"),
+            vec!["chat secret"],
+            "with the built-in chat off, scripts do not see typed chat"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

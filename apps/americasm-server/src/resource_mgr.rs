@@ -930,7 +930,40 @@ impl ResourceManager {
         value: &str,
         scope: americasm_scripting::ConVarScope,
     ) -> Result<(), ScriptError> {
-        self.host.set_convar_scoped("server", name, value, scope)
+        self.host.set_convar_scoped("server", name, value, scope)?;
+        if name.trim().eq_ignore_ascii_case("defaultchat") {
+            self.sync_default_chat();
+        }
+        Ok(())
+    }
+
+    /// Whether the built-in chat is on: `defaultchat` is on unless the owner turns it off.
+    /// Also points `exports.chat` at the built-in chat or, when off, at a `chat` resource.
+    pub fn sync_default_chat(&self) -> bool {
+        let on = self.host.get_convar("defaultchat").is_none_or(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "false" | "0" | "off" | "no"
+            )
+        });
+        self.runtime.set_builtin_chat(on);
+        on
+    }
+
+    /// Puts a typed chat message where the `exports.chat` message hooks change it, runs them
+    /// and returns what they did.
+    pub fn run_chat_hooks(
+        &mut self,
+        source: PlayerId,
+        message: ScriptValue,
+    ) -> americasm_script_lua::chat_lua::ChatHookOutcome {
+        self.runtime.begin_chat_hook(message);
+        let _ = self.dispatch_server_hook(
+            americasm_script_lua::chat_lua::CHAT_HOOK_EVENT,
+            None,
+            vec![ScriptValue::Int(i64::from(source.0))],
+        );
+        self.runtime.finish_chat_hook()
     }
 
     /// Reads a ConVar string value from the shared host [`americasm_scripting::ConVarStore`].

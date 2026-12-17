@@ -302,3 +302,48 @@ const balance = exports.bank.balance(1);       // typed when bank lists it under
 - Lua rules apply: numbers are Lua numbers, `undefined` and `null` are `nil` (so an array cannot hold holes), and arrays count from 0 in TypeScript as usual. A function returning several values is typed `LuaMultiReturn<[...]>`; destructure it (`const [ok, x, y] = World3dToScreen2d(...)`). `Promise` and `async`/`await` work; use `Wait` inside `CreateThread` as in Lua.
 - `.d.ts` files in the resource are read for types. `.json` files can be imported. Folders with their own `package.json` (a web page's project, say) and `node_modules` are not read.
 
+## 7. Chat
+
+The game client has a chat built in: `T` opens it, and players' messages, commands and script messages show in it. A server does not need a chat resource. The chat colours text with the `^0`-`^9` codes. A message's `color` colours the whole line.
+
+**Client events** (send them with `TriggerClientEvent` from the server or `TriggerEvent` on the client):
+
+| Event | Arguments |
+| --- | --- |
+| `chat:addMessage` | Text, or `{ args = { author, text, ... }, color = { r, g, b }, template = "...", templateId = "..." }`. A template uses `{0}`, `{1}`... for the args. HTML tags in it are dropped. |
+| `chat:addSuggestion` | `name, help, params`: help text for a command (`"/name"`) |
+| `chat:addSuggestions` | A list of `{ name, help, params }` |
+| `chat:removeSuggestion` | `name` |
+| `chat:addTemplate` | `id, template`: for messages that name it with `templateId` |
+| `chat:clear` | Empties the chat |
+| `chatMessage` | `author, color, text`. **Deprecated**: use `chat:addMessage`. |
+
+**Server event** `chatMessage(source, author, text)` fires for each typed message that is not a command. Call `CancelEvent()` to stop the message.
+
+**Exports.** While no resource named `chat` runs, Lua resources get these through `exports.chat`:
+
+```lua
+-- server
+exports.chat:addMessage(-1, { color = { 255, 200, 0 }, args = { "Server", "Restart in 5 minutes" } })
+exports.chat:registerMessageHook(function(source, message, hook)
+    -- message.args = { author, text }
+    if message.args[2]:find("badword") then
+        hook.cancel()                                   -- drop it
+    end
+    hook.updateMessage({ color = { 150, 150, 255 } })   -- change fields
+    -- hook.setRouting(target) sends it to one player or a list instead of everyone
+end)
+exports.chat:registerMode({
+    name = "staff", displayName = "Staff", color = { 0, 200, 255 },
+    seObject = "group.admin",                           -- the ACE a player needs, optional
+    cb = function(source, message, hook) hook.setRouting(GetStaffIds()) end,
+})                                                      -- players type /staff <text>
+
+-- client
+exports.chat:addMessage({ args = { "Tip", "Press E to enter" } })
+exports.chat:addSuggestion("/hello", "Says hello", { { name = "who", help = "A name" } })
+```
+
+The client also has `addSuggestions`, `removeSuggestion`, `addTemplate` and `clear`. Other languages use the events above.
+
+**Your own chat.** Set `defaultchat = false` in `server.toml`, or `setr defaultchat false` in `server.cfg`, when the server runs a chat resource of its own. Players' games then hide the built-in chat and leave the `chat:*` events to that resource. `exports.chat` then reaches only a resource named `chat`. The server no longer fires `chatMessage` or message hooks for typed text, because that resource does. `americasm-chat` builds on the built-in chat, so keep `defaultchat` on to use it.

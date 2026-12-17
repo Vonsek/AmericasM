@@ -122,6 +122,8 @@ set vehicle_burn_seconds 5
 setr sync_projectiles true
 # Car radio sync for players (on by default)
 setr vehicle_radio true
+# The built-in chat (on by default); false when a chat resource of your own runs
+setr defaultchat true
 # Optional limit on resource NUI pages per player (1-256). Without it there is no limit.
 # setr nui_max_frames 64
 ```
