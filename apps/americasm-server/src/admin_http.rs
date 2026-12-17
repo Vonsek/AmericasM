@@ -5593,7 +5593,7 @@ pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
         <div class="cards" role="radiogroup" aria-label="Kind of server">
           <label class="choice"><input type="radio" name="kind" value="freeroam"><strong>Freeroam</strong><span>Drive, explore and chat. No rules, no jobs.</span></label>
           <label class="choice"><input type="radio" name="kind" value="roleplay"><strong>Roleplay</strong><span>Characters, jobs, money, houses and cars.</span></label>
-          <label class="choice"><input type="radio" name="kind" value="racing"><strong>Racing</strong><span>Checkpoint races with a leaderboard.</span></label>
+          <label class="choice"><input type="radio" name="kind" value="racing"><strong>Game modes</strong><span>Races, deathmatch and team deathmatch with a vote between rounds.</span></label>
           <label class="choice"><input type="radio" name="kind" value="empty"><strong>Empty</strong><span>Nothing switched on. Build your own with scripts.</span></label>
           <label class="choice choice-wide"><input type="radio" name="kind" value="keep" checked><strong>Keep what it has now</strong><span>Don't change the scripts that start with the server.</span></label>
         </div>
@@ -5834,7 +5834,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     const KINDS = {
       freeroam: { label: "Freeroam", sentence: "with cars and chat, free to explore", body: { recipe: "freeroam" } },
       roleplay: { label: "Roleplay", sentence: "with characters, jobs, money, houses and cars", body: { recipe: "rp" } },
-      racing: { label: "Racing", sentence: "with checkpoint races and a leaderboard", body: { recipe: "race" } },
+      racing: { label: "Game modes", sentence: "with races, deathmatch and team deathmatch, and a vote between rounds", body: { recipe: "race" } },
       empty: { label: "Empty", sentence: "with nothing switched on, ready for your own scripts", body: { starter: "blank-sandbox" } },
       keep: { label: "Keep", sentence: "with the scripts it has now", body: null }
     };
@@ -6918,7 +6918,7 @@ mod tests {
         for step in ["What is your server called?", "What kind of server?", "Who can join?", "Check and save"] {
             assert!(html.contains(step), "missing step {step}");
         }
-        for kind in ["Freeroam", "Roleplay", "Racing", "Empty"] {
+        for kind in ["Freeroam", "Roleplay", "Game modes", "Empty"] {
             assert!(html.contains(&format!("<strong>{kind}</strong>")));
         }
         assert!(html.contains("64 is fine for most servers."));

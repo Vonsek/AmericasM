@@ -475,6 +475,13 @@ end)
 
 AddEventHandler("playerDied", function(playerId, a, b, c, d, e)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
+    -- A game mode round (americasm-gamemodes) brings its own players back at its spawns.
+    if pid ~= nil and type(GetStateBag) == "function" then
+        local round = GetStateBag("player:" .. tostring(pid), "gamemode:round")
+        if round ~= nil and round ~= false then
+            return
+        end
+    end
     if pid ~= nil and revivedElsewhere(pid, downedPlayers[pid]) then
         clearDownedState(pid)
     end

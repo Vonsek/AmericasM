@@ -22,7 +22,7 @@ The launcher downloads the server for your version, checks the download against 
 |---|---|
 | Freeroam | Drive, explore and chat. |
 | Roleplay | Characters, jobs, money, houses and cars (the ASX framework). |
-| Racing | Checkpoint races with a leaderboard. |
+| Game modes | Races, deathmatch and team deathmatch. Players press Page Up (or type /modes) to pick one; a vote picks the next round. |
 | Empty | Nothing switched on. Build your own. |
 
 Then, on your server's card in the launcher:

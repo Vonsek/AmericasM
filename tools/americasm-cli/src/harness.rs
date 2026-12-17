@@ -438,6 +438,11 @@ impl DualVmState {
         if self.players.contains_key(&self.local_player_id) {
             self.players.insert(self.local_player_id, self.local_pos);
             self.server_host.set_player_snapshot(self.players.clone());
+            // Server GetPlayerCoords reads the roster cache, so a moved player must show there too.
+            self.server_rt.sync_host_cache(
+                self.players.iter().map(|(&pid, &pos)| (pid, pos)).collect(),
+                Vec::new(),
+            );
         }
     }
 

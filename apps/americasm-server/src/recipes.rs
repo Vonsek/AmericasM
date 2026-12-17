@@ -55,6 +55,9 @@ const RACE_BASE: &[&str] = &[
     "americasm-voice-ui",
     "americasm-resmon",
     "americasm-queue",
+    "americasm-death-respawn",
+    "americasm-weaponwheel",
+    "americasm-gamemodes",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

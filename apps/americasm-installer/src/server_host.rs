@@ -48,7 +48,7 @@ impl ServerKind {
         match self {
             Self::Freeroam => "Freeroam",
             Self::Roleplay => "Roleplay",
-            Self::Racing => "Racing",
+            Self::Racing => "Game modes",
             Self::Empty => "Empty",
         }
     }
@@ -57,7 +57,7 @@ impl ServerKind {
         match self {
             Self::Freeroam => "Drive, explore and chat.",
             Self::Roleplay => "Characters, jobs, money, houses and cars.",
-            Self::Racing => "Checkpoint races with a leaderboard.",
+            Self::Racing => "Races and deathmatch, with a vote between rounds.",
             Self::Empty => "Nothing switched on. Build your own.",
         }
     }
