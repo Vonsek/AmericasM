@@ -137,3 +137,15 @@ for source comparison only. This installer targets Windows.
 | [foxhound](https://github.com/readmet3xt-lab/foxhound/blob/main/apps/victory/src/main.rs) | `victory.exe` | `VICTORY` | No | `ef61a7598a` |
 | [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) | Source unavailable | — | — | — |
 | [DexNom](https://github.com/DexNom/VIctory) | Source unavailable | — | — | — |
+
+## Added 17 December 2026
+
+| Lab entry | Windows name or status | Prefix | Budget | Notes |
+| --- | --- | --- | --- | --- |
+| [Kelvaroq](https://github.com/fablinoo/kelvaroq) 0.3.1-test.46 | `native\kelvaroq-engine.exe` | `KELVAROQ` | No | Loads only `.dll` mods from `%LOCALAPPDATA%\Kelvaroq\mods` named in `KELVAROQ_MODS`; the launcher installs `americasm.dll` there and sets the list |
+| [Yotikz](https://github.com/Kosko4578/yotikz) v2.13 | `bin\yotikz.exe` | `YOTIKZ` | No | Loads `.dll`/`.asi` from `<root>\mods`, one folder above `bin` |
+
+Both take the same `run <exe> --console <x|s> --execute -- <args>` line as larp, so
+they use built-in profiles. Older Kelvaroq launchers name the engine `victory.exe`.
+Neither has been tested in game yet.
+
