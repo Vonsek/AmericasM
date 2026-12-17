@@ -21,6 +21,20 @@ pub struct ApiDocEntry {
     pub example: &'static str,
 }
 
+/// The vehicle parameter of the gearbox functions.
+const GEARBOX_VEHICLE_PARAM: ApiParamDoc = ApiParamDoc {
+    name: "vehicle",
+    lua_type: "integer|table",
+    description: "Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.",
+};
+
+/// The gear parameter of the gearbox functions.
+const GEAR_PARAM: ApiParamDoc = ApiParamDoc {
+    name: "gear",
+    lua_type: "integer",
+    description: "Gear number: 0 is reverse, 1 the first forward gear.",
+};
+
 /// The blip id parameter of the blip functions.
 const BLIP_PARAM: ApiParamDoc = ApiParamDoc {
     name: "blip",
@@ -2494,6 +2508,77 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         ],
         returns: "boolean",
         example: "SetVehicleDirt(netId, 0.0)",
+    },
+    ApiDocEntry {
+        name: "GetVehicleGear",
+        category: "Vehicles",
+        side: "client",
+        summary: "The gear a car is in: 0 is reverse, 1 the first forward gear. nil for anything that is not a car with a gearbox, and for a parked car whose gearbox the game has not woken yet (one nobody has driven); every gearbox function answers nil or false for such a car until it moves.",
+        params: &[GEARBOX_VEHICLE_PARAM],
+        returns: "integer?",
+        example: "local gear = GetVehicleGear(GetVehicleNativeHandle(netId))",
+    },
+    ApiDocEntry {
+        name: "SetVehicleGear",
+        category: "Vehicles",
+        side: "client",
+        summary: "Puts a car in a gear it has (0 is reverse). The game's own gearbox keeps shifting afterwards; set the highest gear too to hold a gear. false for a gear the car does not have. Works on the client's own copy of the car: other players do not see the change.",
+        params: &[
+            GEARBOX_VEHICLE_PARAM,
+            GEAR_PARAM,
+        ],
+        returns: "boolean",
+        example: "SetVehicleGear(veh, 1)",
+    },
+    ApiDocEntry {
+        name: "GetVehicleHighGear",
+        category: "Vehicles",
+        side: "client",
+        summary: "The highest gear a car shifts up to, or nil.",
+        params: &[GEARBOX_VEHICLE_PARAM],
+        returns: "integer?",
+        example: "local top = GetVehicleHighGear(veh)",
+    },
+    ApiDocEntry {
+        name: "SetVehicleHighGear",
+        category: "Vehicles",
+        side: "client",
+        summary: "Sets the highest gear a car shifts up to, with the game's own setter: a forward gear the car has, not below its lowest. A car in a higher gear shifts down to it. false otherwise. Works on the client's own copy of the car: other players do not see the change.",
+        params: &[
+            GEARBOX_VEHICLE_PARAM,
+            GEAR_PARAM,
+        ],
+        returns: "boolean",
+        example: "SetVehicleHighGear(veh, 3)",
+    },
+    ApiDocEntry {
+        name: "GetVehicleGearRatio",
+        category: "Vehicles",
+        side: "client",
+        summary: "A gear's ratio (gear 0 is reverse), or nil for a gear the car does not have.",
+        params: &[
+            GEARBOX_VEHICLE_PARAM,
+            GEAR_PARAM,
+        ],
+        returns: "number?",
+        example: "for g = 0, GetVehicleHighGear(veh) do print(g, GetVehicleGearRatio(veh, g)) end",
+    },
+    ApiDocEntry {
+        name: "SetVehicleGearRatio",
+        category: "Vehicles",
+        side: "client",
+        summary: "Sets a gear's ratio: finite, not 0, at most 100 either way, and with the sign the gear has now. false otherwise. Works on the client's own copy of the car: other players do not see the change.",
+        params: &[
+            GEARBOX_VEHICLE_PARAM,
+            GEAR_PARAM,
+            ApiParamDoc {
+                name: "ratio",
+                lua_type: "number",
+                description: "The new ratio.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetVehicleGearRatio(veh, 1, GetVehicleGearRatio(veh, 1) * 1.2)",
     },
     ApiDocEntry {
         name: "SetDoorState",

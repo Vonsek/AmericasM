@@ -11528,6 +11528,11 @@ fn run_script_tick_inner(paused: bool) {
             {
                 rt_ref.resources.ensure_screen_effects(addrs);
             }
+            if let Some(addrs) =
+                crate::vehicle_gearbox::GearboxAddrs::new(title.base, &title.combat_veh_sync)
+            {
+                rt_ref.resources.ensure_gearbox(addrs);
+            }
             let lua_started = Instant::now();
             let lua_flush = rt_ref.resources.poll_and_tick(
                 now,

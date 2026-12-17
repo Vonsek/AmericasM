@@ -546,6 +546,14 @@ pub struct ResolvedCombatVehicleSync {
     pub veh_set_plate_text: Option<usize>,
     pub door_system_find_by_hash: Option<usize>,
     pub door_system_set_state: Option<usize>,
+    /// A car's gearbox (`vehicle_gearbox`; optional, not in [`Self::resolved_count`]):
+    /// `fn(handle: *const [u64; 2]) -> *mut CVehicle` (null for anything else), the gearbox
+    /// component by entity id, the game's max/min gear setter, and the top speed estimate whose
+    /// pattern pins the ratio layout.
+    pub veh_from_ref: Option<usize>,
+    pub veh_comp_gearbox_get: Option<usize>,
+    pub veh_gearbox_set_range: Option<usize>,
+    pub veh_gearbox_top_speed: Option<usize>,
 }
 
 impl ResolvedCombatVehicleSync {
@@ -677,6 +685,10 @@ impl ResolvedCombatVehicleSync {
             veh_set_plate_text: get(&["veh_set_plate_text"]),
             door_system_find_by_hash: get(&["door_system_find_by_hash"]),
             door_system_set_state: get(&["door_system_set_state"]),
+            veh_from_ref: get(&["veh_from_ref"]),
+            veh_comp_gearbox_get: get(&["veh_comp_gearbox_get"]),
+            veh_gearbox_set_range: get(&["veh_gearbox_set_range"]),
+            veh_gearbox_top_speed: get(&["veh_gearbox_top_speed"]),
         }
     }
 

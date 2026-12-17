@@ -612,6 +612,47 @@ declare function SetNuiFocus(this: void, hasFocus: boolean, hasCursor: boolean):
 declare function SetNuiFocusKeepInput(this: void, keepInput: boolean): void;
 
 /**
+ * The gear a car is in: 0 is reverse, 1 the first forward gear. nil for anything that is not a car with a gearbox, and for a parked car whose gearbox the game has not woken yet (one nobody has driven); every gearbox function answers nil or false for such a car until it moves.
+ * @param vehicle - Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+ */
+declare function GetVehicleGear(this: void, vehicle: number | Record<string, any>): number | undefined;
+
+/**
+ * Puts a car in a gear it has (0 is reverse). The game's own gearbox keeps shifting afterwards; set the highest gear too to hold a gear. false for a gear the car does not have. Works on the client's own copy of the car: other players do not see the change.
+ * @param vehicle - Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+ * @param gear - Gear number: 0 is reverse, 1 the first forward gear.
+ */
+declare function SetVehicleGear(this: void, vehicle: number | Record<string, any>, gear: number): boolean;
+
+/**
+ * The highest gear a car shifts up to, or nil.
+ * @param vehicle - Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+ */
+declare function GetVehicleHighGear(this: void, vehicle: number | Record<string, any>): number | undefined;
+
+/**
+ * Sets the highest gear a car shifts up to, with the game's own setter: a forward gear the car has, not below its lowest. A car in a higher gear shifts down to it. false otherwise. Works on the client's own copy of the car: other players do not see the change.
+ * @param vehicle - Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+ * @param gear - Gear number: 0 is reverse, 1 the first forward gear.
+ */
+declare function SetVehicleHighGear(this: void, vehicle: number | Record<string, any>, gear: number): boolean;
+
+/**
+ * A gear's ratio (gear 0 is reverse), or nil for a gear the car does not have.
+ * @param vehicle - Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+ * @param gear - Gear number: 0 is reverse, 1 the first forward gear.
+ */
+declare function GetVehicleGearRatio(this: void, vehicle: number | Record<string, any>, gear: number): number | undefined;
+
+/**
+ * Sets a gear's ratio: finite, not 0, at most 100 either way, and with the sign the gear has now. false otherwise. Works on the client's own copy of the car: other players do not see the change.
+ * @param vehicle - Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+ * @param gear - Gear number: 0 is reverse, 1 the first forward gear.
+ * @param ratio - The new ratio.
+ */
+declare function SetVehicleGearRatio(this: void, vehicle: number | Record<string, any>, gear: number, ratio: number): boolean;
+
+/**
  * Removes a declarative 3D ground marker previously registered by this resource.
  * @param handle - Handle returned by RegisterWorldMarker.
  */

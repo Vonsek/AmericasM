@@ -1286,6 +1286,41 @@ function DeleteServerVehicle(netId) end
 ---@return boolean
 function SetVehicleDirt(netId, level) end
 
+--- [client] The gear a car is in: 0 is reverse, 1 the first forward gear. nil for anything that is not a car with a gearbox, and for a parked car whose gearbox the game has not woken yet (one nobody has driven); every gearbox function answers nil or false for such a car until it moves.
+---@param vehicle integer|table Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+---@return integer?
+function GetVehicleGear(vehicle) end
+
+--- [client] Puts a car in a gear it has (0 is reverse). The game's own gearbox keeps shifting afterwards; set the highest gear too to hold a gear. false for a gear the car does not have. Works on the client's own copy of the car: other players do not see the change.
+---@param vehicle integer|table Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+---@param gear integer Gear number: 0 is reverse, 1 the first forward gear.
+---@return boolean
+function SetVehicleGear(vehicle, gear) end
+
+--- [client] The highest gear a car shifts up to, or nil.
+---@param vehicle integer|table Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+---@return integer?
+function GetVehicleHighGear(vehicle) end
+
+--- [client] Sets the highest gear a car shifts up to, with the game's own setter: a forward gear the car has, not below its lowest. A car in a higher gear shifts down to it. false otherwise. Works on the client's own copy of the car: other players do not see the change.
+---@param vehicle integer|table Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+---@param gear integer Gear number: 0 is reverse, 1 the first forward gear.
+---@return boolean
+function SetVehicleHighGear(vehicle, gear) end
+
+--- [client] A gear's ratio (gear 0 is reverse), or nil for a gear the car does not have.
+---@param vehicle integer|table Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+---@param gear integer Gear number: 0 is reverse, 1 the first forward gear.
+---@return number?
+function GetVehicleGearRatio(vehicle, gear) end
+
+--- [client] Sets a gear's ratio: finite, not 0, at most 100 either way, and with the sign the gear has now. false otherwise. Works on the client's own copy of the car: other players do not see the change.
+---@param vehicle integer|table Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+---@param gear integer Gear number: 0 is reverse, 1 the first forward gear.
+---@param ratio number The new ratio.
+---@return boolean
+function SetVehicleGearRatio(vehicle, gear, ratio) end
+
 --- [server] Sets a world door's authoritative lock state and open ratio (0..=1) and broadcasts it to all clients.
 ---@param doorHash integer|string World door hash.
 ---@param locked boolean True to lock the door.

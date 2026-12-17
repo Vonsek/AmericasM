@@ -123,7 +123,7 @@ pub struct EntityHandles {
 /// Marker table key of a `PointerValue*()` argument.
 const POINTER_KEY: &str = "__americasm_native_pointer";
 /// Marker table key of an entity handle (`InvokeNativeHandle`).
-const HANDLE_KEY: &str = "__americasm_native_handle";
+pub(crate) const HANDLE_KEY: &str = "__americasm_native_handle";
 
 /// A native hash from a Lua integer (any 64-bit pattern) or a `"0x..."` string.
 pub fn native_hash(v: &Value) -> Option<u64> {

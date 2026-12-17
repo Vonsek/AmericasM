@@ -2476,6 +2476,46 @@ pattern = "48 83 EC 38 8B 44 24 60 4D 8B 10 4C 8D 44 24 30 44 89 4C 24 20 41 89 
 resolve = "direct"
 offset = 0
 
+# A car's gearbox (vehicle_gearbox.rs). fn(handle: *const [u64; 2]) -> *mut CVehicle: the vehicle
+# behind a script handle, null for anything else (class check 0xF820AAA9); the vehicle natives
+# call it first. Expected on b99f876b: rva 0xD35050.
+[[signatures]]
+name = "veh_from_ref"
+tier = "optional"
+pattern = "56 48 83 EC 20 E8 ?? ?? ?? ?? 48 85 C0 74 1E 48 89 C6 48 8B 00 BA A9 AA 20 F8 48 89 F1 FF 50 08 84 C0 74 09"
+resolve = "direct"
+offset = 0
+
+# fn(entity_id: u32) -> *mut Comp: a vehicle's gearbox component (slot 0x10), null without one;
+# the gearbox is at +0x10 in it. _GET_NUM_AVAILABLE_VEHICLE_GEARS and
+# _SET_VEHICLE_MAXIMUM_AND_MINIMUM_GEAR use it. Expected on b99f876b: rva 0x5056860.
+[[signatures]]
+name = "veh_comp_gearbox_get"
+tier = "optional"
+pattern = "89 C8 25 00 00 3E 00 3D 00 00 04 00 75 3A 81 E1 FF FF 01 00 0F AF 0D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 83 C1 10 0F B7 04 48 48 3D FF FF 00 00"
+resolve = "direct"
+offset = 0
+
+# fn(gearbox, max: i32, min: i32): the setter behind _SET_VEHICLE_MAXIMUM_AND_MINIMUM_GEAR. The
+# whole body is the pattern, so it also pins the layout: gear count +0xD4, highest gear +0xD8,
+# lowest gear +0xDC, current and next gear +0xC4/+0xCC. Expected on b99f876b: rva 0x24E58A0.
+[[signatures]]
+name = "veh_gearbox_set_range"
+tier = "optional"
+pattern = "8B 81 D4 00 00 00 FF C8 39 C2 41 89 C1 44 0F 4C CA 83 FA FF 44 0F 44 C8 44 89 C0 C1 F8 1F 44 89 89 D8 00 00 00 45 89 CA C4 C2 78 F2 C0 89 81 DC 00 00 00 8B 91 C4 00 00 00 44 8B 81 CC 00 00 00"
+resolve = "direct"
+offset = 0
+
+# Layout check only: the game's top speed estimate (GET_VEHICLE_ESTIMATED_MAX_SPEED) reads the top
+# gear's ratio as ratios[count - 1], ratios at gearbox +0x28 and count at +0xD4. Expected on
+# b99f876b: rva 0x24E5BEC.
+[[signatures]]
+name = "veh_gearbox_top_speed"
+tier = "optional"
+pattern = "8B 86 D4 00 00 00 48 8B 4E 28 FF C8 C5 FA 10 04 81 C5 FA 59 46 74 C5 FA 59 46 78"
+resolve = "direct"
+offset = 0
+
 # A vehicle's horn is a component looked up by name hash 0x3E34681F (joaat "horn").
 # fn(veh) -> u8: bit 0 set while the horn sounds. The horn-button handler calls it before
 # starting the horn, so a held button does not restart it.

@@ -8135,3 +8135,104 @@ fn runtime_errors_name_file_and_line_with_a_hint() {
     assert!(err.contains("Hint: a value used here is nil"), "{err}");
     let _ = fs::remove_dir_all(dir);
 }
+
+/// The client gearbox functions find a car by network ID or by native handle, answer nil for
+/// anything else, and pass only whole gear numbers and bounded, non-zero ratios to the game.
+#[test]
+fn client_gearbox_functions_take_net_ids_and_handles_and_check_values() {
+    use americasm_script_lua::{GearboxState, VehicleGearboxHost};
+    use std::sync::{Arc, Mutex};
+
+    const CAR: [u64; 2] = [0x55, 0x66];
+    struct FakeGearbox(Mutex<Vec<String>>);
+    impl VehicleGearboxHost for FakeGearbox {
+        fn read(&self, v: [u64; 2]) -> Option<GearboxState> {
+            (v == CAR).then(|| GearboxState {
+                gear: 2,
+                high_gear: 5,
+                ratios: vec![-3.5, 3.3, 2.1, 1.4, 1.0, 0.8],
+            })
+        }
+        fn set_gear(&self, v: [u64; 2], gear: u32) -> bool {
+            self.0.lock().unwrap().push(format!("gear {gear}"));
+            v == CAR
+        }
+        fn set_high_gear(&self, v: [u64; 2], gear: u32) -> bool {
+            self.0.lock().unwrap().push(format!("high {gear}"));
+            v == CAR
+        }
+        fn set_gear_ratio(&self, v: [u64; 2], gear: u32, ratio: f32) -> bool {
+            self.0.lock().unwrap().push(format!("ratio {gear} {ratio}"));
+            v == CAR
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_gearbox_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"gearbox\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client/main.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("client/main.lua"),
+        r#"
+exports("probe", function()
+    local h = GetVehicleNativeHandle(88)
+    return {
+        byNet = GetVehicleGear(88), byHandle = GetVehicleGear(h), high = GetVehicleHighGear(88),
+        reverse = GetVehicleGearRatio(h, 0), top = GetVehicleGearRatio(88, 5),
+        pastTop = GetVehicleGearRatio(88, 6) == nil,
+        unknownIsNil = GetVehicleGear(99) == nil, textIsNil = GetVehicleGear("88") == nil,
+        setGear = SetVehicleGear(88, 3), fraction = SetVehicleGear(88, 1.5),
+        negative = SetVehicleGear(88, -1), setHigh = SetVehicleHighGear(h, 4),
+        setRatio = SetVehicleGearRatio(88, 1, 4), zero = SetVehicleGearRatio(88, 1, 0),
+        huge = SetVehicleGearRatio(88, 1, 1000), other = SetVehicleGear(99, 1),
+    }
+end)
+"#,
+    )
+    .unwrap();
+
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    let fake = Arc::new(FakeGearbox(Mutex::new(Vec::new())));
+    rt.set_gearbox_host(Some(fake.clone()));
+    let mut handles = americasm_script_lua::EntityHandles::default();
+    handles.vehicles.insert(88, CAR);
+    rt.set_entity_handles(handles);
+    rt.load_resource(&ResourceBundle::load_from_dir(&dir).unwrap(), &host)
+        .unwrap();
+    let m = match rt.call_export("gearbox", "probe", vec![], &host).unwrap() {
+        ScriptValue::Map(m) => m,
+        other => panic!("probe: {other:?}"),
+    };
+    let num = |k: &str| match m.get(k) {
+        Some(ScriptValue::Float(f)) => *f,
+        Some(ScriptValue::Int(n)) => *n as f64,
+        other => panic!("{k}: {other:?}"),
+    };
+    let flag = |k: &str| match m.get(k) {
+        Some(ScriptValue::Bool(b)) => *b,
+        other => panic!("{k}: {other:?}"),
+    };
+    assert_eq!((num("byNet"), num("byHandle"), num("high")), (2.0, 2.0, 5.0));
+    assert_eq!((num("reverse"), num("top")), (-3.5, f64::from(0.8f32)));
+    assert!(flag("pastTop") && flag("unknownIsNil") && flag("textIsNil"));
+    assert!(flag("setGear") && flag("setHigh") && flag("setRatio"));
+    assert!(!flag("fraction") && !flag("negative") && !flag("zero") && !flag("huge"));
+    assert!(!flag("other"), "a car the client does not know");
+    assert_eq!(
+        *fake.0.lock().unwrap(),
+        ["gear 3", "high 4", "ratio 1 4"],
+        "only checked values reach the game"
+    );
+    let _ = fs::remove_dir_all(dir);
+}

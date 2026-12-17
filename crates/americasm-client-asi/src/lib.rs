@@ -73,6 +73,7 @@ pub mod resmon_hud;
 pub mod restart_hold;
 pub mod runtime;
 pub mod screen_effects;
+pub mod vehicle_gearbox;
 pub mod script_blips;
 pub mod script_controls;
 pub mod script_draw;

@@ -378,6 +378,8 @@ pub struct ClientResourceManager {
     native_host_set: bool,
     /// Which game screen effects `GetScreenEffects` and `StopScreenEffect` use.
     screen_effects_key: Option<crate::screen_effects::ScreenEffectAddrs>,
+    /// Which game gearbox access the gearbox functions use (see `ensure_gearbox`).
+    gearbox_key: Option<crate::vehicle_gearbox::GearboxAddrs>,
     vfs: MountTable,
     vfs_cache: Option<ResourceCacheStore>,
     nui: NuiManager,
@@ -459,6 +461,7 @@ impl ClientResourceManager {
             ground_probe_key: None,
             native_host_set: false,
             screen_effects_key: None,
+            gearbox_key: None,
             vfs: MountTable::new(),
             vfs_cache: None,
             nui: NuiManager::new_headless(),
@@ -1124,6 +1127,17 @@ impl ClientResourceManager {
         self.runtime.set_screen_effect_host(Some(Arc::new(
             crate::screen_effects::GameScreenEffects(addrs),
         )));
+    }
+
+    /// Attaches the game's gearbox access behind client `GetVehicleGear` and friends once per
+    /// set of addresses.
+    pub fn ensure_gearbox(&mut self, addrs: crate::vehicle_gearbox::GearboxAddrs) {
+        if self.gearbox_key == Some(addrs) {
+            return;
+        }
+        self.gearbox_key = Some(addrs);
+        self.runtime
+            .set_gearbox_host(Some(Arc::new(crate::vehicle_gearbox::GameGearbox(addrs))));
     }
 
     pub fn configure_kvp_dir(&mut self, kvp_dir: PathBuf) {
