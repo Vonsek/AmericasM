@@ -324,6 +324,12 @@ pub enum AdminApiRequest {
     GetSetup,
     /// `GET /v1/problems`: known problems (AM-xxx codes) among recent warnings and errors.
     Problems,
+    /// `GET /v1/config/raw`: the config file text (Advanced setup).
+    GetRawConfig,
+    /// `POST /v1/config/raw` with the whole file as the body: check, then save.
+    SetRawConfig {
+        text: String,
+    },
     /// `POST /v1/resources/startup {"resource","enabled","force"?}`: switch a resource on or off
     /// in the config's start list (running resources are not touched).
     SetResourceStartup {
@@ -1448,6 +1454,18 @@ impl AdminHttpServer {
             }
             ("GET", "/v1/setup") => AdminApiRequest::GetSetup,
             ("GET", "/v1/problems") => AdminApiRequest::Problems,
+            ("GET", "/v1/config/raw") => AdminApiRequest::GetRawConfig,
+            ("POST", "/v1/config/raw") => {
+                if body_bytes.len() > MAX_FEATURE_JSON_BODY_BYTES {
+                    return build_json_response(
+                        413,
+                        r#"{"error":"That config is bigger than the panel can save (24 KB). Edit the file directly."}"#,
+                    );
+                }
+                AdminApiRequest::SetRawConfig {
+                    text: body_str.to_owned(),
+                }
+            }
             ("POST", "/v1/hot-reload") => match parse_json_bool(body_str, "enabled") {
                 Some(on) => AdminApiRequest::SetHotReload(on),
                 None => {
@@ -3746,6 +3764,7 @@ fn is_extended_feature_json_route(method: &str, path: &str) -> bool {
                 | "/v1/whitelist/apply"
                 | "/v1/whitelist/applications/config"
                 | "/v1/ops/resource-config/apply"
+                | "/v1/config/raw"
         )
     )
 }
@@ -5478,6 +5497,54 @@ pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
       <div id="setup-auth-msg" class="msg" role="status" aria-live="polite"></div>
     </section>
 
+    <section id="mode-choice" class="card stack">
+      <h2>How do you want to set up your server?</h2>
+      <div class="cards">
+        <button type="button" class="choice" id="mode-easy"><strong>Easy</strong><span>Four short questions in plain words. Best if you haven't run a server before.</span></button>
+        <button type="button" class="choice" id="mode-advanced"><strong>Advanced</strong><span>Every setting by its real name, and the config file itself to edit by hand.</span></button>
+      </div>
+    </section>
+
+    <div id="adv-mode" class="stack hidden">
+      <section class="card stack">
+        <div class="card-h"><h2>All settings</h2><button type="button" class="btn btn-sm mode-switch" data-mode="easy">Switch to Easy</button></div>
+        <div class="grid2">
+          <label class="field"><span>Server name (sv_hostname / name)</span><input id="a-name" type="text" class="input" maxlength="64"></label>
+          <label class="field"><span>Max players (sv_maxclients / max_players, 1 to 1024)</span><input id="a-max" type="number" min="1" max="1024" class="input"></label>
+        </div>
+        <label class="field"><span>Description (sv_description)</span><input id="a-desc" type="text" class="input" maxlength="500"></label>
+        <div class="grid2">
+          <label class="field"><span>UDP bind address (bind)</span><input id="a-bind" type="text" class="input mono"></label>
+          <label class="field"><span>Visibility (visibility)</span>
+            <select id="a-vis" class="input">
+              <option value="private">private: Direct Connect / LAN only</option>
+              <option value="public">public: listed on americasm.tech</option>
+              <option value="public-whitelisted">public-whitelisted: listed, whitelist on</option>
+            </select>
+          </label>
+        </div>
+        <label class="field"><span>OneSync population mode (onesync_population_mode)</span>
+          <select id="a-onesync" class="input">
+            <option value="off">off: server-spawned entities only</option>
+            <option value="vehicles">vehicles: synced parked and street cars</option>
+            <option value="full">full: synced ambient vehicles and NPC peds</option>
+            <option value="infinity">infinity: spatial grid and 4-tier LOD (large servers)</option>
+          </select>
+        </label>
+        <div class="row"><button id="a-save" type="button" class="btn btn-primary">Save settings</button></div>
+        <div id="a-msg" class="msg" role="status" aria-live="polite"></div>
+      </section>
+      <section class="card stack">
+        <div class="card-h"><h2>Config file <span id="raw-file" class="muted mono"></span></h2><button id="raw-reload" type="button" class="btn btn-sm">Reload from disk</button></div>
+        <p class="muted">The file the server reads at start. It is checked before it is saved; the old one is kept as a .before-edit copy. Restart the server to use it. Every setting is described in server.example.cfg.</p>
+        <textarea id="raw-text" class="input mono raw-editor" spellcheck="false" aria-label="Config file"></textarea>
+        <div class="row"><button id="raw-save" type="button" class="btn btn-primary">Check and save</button></div>
+        <div id="raw-msg" class="msg" role="status" aria-live="polite"></div>
+      </section>
+    </div>
+
+    <div id="easy-mode" class="stack hidden">
+    <div class="row step-nav"><span class="muted">Easy setup</span><button type="button" class="btn btn-sm mode-switch" data-mode="advanced">Switch to Advanced</button></div>
     <ol class="steps" aria-label="Setup steps">
       <li data-step="1" class="active">Name</li>
       <li data-step="2">Kind</li>
@@ -5546,6 +5613,7 @@ pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
         <p class="muted">Engine names: the first setting is the OneSync population mode; the address is the UDP bind address. Changes here are saved with the rest and need a restart.</p>
       </div>
     </details>
+    </div>
   </div>
   <script src="/panel.js"></script>
 </body>
@@ -5630,6 +5698,9 @@ td.cell-actions { white-space: nowrap; }
 .summary { display: flex; flex-direction: column; gap: 6px; padding-left: 18px; }
 .step-nav { justify-content: space-between; }
 details.card > summary { cursor: pointer; font-weight: 700; }
+button.choice { text-align: left; font-family: inherit; font-size: 14px; color: #E6ECF5; }
+button.choice:hover { border-color: #4C7A17; }
+.raw-editor { min-height: 420px; resize: vertical; white-space: pre; line-height: 1.45; }
 details.card .adv { margin-top: 12px; }
 .banner { border: 1px solid #D94444; background-color: #2A1414; padding: 12px 16px; }
 .banner .row { justify-content: space-between; margin-top: 0; }
@@ -5856,13 +5927,89 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
         setMsg(msg, "Saved. Restart required: close the server window and start it again (or press Restart on the launcher's Host page).", "ok");
       }
     }
+    // First choice: Easy (the four steps) or Advanced (every setting + the file itself).
+    function setMode(mode) {
+      el("mode-choice").classList.toggle("hidden", mode !== "");
+      el("easy-mode").classList.toggle("hidden", mode !== "easy");
+      el("adv-mode").classList.toggle("hidden", mode !== "advanced");
+      try { localStorage.setItem("americasm_setup_mode", mode); } catch (_) {}
+      if (mode === "advanced") { fillAdvanced(); loadRaw(); }
+    }
+    el("mode-easy").addEventListener("click", function () { setMode("easy"); });
+    el("mode-advanced").addEventListener("click", function () { setMode("advanced"); });
+    for (const b of document.querySelectorAll(".mode-switch")) {
+      b.addEventListener("click", function () { setMode(b.dataset.mode); });
+    }
+    function fillAdvanced() {
+      const d = loaded || {};
+      el("a-name").value = d.name || "";
+      el("a-desc").value = d.description || "";
+      el("a-max").value = String(d.max_players || 64);
+      el("a-bind").value = d.bind || "0.0.0.0:30120";
+      el("a-vis").value = d.visibility || "private";
+      el("a-onesync").value = d.onesync_population_mode || "vehicles";
+    }
+    el("a-save").addEventListener("click", async function () {
+      const msg = el("a-msg");
+      const r = await api("POST", "/v1/setup", {
+        name: el("a-name").value.trim(),
+        description: el("a-desc").value.trim(),
+        max_players: Math.max(1, Math.min(1024, Number(el("a-max").value) || 64)),
+        visibility: el("a-vis").value,
+        bind: el("a-bind").value.trim(),
+        onesync_population_mode: el("a-onesync").value
+      });
+      if (!r.ok) { setMsg(msg, "Couldn't save: " + describe(r), "err"); return; }
+      setMsg(msg, r.data && r.data.saved_file === false ? "Applied, but the config file isn't writable." : "Saved. Restart required: the server uses it from the next start.", r.data && r.data.saved_file === false ? "err" : "ok");
+      loadRaw();
+    });
+    async function loadRaw() {
+      const r = await api("GET", "/v1/config/raw");
+      if (!r.ok) { setMsg(el("raw-msg"), describe(r), "err"); return; }
+      el("raw-file").textContent = String(r.data.file || "");
+      el("raw-text").value = String(r.data.text || "");
+      setMsg(el("raw-msg"), "", "");
+    }
+    el("raw-reload").addEventListener("click", loadRaw);
+    el("raw-save").addEventListener("click", async function () {
+      const msg = el("raw-msg");
+      let res;
+      try {
+        res = await fetch("/v1/config/raw", {
+          method: "POST",
+          headers: Object.assign(authHeaders(), { "Content-Type": "text/plain; charset=utf-8" }),
+          credentials: "same-origin",
+          body: el("raw-text").value,
+          cache: "no-store"
+        });
+      } catch (_) { setMsg(msg, "Can't reach the server.", "err"); return; }
+      const data = await res.json().catch(function () { return {}; });
+      if (res.ok) { setMsg(msg, "Checked and saved. Restart required: the server uses it from the next start.", "ok"); return; }
+      setMsg(msg, String(data.error || ("Not saved (HTTP " + res.status + ").")), "err");
+      if (data.line > 0) {
+        // Put the cursor on the line with the mistake.
+        const ta = el("raw-text");
+        const lines = ta.value.split("\n");
+        let pos = 0;
+        for (let i = 0; i < data.line - 1 && i < lines.length; i++) { pos += lines[i].length + 1; }
+        ta.focus();
+        ta.setSelectionRange(pos, pos + (lines[data.line - 1] || "").length);
+        const lh = parseFloat(getComputedStyle(ta).lineHeight) || 18;
+        ta.scrollTop = Math.max(0, (data.line - 4) * lh);
+      }
+    });
+
     el("setup-form").addEventListener("submit", function (ev) { ev.preventDefault(); save(true); });
     el("setup-save-only").addEventListener("click", function () { save(false); });
     updatePortHint();
     showStep(1);
-    signIn.then(function (err) {
+    signIn.then(async function (err) {
       if (err) { el("setup-auth").classList.remove("hidden"); setMsg(el("setup-auth-msg"), err, "err"); }
-      loadSetup();
+      await loadSetup();
+      const wanted = new URLSearchParams(window.location.search).get("mode");
+      let saved = "";
+      try { saved = localStorage.getItem("americasm_setup_mode") || ""; } catch (_) {}
+      setMode(wanted === "easy" || wanted === "advanced" ? wanted : (saved === "easy" || saved === "advanced" ? saved : ""));
     });
     return;
   }
@@ -6659,6 +6806,11 @@ mod tests {
         let start = html.find("<details id=\"advanced\"").expect("advanced section");
         let end = html[start..].find("</details>").expect("advanced end") + start;
         let outside = format!("{}{}", &html[..start], &html[end..]);
+        // Advanced mode shows every setting by its engine name on purpose.
+        let adv = outside.find("<div id=\"adv-mode\"").expect("advanced mode");
+        let easy = outside.find("<div id=\"easy-mode\"").expect("easy mode");
+        assert!(adv < easy);
+        let outside = format!("{}{}", &outside[..adv], &outside[easy..]);
         for word in ["OneSync", "onesync", "bind", "UDP", "TCP", "tick", "LMP", "toml"] {
             // Element ids and attribute values are not shown to people.
             let shown: String = outside
@@ -6674,6 +6826,9 @@ mod tests {
             assert!(html.contains(&format!("<strong>{kind}</strong>")));
         }
         assert!(html.contains("64 is fine for most servers."));
+        for choice in ["id=\"mode-easy\"", "id=\"mode-advanced\"", "id=\"raw-text\""] {
+            assert!(html.contains(choice), "missing {choice}");
+        }
     }
 
     #[test]

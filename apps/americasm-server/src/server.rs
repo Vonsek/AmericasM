@@ -7136,6 +7136,20 @@ impl Server {
                 }
                 out
             }
+            AdminApiRequest::GetRawConfig => {
+                crate::recipes::raw_config_get(self.config.config_path.as_deref())
+            }
+            AdminApiRequest::SetRawConfig { text } => {
+                let out =
+                    crate::recipes::raw_config_set(self.config.config_path.as_deref(), &text);
+                self.audit_log.record(
+                    "admin_http",
+                    "config_raw_edit",
+                    "config",
+                    format!("status={} bytes={}", out.0, text.len()),
+                );
+                out
+            }
             AdminApiRequest::Problems => (
                 200,
                 crate::friendly_errors::problems_json(
