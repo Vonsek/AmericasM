@@ -1345,6 +1345,13 @@ impl AdminHttpServer {
                         BUILTIN_PANEL_CSS,
                     );
                 }
+                ("GET", "/i18n.js") => {
+                    return build_static_response(
+                        200,
+                        "application/javascript; charset=utf-8",
+                        BUILTIN_PANEL_I18N_JS,
+                    );
+                }
                 ("GET", "/panel.js") => {
                     return build_static_response(
                         200,
@@ -5312,6 +5319,7 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
         </div>
       </div>
       <div class="actions">
+        <select id="lang-pick" class="input lang-pick" aria-label="Language"></select>
         <a href="/setup" class="btn">Setup Wizard</a>
         <button id="btn-refresh" type="button" class="btn btn-primary">Refresh</button>
       </div>
@@ -5319,8 +5327,8 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
 
     <section id="auth-card" class="card">
       <h2>Sign in</h2>
-      <p>Open the <strong>Your control panel</strong> link shown in the server window. It signs you in with one click.</p>
-      <p class="muted">Link used up or expired? Type <code>panel</code> in the server window for a new one. Or paste the admin token from <code>admin_token.txt</code> in your server folder.</p>
+      <p data-i18n>Open the <strong>Your control panel</strong> link shown in the server window. It signs you in with one click.</p>
+      <p class="muted" data-i18n>Link used up or expired? Type <code>panel</code> in the server window for a new one. Or paste the admin token from <code>admin_token.txt</code> in your server folder.</p>
       <form id="auth-form" class="row" autocomplete="off">
         <input id="token-input" type="password" class="input" placeholder="Admin token" aria-label="Admin token" required autofocus>
         <button id="auth-btn" type="submit" class="btn btn-primary">Sign in</button>
@@ -5488,6 +5496,7 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
       </div>
     </main>
   </div>
+  <script src="/i18n.js"></script>
   <script src="/panel.js"></script>
 </body>
 </html>
@@ -5512,13 +5521,16 @@ pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
           <div class="muted">Four short questions. You can change everything later.</div>
         </div>
       </div>
-      <a href="/" class="btn">Control panel</a>
+      <div class="actions">
+        <select id="lang-pick" class="input lang-pick" aria-label="Language"></select>
+        <a href="/" class="btn">Control panel</a>
+      </div>
     </header>
 
     <section id="setup-auth" class="card hidden">
       <h2>Sign in first</h2>
-      <p>Open the <strong>Your control panel</strong> link shown in the server window. It signs you in with one click.</p>
-      <p class="muted">Link used up? Type <code>panel</code> in the server window for a new one, or paste the admin token from <code>admin_token.txt</code>.</p>
+      <p data-i18n>Open the <strong>Your control panel</strong> link shown in the server window. It signs you in with one click.</p>
+      <p class="muted" data-i18n>Link used up? Type <code>panel</code> in the server window for a new one, or paste the admin token from <code>admin_token.txt</code>.</p>
       <div class="row">
         <input id="setup-token" type="password" class="input" placeholder="Admin token (optional)" aria-label="Admin token" autocomplete="off">
         <button id="setup-load-btn" type="button" class="btn">Sign in</button>
@@ -5644,10 +5656,22 @@ pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
     </details>
     </div>
   </div>
+  <script src="/i18n.js"></script>
   <script src="/panel.js"></script>
 </body>
 </html>
 "#;
+
+/// The panel's and `/setup`'s words in English, Svenska, Português (BR), Español, Deutsch,
+/// Français and Polski (`panel_i18n/catalog.json`, keyed by the English sentence), and the code
+/// that picks the language (link `?lang=`, the saved pick, then the browser's languages) and
+/// puts the words on the page. Loaded before `/panel.js`.
+pub const BUILTIN_PANEL_I18N_JS: &str = concat!(
+    "\"use strict\";\nconst AM_I18N_CATALOG = ",
+    include_str!("panel_i18n/catalog.json"),
+    ";\n",
+    include_str!("panel_i18n/runtime.js")
+);
 
 /// Built-in Flat Industrial Design #2 stylesheet (ZERO CSS `gradient(`!).
 pub const BUILTIN_PANEL_CSS: &str = r#"* { box-sizing: border-box; margin: 0; padding: 0; }
@@ -5731,6 +5755,7 @@ button.choice { text-align: left; font-family: inherit; font-size: 14px; color: 
 button.choice:hover { border-color: #4C7A17; }
 .raw-editor { min-height: 420px; resize: vertical; white-space: pre; line-height: 1.45; }
 details.card .adv { margin-top: 12px; }
+.lang-pick { flex: 0 0 auto; width: auto; padding: 6px 8px; }
 .banner { border: 1px solid #D94444; background-color: #2A1414; padding: 12px 16px; }
 .banner .row { justify-content: space-between; margin-top: 0; }
 .banner a { color: #7DC4FF; }
@@ -5758,6 +5783,12 @@ details.card .adv { margin-top: 12px; }
 pub const BUILTIN_PANEL_JS: &str = r#""use strict";
 (function () {
   const page = document.body.dataset.page || "panel";
+  // Words on the page in the picked language (i18n.js). L: one of our sentences, {0} filled in;
+  // N_: marks a sentence that is looked up later; TX: a sentence the server wrote.
+  const I18N = window.AMI18N || null;
+  const L = I18N ? I18N.t : function (s) { const a = arguments; return String(s).replace(/\{(\d+)\}/g, function (m, i) { return a[Number(i) + 1] !== undefined ? String(a[Number(i) + 1]) : m; }); };
+  const TX = I18N ? I18N.tx : function (s) { return String(s); };
+  const N_ = function (s) { return s; };
   const KEY = "americasm_builtin_token";
   let token = sessionStorage.getItem(KEY) || "";
   let logSeq = 0;
@@ -5776,9 +5807,9 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
         credentials: "same-origin"
       });
       const data = await res.json().catch(function () { return {}; });
-      return res.ok ? null : String((data && data.hint) || (data && data.error) || "Sign-in failed.");
+      return res.ok ? null : String((data && data.hint) || (data && data.error) || L("Sign-in failed."));
     } catch (_) {
-      return "Can't reach the server. Check that americasm-server is still running.";
+      return L("Can't reach the server. Check that americasm-server is still running.");
     }
   })();
 
@@ -5807,18 +5838,18 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     return { ok: res.ok, status: res.status, data: data || {} };
   }
   function describe(r) {
-    if (r.status === 0) { return "Can't reach the server. Check that americasm-server is still running."; }
+    if (r.status === 0) { return L("Can't reach the server. Check that americasm-server is still running."); }
     if (r.status === 401) {
-      return token ? "That admin token isn't right. Copy it again from admin_token.txt."
-        : "Open the panel link printed in the server window (or type panel there for a new one).";
+      return token ? L("That admin token isn't right. Copy it again from admin_token.txt.")
+        : L("Open the panel link printed in the server window (or type panel there for a new one).");
     }
     if (r.status === 403) {
-      const err = (r.data && r.data.error) ? String(r.data.error) : "access forbidden";
+      const err = (r.data && r.data.error) ? String(r.data.error) : L("access forbidden");
       const hint = (r.data && r.data.hint) ? (" " + String(r.data.hint)) : "";
-      return "Request blocked (HTTP 403: " + err + ")." + hint;
+      return L("Request blocked (HTTP 403: {0}).", err) + hint;
     }
-    if (r.status === 429) { return "Too many wrong tokens. Wait a minute, then try again."; }
-    return String((r.data && r.data.error) || ("Request failed (HTTP " + r.status + ")."));
+    if (r.status === 429) { return L("Too many wrong tokens. Wait a minute, then try again."); }
+    return String((r.data && r.data.error) || L("Request failed (HTTP {0}).", r.status));
   }
   function setMsg(node, text, kind) {
     node.textContent = text;
@@ -5832,16 +5863,16 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     let step = 1;
     let loaded = null;
     const KINDS = {
-      freeroam: { label: "Freeroam", sentence: "with cars and chat, free to explore", body: { recipe: "freeroam" } },
-      roleplay: { label: "Roleplay", sentence: "with characters, jobs, money, houses and cars", body: { recipe: "rp" } },
-      racing: { label: "Game modes", sentence: "with races, deathmatch and team deathmatch, and a vote between rounds", body: { recipe: "race" } },
-      empty: { label: "Empty", sentence: "with nothing switched on, ready for your own scripts", body: { starter: "blank-sandbox" } },
-      keep: { label: "Keep", sentence: "with the scripts it has now", body: null }
+      freeroam: { label: N_("Freeroam"), sentence: N_("with cars and chat, free to explore"), body: { recipe: "freeroam" } },
+      roleplay: { label: N_("Roleplay"), sentence: N_("with characters, jobs, money, houses and cars"), body: { recipe: "rp" } },
+      racing: { label: N_("Game modes"), sentence: N_("with races, deathmatch and team deathmatch, and a vote between rounds"), body: { recipe: "race" } },
+      empty: { label: N_("Empty"), sentence: N_("with nothing switched on, ready for your own scripts"), body: { starter: "blank-sandbox" } },
+      keep: { label: N_("Keep"), sentence: N_("with the scripts it has now"), body: null }
     };
     const WHO = {
-      "private": "not listed: only people you give the address to can join",
-      "public": "listed on americasm.tech, everyone can join",
-      "public-whitelisted": "listed on americasm.tech, players apply and you accept them"
+      "private": N_("not listed: only people you give the address to can join"),
+      "public": N_("listed on americasm.tech, everyone can join"),
+      "public-whitelisted": N_("listed on americasm.tech, players apply and you accept them")
     };
     function picked(name) {
       const n = document.querySelector("input[name=" + name + "]:checked");
@@ -5861,18 +5892,18 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     }
     function renderSummary() {
       const ul = el("s-summary");
-      const name = el("s-name").value.trim() || "Your server";
+      const name = el("s-name").value.trim() || L("Your server");
       const kind = KINDS[picked("kind")] || KINDS.keep;
       const who = WHO[picked("who")] || WHO["private"];
       const max = Number(el("s-max").value) || 64;
       const lines = [
-        "Your server will be called " + name + ", " + kind.sentence + ".",
-        "It is " + who + ".",
-        "Up to " + max + " players can play at once."
+        L("Your server will be called {0}, {1}.", name, L(kind.sentence)),
+        L("It is {0}.", L(who)),
+        L("Up to {0} players can play at once.", max)
       ];
       const desc = el("s-desc").value.trim();
-      if (desc) { lines.push("The server list shows: " + desc); }
-      if (picked("kind") !== "keep") { lines.push("Your old settings file is kept as a backup next to the new one."); }
+      if (desc) { lines.push(L("The server list shows: {0}", desc)); }
+      if (picked("kind") !== "keep") { lines.push(L("Your old settings file is kept as a backup next to the new one.")); }
       ul.textContent = "";
       for (const t of lines) { const li = document.createElement("li"); li.textContent = t; ul.appendChild(li); }
     }
@@ -5882,7 +5913,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       const parsed = Number(parts[parts.length - 1]);
       const udpPort = Number.isInteger(parsed) && parsed > 0 && parsed <= 65535 ? parsed : 30120;
       const assetPort = Math.min(65535, udpPort + 2);
-      el("setup-port-hint").textContent = "Friends over the internet: open UDP " + udpPort + " and TCP " + assetPort + " on your router.";
+      el("setup-port-hint").textContent = L("Friends over the internet: open UDP {0} and TCP {1} on your router.", udpPort, assetPort);
     }
     el("s-bind").addEventListener("input", updatePortHint);
     async function loadSetup() {
@@ -5920,7 +5951,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       const msg = el("setup-msg");
       const btns = [el("setup-save-btn"), el("setup-save-only")];
       for (const b of btns) { b.disabled = true; }
-      setMsg(msg, "Saving...", "");
+      setMsg(msg, L("Saving..."), "");
       const settings = {
         name: el("s-name").value.trim(),
         description: el("s-desc").value.trim(),
@@ -5932,12 +5963,12 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       const r = await api("POST", "/v1/setup", settings);
       if (!r.ok) {
         for (const b of btns) { b.disabled = false; }
-        setMsg(msg, "Couldn't save: " + describe(r), "err");
+        setMsg(msg, L("Couldn't save: {0}", describe(r)), "err");
         return;
       }
       if (r.data && r.data.saved_file === false) {
         for (const b of btns) { b.disabled = false; }
-        setMsg(msg, "Applied to the running server, but not saved: the settings file can't be written. Check that the server folder isn't read-only.", "err");
+        setMsg(msg, L("Applied to the running server, but not saved: the settings file can't be written. Check that the server folder isn't read-only."), "err");
         return;
       }
       const kind = KINDS[picked("kind")] || KINDS.keep;
@@ -5945,22 +5976,22 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
         const k = await api("POST", "/v1/setup", kind.body);
         if (!k.ok || !k.data || k.data.restart_required !== true) {
           for (const b of btns) { b.disabled = false; }
-          setMsg(msg, "Saved your settings, but couldn't switch to " + kind.label + ": " + (k.ok ? "the server did not confirm it." : describe(k)), "err");
+          setMsg(msg, L("Saved your settings, but couldn't switch to {0}: {1}", L(kind.label), k.ok ? L("the server did not confirm it.") : describe(k)), "err");
           return;
         }
       }
       if (!restart) {
         for (const b of btns) { b.disabled = false; }
-        setMsg(msg, "Saved. Restart required: the new settings are used the next time the server starts.", "ok");
+        setMsg(msg, L("Saved. Restart required: the new settings are used the next time the server starts."), "ok");
         return;
       }
       const rs = await api("POST", "/v1/schedule", { enabled: true, in_secs: 5, reason: "Applying new server settings" });
       for (const b of btns) { b.disabled = false; }
       if (rs.ok) {
-        setMsg(msg, "Saved. The server restarts in 5 seconds; this page reconnects by itself.", "ok");
+        setMsg(msg, L("Saved. The server restarts in 5 seconds; this page reconnects by itself."), "ok");
         window.setTimeout(function () { window.location.href = "/"; }, 15000);
       } else {
-        setMsg(msg, "Saved. Restart required: close the server window and start it again (or press Restart on the launcher's Host page).", "ok");
+        setMsg(msg, L("Saved. Restart required: close the server window and start it again (or press Restart on the launcher's Host page)."), "ok");
       }
     }
     // First choice: Easy (the four steps) or Advanced (every setting + the file itself).
@@ -5995,8 +6026,8 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
         bind: el("a-bind").value.trim(),
         onesync_population_mode: el("a-onesync").value
       });
-      if (!r.ok) { setMsg(msg, "Couldn't save: " + describe(r), "err"); return; }
-      setMsg(msg, r.data && r.data.saved_file === false ? "Applied, but the config file isn't writable." : "Saved. Restart required: the server uses it from the next start.", r.data && r.data.saved_file === false ? "err" : "ok");
+      if (!r.ok) { setMsg(msg, L("Couldn't save: {0}", describe(r)), "err"); return; }
+      setMsg(msg, r.data && r.data.saved_file === false ? L("Applied, but the config file isn't writable.") : L("Saved. Restart required: the server uses it from the next start."), r.data && r.data.saved_file === false ? "err" : "ok");
       loadRaw();
     });
     async function loadRaw() {
@@ -6018,10 +6049,10 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
           body: el("raw-text").value,
           cache: "no-store"
         });
-      } catch (_) { setMsg(msg, "Can't reach the server.", "err"); return; }
+      } catch (_) { setMsg(msg, L("Can't reach the server."), "err"); return; }
       const data = await res.json().catch(function () { return {}; });
-      if (res.ok) { setMsg(msg, "Checked and saved. Restart required: the server uses it from the next start.", "ok"); return; }
-      setMsg(msg, String(data.error || ("Not saved (HTTP " + res.status + ").")), "err");
+      if (res.ok) { setMsg(msg, L("Checked and saved. Restart required: the server uses it from the next start."), "ok"); return; }
+      setMsg(msg, String(data.error || L("Not saved (HTTP {0}).", res.status)), "err");
       if (data.line > 0) {
         // Put the cursor on the line with the mistake.
         const ta = el("raw-text");
@@ -6039,6 +6070,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     el("setup-save-only").addEventListener("click", function () { save(false); });
     updatePortHint();
     showStep(1);
+    window.addEventListener("am-lang", function () { updatePortHint(); if (step === 4) { renderSummary(); } });
     signIn.then(async function (err) {
       if (err) { el("setup-auth").classList.remove("hidden"); setMsg(el("setup-auth-msg"), err, "err"); }
       await loadSetup();
@@ -6074,8 +6106,11 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     btn.disabled = true;
     const r = await api("POST", "/v1/resource/" + action, { resource: name });
     btn.disabled = false;
-    const done = { restart: "Restarted ", stop: "Stopped ", start: "Started " }[action] || (action + " ");
-    appendLog(r.ok ? (done + name) : ("Couldn't " + action + " " + name + ": " + describe(r)));
+    let line;
+    if (action === "restart") { line = r.ok ? L("Restarted {0}", name) : L("Couldn't restart {0}: {1}", name, describe(r)); }
+    else if (action === "stop") { line = r.ok ? L("Stopped {0}", name) : L("Couldn't stop {0}: {1}", name, describe(r)); }
+    else { line = r.ok ? L("Started {0}", name) : L("Couldn't start {0}: {1}", name, describe(r)); }
+    appendLog(line);
     refresh();
   }
 
@@ -6091,13 +6126,13 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       const top = document.createElement("div"); top.className = "row";
       const t = document.createElement("strong");
       t.textContent = String(p.code) + " " + String(p.title) + (p.resource ? " (" + String(p.resource) + ")" : "");
-      const b = document.createElement("button"); b.type = "button"; b.className = "btn btn-sm"; b.textContent = openFix[key] ? "Hide" : "How to fix";
+      const b = document.createElement("button"); b.type = "button"; b.className = "btn btn-sm"; b.textContent = openFix[key] ? L("Hide") : L("How to fix");
       const fix = document.createElement("div"); fix.className = "stack"; fix.hidden = !openFix[key];
       const f1 = document.createElement("p"); f1.textContent = String(p.fix);
       const f2 = document.createElement("p"); f2.className = "muted mono"; f2.textContent = String(p.detail || "");
-      const a = document.createElement("a"); a.href = String(p.url); a.target = "_blank"; a.rel = "noopener"; a.textContent = "Read more about " + String(p.code);
+      const a = document.createElement("a"); a.href = String(p.url); a.target = "_blank"; a.rel = "noopener"; a.textContent = L("Read more about {0}", String(p.code));
       fix.appendChild(f1); fix.appendChild(f2); fix.appendChild(a);
-      b.addEventListener("click", function () { openFix[key] = !openFix[key]; fix.hidden = !openFix[key]; b.textContent = openFix[key] ? "Hide" : "How to fix"; });
+      b.addEventListener("click", function () { openFix[key] = !openFix[key]; fix.hidden = !openFix[key]; b.textContent = openFix[key] ? L("Hide") : L("How to fix"); });
       top.appendChild(t); top.appendChild(b);
       card.appendChild(top); card.appendChild(fix);
       nodes.push(card);
@@ -6113,9 +6148,9 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       const li = document.createElement("li");
       const dot = document.createElement("span"); dot.className = "dot " + String(l.level);
       const box = document.createElement("div");
-      const t = document.createElement("div"); t.textContent = String(l.title);
+      const t = document.createElement("div"); t.textContent = TX(l.title);
       box.appendChild(t);
-      if (l.fix) { const f = document.createElement("div"); f.className = "fix"; f.textContent = String(l.fix); box.appendChild(f); }
+      if (l.fix) { const f = document.createElement("div"); f.className = "fix"; f.textContent = TX(l.fix); box.appendChild(f); }
       li.appendChild(dot); li.appendChild(box);
       return li;
     });
@@ -6126,7 +6161,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     const b = el("reach-test");
     b.disabled = true;
     const r = await api("POST", "/v1/health/reach", {});
-    if (!r.ok) { appendLog("Couldn't start the test: " + describe(r)); b.disabled = false; return; }
+    if (!r.ok) { appendLog(L("Couldn't start the test: {0}", describe(r))); b.disabled = false; return; }
     for (let i = 0; i < 12; i++) {
       await new Promise(function (ok) { setTimeout(ok, 1000); });
       const h = await loadHealth();
@@ -6172,24 +6207,24 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       const rows = [];
       for (const r of (rm.data.resources || [])) {
         const tr = document.createElement("tr");
-        const cols = [r.name, Number(r.avg_us || 0).toFixed(1), String(r.peak_us || 0), Number(r.memory_kb || 0).toFixed(1), String(r.handles || 0), r.status || "running"];
+        const cols = [r.name, Number(r.avg_us || 0).toFixed(1), String(r.peak_us || 0), Number(r.memory_kb || 0).toFixed(1), String(r.handles || 0), TX(r.status || N_("running"))];
         for (const c of cols) { const td = document.createElement("td"); td.textContent = String(c); tr.appendChild(td); }
         const tdA = document.createElement("td");
         tdA.className = "cell-actions";
         const name = String(r.name || "");
-        const bR = rowButton("Restart", "btn btn-sm", "restart:" + name);
-        bR.setAttribute("aria-label", "Restart " + name);
+        const bR = rowButton(L("Restart"), "btn btn-sm", "restart:" + name);
+        bR.setAttribute("aria-label", L("Restart {0}", name));
         bR.addEventListener("click", function () { resourceAction("restart", name, bR); });
         const armed = armedStop === name;
-        const bS = rowButton(armed ? "Confirm stop" : "Stop", "btn btn-sm btn-danger", "stop:" + name);
-        bS.setAttribute("aria-label", armed ? ("Confirm stopping " + name) : ("Stop " + name));
+        const bS = rowButton(armed ? L("Confirm stop") : L("Stop"), "btn btn-sm btn-danger", "stop:" + name);
+        bS.setAttribute("aria-label", armed ? L("Confirm stopping {0}", name) : L("Stop {0}", name));
         bS.addEventListener("click", function () {
           window.clearTimeout(armTimer);
           if (armedStop !== name) {
             // Stopping a resource kicks its features for everyone: ask for a second click.
             armedStop = name;
-            bS.textContent = "Confirm stop";
-            bS.setAttribute("aria-label", "Confirm stopping " + name);
+            bS.textContent = L("Confirm stop");
+            bS.setAttribute("aria-label", L("Confirm stopping {0}", name));
             armTimer = window.setTimeout(function () { armedStop = ""; refresh(); }, 4000);
             return;
           }
@@ -6201,7 +6236,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
         rows.push(tr);
       }
       if (rows.length === 0) {
-        const tr = document.createElement("tr"); const td = document.createElement("td"); td.colSpan = 7; td.className = "muted"; td.textContent = "No running resources."; tr.appendChild(td); rows.push(tr);
+        const tr = document.createElement("tr"); const td = document.createElement("td"); td.colSpan = 7; td.className = "muted"; td.textContent = L("No running resources."); tr.appendChild(td); rows.push(tr);
       }
       // Polling rebuilds the rows: keep keyboard focus on the same button.
       const active = document.activeElement;
@@ -6222,18 +6257,18 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     const [os, ac] = await Promise.all([api("GET", "/v1/onesync"), api("GET", "/v1/anticheat")]);
     if (os.ok && os.data) {
       el("os-mode").textContent = String(os.data.mode || "vehicles");
-      el("os-grid").textContent = String(os.data.entities || 0) + " ent · " + String(os.data.cells || 0) + " cells";
+      el("os-grid").textContent = L("{0} ent · {1} cells", String(os.data.entities || 0), String(os.data.cells || 0));
       el("os-lod").textContent = String(os.data.near_scoped || 0) + " / " + String(os.data.mid_scoped || 0) + " / " + String(os.data.far_scoped || 0);
       el("os-proto").textContent = String(os.data.lmp3_clients || 0) + " / " + String(os.data.v2_clients || 0);
       const osBody = el("onesync-rows");
       const osRows = [];
       const pairs = [
-        ["Population Zones (160m)", os.data.population_zones],
-        ["Scope Enters (total)", os.data.scope_enters_total],
-        ["Scope Leaves (total)", os.data.scope_leaves_total],
-        ["Epoch Migrations (total)", os.data.epoch_migrations_total],
-        ["Stale Epoch Rejects (total)", os.data.stale_epoch_rejects_total],
-        ["Hard Caps (peds / vehicles)", String(os.data.max_peds_cap || 64) + " / " + String(os.data.max_vehicles_cap || 64)]
+        [L("Population Zones (160m)"), os.data.population_zones],
+        [L("Scope Enters (total)"), os.data.scope_enters_total],
+        [L("Scope Leaves (total)"), os.data.scope_leaves_total],
+        [L("Epoch Migrations (total)"), os.data.epoch_migrations_total],
+        [L("Stale Epoch Rejects (total)"), os.data.stale_epoch_rejects_total],
+        [L("Hard Caps (peds / vehicles)"), String(os.data.max_peds_cap || 64) + " / " + String(os.data.max_vehicles_cap || 64)]
       ];
       for (const p of pairs) {
         const tr = document.createElement("tr");
@@ -6244,12 +6279,12 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       osBody.replaceChildren.apply(osBody, osRows);
     }
     if (ac.ok && ac.data) {
-      el("ac-state").textContent = ac.data.enabled ? "Enabled" : "Disabled";
+      el("ac-state").textContent = ac.data.enabled ? L("Enabled") : L("Disabled");
       el("ac-count").textContent = String(ac.data.violations_total || 0);
       el("ac-bans").textContent = String(ac.data.salted_ban_records || 0);
       el("ac-pcap").textContent = String(ac.data.pcap_clips_captured || 0);
       if (ac.data.last_backup_path) {
-        el("backup-msg").textContent = "Last backup: " + String(ac.data.last_backup_path);
+        el("backup-msg").textContent = L("Last backup: {0}", String(ac.data.last_backup_path));
       }
       const acBody = el("ac-rows");
       const acRows = [];
@@ -6260,7 +6295,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
         acRows.push(tr);
       }
       if (acRows.length === 0) {
-        const tr = document.createElement("tr"); const td = document.createElement("td"); td.colSpan = 5; td.className = "muted"; td.textContent = "No violations recorded."; tr.appendChild(td); acRows.push(tr);
+        const tr = document.createElement("tr"); const td = document.createElement("td"); td.colSpan = 5; td.className = "muted"; td.textContent = L("No violations recorded."); tr.appendChild(td); acRows.push(tr);
       }
       acBody.replaceChildren.apply(acBody, acRows);
     }
@@ -6276,14 +6311,14 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   function featureList(data) {
     if (Array.isArray(data.switches)) {
       return data.switches.filter(function (w) { return w && typeof w.key === "string"; }).map(function (w) {
-        return { key: w.key, label: String(w.label || featureName(w.key)), help: String(w.description || ""), group: String(w.category || "Other"), on: !!w.value, invert: false };
+        return { key: w.key, label: String(w.label || featureName(w.key)), help: String(w.description || ""), group: String(w.category || N_("Other")), on: !!w.value, invert: false };
       });
     }
     const out = [];
     for (const key of Object.keys(data)) {
       if (typeof data[key] !== "boolean" || key === "ok") { continue; }
       const invert = key.indexOf("disable_") === 0;
-      const group = key.indexOf("server_controls_") === 0 ? "Server control" : (invert ? "Single-player parts" : "Other");
+      const group = key.indexOf("server_controls_") === 0 ? N_("Server control") : (invert ? N_("Single-player parts") : N_("Other"));
       out.push({ key: key, label: featureName(key.replace(/^server_controls_/, "server controls ").replace(/^block_/, "block ")), help: "", group: group, on: invert ? !data[key] : data[key], invert: invert });
     }
     return out;
@@ -6296,7 +6331,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     for (const f of featureList(r.data || {})) { (groups[f.group] = groups[f.group] || []).push(f); }
     const nodes = [];
     for (const name of Object.keys(groups)) {
-      const h = document.createElement("h2"); h.textContent = name; nodes.push(h);
+      const h = document.createElement("h2"); h.textContent = TX(name); nodes.push(h);
       const list = document.createElement("div"); list.className = "switch-list";
       for (const f of groups[name]) {
         const row = document.createElement("label"); row.className = "switch-row";
@@ -6310,14 +6345,14 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
           const body = {}; body[f.key] = f.invert ? !box2.checked : box2.checked;
           const w = await api("POST", "/v1/switches", body);
           box2.disabled = false;
-          if (!w.ok) { box2.checked = !box2.checked; setMsg(el("feat-msg"), "Couldn't change " + f.label + ": " + describe(w), "err"); return; }
-          setMsg(el("feat-msg"), f.label + (box2.checked ? " is on." : " is off."), "ok");
+          if (!w.ok) { box2.checked = !box2.checked; setMsg(el("feat-msg"), L("Couldn't change {0}: {1}", f.label, describe(w)), "err"); return; }
+          setMsg(el("feat-msg"), box2.checked ? L("{0} is on.", f.label) : L("{0} is off.", f.label), "ok");
         });
         row.appendChild(text); row.appendChild(box2); list.appendChild(row);
       }
       nodes.push(list);
     }
-    if (!nodes.length) { const p = document.createElement("p"); p.className = "muted"; p.textContent = "This server has no game feature switches."; nodes.push(p); }
+    if (!nodes.length) { const p = document.createElement("p"); p.className = "muted"; p.textContent = L("This server has no game feature switches."); nodes.push(p); }
     box.replaceChildren.apply(box, nodes);
   }
 
@@ -6335,7 +6370,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     }
     const q = el("res-q").value.trim().toLowerCase();
     const groups = {};
-    const order = ["Core", "Gameplay", "Roleplay", "FiveM imports", "Examples"];
+    const order = [N_("Core"), N_("Gameplay"), N_("Roleplay"), N_("FiveM imports"), N_("Examples")];
     for (const d of (r.data.details || [])) {
       if (q && (String(d.name) + " " + String(d.description) + " " + String(d.author)).toLowerCase().indexOf(q) < 0) { continue; }
       (groups[d.group] = groups[d.group] || []).push(d);
@@ -6343,12 +6378,12 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     const nodes = [];
     for (const g of order.concat(Object.keys(groups).filter(function (k) { return order.indexOf(k) < 0; }))) {
       if (!groups[g]) { continue; }
-      const h = document.createElement("h2"); h.textContent = g + " (" + groups[g].length + ")"; nodes.push(h);
+      const h = document.createElement("h2"); h.textContent = TX(g) + " (" + groups[g].length + ")"; nodes.push(h);
       const list = document.createElement("div"); list.className = "switch-list";
       for (const d of groups[g]) { list.appendChild(resRow(d)); }
       nodes.push(list);
     }
-    if (!nodes.length) { const p = document.createElement("p"); p.className = "muted"; p.textContent = q ? "Nothing matches your search." : "The resources folder is empty."; nodes.push(p); }
+    if (!nodes.length) { const p = document.createElement("p"); p.className = "muted"; p.textContent = q ? L("Nothing matches your search.") : L("The resources folder is empty."); nodes.push(p); }
     box.replaceChildren.apply(box, nodes);
   }
   function resRow(d) {
@@ -6358,41 +6393,41 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     const title = document.createElement("div"); title.className = "res-title";
     const t = document.createElement("strong"); t.textContent = name; title.appendChild(t);
     const prob = resProblems[name];
-    if (prob && !d.running) { title.appendChild(resBadge("Error " + prob.code, "badge-err")); }
-    else if (prob) { title.appendChild(resBadge("Problem " + prob.code, "badge-warn")); }
-    else { title.appendChild(resBadge(d.running ? "Running" : "Stopped", d.running ? "badge-ok" : "")); }
-    if (d.from_fivem) { title.appendChild(resBadge("Converted from FiveM", "")); }
+    if (prob && !d.running) { title.appendChild(resBadge(L("Error {0}", prob.code), "badge-err")); }
+    else if (prob) { title.appendChild(resBadge(L("Problem {0}", prob.code), "badge-warn")); }
+    else { title.appendChild(resBadge(d.running ? L("Running") : L("Stopped"), d.running ? "badge-ok" : "")); }
+    if (d.from_fivem) { title.appendChild(resBadge(L("Converted from FiveM"), "")); }
     text.appendChild(title);
     const meta = [];
     if (d.description) { meta.push(String(d.description)); }
-    const by = [d.version ? "v" + d.version : "", d.author ? "by " + d.author : ""].filter(Boolean).join(" ");
+    const by = [d.version ? "v" + d.version : "", d.author ? L("by {0}", d.author) : ""].filter(Boolean).join(" ");
     if (by) { meta.push(by); }
-    if (Array.isArray(d.dependencies) && d.dependencies.length) { meta.push("Needs " + d.dependencies.join(", ") + ": started with it."); }
+    if (Array.isArray(d.dependencies) && d.dependencies.length) { meta.push(L("Needs {0}: started with it.", d.dependencies.join(", "))); }
     if (prob) { meta.push(String(prob.title) + " " + String(prob.fix)); }
     for (const m of meta) { const p = document.createElement("span"); p.className = "muted"; p.textContent = m; text.appendChild(p); }
     const act = document.createElement("div"); act.className = "actions";
     const sw = document.createElement("label"); sw.className = "check";
     const box = document.createElement("input"); box.type = "checkbox"; box.checked = d.start_list === true; box.disabled = d.start_list === null;
-    box.setAttribute("aria-label", "Start " + name + " with the server");
-    sw.appendChild(box); sw.appendChild(document.createTextNode(" Starts with server"));
+    box.setAttribute("aria-label", L("Start {0} with the server", name));
+    sw.appendChild(box); sw.appendChild(document.createTextNode(" " + L("Starts with server")));
     box.addEventListener("change", function () { resToggle(name, box.checked, box, false); });
     act.appendChild(sw);
     if (d.running) {
-      const bR = rowButton("Restart", "btn btn-sm", "rrestart:" + name);
+      const bR = rowButton(L("Restart"), "btn btn-sm", "rrestart:" + name);
       bR.addEventListener("click", async function () { await resourceAction("restart", name, bR); loadResources(); });
-      const bS = rowButton("Stop", "btn btn-sm btn-danger", "rstop:" + name);
+      const bS = rowButton(L("Stop"), "btn btn-sm btn-danger", "rstop:" + name);
       bS.addEventListener("click", async function () {
         // Stopping takes the resource's features away from everyone: ask for a second click.
         if (bS.dataset.armed !== "1") {
-          bS.dataset.armed = "1"; bS.textContent = "Confirm stop";
-          window.setTimeout(function () { bS.dataset.armed = ""; bS.textContent = "Stop"; }, 4000);
+          bS.dataset.armed = "1"; bS.textContent = L("Confirm stop");
+          window.setTimeout(function () { bS.dataset.armed = ""; bS.textContent = L("Stop"); }, 4000);
           return;
         }
         await resourceAction("stop", name, bS); loadResources();
       });
       act.appendChild(bR); act.appendChild(bS);
     } else {
-      const bG = rowButton("Start", "btn btn-sm btn-primary", "rstart:" + name);
+      const bG = rowButton(L("Start"), "btn btn-sm btn-primary", "rstart:" + name);
       bG.addEventListener("click", async function () { await resourceAction("start", name, bG); loadResources(); });
       act.appendChild(bG);
     }
@@ -6406,15 +6441,15 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     const msg = el("res-msg");
     if (r.status === 409 && r.data && Array.isArray(r.data.needed_by)) {
       box.checked = true;
-      setMsg(msg, "Can't switch off " + name + ": " + r.data.needed_by.join(", ") + " need it. Switch those off first.", "err");
+      setMsg(msg, L("Can't switch off {0}: {1} need it. Switch those off first.", name, r.data.needed_by.join(", ")), "err");
       return;
     }
-    if (!r.ok) { box.checked = !on; setMsg(msg, "Couldn't change the start list: " + describe(r), "err"); return; }
+    if (!r.ok) { box.checked = !on; setMsg(msg, L("Couldn't change the start list: {0}", describe(r)), "err"); return; }
     if (on) {
       const s = await api("POST", "/v1/resource/start", { resource: name });
-      setMsg(msg, s.ok ? (name + " starts with the server and is running now.") : (name + " starts with the server from the next start. Starting it now failed: " + describe(s)), s.ok ? "ok" : "err");
+      setMsg(msg, s.ok ? L("{0} starts with the server and is running now.", name) : L("{0} starts with the server from the next start. Starting it now failed: {1}", name, describe(s)), s.ok ? "ok" : "err");
     } else {
-      setMsg(msg, name + " won't start next time. It keeps running until then; press Stop to stop it now.", "ok");
+      setMsg(msg, L("{0} won't start next time. It keeps running until then; press Stop to stop it now.", name), "ok");
     }
     loadResources();
   }
@@ -6426,7 +6461,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   el("gh-form").addEventListener("submit", function (ev) {
     ev.preventDefault();
     const m = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100}?)(?:\.git)?\/?$/.exec(el("gh-url").value.trim());
-    if (!m) { setMsg(el("sc-msg"), "Paste a link like https://github.com/owner/repository.", "err"); return; }
+    if (!m) { setMsg(el("sc-msg"), L("Paste a link like https://github.com/owner/repository."), "err"); return; }
     scPrepare({ repo: m[1] + "/" + m[2] }, ev.submitter || el("gh-form").querySelector("button"));
   });
 
@@ -6446,10 +6481,10 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   if (btnBackup) {
     btnBackup.addEventListener("click", async function () {
       btnBackup.disabled = true;
-      setMsg(el("backup-msg"), "Running SQLite hot backup...", "");
+      setMsg(el("backup-msg"), L("Running SQLite hot backup..."), "");
       const r = await api("POST", "/v1/backup", {});
       btnBackup.disabled = false;
-      setMsg(el("backup-msg"), r.ok ? ("Backup saved: " + String(r.data.path || "OK")) : ("Backup failed: " + describe(r)), r.ok ? "ok" : "err");
+      setMsg(el("backup-msg"), r.ok ? L("Backup saved: {0}", String(r.data.path || "OK")) : L("Backup failed: {0}", describe(r)), r.ok ? "ok" : "err");
       refresh();
     });
   }
@@ -6458,7 +6493,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     ev.preventDefault();
     token = el("token-input").value.trim();
     if (!token) {
-      el("auth-err").textContent = "Paste the admin token first.";
+      el("auth-err").textContent = L("Paste the admin token first.");
       el("auth-err").classList.remove("hidden");
       el("token-input").focus();
       return;
@@ -6497,10 +6532,10 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       count++;
     }
     parts.push("end\n");
-    if (!count) { setMsg(msg, "Pick a resource folder first.", "err"); return; }
-    if (total > 63 * 1024 * 1024) { setMsg(msg, "That folder is too big (" + Math.round(total / 1048576) + " MiB). The limit is 64 MiB.", "err"); return; }
+    if (!count) { setMsg(msg, L("Pick a resource folder first."), "err"); return; }
+    if (total > 63 * 1024 * 1024) { setMsg(msg, L("That folder is too big ({0} MiB). The limit is 64 MiB.", Math.round(total / 1048576)), "err"); return; }
     btn.disabled = true;
-    setMsg(msg, "Uploading " + count + " files (" + Math.max(1, Math.round(total / 1024)) + " KiB)...", "");
+    setMsg(msg, L("Uploading {0} files ({1} KiB)...", count, Math.max(1, Math.round(total / 1024))), "");
     let r;
     try {
       const res = await fetch("/v1/resources/upload", {
@@ -6518,12 +6553,12 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     btn.disabled = false;
     if (r.ok) {
       const d = r.data;
-      setMsg(msg, (d.replaced ? "Replaced " : "Installed ") + d.resource + " (" + d.files + " files)" + (d.started ? " and started it." : ".") + (skipped ? " Skipped " + skipped + " hidden files." : ""), "ok");
-      appendLog("Uploaded resource " + d.resource);
+      setMsg(msg, (d.replaced ? L("Replaced {0} ({1} files).", d.resource, d.files) : L("Installed {0} ({1} files).", d.resource, d.files)) + (d.started ? " " + L("Started it.") : "") + (skipped ? " " + L("Skipped {0} hidden files.", skipped) : ""), "ok");
+      appendLog(L("Uploaded resource {0}", d.resource));
     } else if (r.status === 409) {
       setMsg(msg, describe(r), "err");
     } else {
-      setMsg(msg, "Upload refused: " + describe(r), "err");
+      setMsg(msg, L("Upload refused: {0}", describe(r)), "err");
     }
     refresh();
   });
@@ -6568,10 +6603,10 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     const r = await api("POST", "/v1/hot-reload", { enabled: on });
     hrToggle.disabled = false;
     if (r.ok) {
-      appendLog(on ? "Reload on save is on. Saving a file in a running resource restarts it." : "Reload on save is off.");
+      appendLog(on ? L("Reload on save is on. Saving a file in a running resource restarts it.") : L("Reload on save is off."));
     } else {
       hrToggle.checked = !on;
-      appendLog("Couldn't change reload on save: " + describe(r));
+      appendLog(L("Couldn't change reload on save: {0}", describe(r)));
     }
   });
 
@@ -6584,21 +6619,21 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   async function scSearch() {
     const body = el("sc-rows");
     const msg = el("sc-msg");
-    setMsg(msg, "Loading scripts...", "");
+    setMsg(msg, L("Loading scripts..."), "");
     let data;
     try {
       const res = await fetch(SCRIPTS_API + "/scripts?q=" + encodeURIComponent(el("sc-q").value.trim()), { cache: "no-store" });
       data = await res.json();
       if (!res.ok) { throw new Error(data && data.error ? data.error : "HTTP " + res.status); }
     } catch (e) {
-      setMsg(msg, "Couldn't reach the Scripts page: " + e.message, "err");
+      setMsg(msg, L("Couldn't reach the Scripts page: {0}", e.message), "err");
       return;
     }
     body.textContent = "";
     const list = (data.scripts || []).filter(function (s) { return s.repo; });
     if (!list.length) {
       const tr = document.createElement("tr");
-      const td = scCell(tr, "No scripts found.");
+      const td = scCell(tr, L("No scripts found."));
       td.colSpan = 4; td.className = "muted";
       body.appendChild(tr);
     }
@@ -6609,7 +6644,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       scCell(tr, s.repo).className = "mono";
       const act = scCell(tr, "");
       const b = document.createElement("button");
-      b.type = "button"; b.className = "btn btn-sm btn-primary"; b.textContent = "Install";
+      b.type = "button"; b.className = "btn btn-sm btn-primary"; b.textContent = L("Install");
       b.addEventListener("click", function () { scPrepare(s, b); });
       act.appendChild(b);
       body.appendChild(tr);
@@ -6619,7 +6654,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   async function gh(path) {
     const res = await fetch("https://api.github.com" + path, { headers: { Accept: "application/vnd.github+json" }, cache: "no-store" });
     const data = await res.json().catch(function () { return {}; });
-    if (!res.ok) { throw new Error(res.status === 403 ? "GitHub is limiting requests. Try again in a while." : (data.message || "HTTP " + res.status)); }
+    if (!res.ok) { throw new Error(res.status === 403 ? L("GitHub is limiting requests. Try again in a while.") : (data.message || "HTTP " + res.status)); }
     return data;
   }
   function scShowRoot() {
@@ -6646,22 +6681,22 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       div.textContent = f.rel + "  (" + Math.max(1, Math.round(f.size / 1024)) + " KiB)";
       box.appendChild(div);
     }
-    el("sc-confirm-title").textContent = "Install from github.com/" + scPlan.repo + " (" + scPlan.branch + " at " + scPlan.sha.slice(0, 7) + "): " + files.length + " files, " + Math.max(1, Math.round(bytes / 1024)) + " KiB." + (skipped ? " Left out " + skipped + (skipped === 1 ? " program or shell file." : " program or shell files.") : "");
+    el("sc-confirm-title").textContent = L("Install from github.com/{0} ({1} at {2}): {3} files, {4} KiB.", scPlan.repo, scPlan.branch, scPlan.sha.slice(0, 7), files.length, Math.max(1, Math.round(bytes / 1024))) + (skipped ? " " + (skipped === 1 ? L("Left out 1 program or shell file.") : L("Left out {0} program or shell files.", skipped)) : "");
     el("sc-install").disabled = !files.length || bytes > 63 * 1024 * 1024 || files.length > 4096;
   }
   async function scPrepare(s, btn) {
     const msg = el("sc-msg");
     btn.disabled = true;
-    setMsg(msg, "Reading github.com/" + s.repo + "...", "");
+    setMsg(msg, L("Reading github.com/{0}...", s.repo), "");
     try {
-      if (!/^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/.test(s.repo) || s.repo.indexOf("..") >= 0) { throw new Error("That isn't a GitHub repository name."); }
+      if (!/^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/.test(s.repo) || s.repo.indexOf("..") >= 0) { throw new Error(L("That isn't a GitHub repository name.")); }
       const info = await gh("/repos/" + s.repo);
       const branch = info.default_branch || "main";
       // Pin one commit: the files shown for review are exactly the files that get downloaded,
       // even if the repository changes in between.
       const head = await gh("/repos/" + s.repo + "/commits/" + encodeURIComponent(branch));
       const sha = String(head.sha || "");
-      if (!/^[0-9a-f]{40}$/.test(sha)) { throw new Error("GitHub didn't name a commit for " + branch + "."); }
+      if (!/^[0-9a-f]{40}$/.test(sha)) { throw new Error(L("GitHub didn't name a commit for {0}.", branch)); }
       const tree = await gh("/repos/" + s.repo + "/git/trees/" + sha + "?recursive=1");
       const roots = [];
       for (const t of tree.tree || []) {
@@ -6671,22 +6706,22 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
           if (roots.indexOf(dir) < 0 && !dir.split("/").some(function (p) { return p.charAt(0) === "."; })) { roots.push(dir); }
         }
       }
-      if (!roots.length) { throw new Error("That repository has no resource.toml or fxmanifest.lua, so it isn't a resource."); }
+      if (!roots.length) { throw new Error(L("That repository has no resource.toml or fxmanifest.lua, so it isn't a resource.")); }
       roots.sort(function (a, b) { return a.length - b.length || a.localeCompare(b); });
       scPlan = { repo: s.repo, branch: branch, sha: sha, tree: tree.tree || [], files: [] };
       const sel = el("sc-root");
       sel.textContent = "";
       for (const r of roots) {
         const o = document.createElement("option");
-        o.value = r; o.textContent = r || "(top of the repository)";
+        o.value = r; o.textContent = r || L("(top of the repository)");
         sel.appendChild(o);
       }
       el("sc-root-wrap").hidden = roots.length < 2;
       scShowRoot();
       el("sc-confirm").hidden = false;
-      setMsg(msg, tree.truncated ? "This repository is very large; only part of it is listed." : "", tree.truncated ? "err" : "");
+      setMsg(msg, tree.truncated ? L("This repository is very large; only part of it is listed.") : "", tree.truncated ? "err" : "");
     } catch (e) {
-      setMsg(msg, "Couldn't read the repository: " + e.message, "err");
+      setMsg(msg, L("Couldn't read the repository: {0}", e.message), "err");
     }
     btn.disabled = false;
   }
@@ -6698,13 +6733,13 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     const btn = el("sc-install");
     const name = el("sc-name").value.trim();
     if (!scPlan || !scPlan.files.length) { return; }
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) { setMsg(msg, "Use letters, numbers, - and _ for the name.", "err"); return; }
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) { setMsg(msg, L("Use letters, numbers, - and _ for the name."), "err"); return; }
     btn.disabled = true;
     const entries = [];
     try {
       let done = 0;
       for (const f of scPlan.files) {
-        setMsg(msg, "Downloading " + (++done) + " of " + scPlan.files.length + "...", "");
+        setMsg(msg, L("Downloading {0} of {1}...", ++done, scPlan.files.length), "");
         const url = "https://raw.githubusercontent.com/" + scPlan.repo + "/" + scPlan.sha + "/" + f.path.split("/").map(encodeURIComponent).join("/");
         const res = await fetch(url, { cache: "no-store" });
         if (!res.ok) { throw new Error(f.rel + ": HTTP " + res.status); }
@@ -6712,20 +6747,20 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       }
     } catch (e) {
       btn.disabled = false;
-      setMsg(msg, "Download failed, nothing was installed: " + e.message, "err");
+      setMsg(msg, L("Download failed, nothing was installed: {0}", e.message), "err");
       return;
     }
-    setMsg(msg, "Installing...", "");
+    setMsg(msg, L("Installing..."), "");
     const r = await sendPack(name, el("sc-overwrite").checked, el("sc-start").checked, entries);
     btn.disabled = false;
     if (r.ok) {
       const d = r.data;
-      setMsg(msg, (d.replaced ? "Replaced " : "Installed ") + d.resource + " from " + scPlan.repo + (d.started ? " and started it." : "."), "ok");
-      appendLog("Installed resource " + d.resource + " from github.com/" + scPlan.repo);
+      setMsg(msg, (d.replaced ? L("Replaced {0} from {1}.", d.resource, scPlan.repo) : L("Installed {0} from {1}.", d.resource, scPlan.repo)) + (d.started ? " " + L("Started it.") : ""), "ok");
+      appendLog(L("Installed resource {0} from github.com/{1}", d.resource, scPlan.repo));
       el("sc-confirm").hidden = true;
       scPlan = null;
     } else {
-      setMsg(msg, "Install refused: " + describe(r), "err");
+      setMsg(msg, L("Install refused: {0}", describe(r)), "err");
     }
     refresh();
   });
@@ -6747,6 +6782,11 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     }
     refresh();
     setInterval(refresh, 2500);
+  });
+  window.addEventListener("am-lang", function () {
+    refresh();
+    if (!el("tab-features").classList.contains("hidden")) { loadFeatures(); }
+    if (!el("tab-resources").classList.contains("hidden")) { loadResources(); }
   });
 })();
 "#;
@@ -7621,3 +7661,7 @@ mod tests {
         assert!(!BUILTIN_PANEL_JS.to_ascii_lowercase().contains("gradient("));
     }
 }
+
+#[cfg(test)]
+#[path = "panel_i18n/tests.rs"]
+mod panel_i18n_tests;
