@@ -1971,6 +1971,14 @@ Compat._registerSideInstaller(function(installIfMissing)
     camShims.SetVehicleMinFuelLevel = function(vehicle, level)
         setMinPetrol(vehicle, fraction(level))
     end
+    -- Shape tests: the game drops an async line-of-sight result one frame after it starts
+    -- (status 1, then 0, checked in game), so FiveM's async probes use the synchronous probe,
+    -- whose result is ready at once (status 2 on the first GetShapeTestResult).
+    local syncLosProbe = Compat.MakeNamedNative(0x5CE1AA79C886F927, "i", "vviei")
+    camShims.StartShapeTestLosProbe = function(x1, y1, z1, x2, y2, z2, flags, entity, options)
+        return syncLosProbe(x1, y1, z1, x2, y2, z2, flags, entity, options)
+    end
+    camShims.StartShapeTestRay = camShims.StartShapeTestLosProbe
     local count = 0
     local list = Compat._namedNatives or {}
     -- Each global is a small closure over its index; codes are parsed on first call.
