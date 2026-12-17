@@ -232,7 +232,7 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         }
         y += wrapped(
             g,
-            "Friends on your Wi-Fi join with Invite friends. Friends over the internet need UDP and TCP port 30120 open on your router, or a VPS (see START_HERE in the server folder).",
+            "Friends on your Wi-Fi join with Invite friends. Friends over the internet need UDP port 30120 and TCP port 30122 open on your router, or a VPS. Guide: docs/START_HERE.md on the AmericasM GitHub page.",
             x + 2.0,
             y,
             w - 4.0,

@@ -13,7 +13,7 @@
   <a href="https://americasm.tech/">Website</a> &nbsp;·&nbsp;
   <a href="https://americasm.tech/servers">Servers</a> &nbsp;·&nbsp;
   <a href="https://discord.gg/8CRqESWxuS"><b>Discord</b></a> &nbsp;·&nbsp;
-  <a href="https://github.com/Vonsek/AmericasM/releases/latest">Releases (v3.1.0)</a> &nbsp;·&nbsp;
+  <a href="https://github.com/Vonsek/AmericasM/releases/latest">Releases</a> &nbsp;·&nbsp;
   <a href="#screenshots">Screenshots</a> &nbsp;·&nbsp;
   <a href="#documentation">Docs</a>
 </p>
@@ -96,9 +96,9 @@ AmericasM reads `fxmanifest.lua` and `server.cfg` and supports common natives an
 
 ## Host a server
 
-The dedicated server runs on **Windows, Linux or macOS** and does not need the game installed. Choose a preset in the [admin panel](docs/SERVER_ADMIN_GUIDE.md) or launch from the command line.
+The dedicated server runs on **Windows, Linux or macOS** and does not need the game installed. New to hosting or scripting? Read [START_HERE.md](docs/START_HERE.md): host on your PC, host on a VPS, or write your first script. Choose a preset in the [admin panel](docs/SERVER_ADMIN_GUIDE.md) or launch from the command line.
 
-On Linux or macOS, build the server and tools from the repository root with Rust 1.89 or later (add `.NET 8 SDK` if you want C# server scripts):
+Every release has ready-made server packages for Windows (`americasm-windows-x86_64.zip`), Linux (`americasm-linux-x86_64.tar.gz`, `americasm-linux-aarch64.tar.gz`) and macOS. To build them yourself on Linux or macOS, build the server and tools from the repository root with Rust 1.89 or later (add `.NET 8 SDK` if you want C# server scripts):
 
 ```sh
 cargo build --locked --release -p americasm-server -p americasm-webpanel -p americasm-cli -p americasm-diag
