@@ -38,7 +38,7 @@ pub(super) enum MenuRun {
 pub(super) struct MenuItem {
     pub label: &'static str,
     pub run: MenuRun,
-    /// Needs developer mode: drawn muted without it.
+    /// Needs developer mode: hidden without it.
     pub dev: bool,
 }
 
@@ -121,12 +121,18 @@ impl StandaloneOverlayUi {
         self.console_menu = (self.console_menu != Some(menu)).then_some(menu);
     }
 
+    /// Whether a menu shows `item`: developer entries only in developer mode.
+    fn console_menu_shows(&self, item: &MenuItem) -> bool {
+        !item.dev || self.dev.dev_mode()
+    }
+
     /// A click on a menu entry: closes the menu and runs the entry as a typed command.
     pub(super) fn click_console_menu_item(&mut self, menu: u8, item: u8) -> Option<OverlayCommand> {
         self.console_menu = None;
         let entry = MENUS
             .get(usize::from(menu))
-            .and_then(|(_, items)| items.get(usize::from(item)))?;
+            .and_then(|(_, items)| items.get(usize::from(item)))
+            .filter(|it| self.console_menu_shows(it))?;
         match entry.run {
             MenuRun::Command(command) => self.execute_console_command(command),
             MenuRun::Toggle(var) => {
@@ -348,9 +354,16 @@ impl StandaloneOverlayUi {
         let Some((menu, x)) = open_at else {
             return;
         };
-        let items = MENUS[menu].1;
+        // Entries keep their index in `MENUS` for the click; hidden ones take no row.
+        let items: Vec<(usize, &MenuItem)> = MENUS[menu]
+            .1
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| self.console_menu_shows(it))
+            .collect();
         let text_w = items
             .iter()
+            .map(|(_, it)| it)
             .map(|it| OverlayCanvas::measure_text(it.label, OverlayFont::Consolas, FONT_PX, 400).0)
             .max()
             .unwrap_or(0);
@@ -364,20 +377,14 @@ impl StandaloneOverlayUi {
             HitRect::new(x, BAR_H, box_w, box_h),
             HitAction::ConsoleMenuGap,
         ));
-        let dev_mode = self.dev.dev_mode();
-        for (i, it) in items.iter().enumerate() {
-            let r = HitRect::new(x + 1, BAR_H + 4 + i as i32 * ITEM_H, box_w - 2, ITEM_H);
+        for (row, &(i, it)) in items.iter().enumerate() {
+            let r = HitRect::new(x + 1, BAR_H + 4 + row as i32 * ITEM_H, box_w - 2, ITEM_H);
             if self.console_hover(r) {
                 canvas.fill_rect(r.x, r.y, r.w, r.h, COL_HOVER);
             }
-            let color = if it.dev && !dev_mode {
-                COL_TEXT_MUTED
-            } else {
-                COL_TEXT_PRIMARY
-            };
             let th = OverlayCanvas::measure_text(it.label, OverlayFont::Consolas, FONT_PX, 400).1;
             let on = match it.run {
-                MenuRun::Toggle(var) => self.dev.vars.get_bool(var) && (!it.dev || dev_mode),
+                MenuRun::Toggle(var) => self.dev.vars.get_bool(var),
                 MenuRun::Command("devhud") => self.devhud_open,
                 MenuRun::Command(_) => false,
             };
@@ -391,7 +398,7 @@ impl StandaloneOverlayUi {
                 OverlayFont::Consolas,
                 FONT_PX,
                 400,
-                color,
+                COL_TEXT_PRIMARY,
             );
             if it.dev {
                 canvas.draw_text_styled(
@@ -489,9 +496,48 @@ mod tests {
     }
 
     #[test]
-    fn developer_entries_are_refused_without_developer_mode() {
+    fn developer_entries_are_hidden_and_refused_without_developer_mode() {
         let (mut ui, mut canvas) = open_console();
-        pick(&mut ui, &mut canvas, "Resource monitor");
+        let dev_items: Vec<(u8, u8)> = MENUS
+            .iter()
+            .enumerate()
+            .flat_map(|(m, (_, items))| {
+                items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, it)| it.dev)
+                    .map(move |(i, _)| (m as u8, i as u8))
+            })
+            .collect();
+        assert!(!dev_items.is_empty());
+        for (m, _) in MENUS.iter().enumerate() {
+            click(&mut ui, &mut canvas, HitAction::ConsoleMenu(m as u8));
+            draw(&mut ui, &mut canvas);
+            for &(dm, di) in &dev_items {
+                assert!(
+                    !ui.hit_rects
+                        .iter()
+                        .any(|&(_, a)| a == HitAction::ConsoleMenuItem(dm, di)),
+                    "developer entry {dm}/{di} is shown without developer mode"
+                );
+            }
+            // The entries that are shown still sit one below the other with no gaps.
+            let rows: Vec<i32> = ui
+                .hit_rects
+                .iter()
+                .filter(|(_, a)| matches!(a, HitAction::ConsoleMenuItem(..)))
+                .map(|(r, _)| r.y)
+                .collect();
+            for pair in rows.windows(2) {
+                assert_eq!(pair[1] - pair[0], ITEM_H);
+            }
+            click(&mut ui, &mut canvas, HitAction::ConsoleMenu(m as u8));
+        }
+        // A hidden entry does nothing even if its click arrives; typing it is still refused.
+        let (m, i) = menu_item("Resource monitor");
+        assert_eq!(ui.click_console_menu_item(m, i), None);
+        assert!(!ui.resmon_hud_open);
+        ui.execute_console_command("resmon true");
         assert!(!ui.resmon_hud_open);
         assert!(ui.console_logs.last().unwrap().contains("Access denied"));
         ui.dev.set_local_dev_flag(true);
