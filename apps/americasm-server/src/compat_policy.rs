@@ -198,7 +198,7 @@ impl CompatPolicy {
             let fork = build
                 .map(|b| b.fork.to_ascii_lowercase())
                 .unwrap_or_default();
-            if !self.allowed_forks.iter().any(|f| *f == fork) {
+            if !self.allowed_forks.contains(&fork) {
                 return Verdict::Refuse(format!(
                     "This server only takes {} builds of AmericasM (you run {}).",
                     self.allowed_forks.join(", "),
@@ -215,13 +215,13 @@ impl CompatPolicy {
             .map(|e| e.host.to_ascii_lowercase())
             .or_else(|| build.map(|b| b.host.to_ascii_lowercase()))
             .unwrap_or_default();
-        if !host.is_empty() && self.blocked_hosts.iter().any(|h| *h == host) {
+        if !host.is_empty() && self.blocked_hosts.contains(&host) {
             return Verdict::Refuse(format!(
                 "This server doesn't take players on the {host} runtime. Try another host \
                  runtime (for example VODKA or larp)."
             ));
         }
-        if !self.allowed_hosts.is_empty() && !self.allowed_hosts.iter().any(|h| *h == host) {
+        if !self.allowed_hosts.is_empty() && !self.allowed_hosts.contains(&host) {
             return Verdict::Refuse(format!(
                 "This server only takes players on {} (you run {}).",
                 self.allowed_hosts.join(", "),
