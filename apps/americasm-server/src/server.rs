@@ -3301,6 +3301,8 @@ pub struct Server {
     platform_bans: americasm_platform::bans::BanCache,
     platform_ban_hashes: HashMap<String, String>,
     platform_bans_epoch: Instant,
+    /// Protected resources that did not open: name, error code, what happened.
+    protected_problems: Vec<(String, &'static str, String)>,
     /// Outcomes of masterlist deliveries reported by the heartbeat worker.
     heartbeat_result_rx: Option<mpsc::Receiver<MasterlistOutcome>>,
     /// Heartbeat timestamps, never going backwards (the masterlist refuses older ones).
@@ -3860,6 +3862,16 @@ impl Server {
             Vec::new(),
             db.as_ref().map(ServerDb::handle),
         ));
+        // Protected (paid) resources: opened into memory with a key from the key service.
+        let protected_problems = register_protected_resources(
+            &config.resources_dir,
+            config.masterlist_url.as_deref(),
+            &server_identity,
+            config
+                .public_endpoint
+                .as_deref()
+                .unwrap_or(config.bind.as_str()),
+        );
         let mut resource_mgr =
             ResourceManager::new(&config.resources_dir, config.lua_sandbox);
         // The server's file cache: hashes of unchanged resource files survive restarts.
@@ -4454,6 +4466,7 @@ impl Server {
             platform_bans: americasm_platform::bans::BanCache::new(),
             platform_ban_hashes: HashMap::new(),
             platform_bans_epoch: Instant::now(),
+            protected_problems,
             heartbeat_result_rx,
             masterlist_last_accepted: None,
             masterlist_last_error,
@@ -9042,6 +9055,12 @@ impl Server {
                 }
             }
         }
+    }
+
+    /// Protected resources that could not be opened (`AM-410` no licence or key service down,
+    /// `AM-411` damaged file or wrong key): name, code, message.
+    pub fn protected_problems(&self) -> &[(String, &'static str, String)] {
+        &self.protected_problems
     }
 
     /// Pure mode (P14): `set sv_pureLevel 0|1|2` in the server config (FiveM's name). 0 = off, 1 =
@@ -22931,6 +22950,107 @@ fn post_signed_heartbeat_http(
             resp.body_for_log()
         )))
     }
+}
+
+/// Opens every `<name>.amprot` file in the resources folder (top level) with the key the key
+/// service gives this server, and registers the plain files in memory only (nothing is written to
+/// disk). The key is dropped as soon as the files are open. Returns what did not open.
+fn register_protected_resources(
+    resources_dir: &std::path::Path,
+    masterlist_url: Option<&str>,
+    identity: &PlayerIdentity,
+    endpoint: &str,
+) -> Vec<(String, &'static str, String)> {
+    use americasm_platform::protect;
+    let mut problems = Vec::new();
+    let Ok(entries) = std::fs::read_dir(resources_dir) else {
+        return problems;
+    };
+    let mut files: Vec<std::path::PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("amprot"))
+                && p.is_file()
+        })
+        .collect();
+    files.sort();
+    for path in files {
+        let Some(name) = path.file_stem().and_then(|n| n.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        let mut fail = |code: &'static str, msg: String| {
+            tracing::warn!(resource = %name, code, "protected resource not loaded: {msg}");
+            problems.push((name.clone(), code, msg));
+        };
+        let Ok(blob) = std::fs::read(&path) else {
+            fail(protect::DAMAGED_CODE, "cannot read the file".to_owned());
+            continue;
+        };
+        if !protect::is_protected(&blob) {
+            fail(
+                protect::DAMAGED_CODE,
+                "not a protected resource file".to_owned(),
+            );
+            continue;
+        }
+        let Some(url) = masterlist_url else {
+            fail(
+                protect::NOT_LICENSED_CODE,
+                "this server has no server list address to ask for the key".to_owned(),
+            );
+            continue;
+        };
+        let body = protect::key_request_body(identity, &name, BanList::now_unix_secs());
+        let key = match post_masterlist_json(url, "/v1/protect/key", &body, endpoint) {
+            Ok(resp) if resp.status == 200 => protect::parse_key_response(&resp.body),
+            Ok(resp) if resp.status == 403 => {
+                fail(
+                    protect::NOT_LICENSED_CODE,
+                    format!(
+                        "this server has no licence for '{name}' (server id {})",
+                        identity.id()
+                    ),
+                );
+                continue;
+            }
+            Ok(resp) => {
+                fail(
+                    protect::NOT_LICENSED_CODE,
+                    format!("the key service answered {}", resp.status),
+                );
+                continue;
+            }
+            Err(e) => {
+                fail(
+                    protect::NOT_LICENSED_CODE,
+                    format!("the key service could not be reached: {e}"),
+                );
+                continue;
+            }
+        };
+        let Some(key) = key else {
+            fail(
+                protect::NOT_LICENSED_CODE,
+                "the key service sent no key".to_owned(),
+            );
+            continue;
+        };
+        match protect::open(&name, &key, &blob) {
+            Ok(plain) => {
+                let root = resources_dir.join(&name);
+                match americasm_resources::overlay::register(&root, plain) {
+                    Ok(()) => {
+                        tracing::info!(resource = %name, "protected resource opened in memory")
+                    }
+                    Err(e) => fail(protect::DAMAGED_CODE, e.to_string()),
+                }
+            }
+            Err(e) => fail(protect::DAMAGED_CODE, e.to_string()),
+        }
+    }
+    problems
 }
 
 /// Posts a signed JSON body. Never replay a signed request over a redirect or downgrade TLS.

@@ -5,9 +5,11 @@ masterlist repo `/v1/protect/*`, `/v1/bans/check`, `/v1/admin/protect/*`, `/v1/a
 
 **Status (4.0 work in progress):** headless-tested, not yet verified in a real game (rule R7).
 - Built and wired on the server: platform ban check at join (`sv_platformBans`, default on), password
-  natives for scripts, `sv_pureLevel` parsing (`Server::pure_level`).
-- Built, not wired: protected-resource loading (needs an in-memory overlay in the resource loader),
-  the client module report for pure mode, the screenshot capture. These need a PC pass.
+  natives for scripts, `sv_pureLevel` parsing (`Server::pure_level`), protected-resource loading
+  (an in-memory overlay in the resource loader; the plain files never touch the disk).
+- Built, not wired: the client module report for pure mode (spec for Codex in
+  `4.0/PURE_MODE_PROTOCOL.md`), the screenshot capture, and the client side of protected resources
+  (clients receive the resource's client files like any other; not yet run with a real client).
 Error codes `AM-401` to `AM-411` are in [ERRORS.md](ERRORS.md).
 
 ## Protected resources (paid scripts)
@@ -16,9 +18,13 @@ Error codes `AM-401` to `AM-411` are in [ERRORS.md](ERRORS.md).
 2. Creator registers the key at the key service (`POST /v1/admin/protect/register`).
 3. A licence is granted per server id (`/v1/admin/protect/grant`, expiry optional). A store purchase
    webhook will call the same endpoint once a store account exists; today an admin grants by hand.
-4. A licensed server asks `POST /v1/protect/key` with a request signed by its own identity key
-   (the server id comes from the public key), opens the file in memory and never writes the key or
-   the plain files to disk. Unlicensed: `AM-410`.
+4. Put `shop.amprot` in the server's resources folder. At startup the server asks `POST /v1/protect/key`
+   with a request signed by its own identity key (the server id comes from the public key), opens the
+   file in memory and never writes the key or the plain files to disk. Unlicensed or key service down:
+   `AM-410`; damaged file or a key that does not fit: `AM-411`. The resource is then simply absent, and
+   `Server::protected_problems()` says why. A new `.amprot` needs a server restart.
+   Limits: Lua scripts and NUI/page files only. Stream assets, .NET assemblies and Node.js/TypeScript
+   scripts need a real file and are refused.
 5. Replacing the key withdraws every older copy of a leaked build.
 
 This deters copying of server files. Client files must reach players and are only obscured, as in
