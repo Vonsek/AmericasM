@@ -193,7 +193,10 @@ pub const GUARDED: &[Guarded] = &[
     watch("set_perschar_schedule", 0x513A_2986_E782_9A0C),
     watch("reset_perschar_schedule", 0x6D32_BF93_74BB_D8C5),
     watch("revive_perschar", 0x687E_ADEA_B657_3D32),
-    watch("initiate_screen_fade_out", 0xF9D8_9F59_6FC8_A650),
+    // The story's own screen fades: in multiplayer its timed start fades the screen out and
+    // never back in (black screen on reconnect, SixLife report 2026-12-17). Fades a resource
+    // asks for are the client's own calls and are not guarded.
+    skip("initiate_screen_fade_out", 0xF9D8_9F59_6FC8_A650, false),
     watch("revoke_screen_fade_out", 0x4CEE_DCC2_4AA1_0604),
     watch("enable_ambient_road_population", 0x1ADD_715E_436F_420B),
     watch("instantly_fill_vehicle_population", 0xCFD9_4ED0_E00F_F24B),
@@ -1014,6 +1017,15 @@ pub unsafe fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_story_never_fades_the_screen_out() {
+        let g = GUARDED
+            .iter()
+            .find(|g| g.name == "initiate_screen_fade_out")
+            .expect("guarded");
+        assert_eq!(g.rule, Rule::Skip);
+    }
 
     #[test]
     fn story_moves_of_its_own_characters_run_but_never_the_players() {
