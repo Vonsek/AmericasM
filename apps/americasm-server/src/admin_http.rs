@@ -324,6 +324,13 @@ pub enum AdminApiRequest {
     GetSetup,
     /// `GET /v1/problems`: known problems (AM-xxx codes) among recent warnings and errors.
     Problems,
+    /// `POST /v1/resources/startup {"resource","enabled","force"?}`: switch a resource on or off
+    /// in the config's start list (running resources are not touched).
+    SetResourceStartup {
+        resource: String,
+        enabled: bool,
+        force: bool,
+    },
     StageStarter(crate::config::WorldPreset),
     /// `POST /v1/setup {"recipe":"rp|freeroam|race"}`: rewrite server.toml for the next start.
     ApplyRecipe(crate::recipes::Recipe),
@@ -1666,6 +1673,25 @@ impl AdminHttpServer {
                     );
                 }
                 AdminApiRequest::Announce { message }
+            }
+            ("POST", "/v1/resources/startup") => {
+                let resource = parse_json_str(body_str, "resource").unwrap_or_default();
+                let valid = !resource.is_empty()
+                    && resource.len() <= 64
+                    && resource
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+                let Some(enabled) = parse_json_bool(body_str, "enabled").filter(|_| valid) else {
+                    return build_json_response(
+                        400,
+                        r#"{"error":"send resource (a resource name) and enabled: true or false"}"#,
+                    );
+                };
+                AdminApiRequest::SetResourceStartup {
+                    resource,
+                    enabled,
+                    force: parse_json_bool(body_str, "force").unwrap_or(false),
+                }
             }
             ("POST", "/v1/resource/start") => {
                 let Some(resource) = parse_json_str(body_str, "resource")
@@ -5263,6 +5289,7 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
       <div id="problems" class="stack" role="alert" aria-live="polite"></div>
       <nav class="tabbar" role="tablist" aria-label="Panel sections">
         <button type="button" class="tab-btn active" role="tab" aria-selected="true" aria-controls="tab-overview" data-tab="overview">Overview &amp; Resmon</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-resources" data-tab="resources">Resources</button>
         <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-onesync" data-tab="onesync">OneSync Infinity</button>
         <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-anticheat" data-tab="anticheat">Anti-Cheat v2 &amp; Backups</button>
         <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-features" data-tab="features">Game features</button>
@@ -5284,47 +5311,6 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
               <tbody id="resmon-rows"><tr><td colspan="7" class="muted">Loading...</td></tr></tbody>
             </table>
           </div>
-        </section>
-
-        <section class="card">
-          <div class="card-h"><h2>Upload Resource Pack</h2></div>
-          <p class="muted">Pick a resource folder that has resource.toml or fxmanifest.lua at its top (up to 64 MiB). Programs and shell scripts (.exe, .dll, .asi, .bat, .sh...) are refused. Hidden files such as .git are skipped.</p>
-          <form id="up-form" class="row" autocomplete="off">
-            <input id="up-files" type="file" class="input" webkitdirectory multiple aria-label="Resource folder" required>
-            <input id="up-name" type="text" class="input mono" placeholder="resource name" aria-label="Resource name" maxlength="64" required>
-            <label class="check"><input id="up-overwrite" type="checkbox"> Replace existing</label>
-            <label class="check"><input id="up-start" type="checkbox" checked> Start it</label>
-            <button id="up-btn" type="submit" class="btn btn-primary">Upload</button>
-          </form>
-          <div id="up-msg" class="msg" role="status" aria-live="polite"></div>
-        </section>
-
-        <section class="card">
-          <div class="card-h"><h2>Install from the Scripts page</h2><a class="btn btn-sm" href="https://americasm.tech/scripts" target="_blank" rel="noopener">Open the Scripts page</a></div>
-          <p class="muted">Scripts shared on americasm.tech. You see the GitHub repository and every file before anything is installed.</p>
-          <form id="sc-form" class="row" autocomplete="off">
-            <input id="sc-q" type="search" class="input" placeholder="Search scripts" aria-label="Search scripts" maxlength="80">
-            <button type="submit" class="btn">Search</button>
-          </form>
-          <div class="table-wrap">
-            <table>
-              <thead><tr><th>Script</th><th>Author</th><th>Repository</th><th>Actions</th></tr></thead>
-              <tbody id="sc-rows"><tr><td colspan="4" class="muted">Search to see scripts.</td></tr></tbody>
-            </table>
-          </div>
-          <div id="sc-confirm" class="stack" hidden>
-            <p id="sc-confirm-title"></p>
-            <label class="field" id="sc-root-wrap" hidden><span>Folder to install</span><select id="sc-root" class="input"></select></label>
-            <label class="field"><span>Resource name</span><input id="sc-name" type="text" class="input mono" maxlength="64"></label>
-            <div id="sc-files" class="console-box file-list" role="list"></div>
-            <div class="row">
-              <label class="check"><input id="sc-overwrite" type="checkbox"> Replace existing</label>
-              <label class="check"><input id="sc-start" type="checkbox" checked> Start it</label>
-              <button id="sc-install" type="button" class="btn btn-primary">Install</button>
-              <button id="sc-cancel" type="button" class="btn">Cancel</button>
-            </div>
-          </div>
-          <div id="sc-msg" class="msg" role="status" aria-live="polite"></div>
         </section>
 
         <section class="card">
@@ -5353,6 +5339,68 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
             </table>
           </div>
         </section>
+      </div>
+
+      <div id="tab-resources" class="tab-pane stack hidden" role="tabpanel">
+        <section class="card">
+          <div class="card-h">
+            <h2>Resources</h2>
+            <div class="actions">
+              <input id="res-q" type="search" class="input" placeholder="Search" aria-label="Search resources" maxlength="64">
+              <button id="res-add" type="button" class="btn btn-primary">Add a resource</button>
+            </div>
+          </div>
+          <p class="muted">Switch on what should start with the server. Anything a resource needs starts with it by itself.</p>
+          <div id="res-msg" class="msg" role="status" aria-live="polite"></div>
+          <div id="res-groups" class="stack"><p class="muted">Loading...</p></div>
+        </section>
+        <div id="res-add-box" class="stack" hidden>
+        <section class="card">
+          <div class="card-h"><h2>Upload a folder</h2></div>
+          <p class="muted">Pick a resource folder that has resource.toml or fxmanifest.lua at its top (up to 64 MiB). Programs and shell scripts (.exe, .dll, .asi, .bat, .sh...) are refused. Hidden files such as .git are skipped.</p>
+          <form id="up-form" class="row" autocomplete="off">
+            <input id="up-files" type="file" class="input" webkitdirectory multiple aria-label="Resource folder" required>
+            <input id="up-name" type="text" class="input mono" placeholder="resource name" aria-label="Resource name" maxlength="64" required>
+            <label class="check"><input id="up-overwrite" type="checkbox"> Replace existing</label>
+            <label class="check"><input id="up-start" type="checkbox" checked> Start it</label>
+            <button id="up-btn" type="submit" class="btn btn-primary">Upload</button>
+          </form>
+          <div id="up-msg" class="msg" role="status" aria-live="polite"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-h"><h2>From the Scripts page or GitHub</h2><a class="btn btn-sm" href="https://americasm.tech/scripts" target="_blank" rel="noopener">Open the Scripts page</a></div>
+          <p class="muted">Scripts shared on americasm.tech. You see the GitHub repository and every file before anything is installed.</p>
+          <form id="sc-form" class="row" autocomplete="off">
+            <input id="sc-q" type="search" class="input" placeholder="Search scripts" aria-label="Search scripts" maxlength="80">
+            <button type="submit" class="btn">Search</button>
+          </form>
+          <form id="gh-form" class="row" autocomplete="off">
+            <input id="gh-url" type="url" class="input mono" placeholder="Or paste a GitHub link: https://github.com/owner/repository" aria-label="GitHub link" maxlength="200">
+            <button type="submit" class="btn">Read it</button>
+          </form>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Script</th><th>Author</th><th>Repository</th><th>Actions</th></tr></thead>
+              <tbody id="sc-rows"><tr><td colspan="4" class="muted">Search to see scripts.</td></tr></tbody>
+            </table>
+          </div>
+          <div id="sc-confirm" class="stack" hidden>
+            <p id="sc-confirm-title"></p>
+            <label class="field" id="sc-root-wrap" hidden><span>Folder to install</span><select id="sc-root" class="input"></select></label>
+            <label class="field"><span>Resource name</span><input id="sc-name" type="text" class="input mono" maxlength="64"></label>
+            <div id="sc-files" class="console-box file-list" role="list"></div>
+            <div class="row">
+              <label class="check"><input id="sc-overwrite" type="checkbox"> Replace existing</label>
+              <label class="check"><input id="sc-start" type="checkbox" checked> Start it</label>
+              <button id="sc-install" type="button" class="btn btn-primary">Install</button>
+              <button id="sc-cancel" type="button" class="btn">Cancel</button>
+            </div>
+          </div>
+          <div id="sc-msg" class="msg" role="status" aria-live="polite"></div>
+        </section>
+
+        </div>
       </div>
 
       <div id="tab-features" class="tab-pane stack hidden" role="tabpanel">
@@ -5589,6 +5637,13 @@ details.card .adv { margin-top: 12px; }
 .switch-list { display: flex; flex-direction: column; gap: 8px; }
 .switch-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid #2E3A4B; background-color: #161C24; }
 .switch-row .muted { display: block; }
+.res-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.res-title { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.badge { display: inline-block; padding: 1px 6px; border: 1px solid #2E3A4B; color: #C9D4E3; font-size: 11px; font-weight: 600; }
+.badge-ok { border-color: #38B261; color: #38B261; }
+.badge-warn { border-color: #D9A441; color: #D9A441; }
+.badge-err { border-color: #D94444; color: #FCA5A5; }
+@media (max-width: 640px) { .res-row { flex-direction: column; align-items: flex-start; } }
 .hidden { display: none; }
 "#;
 
@@ -5836,7 +5891,8 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     btn.disabled = true;
     const r = await api("POST", "/v1/resource/" + action, { resource: name });
     btn.disabled = false;
-    appendLog(r.ok ? ((action === "restart" ? "Restarted " : "Stopped ") + name) : ("Couldn't " + action + " " + name + ": " + describe(r)));
+    const done = { restart: "Restarted ", stop: "Stopped ", start: "Started " }[action] || (action + " ");
+    appendLog(r.ok ? (done + name) : ("Couldn't " + action + " " + name + ": " + describe(r)));
     refresh();
   }
 
@@ -6049,6 +6105,115 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     box.replaceChildren.apply(box, nodes);
   }
 
+  // Resources page: one list of everything in the resources folder with a switch for the
+  // start list, its state (and AM-xxx problem), what it needs, and Start/Restart/Stop.
+  let resProblems = {};
+  function resBadge(text, cls) { const b = document.createElement("span"); b.className = "badge " + (cls || ""); b.textContent = text; return b; }
+  async function loadResources() {
+    const [r, pr] = await Promise.all([api("GET", "/v1/resources"), api("GET", "/v1/problems")]);
+    const box = el("res-groups");
+    if (!r.ok) { setMsg(el("res-msg"), describe(r), "err"); return; }
+    resProblems = {};
+    if (pr.ok && pr.data && Array.isArray(pr.data.problems)) {
+      for (const p of pr.data.problems) { if (p.resource && !resProblems[p.resource]) { resProblems[p.resource] = p; } }
+    }
+    const q = el("res-q").value.trim().toLowerCase();
+    const groups = {};
+    const order = ["Core", "Gameplay", "Roleplay", "FiveM imports", "Examples"];
+    for (const d of (r.data.details || [])) {
+      if (q && (String(d.name) + " " + String(d.description) + " " + String(d.author)).toLowerCase().indexOf(q) < 0) { continue; }
+      (groups[d.group] = groups[d.group] || []).push(d);
+    }
+    const nodes = [];
+    for (const g of order.concat(Object.keys(groups).filter(function (k) { return order.indexOf(k) < 0; }))) {
+      if (!groups[g]) { continue; }
+      const h = document.createElement("h2"); h.textContent = g + " (" + groups[g].length + ")"; nodes.push(h);
+      const list = document.createElement("div"); list.className = "switch-list";
+      for (const d of groups[g]) { list.appendChild(resRow(d)); }
+      nodes.push(list);
+    }
+    if (!nodes.length) { const p = document.createElement("p"); p.className = "muted"; p.textContent = q ? "Nothing matches your search." : "The resources folder is empty."; nodes.push(p); }
+    box.replaceChildren.apply(box, nodes);
+  }
+  function resRow(d) {
+    const name = String(d.name);
+    const row = document.createElement("div"); row.className = "switch-row res-row";
+    const text = document.createElement("div"); text.className = "res-text";
+    const title = document.createElement("div"); title.className = "res-title";
+    const t = document.createElement("strong"); t.textContent = name; title.appendChild(t);
+    const prob = resProblems[name];
+    if (prob && !d.running) { title.appendChild(resBadge("Error " + prob.code, "badge-err")); }
+    else if (prob) { title.appendChild(resBadge("Problem " + prob.code, "badge-warn")); }
+    else { title.appendChild(resBadge(d.running ? "Running" : "Stopped", d.running ? "badge-ok" : "")); }
+    if (d.from_fivem) { title.appendChild(resBadge("Converted from FiveM", "")); }
+    text.appendChild(title);
+    const meta = [];
+    if (d.description) { meta.push(String(d.description)); }
+    const by = [d.version ? "v" + d.version : "", d.author ? "by " + d.author : ""].filter(Boolean).join(" ");
+    if (by) { meta.push(by); }
+    if (Array.isArray(d.dependencies) && d.dependencies.length) { meta.push("Needs " + d.dependencies.join(", ") + ": started with it."); }
+    if (prob) { meta.push(String(prob.title) + " " + String(prob.fix)); }
+    for (const m of meta) { const p = document.createElement("span"); p.className = "muted"; p.textContent = m; text.appendChild(p); }
+    const act = document.createElement("div"); act.className = "actions";
+    const sw = document.createElement("label"); sw.className = "check";
+    const box = document.createElement("input"); box.type = "checkbox"; box.checked = d.start_list === true; box.disabled = d.start_list === null;
+    box.setAttribute("aria-label", "Start " + name + " with the server");
+    sw.appendChild(box); sw.appendChild(document.createTextNode(" Starts with server"));
+    box.addEventListener("change", function () { resToggle(name, box.checked, box, false); });
+    act.appendChild(sw);
+    if (d.running) {
+      const bR = rowButton("Restart", "btn btn-sm", "rrestart:" + name);
+      bR.addEventListener("click", async function () { await resourceAction("restart", name, bR); loadResources(); });
+      const bS = rowButton("Stop", "btn btn-sm btn-danger", "rstop:" + name);
+      bS.addEventListener("click", async function () {
+        // Stopping takes the resource's features away from everyone: ask for a second click.
+        if (bS.dataset.armed !== "1") {
+          bS.dataset.armed = "1"; bS.textContent = "Confirm stop";
+          window.setTimeout(function () { bS.dataset.armed = ""; bS.textContent = "Stop"; }, 4000);
+          return;
+        }
+        await resourceAction("stop", name, bS); loadResources();
+      });
+      act.appendChild(bR); act.appendChild(bS);
+    } else {
+      const bG = rowButton("Start", "btn btn-sm btn-primary", "rstart:" + name);
+      bG.addEventListener("click", async function () { await resourceAction("start", name, bG); loadResources(); });
+      act.appendChild(bG);
+    }
+    row.appendChild(text); row.appendChild(act);
+    return row;
+  }
+  async function resToggle(name, on, box, force) {
+    box.disabled = true;
+    const r = await api("POST", "/v1/resources/startup", { resource: name, enabled: on, force: force });
+    box.disabled = false;
+    const msg = el("res-msg");
+    if (r.status === 409 && r.data && Array.isArray(r.data.needed_by)) {
+      box.checked = true;
+      setMsg(msg, "Can't switch off " + name + ": " + r.data.needed_by.join(", ") + " need it. Switch those off first.", "err");
+      return;
+    }
+    if (!r.ok) { box.checked = !on; setMsg(msg, "Couldn't change the start list: " + describe(r), "err"); return; }
+    if (on) {
+      const s = await api("POST", "/v1/resource/start", { resource: name });
+      setMsg(msg, s.ok ? (name + " starts with the server and is running now.") : (name + " starts with the server from the next start. Starting it now failed: " + describe(s)), s.ok ? "ok" : "err");
+    } else {
+      setMsg(msg, name + " won't start next time. It keeps running until then; press Stop to stop it now.", "ok");
+    }
+    loadResources();
+  }
+  el("res-q").addEventListener("input", function () { loadResources(); });
+  el("res-add").addEventListener("click", function () {
+    const b = el("res-add-box"); b.hidden = !b.hidden;
+    if (!b.hidden) { b.scrollIntoView({ behavior: "smooth", block: "start" }); }
+  });
+  el("gh-form").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    const m = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100}?)(?:\.git)?\/?$/.exec(el("gh-url").value.trim());
+    if (!m) { setMsg(el("sc-msg"), "Paste a link like https://github.com/owner/repository.", "err"); return; }
+    scPrepare({ repo: m[1] + "/" + m[2] }, ev.submitter || el("gh-form").querySelector("button"));
+  });
+
   for (const btn of document.querySelectorAll(".tab-btn")) {
     btn.addEventListener("click", function () {
       const target = btn.dataset.tab;
@@ -6058,6 +6223,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       }
       for (const p of document.querySelectorAll(".tab-pane")) { p.classList.toggle("hidden", p.id !== ("tab-" + target)); }
       if (target === "features") { loadFeatures(); }
+      if (target === "resources") { loadResources(); }
     });
   }
   const btnBackup = el("btn-backup");

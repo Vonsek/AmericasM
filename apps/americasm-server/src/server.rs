@@ -6985,13 +6985,45 @@ impl Server {
                         ))
                     })
                     .collect();
+                let start_list =
+                    crate::recipes::startup_list(self.config.config_path.as_deref());
+                let details: Vec<String> = self
+                    .resource_mgr
+                    .catalog()
+                    .discovered()
+                    .iter()
+                    .map(|(k, b)| {
+                        let meta = &b.manifest.resource;
+                        let fivem = b.root_dir.join("fxmanifest.lua").is_file()
+                            || b.root_dir.join("__resource.lua").is_file();
+                        let deps: Vec<String> = meta
+                            .dependencies
+                            .iter()
+                            .map(|d| format!(r#""{}""#, escape_json_str(&d.name)))
+                            .collect();
+                        let in_list = start_list
+                            .as_ref()
+                            .map_or("null", |l| if l.iter().any(|r| r == k) { "true" } else { "false" });
+                        format!(
+                            r#"{{"name":"{}","description":"{}","author":"{}","version":"{}","running":{},"start_list":{in_list},"dependencies":[{}],"group":"{}","from_fivem":{fivem}}}"#,
+                            escape_json_str(k),
+                            escape_json_str(&meta.description),
+                            escape_json_str(&meta.author),
+                            escape_json_str(&meta.version),
+                            running_names.contains(k),
+                            deps.join(","),
+                            crate::recipes::resource_group(k, fivem),
+                        )
+                    })
+                    .collect();
                 (
                     200,
                     format!(
-                        r#"{{"running":[{}],"discovered":[{}],"metrics":[{}]}}"#,
+                        r#"{{"running":[{}],"discovered":[{}],"metrics":[{}],"details":[{}]}}"#,
                         running.join(","),
                         discovered.join(","),
                         metrics.join(","),
+                        details.join(","),
                     ),
                 )
             }
@@ -7058,6 +7090,52 @@ impl Server {
                 self.log_buffer
                     .to_json_page(since, before, limit, &level, &target),
             ),
+            AdminApiRequest::SetResourceStartup {
+                resource,
+                enabled,
+                force,
+            } => {
+                let deps_of: std::collections::BTreeMap<String, Vec<String>> = self
+                    .resource_mgr
+                    .catalog()
+                    .discovered()
+                    .iter()
+                    .map(|(k, b)| {
+                        (
+                            k.clone(),
+                            b.manifest
+                                .resource
+                                .dependencies
+                                .iter()
+                                .map(|d| d.name.clone())
+                                .collect(),
+                        )
+                    })
+                    .collect();
+                if enabled && !deps_of.contains_key(&resource) {
+                    return (
+                        404,
+                        r#"{"ok":false,"error":"That resource isn't in the resources folder"}"#
+                            .to_owned(),
+                    );
+                }
+                let out = crate::recipes::set_startup_enabled(
+                    self.config.config_path.as_deref(),
+                    &resource,
+                    enabled,
+                    force,
+                    &deps_of,
+                );
+                if out.0 == 200 {
+                    self.audit_log.record(
+                        "admin_http",
+                        "resource_startup",
+                        &resource,
+                        format!("enabled={enabled}"),
+                    );
+                }
+                out
+            }
             AdminApiRequest::Problems => (
                 200,
                 crate::friendly_errors::problems_json(

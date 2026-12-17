@@ -221,11 +221,7 @@ pub fn apply_recipe(path: Option<&Path>, resources_dir: &Path, recipe: Recipe) -
     }
     let before = parse_config_text(path, &existing);
     let mut updates = recipe.settings();
-    updates.push((
-        "resources",
-        &["enabled_resources"],
-        toml_list(&resources),
-    ));
+    updates.push(("resources", &["enabled_resources"], toml_list(&resources)));
     if recipe == Recipe::Roleplay {
         // EMS on duty needs asx-jobs to grant /revive. Keep whatever was already allowed.
         let mut mutate = before.allow_ace_mutate_resources.clone();
@@ -248,7 +244,10 @@ pub fn apply_recipe(path: Option<&Path>, resources_dir: &Path, recipe: Recipe) -
         &check.enabled_resources
     };
     if *listed != resources || !check.disabled_resources.is_empty() {
-        return json_err(409, "Could not verify the new config file. Nothing was changed.");
+        return json_err(
+            409,
+            "Could not verify the new config file. Nothing was changed.",
+        );
     }
     let race_added = if recipe == Recipe::Race {
         match write_race_resource(resources_dir) {
@@ -258,11 +257,17 @@ pub fn apply_recipe(path: Option<&Path>, resources_dir: &Path, recipe: Recipe) -
     } else {
         false
     };
-    let mut backup_name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    let mut backup_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
     backup_name.push(".before-recipe");
     let backup = path.with_file_name(backup_name);
     if crate::config::write_private_file(&backup, existing.as_bytes()).is_err() {
-        return json_err(500, "Could not save a backup of the config file. Nothing was changed.");
+        return json_err(
+            500,
+            "Could not save a backup of the config file. Nothing was changed.",
+        );
     }
     if write_config_atomically(path, &next).is_err() {
         return json_err(500, "Could not save the config file");
@@ -279,9 +284,151 @@ pub fn apply_recipe(path: Option<&Path>, resources_dir: &Path, recipe: Recipe) -
             resources.len(),
             backup
                 .file_name()
-                .map(|n| n.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\""))
+                .map(|n| n
+                    .to_string_lossy()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\""))
                 .unwrap_or_default()
         ),
+    )
+}
+
+/// The start list as the config file says now (not as it was when the server started).
+pub fn startup_list(path: Option<&Path>) -> Option<Vec<String>> {
+    let path = path?;
+    let text = fs::read_to_string(path).ok()?;
+    let cfg = parse_config_text(path, &text);
+    Some(if crate::server_cfg::is_cfg_path(path) {
+        cfg.ensured_resources
+    } else {
+        cfg.enabled_resources
+    })
+}
+
+/// The group a resource is shown in on the resources page.
+pub fn resource_group(name: &str, from_fivem: bool) -> &'static str {
+    const CORE: &[&str] = &[
+        "americasm-lib",
+        "americasm-permissions",
+        "americasm-core-ui",
+        "americasm-loadingscreen",
+        "americasm-spawnmanager",
+        "americasm-chat",
+        "americasm-admin",
+        "americasm-admin-menu",
+        "americasm-queue",
+        "americasm-resmon",
+        "americasm-voice-ui",
+        "americasm-mysql",
+        "americasm-welcome",
+    ];
+    if from_fivem {
+        "FiveM imports"
+    } else if CORE.contains(&name) {
+        "Core"
+    } else if name.starts_with("asx-") {
+        "Roleplay"
+    } else if name.starts_with("example") || name.contains("-example") {
+        "Examples"
+    } else {
+        "Gameplay"
+    }
+}
+
+/// Switches one resource on or off in the startup list of the `server.cfg` or `server.toml` at
+/// `path` (the resources page in the panel). Only that list changes; running resources are not
+/// touched here. `deps_of` maps each known resource to the resources it needs, so switching off
+/// one that others in the list need is refused unless `force` is set.
+pub fn set_startup_enabled(
+    path: Option<&Path>,
+    name: &str,
+    enabled: bool,
+    force: bool,
+    deps_of: &std::collections::BTreeMap<String, Vec<String>>,
+) -> (u16, String) {
+    let is_cfg = path.is_some_and(crate::server_cfg::is_cfg_path);
+    let Some(path) = path.filter(|p| {
+        is_cfg
+            || p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+    }) else {
+        return json_err(
+            409,
+            "This server reads another config file. Edit its start list there.",
+        );
+    };
+    if name.is_empty() {
+        return json_err(400, "Name a resource");
+    }
+    let Ok(existing) = fs::read_to_string(path) else {
+        return json_err(409, "Cannot read the existing config file");
+    };
+    if is_cfg && crate::server_cfg::cfg_resource_list_is_custom(&existing) {
+        return json_err(
+            409,
+            "This server.cfg uses exec, stop or ensure [folder]. Edit its start list directly.",
+        );
+    }
+    let before = parse_config_text(path, &existing);
+    let mut list: Vec<String> = if is_cfg {
+        before.ensured_resources.clone()
+    } else {
+        before.enabled_resources.clone()
+    };
+    let present = list.iter().any(|r| r == name);
+    if enabled == present {
+        return (
+            200,
+            format!(
+                r#"{{"ok":true,"changed":false,"enabled":{enabled},"restart_required":false}}"#
+            ),
+        );
+    }
+    if enabled {
+        list.push(name.to_owned());
+    } else {
+        let needed_by: Vec<&str> = list
+            .iter()
+            .filter(|r| r.as_str() != name)
+            .filter(|r| deps_of.get(*r).is_some_and(|d| d.iter().any(|x| x == name)))
+            .map(String::as_str)
+            .collect();
+        if !needed_by.is_empty() && !force {
+            return (
+                409,
+                format!(
+                    r#"{{"ok":false,"error":"{} needs it. Switch those off first.","needed_by":[{}]}}"#,
+                    needed_by.join(", "),
+                    needed_by
+                        .iter()
+                        .map(|n| format!("\"{n}\""))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+            );
+        }
+        list.retain(|r| r != name);
+    }
+    let updates = vec![("resources", &["enabled_resources"][..], toml_list(&list))];
+    let next = patch_config_text(path, &existing, &updates);
+    let check = parse_config_text(path, &next);
+    let listed = if is_cfg {
+        &check.ensured_resources
+    } else {
+        &check.enabled_resources
+    };
+    if *listed != list {
+        return json_err(
+            409,
+            "Could not verify the new config file. Nothing was changed.",
+        );
+    }
+    if write_config_atomically(path, &next).is_err() {
+        return json_err(500, "Could not save the config file");
+    }
+    (
+        200,
+        format!(r#"{{"ok":true,"changed":true,"enabled":{enabled},"restart_required":false}}"#),
     )
 }
 
@@ -370,7 +517,10 @@ mod tests {
         let (status, body) = apply_recipe(Some(&cfg), &dir.join("resources"), Recipe::Race);
         assert_eq!(status, 200, "{body}");
         assert!(body.contains(r#""race_added":false"#));
-        assert_eq!(fs::read_to_string(race.join("resource.toml")).unwrap(), "mine");
+        assert_eq!(
+            fs::read_to_string(race.join("resource.toml")).unwrap(),
+            "mine"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -385,12 +535,21 @@ mod tests {
             let (status, body) = apply_recipe(Some(&cfg), &dir.join("resources"), recipe);
             assert_eq!(status, 200, "{body}");
             let text = fs::read_to_string(&cfg).unwrap();
-            assert!(text.starts_with("# my server\r\nsv_hostname \"My Server\" # name\r\nensure "), "{text}");
-            assert!(text.contains("\r\nonesync on\r\n"), "other lines stay: {text}");
+            assert!(
+                text.starts_with("# my server\r\nsv_hostname \"My Server\" # name\r\nensure "),
+                "{text}"
+            );
+            assert!(
+                text.contains("\r\nonesync on\r\n"),
+                "other lines stay: {text}"
+            );
             let parsed = ServerConfig::parse_cfg(&text);
             assert_eq!(parsed.ensured_resources, recipe.resources());
             assert_eq!(parsed.name, "My Server");
-            assert_eq!(fs::read_to_string(dir.join("server.cfg.before-recipe")).unwrap(), base);
+            assert_eq!(
+                fs::read_to_string(dir.join("server.cfg.before-recipe")).unwrap(),
+                base
+            );
             let _ = fs::remove_dir_all(&dir);
         }
         let dir = temp_dir("cfg-exec");
@@ -419,10 +578,60 @@ mod tests {
         assert!(next.starts_with("# owner\n"));
         let cfg = ServerConfig::parse_cfg(&next);
         assert_eq!(cfg.preset, WorldPreset::RpStarter);
-        assert_eq!(cfg.ensured_resources, WorldPreset::RpStarter.starter_resources());
+        assert_eq!(
+            cfg.ensured_resources,
+            WorldPreset::RpStarter.starter_resources()
+        );
         assert!(cfg.whitelist_only, "owner lines stay");
         fs::write(&path, format!("{text}ensure my-own-mode\n")).unwrap();
-        assert_eq!(crate::config::stage_starter(Some(&path), WorldPreset::RpStarter).0, 409);
+        assert_eq!(
+            crate::config::stage_starter(Some(&path), WorldPreset::RpStarter).0,
+            409
+        );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_switch_adds_removes_and_protects_dependents() {
+        use std::collections::BTreeMap;
+        let dir = temp_dir("startup");
+        let cfg = dir.join("server.toml");
+        fs::write(&cfg, BASE).unwrap();
+        let mut deps = BTreeMap::new();
+        deps.insert("asx-shops".to_owned(), vec!["americasm-lib".to_owned()]);
+        deps.insert("americasm-lib".to_owned(), vec![]);
+        let (st, body) = set_startup_enabled(Some(&cfg), "asx-shops", true, false, &deps);
+        assert_eq!(st, 200, "{body}");
+        let parsed = ServerConfig::parse_toml(&fs::read_to_string(&cfg).unwrap());
+        assert_eq!(parsed.enabled_resources, ["americasm-lib", "asx-shops"]);
+        assert_eq!(parsed.name, "My Server", "other settings kept");
+        let (st, body) = set_startup_enabled(Some(&cfg), "americasm-lib", false, false, &deps);
+        assert_eq!(st, 409, "{body}");
+        assert!(body.contains("asx-shops"));
+        let (st, _) = set_startup_enabled(Some(&cfg), "asx-shops", false, false, &deps);
+        assert_eq!(st, 200);
+        let (st, body) = set_startup_enabled(Some(&cfg), "asx-shops", false, false, &deps);
+        assert!(st == 200 && body.contains(r#""changed":false"#));
+        let parsed = ServerConfig::parse_toml(&fs::read_to_string(&cfg).unwrap());
+        assert_eq!(parsed.enabled_resources, ["americasm-lib"]);
+    }
+
+    #[test]
+    fn startup_switch_works_on_server_cfg() {
+        use std::collections::BTreeMap;
+        let dir = temp_dir("startup-cfg");
+        let cfg = dir.join("server.cfg");
+        fs::write(
+            &cfg,
+            "sv_hostname \"Cfg Town\"\nensure americasm-lib\nensure americasm-chat\n",
+        )
+        .unwrap();
+        let (st, body) =
+            set_startup_enabled(Some(&cfg), "americasm-chat", false, false, &BTreeMap::new());
+        assert_eq!(st, 200, "{body}");
+        let text = fs::read_to_string(&cfg).unwrap();
+        let parsed = ServerConfig::parse_cfg(&text);
+        assert_eq!(parsed.ensured_resources, ["americasm-lib"]);
+        assert_eq!(parsed.name, "Cfg Town");
     }
 }
