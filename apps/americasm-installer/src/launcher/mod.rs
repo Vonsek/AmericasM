@@ -447,6 +447,10 @@ pub struct State {
     /// The player's answer to "send anonymous bug reports?" (Ask shows the popup).
     pub bug_consent: americasm_installer::bug_report::Consent,
     bug_rx: Option<Receiver<americasm_installer::bug_report::RunOutcome>>,
+    /// How the last game session ended, when it ended badly (shown once as a popup).
+    pub crash_notice: Option<americasm_installer::session_health::CrashNotice>,
+    /// "Send this crash" running on a worker thread.
+    crash_send_rx: Option<Receiver<Result<(), String>>>,
     pub onboarding_dismissed: bool,
     pub onboarding_active: bool,
     pub force_show_onboarding: bool,
@@ -650,6 +654,18 @@ impl State {
                 )
             },
             bug_rx: None,
+            // Settles the last game session first, so its crash shows here and its counts and
+            // crash go out with this start's bug report.
+            crash_notice: if cfg!(test) {
+                None
+            } else {
+                AppDataLayout::resolve().and_then(|l| {
+                    use americasm_installer::session_health as sh;
+                    let _ = sh::finish_previous(&l.app_dir, &super::process_running);
+                    sh::load_notice(&l.app_dir)
+                })
+            },
+            crash_send_rx: None,
             onboarding_dismissed,
             onboarding_active: false,
             force_show_onboarding: false,
@@ -850,7 +866,93 @@ impl State {
         });
     }
 
+    /// The crash notice's buttons.
+    fn crash_notice_action(&mut self, id: Id) {
+        use americasm_installer::session_health as sh;
+        let Some(notice) = self.crash_notice.clone() else {
+            return;
+        };
+        let app_dir = AppDataLayout::resolve().map(|l| l.app_dir);
+        match id {
+            Id::CrashNoticeCopy => {
+                let text = if notice.crash_id.is_empty() {
+                    format!(
+                        "AmericasM {} closed unexpectedly {} ({}).",
+                        notice.client_version,
+                        notice.stage_words(),
+                        notice.when_utc
+                    )
+                } else {
+                    format!(
+                        "AmericasM {} crash ID: {} ({})",
+                        notice.client_version, notice.crash_id, notice.signature
+                    )
+                };
+                self.copy(&text, "Crash ID");
+            }
+            Id::CrashNoticeSend => {
+                if notice.sent || self.crash_send_rx.is_some() {
+                    return;
+                }
+                let Some((_, logs, _)) = self.bug_report_paths() else {
+                    self.toast("Couldn't find the game's logs.", ToastKind::Error);
+                    return;
+                };
+                let (tx, rx) = mpsc::channel();
+                self.crash_send_rx = Some(rx);
+                let hwnd = self.hwnd as usize;
+                std::thread::spawn(move || {
+                    let r = americasm_installer::bug_report::send_crash_now(
+                        &notice,
+                        &logs,
+                        &americasm_installer::bug_report::send_report,
+                    );
+                    let _ = tx.send(r);
+                    unsafe {
+                        PostMessageW(hwnd as HWND, WM_APP_BUG_REPORTS, 0, 0);
+                    }
+                });
+            }
+            Id::CrashNoticeClose => {
+                if let Some(d) = &app_dir {
+                    sh::dismiss_notice(d);
+                }
+                self.crash_notice = None;
+            }
+            _ => {}
+        }
+        self.invalidate();
+    }
+
+    /// "Send this crash" is on its way.
+    pub fn crash_sending(&self) -> bool {
+        self.crash_send_rx.is_some()
+    }
+
+    fn apply_crash_send(&mut self) {
+        let Some(rx) = &self.crash_send_rx else { return };
+        let Ok(result) = rx.try_recv() else { return };
+        self.crash_send_rx = None;
+        match result {
+            Ok(()) => {
+                if let Some(d) = AppDataLayout::resolve().map(|l| l.app_dir) {
+                    americasm_installer::session_health::mark_notice_sent(&d);
+                }
+                if let Some(n) = &mut self.crash_notice {
+                    n.sent = true;
+                }
+                self.toast(
+                    "Crash sent to the developers. Thanks for helping!",
+                    ToastKind::Success,
+                );
+            }
+            Err(e) => self.toast(format!("Couldn't send the crash: {e}"), ToastKind::Error),
+        }
+        self.invalidate();
+    }
+
     fn apply_bug_reports(&mut self) {
+        self.apply_crash_send();
         let Some(rx) = &self.bug_rx else { return };
         let Ok(out) = rx.try_recv() else { return };
         self.bug_rx = None;
@@ -2858,6 +2960,9 @@ impl State {
             ),
             Id::BugConsentYes => self.set_bug_consent(true),
             Id::BugConsentNo => self.set_bug_consent(false),
+            Id::CrashNoticeCopy | Id::CrashNoticeSend | Id::CrashNoticeClose => {
+                self.crash_notice_action(id)
+            }
             Id::Recent(i) => {
                 if let Some(e) = self.recents().get(i).map(|e| e.endpoint.clone()) {
                     self.connect(&e);
