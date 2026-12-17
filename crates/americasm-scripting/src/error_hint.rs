@@ -171,14 +171,62 @@ fn edit_distance(a: &str, b: &str, cap: usize) -> usize {
     prev[b.len()]
 }
 
+/// FiveM natives scripts call most (from the FiveM corpus), which the FiveM layer provides
+/// but the built-in API docs do not list, so typos of them get a "did you mean" too.
+const COMMON_FIVEM_NAMES: &[&str] = &[
+    "PlayerPedId",
+    "PlayerId",
+    "GetPlayerPed",
+    "GetPlayerServerId",
+    "GetPlayerFromServerId",
+    "GetEntityCoords",
+    "SetEntityCoords",
+    "GetEntityHeading",
+    "SetEntityHeading",
+    "GetEntityModel",
+    "GetEntityHealth",
+    "SetEntityHealth",
+    "DoesEntityExist",
+    "FreezeEntityPosition",
+    "GetVehiclePedIsIn",
+    "IsPedInAnyVehicle",
+    "GetHashKey",
+    "RequestModel",
+    "HasModelLoaded",
+    "SetModelAsNoLongerNeeded",
+    "CreateVehicle",
+    "CreatePed",
+    "CreateObject",
+    "DeleteEntity",
+    "TaskPlayAnim",
+    "RequestAnimDict",
+    "HasAnimDictLoaded",
+    "ClearPedTasks",
+    "IsControlJustPressed",
+    "IsControlPressed",
+    "DisableControlAction",
+    "GetGameTimer",
+    "NetworkGetNetworkIdFromEntity",
+    "NetworkGetEntityFromNetworkId",
+    "SetNuiFocus",
+    "SendNUIMessage",
+    "RegisterNUICallback",
+    "DrawMarker",
+    "GetVehicleNumberPlateText",
+    "SetVehicleNumberPlateText",
+];
+
 /// The documented API name closest to `name` (same name in other case, or up to two edits).
 pub fn did_you_mean(name: &str) -> Option<&'static str> {
     if name.len() < 4 {
         return None;
     }
     let mut best: Option<(usize, &'static str)> = None;
-    for entry in crate::docs::BUILTIN_API_DOCS {
-        let cand = entry.name;
+    let candidates = crate::docs::BUILTIN_API_DOCS
+        .iter()
+        .map(|e| e.name)
+        .chain(COMMON_FIVEM_NAMES.iter().copied());
+    for cand in candidates {
         if cand == name || !cand.starts_with(|c: char| c.is_ascii_uppercase()) {
             continue;
         }
@@ -302,7 +350,7 @@ mod tests {
         assert!(!out.contains("(at "), "location already leads the message: {out}");
         let cs = explain("NullReferenceException: x\n   at A.B() in C:\\s\\Main.cs:line 9");
         assert!(cs.contains("(at Main.cs:9)"), "{cs}");
-        assert!(out.contains("Hint: GetPlayerPedd is not available here"), "{out}");
+        assert!(out.contains("Hint: did you mean GetPlayerPed?"), "{out}");
         assert!(explain("x").eq("x"));
         assert_eq!(explain(&out), out, "explaining twice must not repeat the note");
         assert!(hint("TypeError: Cannot read properties of undefined (reading 'x')").is_some());
@@ -323,6 +371,8 @@ mod tests {
         assert!(local.contains("Hint: this function does not exist"), "{local}");
         let lower = explain("shop/s.lua:1: attempt to call a nil value (global 'helper')");
         assert!(lower.contains("Hint: this function does not exist"), "{lower}");
+        let native = explain("c.lua:4: attempt to call a nil value (global 'GetEntityCoord')");
+        assert!(native.contains("did you mean GetEntityCoords?"), "{native}");
         assert_eq!(did_you_mean("Wat"), None);
         assert_eq!(edit_distance("kitten", "sitting", 5), 3);
     }

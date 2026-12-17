@@ -72,7 +72,10 @@ impl ScriptErrorLog {
                 (resource.clone(), text, key)
             }
             ScriptError::Runtime { resource, message } => {
-                let text = format!("ERROR: {message}");
+                let text = format!(
+                    "ERROR: {}",
+                    americasm_scripting::error_hint::explain(message)
+                );
                 let key = format!("{resource}\n{text}");
                 (resource.clone(), text, key)
             }
@@ -150,6 +153,16 @@ mod tests {
             resource: "jobs".to_owned(),
             message: message.to_owned(),
         }
+    }
+
+    #[test]
+    fn a_misspelled_native_gets_its_hint_in_f8() {
+        let mut log = ScriptErrorLog::default();
+        let err = runtime_error(
+            "client.lua:4: attempt to call a nil value (global 'GetEntityCoord')",
+        );
+        let lines = log.lines(&err, &[], Instant::now());
+        assert!(lines[0].1.contains("did you mean GetEntityCoords?"), "{}", lines[0].1);
     }
 
     #[test]
