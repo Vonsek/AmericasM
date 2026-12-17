@@ -698,12 +698,15 @@ mod tests {
     use std::cell::RefCell;
 
     fn tmp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
+        // Only the folder name is cleaned: cleaning the whole path turned `C:\` into a
+        // relative `C_\` folder inside the crate.
+        let name = format!(
             "am-host-{tag}-{}-{:?}",
             std::process::id(),
             std::time::Instant::now()
-        ));
-        let d = PathBuf::from(d.to_string_lossy().replace([':', ' '], "_"));
+        )
+        .replace([':', ' '], "_");
+        let d = std::env::temp_dir().join(name);
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
