@@ -4012,6 +4012,13 @@ end)
         bans_path: Some(legacy_bans_path.clone()),
         resources_dir: resources_dir.clone(),
         ensured_resources: vec!["mod_b".to_owned(), "mod_a".to_owned()],
+        // Both resources run SQLite calls in onResourceStart. Under the 2 ms default a runner
+        // that preempts the thread mid-handler trips the watchdog and rolls the start back
+        // (#277); this test checks persistence and isolation, not timing.
+        lua_sandbox: americasm_script_lua::sandbox::LuaSandboxConfig {
+            hard_budget_us: 200_000,
+            ..Default::default()
+        },
         ..ServerConfig::default()
     };
     cfg.sanitize();
@@ -4150,6 +4157,10 @@ end)
         bind: "127.0.0.1:0".to_owned(),
         db_path: Some(db_path.clone()),
         resources_dir: resources_dir.clone(),
+        lua_sandbox: americasm_script_lua::sandbox::LuaSandboxConfig {
+            hard_budget_us: 200_000,
+            ..Default::default()
+        },
         ..ServerConfig::default()
     };
     let mut server2 = Server::bind(cfg2).unwrap();

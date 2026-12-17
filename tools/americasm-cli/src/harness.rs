@@ -1517,10 +1517,12 @@ end)
             app_bundle.manifest.resource.api_version,
             app_bundle.manifest.capabilities,
         );
+        // The migration fails on SQL, not on time. 250 ms tripped on stalled CI runners (24 ms
+        // and 364 ms seen, #277); 5 s still stops a script that never returns.
         let mut rt = LuaScriptRuntime::new(
             ScriptSide::Server,
             LuaSandboxConfig {
-                hard_budget_us: 250_000,
+                hard_budget_us: 5_000_000,
                 ..LuaSandboxConfig::default()
             },
         );
