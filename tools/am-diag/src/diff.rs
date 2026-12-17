@@ -71,7 +71,7 @@ fn compat_warnings(a: &Bundle, b: &Bundle) -> Vec<String> {
         "AMERICASM_IMPAIR_LATENCY_MS",
         "AMERICASM_IMPAIR_JITTER_MS",
         "AMERICASM_IMPAIR_SEED",
-        "AMERICASM_DIAG_LEVEL",
+        "AMERICASM_DIAG",
     ] {
         let (x, y) = (env_str(a, key), env_str(b, key));
         if x != y {

@@ -82,7 +82,7 @@ impl Writer {
         }
         let mut manifest = json!({
             "run_id": "synthetic", "tag": self.tag, "role": role, "level": "full",
-            "diagrun_version": 1, "os": "synthetic", "env": {"AMERICASM_DIAG_LEVEL": "full"},
+            "diagrun_version": 1, "os": "synthetic", "env": {"AMERICASM_DIAG": "full"},
         });
         if let (Value::Object(m), Value::Object(e)) = (&mut manifest, extra) {
             m.extend(e);
@@ -277,7 +277,7 @@ pub fn write(root: &Path, q: Quality, seconds: f64, seed: u64) -> Result<()> {
                 json!({"render_server_time_ms": render_t, "pos": target}),
             ),
         );
-        b.emit("interpolation", "interp", rr + 600, f, merge(e2.clone(), json!({"interp_delay_ms": 100, "render_ms": render_t, "buffer_depth": rp.snapshot_count(), "alpha": 0.5, "extrapolation_ms": 0, "accepted": true})));
+        b.emit("interpolation", "interp", rr + 600, f, merge(e2.clone(), json!({"interp_delay_ms": 100, "render_ms": render_t, "target_pos": target, "buffer_depth": rp.snapshot_count(), "alpha": 0.5, "extrapolation_ms": 0, "accepted": true})));
         b.emit(
             "timeline",
             "sync.remote.interpolate",
