@@ -1423,7 +1423,9 @@ fn featured_servers(st: &mut State, g: &mut Gfx, x: f32, y: f32, w: f32) -> f32 
         );
 
         // Top-right status pill on mini banner.
-        let badge = if is_whitelisted(e) {
+        let badge = if e.needs_update_to().is_some() {
+            Some(("Needs update", ui::WARN))
+        } else if is_whitelisted(e) {
             Some(("Whitelist", ui::BLUE))
         } else if e.lan {
             Some(("LAN", SILVER))
@@ -2241,6 +2243,13 @@ fn server_row_columns(rr: R, join_w: f32) -> RowCols {
 /// The one-line description under a server name: the owner's description, else where it
 /// was found (LAN) or its address.
 fn server_row_description(st: &State, e: &HubServerEntry) -> (String, T, C) {
+    if let Some(min) = e.needs_update_to() {
+        return (
+            needs_update_text(min),
+            left(T::new(13.5, Weight::Semi)),
+            ui::WARN,
+        );
+    }
     let desc = st
         .showcase_for(&e.endpoint)
         .description
@@ -2260,6 +2269,14 @@ fn server_row_description(st: &State, e: &HubServerEntry) -> (String, T, C) {
             TEXT_3,
         ),
     }
+}
+
+/// Why a listed server can't be joined from this launcher (heartbeat v3 `min_client_release`).
+fn needs_update_text(min: &str) -> String {
+    format!(
+        "Needs AmericasM {min} or newer (you have {}). Update to join.",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 /// Draws the bordered list panel with its "Server / Players" header strip. Returns the top
@@ -2354,7 +2371,9 @@ fn server_row(st: &mut State, g: &mut Gfx, i: usize, e: &HubServerEntry, rr: R) 
         let cw = g.measure(&text, T::new(12.0, Weight::Semi), 300.0).0 + 18.0;
         (text, cw, tip)
     });
+    let needs_update = e.needs_update_to().is_some();
     let marks_w = if trust.verified_identity { 22.0 } else { 0.0 }
+        + if needs_update { 104.0 } else { 0.0 }
         + if whitelisted { 20.0 } else { 0.0 }
         + if e.lan { 46.0 } else { 0.0 }
         + lang.as_ref().map_or(0.0, |(_, cw, _)| cw + 6.0);
@@ -2365,6 +2384,9 @@ fn server_row(st: &mut State, g: &mut Gfx, i: usize, e: &HubServerEntry, rr: R) 
     if trust.verified_identity && bx + 16.0 <= tx + tw {
         icon(g, Icon::Shield, bx, ty + 3.0, 16.0, OK);
         bx += 22.0;
+    }
+    if needs_update && bx + 98.0 <= tx + tw {
+        bx += ui::chip(g, "Needs update", bx, ty, ui::WARN, ui::WARN.a(0.14)) + 6.0;
     }
     if whitelisted && bx + 14.0 <= tx + tw {
         icon(g, Icon::Lock, bx, ty + 4.0, 14.0, TEXT_2);
@@ -2898,6 +2920,10 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         facts.push(sep.clone());
         facts.push(("Whitelist".to_owned(), TEXT_2, Weight::Regular));
     }
+    if let Some(min) = e.needs_update_to() {
+        facts.push(sep.clone());
+        facts.push((format!("Needs {min}+"), ui::WARN, Weight::Semi));
+    }
     let mut fx = tx;
     for (text, c, weight) in &facts {
         let t = T::new(14.0, *weight);
@@ -3041,6 +3067,30 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     } else {
         f.side_y
     };
+
+    // A server that needs a newer AmericasM: say so before the player presses Join.
+    if let Some(min) = e.needs_update_to() {
+        let text = needs_update_text(min);
+        let nt = ts::SMALL.wrap(1.45);
+        let nh = g.measure(&text, nt, inner - 26.0).1;
+        let r = R::new(sx, sy, sw, 14.0 + 22.0 + nh + 16.0);
+        g.round(r, 10.0, AMBER_BG);
+        g.round_stroke(r, 10.0, AMBER_BORDER, 1.0);
+        icon(g, Icon::Alert, r.x + 14.0, r.y + 15.0, 17.0, AMBER);
+        g.text(
+            "Needs update",
+            R::new(r.x + 40.0, r.y + 13.0, inner, 22.0),
+            left(T::new(13.5, Weight::Semi)),
+            AMBER,
+        );
+        g.text(
+            &text,
+            R::new(r.x + 40.0, r.y + 36.0, inner - 26.0, nh + 4.0),
+            nt,
+            TEXT_2,
+        );
+        sy = r.bottom() + DETAIL_CARD_GAP;
+    }
 
     // Whitelist notice, or the in-launcher application status for servers that take them.
     if supports_f02 {

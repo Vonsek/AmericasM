@@ -958,7 +958,10 @@ impl State {
                     };
                 }
                 Update::Finished => finished = true,
-                Update::Trust(_) | Update::Locales(_) | Update::Status(_) => {}
+                Update::Trust(_)
+                | Update::Locales(_)
+                | Update::ClientNeeds(_)
+                | Update::Status(_) => {}
             }
             let fired = self.alert_tracker.ingest_refresh_update(&update, now);
             if !fired.is_empty() {

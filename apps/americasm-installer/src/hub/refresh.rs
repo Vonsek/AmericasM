@@ -5,7 +5,7 @@ use super::catalog::{
     merge_internet_discovery, merge_lan_discovery,
 };
 use super::trust::{
-    MasterlistServerTrust, parse_masterlist_locale_json, parse_masterlist_trust_json,
+    MasterlistServerTrust, parse_masterlist_locale_json, parse_masterlist_min_client_json, parse_masterlist_trust_json,
 };
 use super::{
     HubPingResult, HubServerEntry, apply_ping_result, mark_ping_offline, probe_server_udp,
@@ -52,6 +52,9 @@ pub enum Update {
     /// Each listed server's language by canonical endpoint; a listed server missing here is
     /// international.
     Locales(HashMap<String, String>),
+    /// Each listed server's `min_client_release` by canonical endpoint (heartbeat v3); a listed
+    /// server missing here takes any release.
+    ClientNeeds(HashMap<String, String>),
     Status(Vec<Result<HubPingResult, String>>),
     Finished,
 }
@@ -60,7 +63,11 @@ impl Update {
     pub fn generation(&self) -> Option<u64> {
         match self {
             Self::Discovered { generation, .. } => Some(*generation),
-            Self::Trust(_) | Self::Locales(_) | Self::Status(_) | Self::Finished => None,
+            Self::Trust(_)
+            | Self::Locales(_)
+            | Self::ClientNeeds(_)
+            | Self::Status(_)
+            | Self::Finished => None,
         }
     }
 
@@ -126,6 +133,12 @@ impl Update {
                     entry.locale = locales
                         .get(&canonical_endpoint_key(&entry.endpoint))
                         .cloned();
+                }
+            }
+            Self::ClientNeeds(needs) => {
+                for entry in entries.iter_mut().filter(|e| e.listed) {
+                    entry.min_client_release =
+                        needs.get(&canonical_endpoint_key(&entry.endpoint)).cloned();
                 }
             }
             Self::Status(batch) => {
@@ -340,10 +353,12 @@ pub fn select_probe_targets<'a>(
     selected
 }
 
-/// What the directory gave: the listings, then trust and languages by canonical endpoint.
+/// What the directory gave: the listings, then trust, languages and needed client releases by
+/// canonical endpoint.
 pub type DirectoryFetch = (
     Vec<ServerListing>,
     HashMap<String, MasterlistServerTrust>,
+    HashMap<String, String>,
     HashMap<String, String>,
 );
 
@@ -384,14 +399,15 @@ pub fn fetch_masterlist_servers_and_trust(
                 {
                     let trust = parse_masterlist_trust_json(body);
                     let locales = parse_masterlist_locale_json(body);
-                    return Some((listings, trust, locales));
+                    let needs = parse_masterlist_min_client_json(body);
+                    return Some((listings, trust, locales, needs));
                 }
             }
         }
     }
     fetch_masterlist_servers(base_url, timeout)
         .ok()
-        .map(|listings| (listings, HashMap::new(), HashMap::new()))
+        .map(|listings| (listings, HashMap::new(), HashMap::new(), HashMap::new()))
 }
 
 pub fn start(
@@ -457,7 +473,7 @@ pub(crate) fn start_with_sources_and_visible(
         entries,
         visible_endpoints,
         generation,
-        move || fetch_directory().map(|v| (v, HashMap::new(), HashMap::new())),
+        move || fetch_directory().map(|v| (v, HashMap::new(), HashMap::new(), HashMap::new())),
         scan_lan,
         probe_udp,
         notify,
@@ -543,7 +559,8 @@ pub(crate) fn start_with_sources_and_trust(
                     }
                     SourceDone::Internet(listing_opt) => {
                         directory_failed = listing_opt.is_none();
-                        let (raw_listings, trust_map, locales) = listing_opt.unwrap_or_default();
+                        let (raw_listings, trust_map, locales, needs) =
+                            listing_opt.unwrap_or_default();
                         let listings = raw_listings
                             .into_iter()
                             .take(super::catalog::MAX_LISTED)
@@ -567,6 +584,9 @@ pub(crate) fn start_with_sources_and_trust(
                             return;
                         }
                         if !directory_failed && !deliver(Update::Locales(locales)) {
+                            return;
+                        }
+                        if !directory_failed && !deliver(Update::ClientNeeds(needs)) {
                             return;
                         }
                     }

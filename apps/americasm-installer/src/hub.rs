@@ -89,9 +89,17 @@ pub struct HubServerEntry {
     /// The server's one language as the directory sends it (`sets locale`), normalized.
     /// `None` is an international server.
     pub locale: Option<String>,
+    /// Heartbeat v3 `min_client_release`: the oldest AmericasM release the server lets in.
+    pub min_client_release: Option<String>,
 }
 
 impl HubServerEntry {
+    /// The release this server needs when it is newer than this launcher, else `None`.
+    pub fn needs_update_to(&self) -> Option<&str> {
+        let min = self.min_client_release.as_deref()?;
+        americasm_proto::client_needs_update(min, env!("CARGO_PKG_VERSION")).then_some(min)
+    }
+
     pub fn display_name(&self) -> &str {
         if self.name.trim().is_empty() {
             &self.endpoint

@@ -155,6 +155,7 @@ fn apply_listings(
         row.discord = meta.discord;
         // Set again by the directory's locales (`Update::Locales`) right after.
         row.locale = None;
+        row.min_client_release = None;
     }
 }
 
@@ -217,6 +218,7 @@ pub fn merge_discovery(
         saved.website = None;
         saved.discord = None;
         saved.locale = None;
+        saved.min_client_release = None;
         by_endpoint.insert(canonical_endpoint_key(&saved.endpoint), saved);
     }
     apply_listings(&mut by_endpoint, listings);
