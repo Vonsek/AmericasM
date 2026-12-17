@@ -1,19 +1,16 @@
 //! The host program's version for the mod's environment report.
 //!
 //! Many hosts (vodka, larp builds) ship without a Windows version resource, so the mod alone
-//! reports `?`. The launcher reads it once: the PE resource, else the first version-looking
-//! token of `<host> --version`, cached by path, size and modification time.
+//! reports `?`. The launcher reads it once without running the host: the PE resource, else a
+//! version in the release folder's name, cached by path, size and modification time.
 
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 /// Environment variable the mod reads (`americasm-client-asi::client_env::HOST_VERSION_ENV`).
 pub const HOST_VERSION_ENV: &str = "AMERICASM_HOST_VERSION";
 
 const CACHE_FILE: &str = "host-version.txt";
-const RUN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Host version, or `None` when neither the resource nor `--version` gives one.
 pub fn host_version(host_exe: &Path, cache_dir: Option<&Path>) -> Option<String> {
@@ -25,7 +22,7 @@ pub fn host_version(host_exe: &Path, cache_dir: Option<&Path>) -> Option<String>
     {
         return (!v.is_empty()).then(|| v.to_owned());
     }
-    let found = from_resource(host_exe).or_else(|| from_version_flag(host_exe));
+    let found = from_resource(host_exe).or_else(|| from_folder_name(host_exe));
     if let Some(dir) = cache_dir {
         let _ = std::fs::write(
             dir.join(CACHE_FILE),
@@ -66,41 +63,13 @@ fn from_resource(exe: &Path) -> Option<String> {
     americasm_aob::pe_version::version_from_pe_bytes(&buf)
 }
 
-fn from_version_flag(exe: &Path) -> Option<String> {
-    let mut cmd = Command::new(exe);
-    cmd.arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = cmd.spawn().ok()?;
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < RUN_TIMEOUT => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let mut out = String::new();
-    child
-        .stdout
-        .take()?
-        .take(4096)
-        .read_to_string(&mut out)
-        .ok()?;
-    version_token(&out)
+/// Version from the release folder's name, e.g. `...\\yotikz-v2.13\\bin\\yotikz.exe` -> `2.13`.
+/// The host is never run to ask it (plan H7).
+fn from_folder_name(exe: &Path) -> Option<String> {
+    exe.ancestors().skip(1).take(3).find_map(|dir| {
+        let name = dir.file_name()?.to_str()?;
+        version_token(&name.replace(['-', '_'], " ").replacen(" test", "-test", 1))
+    })
 }
 
 /// First token that looks like a version: starts with a digit (after an optional `v`) and has a
@@ -133,6 +102,19 @@ mod tests {
         );
         assert_eq!(version_token("usage: larp run"), None);
         assert_eq!(version_token(""), None);
+    }
+
+    #[test]
+    fn folder_names() {
+        assert_eq!(
+            from_folder_name(Path::new(r"K:/lab/yotikz-v2.13/bin/yotikz.exe")).as_deref(),
+            Some("2.13")
+        );
+        assert_eq!(
+            from_folder_name(Path::new(r"K:/lab/kelvaroq-0.3.1-test.46/native/k.exe")).as_deref(),
+            Some("0.3.1-test.46")
+        );
+        assert_eq!(from_folder_name(Path::new(r"K:/Larp Game/vodka.exe")), None);
     }
 
     #[test]
