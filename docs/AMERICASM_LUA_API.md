@@ -3167,7 +3167,7 @@ Spawns a server-authoritative replicated WorldProp (`entity_spawn` capability re
 | `opts?` | `table` | Optional `{ frozen, routing_bucket, persist, meta_json }`. |
 
 ```lua
-local propId = SpawnWorldProp('prop_roadcone02a', 12.0, 24.0, 5.0, 0.0, { frozen = true })
+local propId = SpawnWorldProp('prop_am_roadcone_01a', 12.0, 24.0, 5.0, 0.0, { frozen = true })
 ```
 
 ### `DeleteWorldProp(netId: integer) -> boolean` (`server`)
@@ -3624,6 +3624,32 @@ Reference AmericasM V2 freeroam template demonstrating @americasm-lib/init.lua c
 |---|---|---|---|
 | `exports["americasm-freeroam-template"].getWelcomeMessage` | `()` | `string` | Returns the configured freeroam welcome message. |
 
+### `americasm-gamemodes` (`v1.0.0`)
+
+Round-based game modes on any server: races, deathmatch and team deathmatch in their own world, with a lobby, countdown, scoreboard, results and a vote for the next round. Players open it with Page Up or /modes.
+
+#### Server Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["americasm-gamemodes"].RegisterMode` | `(mode: table)` | `boolean, string?` | Adds a game mode: { id, label, description, minPlayers, maxPlayers, durationSecs, teams, spawns }. Lifecycle arrives as events (gamemodes:roundStarted, gamemodes:playerKilled, gamemodes:roundEnded ...) or as functions in the table (onStart, onKill, onTick, onEnd). |
+| `exports["americasm-gamemodes"].AddScore` | `(lobbyId: integer, playerId: integer, points: number)` | `boolean` | Adds points to a player in a running round (and to their team in a team mode). |
+| `exports["americasm-gamemodes"].EndRound` | `(lobbyId: integer)` | `boolean` | Ends a running round now and shows the results. |
+| `exports["americasm-gamemodes"].GetLobby` | `(lobbyId: integer)` | `table?` | A copy of a lobby: { id, mode, state, bucket, timeLeft, players = { ids }, scores = { { id, score, kills, deaths, team } }, teamScores = { red, blue } }. |
+| `exports["americasm-gamemodes"].GetPlayerLobby` | `(playerId: integer)` | `integer?` | The lobby a player is in, if any. |
+| `exports["americasm-gamemodes"].JoinMode` | `(playerId: integer, modeId: string)` | `boolean, string?` | Puts a player in the queue for a mode. |
+| `exports["americasm-gamemodes"].LeaveLobby` | `(playerId: integer)` | `boolean` | Takes a player out of their lobby and back to where they were. |
+| `exports["americasm-gamemodes"].ListModes` | `()` | `table[]` | The registered modes: { id, label, description, minPlayers, maxPlayers }. |
+| `exports["americasm-gamemodes"].RegisterRaceTrack` | `(id: string, label: string, track: table)` | `boolean, string?` | Adds a race track as its own mode `race_<id>` in the menu and the vote: { radius?, grid = { {x, y, z, heading} }, checkpoints = { {x, y, z, label?} } }. Studio calls this on Publish. |
+| `exports["americasm-gamemodes"].RemoveMode` | `(modeId: string)` | `boolean, string?` | Takes a mode out of the menu and the vote (refused while a round of it runs). |
+
+#### Client Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["americasm-gamemodes"].OpenMenu` | `()` | `boolean` | Opens the game modes menu. |
+| `exports["americasm-gamemodes"].IsInRound` | `()` | `boolean` | True while the local player is in a running round. |
+
 ### `americasm-garage` (`v2.0.0`)
 
 Persistent SQLite personal vehicle garages with map blips, 3D markers, [E] lib.target NUI garage menu & SpawnServerVehicle
@@ -3934,6 +3960,19 @@ Authoritative Harbor/Westside spawn point & ServerRespawn coordinator with RPC s
 | Export | Signature | Returns | Description |
 |---|---|---|---|
 | `exports["americasm-spawnmanager"].getLastSpawn` | `()` | `table?` | Returns the most recent ServerRespawn directive received by the client. |
+
+### `americasm-studio` (`v1.0.0`)
+
+Build the world in game: place props and vehicles, build race tracks, save scenes on the server and publish them for everyone. Players with the ACE studio.edit open it with /studio.
+
+#### Server Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["americasm-studio"].ListScenes` | `()` | `table[]` | Saved scenes: { id, name, kind, author, objects, published }. |
+| `exports["americasm-studio"].GetScene` | `(id: string)` | `table?` | A saved scene: { id, name, kind, objects = { {t, m, x, y, z, h} }, grid, checkpoints, published }. |
+| `exports["americasm-studio"].PublishScene` | `(id: string)` | `boolean, string?` | Shows a scene to everyone (and a race in game modes). Survives restarts. |
+| `exports["americasm-studio"].UnpublishScene` | `(id: string)` | `boolean` | Takes a published scene away again. |
 
 ### `americasm-target` (`v1.0.0`)
 

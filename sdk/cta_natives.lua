@@ -188,6 +188,20 @@ lib = {}
 ---@class AmericasmExports_americasm_freeroam_template
 ---@field getWelcomeMessage fun(): string Returns the configured freeroam welcome message.
 
+---@class AmericasmExports_americasm_gamemodes
+---@field AddScore fun(lobbyId: integer, playerId: integer, points: number): boolean Adds points to a player in a running round (and to their team in a team mode).
+---@field EndRound fun(lobbyId: integer): boolean Ends a running round now and shows the results.
+---@field GetLobby fun(lobbyId: integer): table? A copy of a lobby: { id, mode, state, bucket, timeLeft, players = { ids }, scores = { { id, score, kills, deaths, team } }, teamScores = { red, blue } }.
+---@field GetPlayerLobby fun(playerId: integer): integer? The lobby a player is in, if any.
+---@field IsInRound fun(): boolean True while the local player is in a running round.
+---@field JoinMode fun(playerId: integer, modeId: string): boolean, string? Puts a player in the queue for a mode.
+---@field LeaveLobby fun(playerId: integer): boolean Takes a player out of their lobby and back to where they were.
+---@field ListModes fun(): table[] The registered modes: { id, label, description, minPlayers, maxPlayers }.
+---@field OpenMenu fun(): boolean Opens the game modes menu.
+---@field RegisterMode fun(mode: table): boolean, string? Adds a game mode: { id, label, description, minPlayers, maxPlayers, durationSecs, teams, spawns }. Lifecycle arrives as events (gamemodes:roundStarted, gamemodes:playerKilled, gamemodes:roundEnded ...) or as functions in the table (onStart, onKill, onTick, onEnd).
+---@field RegisterRaceTrack fun(id: string, label: string, track: table): boolean, string? Adds a race track as its own mode `race_<id>` in the menu and the vote: { radius?, grid = { {x, y, z, heading} }, checkpoints = { {x, y, z, label?} } }. Studio calls this on Publish.
+---@field RemoveMode fun(modeId: string): boolean, string? Takes a mode out of the menu and the vote (refused while a round of it runs).
+
 ---@class AmericasmExports_americasm_garage
 ---@field GetCachedGarageVehicles fun(): table[] Returns locally cached list of the player's garage vehicles.
 ---@field GetOwnedVehicles fun(src: integer): table Returns all persisted vehicles owned by a player.
@@ -339,6 +353,12 @@ lib = {}
 ---@field getSpawnPoints fun(): table[] Returns all configured Harbor/Westside spawn point definitions.
 ---@field pickSpawnPoint fun(requestedId?: string): table Selects a requested or round-robin spawn point.
 ---@field requestRespawn fun(playerId: integer, requestedSpawnId?: string): table? Authoritatively respawns a player at the chosen spawn point.
+
+---@class AmericasmExports_americasm_studio
+---@field GetScene fun(id: string): table? A saved scene: { id, name, kind, objects = { {t, m, x, y, z, h} }, grid, checkpoints, published }.
+---@field ListScenes fun(): table[] Saved scenes: { id, name, kind, author, objects, published }.
+---@field PublishScene fun(id: string): boolean, string? Shows a scene to everyone (and a race in game modes). Survives restarts.
+---@field UnpublishScene fun(id: string): boolean Takes a published scene away again.
 
 ---@class AmericasmExports_americasm_target
 ---@field AddBoxZone fun(name: string, center: vector3, length: number, width: number, zoneOptions: table, targetOptions: table): integer qb-target: a box zone (heading, minZ, maxZ in zoneOptions).
@@ -568,6 +588,7 @@ lib = {}
 ---@field ["americasm-economy"] AmericasmExports_americasm_economy
 ---@field ["americasm-emotes"] AmericasmExports_americasm_emotes
 ---@field ["americasm-freeroam-template"] AmericasmExports_americasm_freeroam_template
+---@field ["americasm-gamemodes"] AmericasmExports_americasm_gamemodes
 ---@field ["americasm-garage"] AmericasmExports_americasm_garage
 ---@field ["americasm-inventory"] AmericasmExports_americasm_inventory
 ---@field ["americasm-jobs-starter"] AmericasmExports_americasm_jobs_starter
@@ -582,6 +603,7 @@ lib = {}
 ---@field ["americasm-resmon"] AmericasmExports_americasm_resmon
 ---@field ["americasm-shops"] AmericasmExports_americasm_shops
 ---@field ["americasm-spawnmanager"] AmericasmExports_americasm_spawnmanager
+---@field ["americasm-studio"] AmericasmExports_americasm_studio
 ---@field ["americasm-target"] AmericasmExports_americasm_target
 ---@field ["americasm-tuning"] AmericasmExports_americasm_tuning
 ---@field ["americasm-vehicles"] AmericasmExports_americasm_vehicles

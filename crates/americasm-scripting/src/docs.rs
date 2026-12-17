@@ -3230,7 +3230,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
             },
         ],
         returns: "integer",
-        example: "local propId = SpawnWorldProp('prop_roadcone02a', 12.0, 24.0, 5.0, 0.0, { frozen = true })",
+        example: "local propId = SpawnWorldProp('prop_am_roadcone_01a', 12.0, 24.0, 5.0, 0.0, { frozen = true })",
     },
     ApiDocEntry {
         name: "DeleteWorldProp",

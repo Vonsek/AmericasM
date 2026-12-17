@@ -3,7 +3,7 @@
     "events": 26,
     "functions": 265,
     "natives": 2116,
-    "resources": 46
+    "resources": 48
   },
   "events": [
     {
@@ -3847,7 +3847,7 @@
     },
     {
       "category": "World",
-      "example": "local propId = SpawnWorldProp('prop_roadcone02a', 12.0, 24.0, 5.0, 0.0, { frozen = true })",
+      "example": "local propId = SpawnWorldProp('prop_am_roadcone_01a', 12.0, 24.0, 5.0, 0.0, { frozen = true })",
       "name": "SpawnWorldProp",
       "params": [
         {
@@ -45737,6 +45737,110 @@
     {
       "client": [
         {
+          "description": "Opens the game modes menu.",
+          "name": "OpenMenu",
+          "params": [],
+          "returns": "boolean"
+        },
+        {
+          "description": "True while the local player is in a running round.",
+          "name": "IsInRound",
+          "params": [],
+          "returns": "boolean"
+        }
+      ],
+      "description": "Round-based game modes on any server: races, deathmatch and team deathmatch in their own world, with a lobby, countdown, scoreboard, results and a vote for the next round. Players open it with Page Up or /modes.",
+      "resource": "americasm-gamemodes",
+      "server": [
+        {
+          "description": "Adds a game mode: { id, label, description, minPlayers, maxPlayers, durationSecs, teams, spawns }. Lifecycle arrives as events (gamemodes:roundStarted, gamemodes:playerKilled, gamemodes:roundEnded ...) or as functions in the table (onStart, onKill, onTick, onEnd).",
+          "name": "RegisterMode",
+          "params": [
+            "mode: table"
+          ],
+          "returns": "boolean, string?"
+        },
+        {
+          "description": "Adds points to a player in a running round (and to their team in a team mode).",
+          "name": "AddScore",
+          "params": [
+            "lobbyId: integer",
+            "playerId: integer",
+            "points: number"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "Ends a running round now and shows the results.",
+          "name": "EndRound",
+          "params": [
+            "lobbyId: integer"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "A copy of a lobby: { id, mode, state, bucket, timeLeft, players = { ids }, scores = { { id, score, kills, deaths, team } }, teamScores = { red, blue } }.",
+          "name": "GetLobby",
+          "params": [
+            "lobbyId: integer"
+          ],
+          "returns": "table?"
+        },
+        {
+          "description": "The lobby a player is in, if any.",
+          "name": "GetPlayerLobby",
+          "params": [
+            "playerId: integer"
+          ],
+          "returns": "integer?"
+        },
+        {
+          "description": "Puts a player in the queue for a mode.",
+          "name": "JoinMode",
+          "params": [
+            "playerId: integer",
+            "modeId: string"
+          ],
+          "returns": "boolean, string?"
+        },
+        {
+          "description": "Takes a player out of their lobby and back to where they were.",
+          "name": "LeaveLobby",
+          "params": [
+            "playerId: integer"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "The registered modes: { id, label, description, minPlayers, maxPlayers }.",
+          "name": "ListModes",
+          "params": [],
+          "returns": "table[]"
+        },
+        {
+          "description": "Adds a race track as its own mode `race_<id>` in the menu and the vote: { radius?, grid = { {x, y, z, heading} }, checkpoints = { {x, y, z, label?} } }. Studio calls this on Publish.",
+          "name": "RegisterRaceTrack",
+          "params": [
+            "id: string",
+            "label: string",
+            "track: table"
+          ],
+          "returns": "boolean, string?"
+        },
+        {
+          "description": "Takes a mode out of the menu and the vote (refused while a round of it runs).",
+          "name": "RemoveMode",
+          "params": [
+            "modeId: string"
+          ],
+          "returns": "boolean, string?"
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "client": [
+        {
           "description": "Returns locally cached list of the player's garage vehicles.",
           "name": "GetCachedGarageVehicles",
           "params": [],
@@ -46911,6 +47015,44 @@
         }
       ],
       "version": "2.0.0"
+    },
+    {
+      "client": [],
+      "description": "Build the world in game: place props and vehicles, build race tracks, save scenes on the server and publish them for everyone. Players with the ACE studio.edit open it with /studio.",
+      "resource": "americasm-studio",
+      "server": [
+        {
+          "description": "Saved scenes: { id, name, kind, author, objects, published }.",
+          "name": "ListScenes",
+          "params": [],
+          "returns": "table[]"
+        },
+        {
+          "description": "A saved scene: { id, name, kind, objects = { {t, m, x, y, z, h} }, grid, checkpoints, published }.",
+          "name": "GetScene",
+          "params": [
+            "id: string"
+          ],
+          "returns": "table?"
+        },
+        {
+          "description": "Shows a scene to everyone (and a race in game modes). Survives restarts.",
+          "name": "PublishScene",
+          "params": [
+            "id: string"
+          ],
+          "returns": "boolean, string?"
+        },
+        {
+          "description": "Takes a published scene away again.",
+          "name": "UnpublishScene",
+          "params": [
+            "id: string"
+          ],
+          "returns": "boolean"
+        }
+      ],
+      "version": "1.0.0"
     },
     {
       "client": [

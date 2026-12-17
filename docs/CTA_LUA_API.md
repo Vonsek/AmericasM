@@ -2640,7 +2640,7 @@ Spawns a server-authoritative replicated WorldProp (`entity_spawn` capability re
 | `opts?` | `table` | Optional `{ frozen, routing_bucket, persist, meta_json }`. |
 
 ```lua
-local propId = SpawnWorldProp('prop_roadcone02a', 12.0, 24.0, 5.0, 0.0, { frozen = true })
+local propId = SpawnWorldProp('prop_am_roadcone_01a', 12.0, 24.0, 5.0, 0.0, { frozen = true })
 ```
 
 ### `DeleteWorldProp(netId: integer) -> boolean` (`server`)
