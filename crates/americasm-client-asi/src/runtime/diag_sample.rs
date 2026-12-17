@@ -128,6 +128,16 @@ pub(super) fn tick(rt: &mut AsiRuntime, local: Option<&PlayerState>, now: Instan
     if !due(&WORLD_GATE, now) {
         return;
     }
+    // Scenario validity: a run step only counts while both sides are really in the world.
+    dr::sync::scenario_state(|r| {
+        r.bool("in_creator", crate::overlay_d3d12::is_creator_open())
+            .bool("world_ready", rt.world_ready)
+            .bool("loading", !rt.entered_world_notified)
+            .bool("connected", rt.transport.status() == americasm_proto::ConnectionStatus::Connected)
+            .debug("routing_bucket", &rt.world_sync.current_routing_bucket())
+            .bool("downed", rt.local_downed)
+            .uint("remote_players", rt.transport.remote_players().len() as u64);
+    });
     dr::emit("sync", "sync.snapshot.local", |r| {
         r.bool("world_ready", rt.world_ready)
             .bool("entered_world", rt.entered_world_notified)
@@ -193,4 +203,172 @@ pub(super) fn tick(rt: &mut AsiRuntime, local: Option<&PlayerState>, now: Instan
             .debug("metaped_lru", &ws.metaped_lru_stats())
             .debug("feel_since_30s_report", ws.feel_stats());
     });
+}
+
+/// Last physical position and time per traced instance, for body speed.
+static BODY_PREV: Mutex<Option<std::collections::HashMap<usize, ([f32; 3], Instant)>>> = Mutex::new(None);
+/// Newest received sequence per remote player, for `sync.remote.receive`.
+static SEEN_SEQ: Mutex<Option<std::collections::HashMap<u16, u32>>> = Mutex::new(None);
+
+fn body_vel(ptr: usize, pos: [f32; 3], now: Instant) -> Option<[f32; 3]> {
+    let mut g = BODY_PREV.lock().ok()?;
+    let map = g.get_or_insert_with(Default::default);
+    let prev = map.insert(ptr, (pos, now));
+    let (p, at) = prev?;
+    let dt = now.saturating_duration_since(at).as_secs_f32();
+    (dt > 1e-3 && dt < 1.0).then(|| [(pos[0] - p[0]) / dt, (pos[1] - p[1]) / dt, (pos[2] - p[2]) / dt])
+}
+
+/// Per-game-tick sync trace (every tick, traced entities only; `AMERICASM_DIAG_TRACE`):
+/// local engine state, newly received remote states, and for each remote avatar and vehicle the
+/// network target the sync drew towards versus the physical body read back from the engine.
+/// Read-only: engine memory is read with the same checked readers the sync uses.
+pub(super) fn body_tick(rt: &AsiRuntime, local: Option<&PlayerState>, now: Instant) {
+    use americasm_diagrun::sync::{self, Body, Ent, Pose, Src, Stage};
+    if !dr::enabled() {
+        return;
+    }
+    sync::next_frame();
+    let t = &rt.transport;
+    let me = t.local_player_id().map(|p| u32::from(p.raw()));
+
+    if let (Some(s), Some(id)) = (local, me) {
+        let ent = Ent { model: Some(s.ped_model), ..Ent::player(id) };
+        sync::stage(
+            Stage::LocalSample,
+            &ent,
+            &Src { source_tick: Some(s.tick_ms), seq: Some(s.seq), ..Src::default() },
+            &Pose { pos: s.pos, vel: Some(s.vel), yaw_rad: Some(s.heading), rot: None },
+            |r| {
+                r.int("seat", i64::from(s.seat_idx)).str("flags", &format!("{:#x}", s.flags));
+            },
+        );
+    }
+
+    // New states from the server, per peer (all buffered ones newer than the last seen).
+    if let Ok(mut g) = SEEN_SEQ.lock() {
+        let seen = g.get_or_insert_with(Default::default);
+        for (pid, p) in t.remote_players() {
+            let key = pid.raw();
+            let last = seen.get(&key).copied();
+            let mut newest = last;
+            for (server_ms, recv_ms, s) in p.snapshots_iter() {
+                if last.is_some_and(|l| s.seq <= l) {
+                    continue;
+                }
+                newest = Some(newest.map_or(s.seq, |n| n.max(s.seq)));
+                let ent = Ent { model: Some(s.ped_model), ..Ent::player(u32::from(key)) };
+                sync::stage(
+                    Stage::RemoteReceive,
+                    &ent,
+                    &Src { source_tick: Some(s.tick_ms), seq: Some(s.seq), server_ms: Some(server_ms), ..Src::default() },
+                    &Pose { pos: s.pos, vel: Some(s.vel), yaw_rad: Some(s.heading), rot: None },
+                    |r| {
+                        r.uint("arrival_ms", recv_ms).int("seat", i64::from(s.seat_idx));
+                    },
+                );
+            }
+            if let Some(n) = newest {
+                seen.insert(key, n);
+            }
+        }
+        seen.retain(|k, _| t.remote_players().keys().any(|p| p.raw() == *k));
+    }
+
+    for a in rt.world_sync.diag_avatars() {
+        let id = u32::from(a.player.raw());
+        let latest = t.remote_player(a.player).and_then(|p| p.latest_state());
+        let ent = Ent {
+            model: Some(a.model),
+            instance: sync::instance_id(a.ped_ptr),
+            entity_valid: Some(a.ped_ptr != 0),
+            ..Ent::player(id)
+        };
+        if !sync::traced(&ent) {
+            continue;
+        }
+        let body_pos = crate::world_sync::read_entity_pos(a.ped_ptr);
+        let body_yaw = crate::world_sync::read_entity_heading(a.ped_ptr);
+        let body_v = body_pos.and_then(|p| body_vel(a.ped_ptr, p, now));
+        let loco = a.loco;
+        let gait = format!("{:?}", loco.last_gait).to_ascii_lowercase();
+        let command = if loco.active_move_task { "move_task" } else { "none" };
+        let target = Pose {
+            pos: a.net_pos,
+            vel: latest.map(|s| s.vel),
+            yaw_rad: latest.map(|s| s.heading),
+            rot: None,
+        };
+        let src = Src {
+            source_tick: latest.map(|s| s.tick_ms),
+            seq: latest.map(|s| s.seq),
+            ..Src::default()
+        };
+        sync::stage(Stage::RemoteInterpolate, &ent, &src, &target, |r| {
+            r.v3("written_pos", a.written_pos)
+                .num("written_yaw_rad", f64::from(a.written_heading))
+                .num("smoothed_yaw_rad", f64::from(loco.smoothed_heading))
+                .num("applied_yaw_rad", f64::from(loco.last_applied_heading));
+        });
+        sync::body(
+            &ent,
+            &Body {
+                target,
+                body_after: body_pos,
+                body_yaw_rad: body_yaw,
+                body_vel: body_v,
+                command: Some(command),
+                command_age_ms: loco.last_task_at.map(|at| now.saturating_duration_since(at).as_millis() as u32),
+                gait: Some(&gait),
+                src,
+                ..Body::default()
+            },
+        );
+        dr::emit_full(sync::streams::LOCOMOTION, "sync.remote.loco_state", |r| {
+            r.str("entity", &ent.key())
+                .str("action_flags", &format!("{:#x}", a.action_flags))
+                .debug("loco", loco);
+        });
+    }
+
+    for v in rt.world_sync.diag_vehicles() {
+        let ent = Ent {
+            model: Some(v.model),
+            instance: sync::instance_id(v.veh_ptr),
+            entity_valid: Some(v.veh_ptr != 0),
+            ..Ent::vehicle(v.net_id.0)
+        };
+        if !sync::traced(&ent) {
+            continue;
+        }
+        let net = t.vehicles().get(&v.net_id);
+        let body_pos = crate::world_sync::read_entity_pos(v.veh_ptr);
+        let body_v = body_pos.and_then(|p| body_vel(v.veh_ptr, p, now));
+        sync::vehicle(
+            &ent,
+            &sync::VehBody {
+                target: net.map(|n| Pose { pos: n.pos, vel: Some(n.vel), yaw_rad: None, rot: Some(n.rot_quat) }),
+                body: body_pos.map(|p| Pose {
+                    pos: p,
+                    vel: body_v,
+                    yaw_rad: crate::world_sync::read_entity_heading(v.veh_ptr),
+                    rot: None,
+                }),
+                ang_vel: net.map(|n| n.ang_vel),
+                steer: net.map(|n| n.steer_angle),
+                engine_health: v.engine_hp,
+                body_health: v.body_hp,
+                src: Src { server_ms: t.vehicle_server_time_ms(v.net_id), ..Src::default() },
+                ..sync::VehBody::default()
+            },
+            |r| {
+                r.v3("written_pos", v.written_pos)
+                    .raw("written_rot", &americasm_diagrun::debug_to_json(&format!("{:?}", v.written_rot)))
+                    .str("flags", &format!("{:#x}", v.flags));
+                if let Some(n) = net {
+                    r.uint("owner_id_net", u64::from(n.owner.raw())).debug("seats", &n.seat_occupants);
+                }
+            },
+        );
+    }
 }

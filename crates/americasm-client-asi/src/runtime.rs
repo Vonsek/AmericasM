@@ -10277,6 +10277,7 @@ fn run_script_tick_inner(paused: bool) {
         tick_capture_key(&mut rt, title, local_state.as_ref());
         flush_cam_trace();
 
+        diag_sample::body_tick(&rt, local_state.as_ref(), now);
         diag_sample::tick(&mut rt, local_state.as_ref(), now);
         if now.saturating_duration_since(rt.last_health_log) >= Duration::from_secs(30) {
             rt.last_health_log = now;
