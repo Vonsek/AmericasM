@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+:root{--bg:#101318;--panel:#171b22;--line:#262c36;--text:#e3e7ee;--mute:#8b94a3;--ok:#3fb37f;--warn:#e0a63a;--bad:#e05a4f;--acc:#5aa0f0;
+--c0:#5aa0f0;--c1:#e0a63a;--c2:#3fb37f;--c3:#c678dd;--c4:#e05a4f;--c5:#56c2c9}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:13px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line);padding:10px 20px;display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+header h1{font-size:15px;margin:0;font-weight:600}
+.badge{padding:2px 9px;border-radius:3px;font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.04em}
+.b-ok{background:var(--ok);color:#06140d}.b-warn{background:var(--warn);color:#1d1404}.b-fail{background:var(--bad);color:#1d0503}.b-unknown,.b-pass{background:var(--line);color:var(--text)}
+.mute{color:var(--mute)}
+main{padding:16px 20px 60px;max-width:1500px;margin:0 auto}
+section{background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:14px 16px;margin:0 0 14px}
+h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--mute);margin:0 0 10px;font-weight:600}
+h3{font-size:14px;margin:6px 0 8px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:8px}
+.kpi{border:1px solid var(--line);border-radius:3px;padding:8px 10px}
+.kpi b{display:block;font-size:18px;font-weight:600}
+.kpi span{color:var(--mute);font-size:11px}
+table{border-collapse:collapse;width:100%}
+th,td{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--mute);font-weight:500;font-size:12px}
+tr.click{cursor:pointer}tr.click:hover{background:#1d232c}
+td.num{text-align:right;font-variant-numeric:tabular-nums}
+ul.head{margin:0;padding-left:18px}ul.head li{margin:2px 0}
+.chart{position:relative;margin:4px 0 10px}
+.chart svg{display:block;width:100%;height:auto;background:#12161c;border:1px solid var(--line);border-radius:3px}
+.chart .lbl{font-size:12px;color:var(--mute);margin:0 0 2px;display:flex;gap:10px;flex-wrap:wrap}
+.leg i{display:inline-block;width:10px;height:3px;margin:0 4px 2px 0;vertical-align:middle}
+.tip{position:absolute;pointer-events:none;background:#0b0e12;border:1px solid var(--line);padding:4px 7px;border-radius:3px;font-size:11px;white-space:pre;display:none;z-index:3}
+.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+button{background:#222832;color:var(--text);border:1px solid var(--line);border-radius:3px;padding:4px 10px;font:inherit;cursor:pointer}
+button:hover{border-color:var(--acc)}
+input[type=number]{width:80px;background:#0f1216;color:var(--text);border:1px solid var(--line);border-radius:3px;padding:3px 6px}
+.shots{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px}
+.shot{border:1px solid var(--line);border-radius:3px;overflow:hidden;background:#0f1216}
+.shot img,.shot video{display:block;width:100%;max-height:300px;object-fit:contain;background:#000}
+.shot div{padding:4px 8px;font-size:12px;color:var(--mute)}
+.shot.hl{outline:2px solid var(--acc)}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:900px){.cols{grid-template-columns:1fr}}
+code,pre{font:12px ui-monospace,SFMono-Regular,Consolas,monospace}
+pre{white-space:pre-wrap;margin:0;color:var(--mute)}
+.sev-fail{color:var(--bad)}.sev-warn{color:var(--warn)}
+.ent{border-top:1px solid var(--line);padding-top:10px;margin-top:10px}
+.pill{display:inline-block;border:1px solid var(--line);border-radius:10px;padding:0 7px;margin:0 4px 4px 0;font-size:11px;color:var(--mute)}
+.scroll{max-height:340px;overflow:auto}
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title"></h1><span id="verdict" class="badge"></span><span id="validity" class="badge"></span>
+  <span class="mute" id="meta"></span>
+  <span style="flex:1"></span>
+  <div class="bar"><span class="mute">Window</span>
+    <input type="number" id="w0" step="0.1"> – <input type="number" id="w1" step="0.1"> s
+    <button id="wall">Whole run</button><span class="mute" id="cursor"></span></div>
+</header>
+<main>
+<section><h2>What went wrong</h2><ul class="head" id="headlines"></ul><div class="grid" id="kpis" style="margin-top:10px"></div></section>
+<section><h2>Incidents (click to zoom ±5 s)</h2><div class="scroll"><table id="inc"></table></div></section>
+<section><h2>Screenshots at cursor</h2><div class="cols" id="atcursor"></div></section>
+<section id="entsec"><h2>Entities: sender → server → receiver → engine command → body</h2><div id="ents"></div></section>
+<section><h2>Performance</h2><div id="perf"></div></section>
+<section><h2>All screenshots and clips</h2><div class="shots" id="shots"></div></section>
+<section><h2>Script errors, JS errors, crashes</h2><div class="scroll"><table id="scripts"></table></div></section>
+<section><h2>Run details</h2><div class="cols"><div><h3>Build and participants</h3><table id="build"></table></div><div><h3>Detectors</h3><pre id="dets"></pre></div></div></section>
+</main>
+<div class="tip" id="tip"></div>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+const D=JSON.parse(document.getElementById('data').textContent);
+const S=D.summary, $=id=>document.getElementById(id);
+const COL=['var(--c0)','var(--c1)','var(--c2)','var(--c3)','var(--c4)','var(--c5)'];
+const colorOf=(()=>{const m={};let i=0;return k=>m[k]||(m[k]=COL[i++%COL.length]);})();
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const f=(v,d=2)=>v==null?'–':(+v).toFixed(d);
+let W=[0,D.duration||1], CUR=null; const charts=[];
+
+// ---------- header ----------
+$('title').textContent='Run '+S.run_id+(S.scenario?' · '+S.scenario:'');
+$('verdict').textContent=S.verdict; $('verdict').className='badge b-'+S.verdict;
+$('validity').textContent='validity '+S.validity.status; $('validity').className='badge b-'+(S.validity.status==='fail'?'fail':S.validity.status);
+$('meta').textContent=`${f(S.duration_s,1)} s · ${S.participants.join(', ')} · ${S.records.toLocaleString()} records`+(S.build.git_sha?' · '+S.build.git_sha:'');
+$('headlines').innerHTML=S.headlines.length?S.headlines.map(h=>`<li>${esc(h)}</li>`).join(''):'<li>No problems found.</li>';
+const k=[];
+k.push(['Incidents',S.incidents.length]);
+for(const e of S.entities){ if(e.position_error_m) k.push([e.entity+' pos err p95',f(e.position_error_m.p95)+' m']);
+  if(e.heading_error_deg) k.push([e.entity+' heading p95',f(e.heading_error_deg.p95,1)+'°']);
+  if(e.end_to_end_ms) k.push([e.entity+' sender→body p95',f(e.end_to_end_ms.p95,0)+' ms']);}
+for(const [p,s] of Object.entries(S.perf.frame_ms)) k.push([p+' frame p95',f(s.p95,1)+' ms']);
+k.push(['Script errors',S.perf.script_errors]);
+$('kpis').innerHTML=k.map(([a,b])=>`<div class="kpi"><b>${esc(b)}</b><span>${esc(a)}</span></div>`).join('');
+
+// ---------- incidents ----------
+const P0=new Set(['ped_position_error','ped_frozen','vault_failed','vehicle_position_error','seat_mismatch','duplicate_entity','ghost_entity','authority_conflict','stale_state','scope_leak','recovery_mismatch','correction_storm']);
+$('inc').innerHTML='<tr><th>Time</th><th>Detector</th><th>Where</th><th>Entity</th><th class="num">Value</th><th class="num">Limit</th><th>Details</th><th>Source</th></tr>'+
+ (S.incidents.map((i,n)=>`<tr class="click" data-n="${n}"><td class="num">${f(i.start_s)} s</td><td class="${P0.has(i.detector)?'sev-fail':'sev-warn'}">${esc(i.detector)}</td><td>${esc(i.participant)}</td><td>${esc(i.entity)}</td><td class="num">${f(i.value)}</td><td class="num">${f(i.threshold)}</td><td>${esc(i.details)} <span class="mute">(${f(i.duration_ms,0)} ms)</span></td><td class="mute">${esc(i.source)}</td></tr>`).join('')||'<tr><td colspan=8 class="mute">None</td></tr>');
+$('inc').addEventListener('click',ev=>{const tr=ev.target.closest('tr[data-n]');if(!tr)return;const i=S.incidents[+tr.dataset.n];
+  setWindow(i.start_s-5,i.start_s+i.duration_ms/1000+5);setCursor(i.start_s);
+  if(i.entity){const el=document.getElementById('ent-'+i.entity);if(el)el.scrollIntoView({behavior:'smooth'});}});
+
+// ---------- chart ----------
+function chart(parent,{title,unit,series,spans=[],marks=[],thresh=null,lanes=null,h=150}){
+  const wrap=document.createElement('div');wrap.className='chart';
+  const leg=Object.keys(series||{}).map(k=>`<span class="leg"><i style="background:${colorOf(k)}"></i>${esc(k)}</span>`).join('');
+  wrap.innerHTML=`<div class="lbl"><b>${esc(title)}</b>${unit?`<span>${esc(unit)}</span>`:''}${leg}</div>`;
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+  const Wd=1200; svg.setAttribute('viewBox',`0 0 ${Wd} ${h}`); wrap.appendChild(svg); parent.appendChild(wrap);
+  const c={svg,draw:null};
+  c.draw=()=>{
+    const L=lanes?118:46,R=8,T=8,B=18,iw=Wd-L-R,ih=h-T-B;
+    const x=t=>L+(t-W[0])/(W[1]-W[0])*iw;
+    let lo=Infinity,hi=-Infinity;
+    if(!lanes) for(const pts of Object.values(series)) for(const p of pts) if(p[0]>=W[0]&&p[0]<=W[1]){lo=Math.min(lo,p[1]);hi=Math.max(hi,p[1]);}
+    if(thresh!=null){lo=Math.min(lo,thresh);hi=Math.max(hi,thresh*1.15);}
+    if(!isFinite(lo)){lo=0;hi=1;} if(hi-lo<1e-9){hi=lo+1;} if(lo>0&&lo<hi*0.5) lo=0;
+    const y=v=>T+ih-(v-lo)/(hi-lo)*ih;
+    let s='';
+    for(let i=0;i<=4;i++){const v=lo+(hi-lo)*i/4,yy=y(v);s+=`<line x1="${L}" x2="${Wd-R}" y1="${yy}" y2="${yy}" stroke="#222831"/>`;
+      if(!lanes) s+=`<text x="${L-4}" y="${yy+4}" fill="#8b94a3" font-size="10" text-anchor="end">${+v.toFixed(2)}</text>`;}
+    const span=W[1]-W[0],stepT=[0.05,0.1,0.25,0.5,1,2,5,10,30,60,120,300,600].find(s=>span/s<=12)||1200;
+    for(let t=Math.ceil(W[0]/stepT)*stepT;t<=W[1];t+=stepT) s+=`<text x="${x(t)}" y="${h-4}" fill="#8b94a3" font-size="10" text-anchor="middle">${+t.toFixed(2)}s</text>`;
+    for(const sp of spans){ if(sp.b<W[0]||sp.a>W[1]) continue; const a=Math.max(x(sp.a),L),b=Math.min(x(Math.max(sp.b,sp.a+span/400)),Wd-R);
+      s+=`<rect x="${a}" y="${T}" width="${Math.max(1,b-a)}" height="${ih}" fill="${sp.c||'#e05a4f'}" opacity=".16"><title>${esc(sp.title||'')}</title></rect>`;}
+    if(thresh!=null) s+=`<line x1="${L}" x2="${Wd-R}" y1="${y(thresh)}" y2="${y(thresh)}" stroke="#e05a4f" stroke-dasharray="4 4"/>`;
+    if(lanes){
+      lanes.names.forEach((n,i)=>{const yy=T+ih*(i+.5)/lanes.names.length;s+=`<text x="${L-4}" y="${yy+3}" fill="#8b94a3" font-size="9" text-anchor="end">${esc(n)}</text><line x1="${L}" x2="${Wd-R}" y1="${yy}" y2="${yy}" stroke="#1c2129"/>`;});
+      let drawn=0;
+      for(const row of lanes.rows){const pts=[];row.s.forEach((t,i)=>{if(t!=null&&t>=W[0]-1&&t<=W[1]+1)pts.push([x(t),T+ih*(i+.5)/lanes.names.length]);});
+        if(pts.length<2)continue; if(++drawn>400)break;
+        s+=`<polyline fill="none" stroke="var(--c0)" stroke-opacity=".55" stroke-width="1.2" points="${pts.map(p=>p.join(',')).join(' ')}"><title>seq ${row.seq}</title></polyline>`;
+        for(const p of pts) s+=`<circle cx="${p[0]}" cy="${p[1]}" r="1.8" fill="var(--c0)"/>`;}
+      if(!drawn) s+=`<text x="${L+10}" y="${T+20}" fill="#8b94a3" font-size="12">Zoom in (window ≤ 10 s) or no correlated stages in this window.</text>`;
+    } else for(const [k,pts] of Object.entries(series)){
+      let d='',pen=false,last=null;
+      const dts=[];for(let i=1;i<pts.length&&i<400;i++)dts.push(pts[i][0]-pts[i-1][0]);dts.sort((a,b)=>a-b);
+      const brk=Math.max(5*(dts[dts.length>>1]||0.1),0.25);
+      for(const p of pts){ if(p[0]<W[0]-span*.02||p[0]>W[1]+span*.02){pen=false;continue;}
+        const gap=last!=null&&p[0]-last>brk; d+=(pen&&!gap?'L':'M')+x(p[0]).toFixed(1)+','+y(p[1]).toFixed(1); pen=true; last=p[0];}
+      s+=`<path d="${d}" fill="none" stroke="${colorOf(k)}" stroke-width="1.4"/>`;}
+    for(const m of marks){ if(m.t<W[0]||m.t>W[1]) continue; s+=`<line x1="${x(m.t)}" x2="${x(m.t)}" y1="${T}" y2="${T+ih}" stroke="${m.c||'#c678dd'}" stroke-width="${m.w||1}" opacity=".8"><title>${esc(m.title||'')}</title></line>`;}
+    if(CUR!=null&&CUR>=W[0]&&CUR<=W[1]) s+=`<line x1="${x(CUR)}" x2="${x(CUR)}" y1="${T}" y2="${T+ih}" stroke="#fff" opacity=".7"/>`;
+    svg.innerHTML=s;
+    c.tval=t=>{if(lanes)return '';let o=[];for(const [k,pts] of Object.entries(series)){let best=null;for(const p of pts){if(best==null||Math.abs(p[0]-t)<Math.abs(best[0]-t))best=p;}
+      if(best&&Math.abs(best[0]-t)<span/50)o.push(`${k}: ${best[1]}${unit?' '+unit:''}`);}return o.join('\n');};
+    c.toT=px=>{const r=svg.getBoundingClientRect();const vx=(px-r.left)/r.width*Wd;return W[0]+(vx-L)/iw*(W[1]-W[0]);};
+  };
+  svg.addEventListener('mousemove',ev=>{const t=c.toT(ev.clientX);setCursor(t,true);const tip=$('tip');const v=c.tval(t);
+    tip.style.display=v?'block':'none';tip.textContent=`${t.toFixed(3)} s\n`+v;tip.style.left=(ev.pageX+12)+'px';tip.style.top=(ev.pageY+12)+'px';});
+  svg.addEventListener('mouseleave',()=>{$('tip').style.display='none';});
+  svg.addEventListener('click',ev=>{const t=c.toT(ev.clientX);setWindow(t-2.5,t+2.5);});
+  charts.push(c); c.draw(); return c;
+}
+function redraw(){for(const c of charts)c.draw();$('w0').value=W[0].toFixed(2);$('w1').value=W[1].toFixed(2);}
+function setWindow(a,b){a=Math.max(0,a);b=Math.min(D.duration,b);if(b-a<0.05)b=a+0.05;W=[a,b];redraw();}
+let raf=null;
+function setCursor(t,light){CUR=t;$('cursor').textContent='cursor '+t.toFixed(3)+' s';if(raf)return;raf=requestAnimationFrame(()=>{raf=null;redraw();showAtCursor();});}
+$('w0').onchange=()=>setWindow(+$('w0').value,W[1]);$('w1').onchange=()=>setWindow(W[0],+$('w1').value);$('wall').onclick=()=>setWindow(0,D.duration);
+
+// ---------- incident spans per entity ----------
+const incSpans=ent=>S.incidents.filter(i=>i.entity===ent).map(i=>({a:i.start_s,b:i.start_s+i.duration_ms/1000,title:i.detector+': '+i.details,c:P0.has(i.detector)?'#e05a4f':'#e0a63a'}));
+const markerLines=()=>D.markers.map(m=>({t:m.t,title:m.p+': '+m.name,c:'#c678dd'}));
+
+// ---------- entities ----------
+for(const e of D.entities){
+  const m=S.entities.find(x=>x.entity===e.id)||{};
+  const div=document.createElement('div');div.className='ent';div.id='ent-'+e.id;
+  const lat=(m.pipeline_latency||[]).map(l=>`<tr><td>${esc(l.from.replace('sync.',''))} → ${esc(l.to.replace('sync.',''))}</td><td class="num">${f(l.ms.p50,1)}</td><td class="num">${f(l.ms.p95,1)}</td><td class="num">${f(l.ms.max,1)}</td></tr>`).join('');
+  const reasons=Object.entries(m.correction_reasons||{}).map(([k,v])=>`<span class="pill">${esc(k)} ×${v}</span>`).join('');
+  const acts=e.actions.map(a=>`<tr><td>${esc(a.p)}</td><td>${esc(a.type)} #${esc(a.id)}</td><td class="${a.outcome==='ok'?'':'sev-fail'}">${esc(a.outcome)}${a.vertical_mismatch_m!=null?' ('+f(a.vertical_mismatch_m)+' m vertical)':''}</td><td class="mute">${a.steps.map(s=>f(s[0])+' '+s[1]).join(' → ')}</td></tr>`).join('');
+  div.innerHTML=`<h3>${esc(e.id)} <span class="mute">observed by ${esc((m.observers||[]).join(', ')||'–')} · ${m.body_samples||0} body samples</span></h3>
+   <div class="grid">
+    <div class="kpi"><b>${f(m.position_error_m&&m.position_error_m.p95)} m</b><span>position error p95 (max ${f(m.position_error_m&&m.position_error_m.max)})</span></div>
+    <div class="kpi"><b>${f(m.heading_error_deg&&m.heading_error_deg.p95,1)}°</b><span>heading error p95</span></div>
+    <div class="kpi"><b>${m.hard_corrections??0} / ${m.soft_corrections??0}</b><span>hard / soft corrections</span></div>
+    <div class="kpi"><b>${m.foot_slide_max_m!=null?f(m.foot_slide_max_m*100,0)+' cm':'–'}</b><span>foot slide max ${m.foot_contact_source?'('+esc(m.foot_contact_source)+')':'(no foot data)'}</span></div>
+    <div class="kpi"><b>${m.actions_failed??0} / ${m.actions_total??0}</b><span>failed actions</span></div>
+    <div class="kpi"><b>${m.native_not_executing_ticks??0}</b><span>ticks task accepted but not executing</span></div>
+    <div class="kpi"><b>${f(m.end_to_end_ms&&m.end_to_end_ms.p95,0)} ms</b><span>sender → body p95</span></div>
+   </div>
+   ${reasons?`<div style="margin-top:8px">Correction reasons: ${reasons}</div>`:''}
+   ${(m.missing_stages||[]).length&&(m.missing_stages||[]).length<9?`<div class="mute" style="margin-top:6px">Never recorded: ${esc(m.missing_stages.join(', '))}</div>`:''}`;
+  $('ents').appendChild(div);
+  const sp=incSpans(e.id), mk=markerLines();
+  const corr=e.corrections.map(c=>({t:c.t,c:c.hard?'#e05a4f':'#e0a63a',w:c.hard?2:1,title:(c.hard?'HARD ':'soft ')+'correction '+(c.m??'')+' m '+c.reason}));
+  const thr=D.thresholds;
+  const isVeh=e.id.startsWith('vehicle');
+  chart(div,{title:'Position error: network target vs physical body',unit:'m',series:e.pos_err,spans:sp,marks:mk.concat(corr),thresh:isVeh?thr.vehicle_position_error_m:thr.ped_position_error_m});
+  if(Object.keys(e.head_err).length) chart(div,{title:'Heading error',unit:'°',series:e.head_err,spans:sp,marks:mk,thresh:thr.ped_heading_error_deg});
+  if(Object.keys(e.net_speed).length){const ss={};for(const [k,v] of Object.entries(e.net_speed))ss[k+' network']=v;for(const [k,v] of Object.entries(e.eng_speed))ss[k+' engine']=v;
+    chart(div,{title:'Speed: network target vs engine body',unit:'m/s',series:ss,spans:sp,marks:e.native_gaps.map(t=>({t,c:'#56c2c9',title:'task accepted, not executing'}))});}
+  if(Object.keys(e.target_z).length){const ss={};for(const [k,v] of Object.entries(e.target_z))ss[k+' target z']=v;for(const [k,v] of Object.entries(e.body_z))ss[k+' body z']=v;
+    chart(div,{title:'Height: target vs body (vaults, climbs, ledges)',unit:'m',series:ss,spans:sp.concat(e.actions.map(a=>({a:a.steps[0][0],b:a.steps[a.steps.length-1][0],c:a.outcome==='ok'?'#3fb37f':'#e05a4f',title:a.type+' '+a.outcome}))),marks:mk});}
+  if(e.pipeline.length) chart(div,{title:'Pipeline per sequence (each line is one sample travelling through the stages)',series:{},lanes:{names:D.stages.map(s=>s.replace('sync.','')),rows:e.pipeline},h:220,marks:mk});
+  const tb=document.createElement('div');tb.className='cols';
+  tb.innerHTML=`<div><h3>Stage latency (ms)</h3><table><tr><th>Stage</th><th class="num">p50</th><th class="num">p95</th><th class="num">max</th></tr>${lat||'<tr><td colspan=4 class="mute">No correlated stages</td></tr>'}</table></div>
+   <div><h3>Actions</h3><table><tr><th>Where</th><th>Action</th><th>Outcome</th><th>Lifecycle (s)</th></tr>${acts||'<tr><td colspan=4 class="mute">None</td></tr>'}</table>
+   ${e.commands.length?`<h3>Command changes</h3><div class="scroll" style="max-height:140px"><table>${e.commands.slice(0,300).map(c=>`<tr><td class="num">${f(c.t)}</td><td>${esc(c.p)}</td><td>${esc(c.prev||'–')} → ${esc(c.cmd)}</td></tr>`).join('')}</table></div>`:''}</div>`;
+  div.appendChild(tb);
+}
+if(!D.entities.length) $('ents').innerHTML='<p class="mute">No traced entities in this run (set AMERICASM_DIAG_TRACE).</p>';
+
+// ---------- perf ----------
+const P=D.perf||{};
+if(P.frame_ms) chart($('perf'),{title:'Frame time',unit:'ms',series:P.frame_ms,marks:markerLines()});
+if(P.ram_mb) chart($('perf'),{title:'RAM',unit:'MB',series:P.ram_mb,h:120});
+if(P.vram_mb) chart($('perf'),{title:'VRAM',unit:'MB',series:P.vram_mb,h:120});
+if(P.tx||P.rx){const ss={};for(const [k,v] of Object.entries(P.tx||{}))ss[k+' tx']=v;for(const [k,v] of Object.entries(P.rx||{}))ss[k+' rx']=v;chart($('perf'),{title:'Bandwidth',unit:'KiB/s',series:ss,h:130});}
+if(!Object.keys(P).length) $('perf').innerHTML='<p class="mute">No frame.stats / net.stats records.</p>';
+
+// ---------- screenshots ----------
+const shotHTML=c=>c.video?`<video src="${esc(c.src)}" controls preload="none"></video>`:`<img loading="lazy" src="${esc(c.src)}" alt="">`;
+$('shots').innerHTML=D.captures.map((c,i)=>`<div class="shot" data-i="${i}">${shotHTML(c)}<div>${esc(c.p)} · ${c.t!=null?f(c.t)+' s':'no time'}${c.marker?' · '+esc(c.marker):''}</div></div>`).join('')||'<p class="mute">No captures in this run.</p>';
+$('shots').addEventListener('click',ev=>{const s=ev.target.closest('.shot');if(!s)return;const c=D.captures[+s.dataset.i];if(c.t!=null){setCursor(c.t);setWindow(c.t-5,c.t+5);}});
+function showAtCursor(){
+  const t=CUR; const parts=[...new Set(D.captures.map(c=>c.p))];
+  $('atcursor').innerHTML=parts.map(p=>{let best=null;for(const c of D.captures)if(c.p===p&&c.t!=null&&(best==null||Math.abs(c.t-t)<Math.abs(best.t-t)))best=c;
+    return best?`<div class="shot">${shotHTML(best)}<div>${esc(p)} · ${f(best.t)} s${best.marker?' · '+esc(best.marker):''} <span class="mute">(${f(best.t-t)} s from cursor)</span></div></div>`:'';}).join('')||'<p class="mute">No screenshots. Move the cursor over a chart.</p>';
+}
+
+// ---------- scripts / logs ----------
+const rows=S.script_errors.map(e=>`<tr><td class="num">${f(e.t_s)}</td><td>${esc(e.participant)}</td><td>${esc(e.resource)}</td><td>${esc(e.message)}</td></tr>`)
+ .concat(D.logs.filter(l=>l.c!=='info').slice(0,500).map(l=>`<tr><td class="num">${f(l.t)}</td><td>${esc(l.p)}</td><td>${esc(l.c)}</td><td>${esc(l.m)}</td></tr>`))
+ .concat(S.crashes.map(c=>`<tr><td></td><td colspan=3 class="sev-fail">crash file: ${esc(c)}</td></tr>`));
+$('scripts').innerHTML='<tr><th>Time</th><th>Where</th><th>Resource / kind</th><th>Message</th></tr>'+(rows.join('')||'<tr><td colspan=4 class="mute">None</td></tr>');
+
+// ---------- details ----------
+const bt=Object.entries(S.build).map(([k,v])=>`<tr><td>${esc(k)}</td><td>${esc(typeof v==='string'?v:JSON.stringify(v))}</td></tr>`);
+bt.push(`<tr><td>participants</td><td>${esc(S.participants.join(', '))}</td></tr>`);
+for(const [p,u] of Object.entries(S.clock_uncertainty_ms)) bt.push(`<tr><td>clock ${esc(p)}</td><td>±${f(u,1)} ms</td></tr>`);
+for(const [p,n] of Object.entries(S.perf.dropped_records)) bt.push(`<tr><td>dropped ${esc(p)}</td><td class="sev-warn">${n}</td></tr>`);
+for(const [p,n] of Object.entries(S.bad_lines)) bt.push(`<tr><td>bad lines ${esc(p)}</td><td class="sev-warn">${n}</td></tr>`);
+bt.push(`<tr><td>validity</td><td>${esc(S.validity.status)} ${esc(S.validity.reasons.join('; '))}</td></tr>`);
+bt.push(`<tr><td>replay inputs</td><td>${S.replay_inputs?'yes (am-diag replay)':'no'}</td></tr>`);
+$('build').innerHTML=bt.join(''); $('dets').textContent=D.detectors;
+setCursor(S.incidents.length?S.incidents[0].start_s:0); redraw();
+</script>
+</body>
+</html>

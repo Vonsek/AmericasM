@@ -28,6 +28,7 @@ members = [
     "tools/americasm-cli",
     "tools/americasm-pcap",
     "tools/americasm-bench",
+    "tools/am-diag",
 ]
 
 [workspace.package]
