@@ -2287,6 +2287,19 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "RemovePrincipal('group.admin', 'group.mod')",
     },
     ApiDocEntry {
+        name: "SetHttpHandler",
+        category: "Webhooks",
+        side: "server",
+        summary: "Answers HTTP requests to `http://<server>:<game port>/<resource>/...` (and the asset port) with `handler(req, res)`. `req` has `method`, `path` (after the resource name, with the query string), `headers`, `address`, `body` and `setDataHandler(cb)`. `res` has `writeHead(status, headers)`, `write(data)` and `send(data)`; `send` may come later, for example from a timer. A request body may be 64 KiB and an answer 1 MiB; a request not answered within 10 s gets 504, and a handler error 500. Calling it again replaces the handler; it goes away when the resource stops. Lua and Node.",
+        params: &[ApiParamDoc {
+            name: "handler",
+            lua_type: "fun(req: table, res: table)",
+            description: "Called once per request.",
+        }],
+        returns: "nil",
+        example: "SetHttpHandler(function(req, res) if req.path == '/ping' then res.writeHead(200, { ['Content-Type'] = 'application/json' }) res.send('{\"ok\":true}') else res.writeHead(404) res.send('not found') end end)",
+    },
+    ApiDocEntry {
         name: "RegisterServerCallback",
         category: "RPC",
         side: "server",

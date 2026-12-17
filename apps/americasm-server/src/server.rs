@@ -8632,6 +8632,41 @@ impl Server {
                 ServerWorldOp::SetEntityOrphanMode { net_id, mode } => {
                     let _ = self.entity_authority.set_entity_orphan_mode(net_id, mode);
                 }
+                ServerWorldOp::HttpRespond {
+                    id,
+                    status,
+                    headers,
+                    body,
+                    ..
+                } => {
+                    if let Some(http) = self.asset_http.as_mut() {
+                        let _ = http.answer_script_request(id, status, &headers, &body, now);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Hands HTTP requests under `/<resource>/` to that resource's `SetHttpHandler`; one without
+    /// a handler gets 404 at once.
+    fn dispatch_script_http_requests(
+        &mut self,
+        requests: Vec<americasm_scripting::HttpServerRequest>,
+        now: Instant,
+    ) {
+        for req in requests {
+            let handled = match self.resource_mgr.dispatch_http_request(&req) {
+                Ok(handled) => handled,
+                Err(err) => {
+                    tracing::warn!(resource = %req.resource, %err, "SetHttpHandler failed");
+                    if let Some(http) = self.asset_http.as_mut() {
+                        http.answer_script_request(req.id, 500, &[], b"script error", now);
+                    }
+                    continue;
+                }
+            };
+            if !handled && let Some(http) = self.asset_http.as_mut() {
+                http.answer_script_request(req.id, 404, &[], b"not found", now);
             }
         }
     }
@@ -10735,7 +10770,11 @@ impl Server {
         if let Some(mut http) = self.asset_http.take() {
             http.update_server_card(&self.config.name, self.clients.len());
             http.poll_with(self.resource_mgr.catalog(), now, Some(&*self));
+            let script_requests = http.take_script_requests();
             self.asset_http = Some(http);
+            if !script_requests.is_empty() {
+                self.dispatch_script_http_requests(script_requests, now);
+            }
         }
 
         // 5c. Poll strictly non-blocking token-protected Admin REST API (when enabled).

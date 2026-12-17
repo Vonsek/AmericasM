@@ -862,6 +862,15 @@ impl ResourceManager {
         self.host.is_player_ace_allowed(player_id, object)
     }
 
+    /// Hands an HTTP request under `/<resource>/` to that resource's `SetHttpHandler`; `false`
+    /// when it has none. The answer comes back as a world op from the next flush.
+    pub fn dispatch_http_request(
+        &mut self,
+        req: &americasm_scripting::HttpServerRequest,
+    ) -> Result<bool, ScriptError> {
+        self.runtime.dispatch_http_request(req, &self.host)
+    }
+
     /// Dispatches a client->server RPC request (`__am:rpc:req`) to the registered server callback.
     pub fn dispatch_server_callback(
         &mut self,

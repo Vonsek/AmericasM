@@ -491,6 +491,8 @@ struct BridgeState {
     deferral_actions: Vec<DeferralAction>,
     ace_ops: Vec<AceOp>,
     server_callback_regs: Vec<(Arc<str>, String)>,
+    /// Answers of `SetHttpHandler` functions: resource, request id, status, headers, body.
+    http_responses: Vec<HttpReply>,
     nui_callback_regs: Vec<(Arc<str>, String)>,
     nui_messages: Vec<(Arc<str>, String)>,
     loading_screen_ops: Vec<(Arc<str>, americasm_scripting::LoadingScreenOp)>,
@@ -589,6 +591,7 @@ impl Default for BridgeState {
             deferral_actions: Vec::new(),
             ace_ops: Vec::new(),
             server_callback_regs: Vec::new(),
+            http_responses: Vec::new(),
             nui_callback_regs: Vec::new(),
             nui_messages: Vec::new(),
             loading_screen_ops: Vec::new(),
@@ -905,6 +908,7 @@ impl BridgeState {
             && self.deferral_actions.is_empty()
             && self.ace_ops.is_empty()
             && self.server_callback_regs.is_empty()
+            && self.http_responses.is_empty()
             && self.nui_callback_regs.is_empty()
             && self.nui_messages.is_empty()
             && self.loading_screen_ops.is_empty()
@@ -1149,6 +1153,15 @@ impl BridgeState {
                 ServerWorldOp::DeleteServerPed { net_id } => {
                     let _ = host.delete_server_ped(&res, net_id)?;
                 }
+                ServerWorldOp::HttpRespond {
+                    resource,
+                    id,
+                    status,
+                    headers,
+                    body,
+                } => {
+                    let _ = host.http_respond(&resource, id, status, headers, body)?;
+                }
                 ServerWorldOp::SetEntityOrphanMode { net_id, mode } => {
                     host.set_entity_orphan_mode(&res, net_id, mode)?;
                 }
@@ -1237,6 +1250,15 @@ impl BridgeState {
         }
         for (res, cb_name) in self.server_callback_regs.drain(..) {
             let _ = host.register_server_callback(&res, &cb_name)?;
+        }
+        for reply in self.http_responses.drain(..) {
+            let _ = host.http_respond(
+                &reply.resource,
+                reply.id,
+                reply.status,
+                reply.headers,
+                reply.body,
+            )?;
         }
         for (res, cb_name) in self.nui_callback_regs.drain(..) {
             let _ = host.register_nui_callback(&res, &cb_name)?;
@@ -6362,6 +6384,20 @@ impl LuaScriptRuntime {
                 )?;
             }
             {
+                let regs = local_handlers.clone();
+                globals.set(
+                    "SetHttpHandler",
+                    lua.create_function(move |lua, handler: Function| {
+                        let key = lua.create_registry_value(handler)?;
+                        let mut r = regs.lock_recover();
+                        if let Some(old_key) = r.http_handler.replace(key) {
+                            let _ = lua.remove_registry_value(old_key);
+                        }
+                        Ok(())
+                    })?,
+                )?;
+            }
+            {
                 let res = Arc::clone(&res_arc);
                 let bridge = self.bridge.clone();
                 let regs = local_handlers.clone();
@@ -7805,6 +7841,8 @@ struct LocalReg {
     command_handlers: HashMap<String, (RegistryKey, bool)>,
     exports: HashMap<String, RegistryKey>,
     server_callbacks: HashMap<String, RegistryKey>,
+    /// `SetHttpHandler(handler)`: answers HTTP requests under `/<resource>/`.
+    http_handler: Option<RegistryKey>,
     nui_callbacks: HashMap<String, RegistryKey>,
     pending_rpc_callbacks: HashMap<u32, PendingRpcCallback>,
     pending_rpc_threads: HashMap<u32, PendingRpcThread>,
@@ -7878,7 +7916,239 @@ impl LocalReg {
     }
 }
 
+/// A `SetHttpHandler` answer on its way to the host.
+struct HttpReply {
+    resource: Arc<str>,
+    id: u64,
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+/// What a handler has written so far with `res.writeHead` / `res.write`.
+struct HttpReplyDraft {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    sent: bool,
+}
+
+/// `res.writeHead` headers: `{ ["Content-Type"] = "text/plain" }`, a list value sends the header
+/// once per entry.
+fn http_headers_from_lua(table: Option<Table>) -> mlua::Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    let Some(table) = table else {
+        return Ok(out);
+    };
+    for pair in table.pairs::<mlua::LuaString, Value>() {
+        let (name, value) = pair?;
+        let name = name.to_str()?.to_string();
+        match value {
+            Value::Table(list) => {
+                for v in list.sequence_values::<mlua::LuaString>() {
+                    out.push((name.clone(), v?.to_str()?.to_string()));
+                }
+            }
+            Value::String(s) => out.push((name, s.to_str()?.to_string())),
+            Value::Integer(i) => out.push((name, i.to_string())),
+            Value::Number(n) => out.push((name, n.to_string())),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
 impl LuaScriptRuntime {
+    /// Hands an HTTP request to `resource`'s `SetHttpHandler(function(req, res) ... end)`.
+    ///
+    /// `req` has `method`, `path`, `address`, `headers` and `body`, plus `setDataHandler(cb)`
+    /// (calls `cb(body)`) and `setCancelHandler(cb)`. `res` has `writeHead(status, headers)`,
+    /// `write(data)` and `send(data)`; `send` may come later (from a timer or a callback), and
+    /// the answer reaches the host through [`ScriptHostApi::http_respond`]. Returns `false`
+    /// when the resource has no handler.
+    pub fn dispatch_http_request(
+        &mut self,
+        req: &americasm_scripting::HttpServerRequest,
+        host: &dyn ScriptHostApi,
+    ) -> Result<bool, ScriptError> {
+        use americasm_scripting::MAX_HTTP_RESPONSE_BODY_BYTES;
+        self.bridge.lock_recover().sync_from_host(host);
+        self.collect_vms_into_scratch();
+        let vm_arc = self
+            .scratch_vms
+            .iter()
+            .find(|vm| vm.lock().expect("vm lock").name == req.resource)
+            .cloned();
+        self.scratch_vms.clear();
+        let Some(vm_arc) = vm_arc else {
+            return Ok(false);
+        };
+
+        let mut to_quarantine: Option<(String, String)> = None;
+        let now = self.watchdog_now();
+        let handled = {
+            let mut vm = vm_arc.lock().expect("vm lock");
+            let handler: Option<Function> = {
+                let reg = vm.regs.lock_recover();
+                reg.http_handler
+                    .as_ref()
+                    .and_then(|k| vm.lua.registry_value::<Function>(k).ok())
+            };
+            let Some(handler) = handler else {
+                return Ok(false);
+            };
+            let lua = &vm.lua;
+            let resource: Arc<str> = Arc::from(req.resource.as_str());
+            let draft = Arc::new(Mutex::new(HttpReplyDraft {
+                status: 200,
+                headers: Vec::new(),
+                body: Vec::new(),
+                sent: false,
+            }));
+            let build = || -> mlua::Result<(Table, Table)> {
+                let rq = lua.create_table()?;
+                rq.set("method", req.method.as_str())?;
+                rq.set("path", req.path.as_str())?;
+                rq.set("address", req.address.as_str())?;
+                let headers = lua.create_table()?;
+                for (k, v) in &req.headers {
+                    headers.set(k.as_str(), v.as_str())?;
+                }
+                rq.set("headers", headers)?;
+                let body = lua.create_string(&req.body)?;
+                rq.set("body", body.clone())?;
+                rq.set(
+                    "setDataHandler",
+                    lua.create_function(move |_, (cb, _kind): (Function, Option<String>)| {
+                        cb.call::<()>(body.clone())
+                    })?,
+                )?;
+                rq.set(
+                    "setCancelHandler",
+                    lua.create_function(|_, _cb: Function| Ok(()))?,
+                )?;
+
+                let rs = lua.create_table()?;
+                {
+                    let draft = Arc::clone(&draft);
+                    rs.set(
+                        "writeHead",
+                        lua.create_function(move |_, (status, headers): (u16, Option<Table>)| {
+                            let headers = http_headers_from_lua(headers)?;
+                            let mut d = draft.lock_recover();
+                            d.status = status;
+                            d.headers = headers;
+                            Ok(())
+                        })?,
+                    )?;
+                }
+                let append = {
+                    let draft = Arc::clone(&draft);
+                    move |data: Option<mlua::LuaString>| -> mlua::Result<()> {
+                        let mut d = draft.lock_recover();
+                        if d.sent {
+                            return Err(mlua::Error::RuntimeError(
+                                "this HTTP request was already answered".to_owned(),
+                            ));
+                        }
+                        if let Some(data) = data {
+                            let bytes = data.as_bytes();
+                            if d.body.len() + bytes.len() > MAX_HTTP_RESPONSE_BODY_BYTES {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "an HTTP answer can be at most {MAX_HTTP_RESPONSE_BODY_BYTES} bytes"
+                                )));
+                            }
+                            d.body.extend_from_slice(&bytes);
+                        }
+                        Ok(())
+                    }
+                };
+                {
+                    let append = append.clone();
+                    rs.set(
+                        "write",
+                        lua.create_function(move |_, data: Option<mlua::LuaString>| append(data))?,
+                    )?;
+                }
+                {
+                    let draft = Arc::clone(&draft);
+                    let bridge = self.bridge.clone();
+                    let resource = Arc::clone(&resource);
+                    let id = req.id;
+                    rs.set(
+                        "send",
+                        lua.create_function(move |_, data: Option<mlua::LuaString>| {
+                            append(data)?;
+                            let mut d = draft.lock_recover();
+                            d.sent = true;
+                            let reply = HttpReply {
+                                resource: Arc::clone(&resource),
+                                id,
+                                status: d.status,
+                                headers: std::mem::take(&mut d.headers),
+                                body: std::mem::take(&mut d.body),
+                            };
+                            let mut br = bridge.lock_recover();
+                            if br.http_responses.len() < MAX_PENDING_OPS {
+                                br.http_responses.push(reply);
+                            }
+                            Ok(())
+                        })?,
+                    )?;
+                }
+                Ok((rq, rs))
+            };
+            let (rq, rs) = build().map_err(|e| ScriptError::Runtime {
+                resource: req.resource.clone(),
+                message: e.to_string(),
+            })?;
+            let res = {
+                let _guard = vm.watchdog.arm(None);
+                handler.call::<()>((rq, rs))
+            };
+            let elapsed = vm.watchdog.last_elapsed_us();
+            let warned = vm.watchdog.warned();
+            let tripped = vm.watchdog.tripped();
+            vm.record_sample(elapsed, warned, tripped);
+            match res {
+                Ok(()) => true,
+                Err(e) => {
+                    if tripped {
+                        let budget = vm.watchdog.hard_us();
+                        if let Some(history) =
+                            vm.record_watchdog_strike("http_handler", elapsed, budget, now)
+                        {
+                            to_quarantine = Some((vm.name.clone(), history));
+                        }
+                    }
+                    tracing::warn!(resource = %req.resource, "SetHttpHandler error: {e}");
+                    // A handler that failed before answering gets a 500.
+                    let mut d = draft.lock_recover();
+                    if !d.sent {
+                        d.sent = true;
+                        let mut br = self.bridge.lock_recover();
+                        if br.http_responses.len() < MAX_PENDING_OPS {
+                            br.http_responses.push(HttpReply {
+                                resource: Arc::clone(&resource),
+                                id: req.id,
+                                status: 500,
+                                headers: Vec::new(),
+                                body: b"script error".to_vec(),
+                            });
+                        }
+                    }
+                    true
+                }
+            }
+        };
+
+        if let Some((q, history)) = to_quarantine {
+            self.quarantine_resource_with_history(&q, Some(host), Some(&history));
+        }
+        self.bridge.lock_recover().flush_to_host(host)?;
+        Ok(handled)
+    }
+
     /// Invokes a server-side callback registered via `RegisterServerCallback(name, handler)`
     /// under the owning VM's CPU watchdog and returns `(ok, ScriptValue)`.
     pub fn dispatch_server_callback(
@@ -9106,6 +9376,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                             reg.command_handlers.clear();
                             reg.exports.clear();
                             reg.server_callbacks.clear();
+                            reg.http_handler = None;
                             reg.nui_callbacks.clear();
                             reg.tick_handlers.clear();
                             reg.threads.clear();

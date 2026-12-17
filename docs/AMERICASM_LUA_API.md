@@ -3117,6 +3117,18 @@ Starts a clean close of a WebSocket; onWebSocketClose follows. Returns true, or 
 WebSocketClose(ws, 1000, 'shutting down')
 ```
 
+### `SetHttpHandler(handler: fun(req: table, res: table)) -> nil` (`server`)
+
+Answers HTTP requests to `http://<server>:<game port>/<resource>/...` (and the asset port) with `handler(req, res)`. `req` has `method`, `path` (after the resource name, with the query string), `headers`, `address`, `body` and `setDataHandler(cb)`. `res` has `writeHead(status, headers)`, `write(data)` and `send(data)`; `send` may come later, for example from a timer. A request body may be 64 KiB and an answer 1 MiB; a request not answered within 10 s gets 504, and a handler error 500. Calling it again replaces the handler; it goes away when the resource stops. Lua and Node.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `handler` | `fun(req: table, res: table)` | Called once per request. |
+
+```lua
+SetHttpHandler(function(req, res) if req.path == '/ping' then res.writeHead(200, { ['Content-Type'] = 'application/json' }) res.send('{"ok":true}') else res.writeHead(404) res.send('not found') end end)
+```
+
 ## World
 
 ### `GetGroundZAt(x: number, y: number) -> number?` (`client`)

@@ -93,6 +93,34 @@ Errors and results:
 
 ---
 
+### HTTP endpoints
+
+A server resource can answer web requests to `http://<server>:<game port>/<resource>/...` (the asset port works too), for example for a store webhook, a status page or a tool outside the game:
+
+```lua
+SetHttpHandler(function(req, res)
+  -- req.method, req.path ("/ping?x=1": the part after the resource name), req.headers,
+  -- req.address, req.body
+  if req.path == '/ping' then
+    res.writeHead(200, { ['Content-Type'] = 'application/json' })
+    res.send('{"ok":true}')
+  elseif req.method == 'POST' and req.path == '/order' then
+    req.setDataHandler(function(body)
+      SetTimeout(0, function() res.send('thanks') end)  -- an answer may come later
+    end)
+  else
+    res.writeHead(404)
+    res.send('not found')
+  end
+end)
+```
+
+- `res.writeHead(status, headers)` sets the status and headers (a list value sends a header once per entry), `res.write(data)` adds to the body and `res.send(data)` finishes the answer. Without `writeHead` the answer is `200` with `text/plain`.
+- A request body may be 64 KiB and an answer 1 MiB. A request that gets no answer within 10 seconds gets `504`, and one whose handler fails gets `500`. Requests to a resource without a handler get `404`.
+- The server's own paths (`/info.json`, `/players.json`, `/dynamic.json`, `/asset/`, `/resources/`, `/manifest`, `/v1/`) are never handed to a resource. Each address has the same rate limit as the rest of the server's web port.
+- Anyone who can reach the port can call the handler: check a secret header or token yourself before doing anything that matters.
+- It works in Lua and Node resources. Calling it again replaces the handler, and it goes away when the resource stops.
+
 ## 3. Add a WebView2 interface
 
 Put HTML, stylesheets and scripts in the manifest’s `[nui]` file list. The client checks the files against their BLAKE3 hashes and serves them under `https://americasm-nui.local/<resource>/<rel_path>`. The content security policy starts with these directives.

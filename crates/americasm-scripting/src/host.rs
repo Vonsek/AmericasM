@@ -927,6 +927,14 @@ pub enum ServerWorldOp {
         net_id: NetEntityId,
         mode: EntityOrphanMode,
     },
+    /// The answer to HTTP request `id` from a resource's `SetHttpHandler` function.
+    HttpRespond {
+        resource: String,
+        id: u64,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    },
     SetPlayerAppearance {
         target_id: PlayerId,
         patch: AppearancePatch,
@@ -2718,6 +2726,28 @@ impl ScriptHostApi for InMemoryHostApi {
                 reason: final_reason,
             });
         }
+        Ok(true)
+    }
+
+    fn http_respond(
+        &self,
+        resource: &str,
+        id: u64,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    ) -> Result<bool, ScriptError> {
+        let mut st = self.inner.lock().expect("host lock");
+        if st.world_ops.len() >= 512 {
+            return Ok(false);
+        }
+        st.world_ops.push(ServerWorldOp::HttpRespond {
+            resource: resource.to_owned(),
+            id,
+            status,
+            headers,
+            body,
+        });
         Ok(true)
     }
 

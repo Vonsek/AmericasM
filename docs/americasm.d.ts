@@ -1764,6 +1764,12 @@ declare function AddPrincipal(child: string, parent: string): boolean;
 declare function RemovePrincipal(child: string, parent: string): boolean;
 
 /**
+ * [server] Answers HTTP requests to `http://<server>:<game port>/<resource>/...` (and the asset port) with `handler(req, res)`. `req` has `method`, `path` (after the resource name, with the query string), `headers`, `address`, `body` and `setDataHandler(cb)`. `res` has `writeHead(status, headers)`, `write(data)` and `send(data)`; `send` may come later, for example from a timer. A request body may be 64 KiB and an answer 1 MiB; a request not answered within 10 s gets 504, and a handler error 500. Calling it again replaces the handler; it goes away when the resource stops. Lua and Node.
+ * @param handler Called once per request.
+ */
+declare function SetHttpHandler(handler: (req: Record<string, any>, res: Record<string, any>) => void): void;
+
+/**
  * [server] Registers a named server-side RPC handler callable from clients via TriggerServerCallback / AwaitServerCallback (auto-disposed on stop/restart).
  * @param name Unique RPC callback name (e.g. `'coffee:buy'`).
  * @param handler Server handler receiving caller PlayerId and request arguments.

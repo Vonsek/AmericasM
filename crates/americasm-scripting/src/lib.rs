@@ -314,6 +314,30 @@ pub enum ScriptError {
 }
 
 /// Host capability surface exposed to every language runtime (`lua`, future `js`/`wasm`).
+/// An HTTP request for a resource's `SetHttpHandler` function: one that came in under
+/// `/<resource>/` on the server's HTTP port. The answer goes back through
+/// [`ScriptHostApi::http_respond`] with the same `id`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HttpServerRequest {
+    /// Picks the connection the answer goes to.
+    pub id: u64,
+    /// The resource the path names.
+    pub resource: String,
+    /// `GET`, `POST`, ...
+    pub method: String,
+    /// The path after `/<resource>`, with the query string: `/ping?x=1` (`/` for the bare name).
+    pub path: String,
+    /// Request headers in the order sent.
+    pub headers: Vec<(String, String)>,
+    /// The sender's IP address.
+    pub address: String,
+    /// The request body (bounded by the server).
+    pub body: Vec<u8>,
+}
+
+/// The largest body a script may answer an HTTP request with (1 MiB).
+pub const MAX_HTTP_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
+
 pub trait ScriptHostApi: Send + Sync {
     /// Queues a server-bound net event (used by client scripts or loopback tests).
     fn trigger_server_event(
@@ -676,6 +700,20 @@ pub trait ScriptHostApi: Send + Sync {
         _resource: &str,
         _target_id: PlayerId,
         _reason: &str,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// Answers HTTP request `id` that the server handed to this resource's `SetHttpHandler`
+    /// function. The server writes it to the waiting connection; an unknown or expired id is
+    /// ignored.
+    fn http_respond(
+        &self,
+        _resource: &str,
+        _id: u64,
+        _status: u16,
+        _headers: Vec<(String, String)>,
+        _body: Vec<u8>,
     ) -> Result<bool, ScriptError> {
         Ok(false)
     }
