@@ -1723,6 +1723,12 @@ declare function TransferPlayerMoney(from: number, to: number, account: string, 
 declare function GetCurrentResourceName(): string;
 
 /**
+ * [shared] Returns the value of a script limit by name (for example `event_payload`, `runaway_server`, `memory_hard`), or nil for an unknown name. The full list is docs/LIMITS.md.
+ * @param name Limit name from docs/LIMITS.md.
+ */
+declare function GetLimit(name: string): number | null;
+
+/**
  * [shared] Returns the name of the resource that called the currently running export, or nil when no other resource invoked it (engine/host calls, events, ticks).
  */
 declare function GetInvokingResource(): string | null;

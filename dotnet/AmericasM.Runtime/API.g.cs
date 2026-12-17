@@ -85,6 +85,10 @@ public static class ServerNatives
     /// <summary>The network ids of every car the script side knows about: on a client the cars in its snapshot, on the server every world car.</summary>
     public static object? GetKnownVehicles() => Natives.Call<object>("GetKnownVehicles");
 
+    /// <summary>Returns the value of a script limit by name (for example `event_payload`, `runaway_server`, `memory_hard`), or nil for an unknown name. The full list is docs/LIMITS.md.</summary>
+    /// <param name="name">Limit name from docs/LIMITS.md.</param>
+    public static long? GetLimit(string name) => Natives.Call<long?>("GetLimit", name);
+
     /// <summary>Returns how many identifiers `GetPlayerIdentifiers` lists for a connected player (0 when unknown).</summary>
     /// <param name="playerId">Connected player ID (`1..=65535`); a numeric string is accepted.</param>
     public static long GetNumPlayerIdentifiers(long playerId) => Natives.Call<long>("GetNumPlayerIdentifiers", playerId)!;

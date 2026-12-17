@@ -177,18 +177,30 @@ const RESOURCE_CACHE_DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 fn resource_cache_budget(profile: ServerProfile) -> u64 {
     vfs_budget_bytes(profile).max(RESOURCE_CACHE_DISK_BYTES)
 }
+/// Every client module that keeps per-resource state, with its cleanup. Run by
+/// `ClientResources::unload_resource`; the list is the only place to add a new module.
+const RESOURCE_STOP_HOOKS: &[(&str, fn(&str))] = &[
+    ("settings tabs", crate::settings_tabs::server_tabs::resource_stopped),
+    ("script audio", crate::script_audio::resource_stopped),
+    ("native prompts", crate::native_prompts::resource_stopped),
+    ("custom radio", crate::custom_radio::resource_stopped),
+    ("script cameras", crate::script_cameras::resource_stopped),
+    ("palette entries", crate::overlay_d3d12::on_palette_resource_stopped),
+    ("HUD widgets", crate::overlay_d3d12::unregister_resource_hud_widgets),
+];
+
 const CLIENT_LUA_TICK_INTERVAL: Duration = Duration::from_millis(50);
 /// Wall-clock budget per Lua tick. 480 us stopped ordinary resources for good the first time
 /// the OS preempted the game thread (3.4 ms for a few GetEntityCoords calls on a loaded PC).
 /// 4 ms still stopped a busy HUD for good on a fast PC (6.8 ms in one tick at 55 fps while
-/// the game was paging in the world). 12 ms stops a runaway loop within one frame, and
-/// repeated overruns below it are caught by the strike score in americasm-script-lua.
+/// the game was paging in the world). Slow ticks only warn now; 1 s (the game has visibly
+/// frozen) stops a runaway loop.
 #[cfg(not(debug_assertions))]
-const CLIENT_LUA_HARD_BUDGET_US: u64 = 12_000;
+const CLIENT_LUA_HARD_BUDGET_US: u64 = 1_000_000;
 /// Debug builds (and shared 2-vCPU CI runners) run unoptimized Rust and can face
 /// 15-25 ms OS scheduling quanta, so they get a wider budget to avoid false quarantines.
 #[cfg(debug_assertions)]
-const CLIENT_LUA_HARD_BUDGET_US: u64 = 50_000;
+const CLIENT_LUA_HARD_BUDGET_US: u64 = 1_000_000;
 const CLIENT_LUA_WARN_BUDGET_US: u64 = 1_000;
 
 // ---------------------------------------------------------------------------
@@ -959,13 +971,11 @@ impl ClientResourceManager {
         {
             let _ = self.host.dispose_resource(name);
         }
-        crate::settings_tabs::server_tabs::resource_stopped(name);
-        crate::script_audio::resource_stopped(name);
-        crate::native_prompts::resource_stopped(name);
-        crate::custom_radio::resource_stopped(name);
-        crate::script_cameras::resource_stopped(name);
-        crate::overlay_d3d12::on_palette_resource_stopped(name);
-        crate::overlay_d3d12::unregister_resource_hud_widgets(name);
+        // One dispose path: a module with per-resource state adds a line to
+        // RESOURCE_STOP_HOOKS, and every stop (and restart) runs all of them.
+        for (_what, hook) in RESOURCE_STOP_HOOKS {
+            hook(name);
+        }
         if self.loadscreen.as_ref().is_some_and(|ls| ls.resource == name) {
             self.loadscreen = None;
         }

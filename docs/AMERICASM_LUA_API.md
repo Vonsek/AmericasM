@@ -2630,6 +2630,18 @@ Returns the canonical name of the currently executing resource VM.
 local res = GetCurrentResourceName()
 ```
 
+### `GetLimit(name: string) -> integer?` (`shared`)
+
+Returns the value of a script limit by name (for example `event_payload`, `runaway_server`, `memory_hard`), or nil for an unknown name. The full list is docs/LIMITS.md.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `name` | `string` | Limit name from docs/LIMITS.md. |
+
+```lua
+if #payload > GetLimit('event_payload') then payload = payload:sub(1, 800) end
+```
+
 ### `GetInvokingResource() -> string?` (`shared`)
 
 Returns the name of the resource that called the currently running export, or nil when no other resource invoked it (engine/host calls, events, ticks).

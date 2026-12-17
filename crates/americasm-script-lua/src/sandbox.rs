@@ -10,14 +10,22 @@ use mlua::{
     Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, Thread, Value, VmState,
 };
 
-/// Default per-resource Lua VM memory limit (16 MiB).
-pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+/// Default per-resource Lua VM memory hard limit (1 GiB). Only a runaway allocation reaches it.
+pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Per-resource Lua VM memory size at which a rate-limited warning is logged (256 MiB).
+pub const DEFAULT_MEMORY_WARN_BYTES: usize = 256 * 1024 * 1024;
 
 /// Default tick CPU warning threshold in microseconds (0.5 ms per `performance design guidelines` §3.3).
 pub const DEFAULT_WARN_BUDGET_US: u64 = 500;
 
-/// Default hard tick CPU watchdog abort threshold in microseconds (2.0 ms).
-pub const DEFAULT_HARD_BUDGET_US: u64 = 2_000;
+/// Smallest `[scripting] watchdog_hard_us` a server owner may configure (2 ms).
+pub const MIN_HARD_BUDGET_US: u64 = 2_000;
+
+/// Default hard CPU watchdog abort threshold in microseconds (5 s). Slow calls only produce a
+/// rate-limited `SCRIPT HITCH` warning; a call running this long is a runaway (the game has
+/// visibly frozen by then) and is stopped.
+pub const DEFAULT_HARD_BUDGET_US: u64 = 5_000_000;
 
 /// Default number of hard watchdog trips within [`DEFAULT_WATCHDOG_STRIKE_WINDOW_SECS`]
 /// required before quarantining a resource on a single-call entry point.
@@ -31,13 +39,13 @@ pub const DEFAULT_WATCHDOG_STRIKE_WINDOW_SECS: u64 = 60;
 pub const WATCHDOG_INSTRUCTION_INTERVAL: u32 = 10_000;
 
 /// Maximum input byte length permitted in non-plain `string.find`/`match`/`gmatch`/`gsub`.
-pub const MAX_STRING_PATTERN_INPUT_LEN: usize = 4_096;
+pub const MAX_STRING_PATTERN_INPUT_LEN: usize = 65_536;
 
 /// Maximum input byte length permitted in plain (`plain = true`) `string.find`.
 pub const MAX_STRING_PLAIN_INPUT_LEN: usize = 65_536;
 
 /// Maximum Lua pattern byte length permitted when `plain != true`.
-pub const MAX_STRING_PATTERN_LEN: usize = 128;
+pub const MAX_STRING_PATTERN_LEN: usize = 1_024;
 
 /// Maximum unescaped unbounded repetition quantifiers (`*`, `+`, `-`) allowed per Lua pattern
 /// to prevent exponential C-level catastrophic backtracking bypassing `LUA_MASKCOUNT`.
@@ -52,11 +60,10 @@ pub const MAX_STRING_WILDCARD_QUANTIFIERS: usize = 1;
 
 /// Upper bound on Lua matcher steps for one non-plain pattern call: `starts * (n+1)^k * 2^q`,
 /// where `k` counts unbounded quantifiers, `%b` and back-references (each can scan/backtrack over
-/// the whole input) and `q` counts `?`. The budget is one unbounded item over the largest
-/// allowed input (`(4096+1)^2`), so `%s+$` on 4 KiB stays legal but `a*.a*b` is only allowed on
-/// inputs below ~256 bytes. The C matcher never hits `LUA_MASKCOUNT`, so this is its only bound.
-pub const MAX_STRING_PATTERN_STEPS: u64 =
-    (MAX_STRING_PATTERN_INPUT_LEN as u64 + 1) * (MAX_STRING_PATTERN_INPUT_LEN as u64 + 1);
+/// the whole input) and `q` counts `?`. The budget is 2^30 steps, so `%s+$` on 30 KiB stays
+/// legal (anchored or single-quantifier patterns work on the whole 64 KiB) but `a*.a*b` is only
+/// allowed on inputs below ~180 bytes. The C matcher never hits `LUA_MASKCOUNT`, so this is its only bound.
+pub const MAX_STRING_PATTERN_STEPS: u64 = 1 << 30;
 
 /// Maximum capture groups `(...)` allowed per Lua pattern.
 pub const MAX_STRING_PATTERN_CAPTURES: usize = 4;

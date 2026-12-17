@@ -2173,6 +2173,19 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "local res = GetCurrentResourceName()",
     },
     ApiDocEntry {
+        name: "GetLimit",
+        category: "Resources",
+        side: "shared",
+        summary: "Returns the value of a script limit by name (for example `event_payload`, `runaway_server`, `memory_hard`), or nil for an unknown name. The full list is docs/LIMITS.md.",
+        params: &[ApiParamDoc {
+            name: "name",
+            lua_type: "string",
+            description: "Limit name from docs/LIMITS.md.",
+        }],
+        returns: "integer?",
+        example: "if #payload > GetLimit('event_payload') then payload = payload:sub(1, 800) end",
+    },
+    ApiDocEntry {
         name: "GetInvokingResource",
         category: "Resources",
         side: "shared",
