@@ -34,6 +34,13 @@ local function runUiHandler(fn, ...)
     if type(fn) ~= "function" then
         return
     end
+    -- Already inside a scheduler thread: run here, so an await registers its waiter before the
+    -- request leaves (a new thread would only start on the next tick and could miss a fast reply).
+    -- No pcall: the sandbox cannot yield across it; the thread reports the error.
+    if type(Wait) == "function" and coroutine.isyieldable() then
+        fn(...)
+        return
+    end
     local co = coroutine.create(fn)
     local step = table.pack(coroutine.resume(co, ...))
     local function finished()
@@ -747,6 +754,12 @@ function lib.inputDialog(heading, rows, optsOrCb)
             answer = values
             answered = true
         end
+    end
+    -- A dialog that is still open is answered with nil, so a caller waiting on it never hangs.
+    if activeInputDialog then
+        local prev = activeInputDialog
+        activeInputDialog = nil
+        runUiHandler(prev.cb, nil)
     end
     local id = nextUiOpId
     nextUiOpId = nextUiOpId + 1
