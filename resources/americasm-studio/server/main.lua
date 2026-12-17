@@ -107,20 +107,29 @@ local function summary(scene)
     }
 end
 
-local function catalogue()
-    local props, vehicles = {}, {}
-    for _, p in ipairs(cfg.props) do
-        props[#props + 1] = { model = p.model, label = p.label, group = p.group }
+-- A server event to a client carries at most 900 bytes, so lists go in small parts after a
+-- header that holds their lengths. The client puts them back together (studio:part).
+local PART_SIZE = { objects = 3, grid = 12, checkpoints = 12, scenes = 4 }
+local partSerial = 0
+
+local function sendInParts(pid, kind, header, lists)
+    partSerial = partSerial + 1
+    header.serial = partSerial
+    header.counts = {}
+    for key, list in pairs(lists) do
+        header.counts[key] = #list
     end
-    if type(VehicleCatalog) == "table" and type(VehicleCatalog.models) == "table" then
-        for key, v in pairs(VehicleCatalog.models) do
-            vehicles[#vehicles + 1] = { model = key, label = v.label, group = v.class }
+    TriggerClientEvent("studio:" .. kind, pid, header)
+    for key, list in pairs(lists) do
+        local per = PART_SIZE[key] or 4
+        for first = 1, #list, per do
+            local part = {}
+            for i = first, math.min(#list, first + per - 1) do
+                part[#part + 1] = list[i]
+            end
+            TriggerClientEvent("studio:part", pid, partSerial, key, first, part)
         end
-        table.sort(vehicles, function(a, b)
-            return a.label < b.label
-        end)
     end
-    return { props = props, vehicles = vehicles }
 end
 
 local function sendState(pid, selected)
@@ -136,15 +145,12 @@ local function sendState(pid, selected)
     if selected then
         s.selected = selected
     end
-    TriggerClientEvent("studio:state", pid, {
+    sendInParts(pid, "state", {
         scene = summary(scene),
-        objects = objs,
-        grid = scene.grid,
-        checkpoints = scene.checkpoints,
         selected = s.selected,
         dirty = s.dirty == true,
         limit = cfg.maxObjectsPerScene,
-    })
+    }, { objects = objs, grid = scene.grid or {}, checkpoints = scene.checkpoints or {} })
 end
 
 local function sendHome(pid)
@@ -155,7 +161,7 @@ local function sendHome(pid)
             list[#list + 1] = summary(scene)
         end
     end
-    TriggerClientEvent("studio:home", pid, { scenes = list, catalogue = catalogue(), live = liveCount, liveLimit = cfg.maxPublishedObjects })
+    sendInParts(pid, "home", { live = liveCount, liveLimit = cfg.maxPublishedObjects }, { scenes = list })
 end
 
 ------------------------------------------------------------------------------------------------

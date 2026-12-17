@@ -201,6 +201,10 @@
   }
 
   function renderState(s) {
+    // An empty Lua list can arrive as {} instead of [].
+    ["objects", "grid", "checkpoints"].forEach(function (k) {
+      if (!Array.isArray(s[k])) s[k] = [];
+    });
     state = s;
     byId("home").classList.add("hidden");
     byId("editor").classList.remove("hidden");

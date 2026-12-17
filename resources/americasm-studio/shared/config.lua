@@ -29,3 +29,21 @@ StudioConfig.props = {
     { model = "prop_barrier_work05", label = "Road barrier", group = "Road" },
     { model = "prop_mp_barrier_02b", label = "Race barrier", group = "Road" },
 }
+
+-- The Add list: the props above plus the shared car list. Built on each side, because a server
+-- event to a client can carry at most 900 bytes and the whole list is about twice that.
+function StudioCatalogue()
+    local props, vehicles = {}, {}
+    for _, p in ipairs(StudioConfig.props) do
+        props[#props + 1] = { model = p.model, label = p.label, group = p.group }
+    end
+    if type(VehicleCatalog) == "table" and type(VehicleCatalog.models) == "table" then
+        for key, v in pairs(VehicleCatalog.models) do
+            vehicles[#vehicles + 1] = { model = key, label = v.label, group = v.class }
+        end
+        table.sort(vehicles, function(a, b)
+            return a.label < b.label
+        end)
+    end
+    return { props = props, vehicles = vehicles }
+end
