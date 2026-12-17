@@ -19,5 +19,7 @@
 name = "1.0.2.1"
 sha256 = "b99f876b74d4a77f"
 size = 120181760
+pe_time_date_stamp = 0x6af783d4
+pe_size_of_image = 0xb06d000
 status = "supported"
 note = "Series X|S title 1.0.2.1 (dumps from 23 Nov 2026)"
