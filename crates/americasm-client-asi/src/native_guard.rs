@@ -100,11 +100,16 @@ fn is_live_address(v: u64, probe: &impl Fn(usize) -> Option<PageState>) -> bool 
 
 /// Argument slots (native hash, 0-based slot) that engine research shows are plain 64-bit
 /// numbers, never pointers, so a value that happens to look like a live address is still passed.
-/// Door action flags are single bits up to `1 << 36` (P10 world RE, 2026-12-17).
+/// Door action flags are single bits up to `1 << 36`, door state words are bit masks (P10 world
+/// RE, 2026-12-17).
 pub const PLAIN_INT_SLOTS: &[(u64, usize)] = &[
     (0xE7B4_FE10_ADC1_E3B8, 1), // door: set action flag (key, flag, value)
     (0x5823_04C3_9FD4_0485, 1), // door: is action flag set (key, flag)
     (0xCFF9_3701_80BA_74AB, 1), // door: set action flag mask (key, mask)
+    // door: set state words (key, layer, mask, value, reset mask); lock = bit 0x80000.
+    (0x3952_69F1_9E3F_424E, 2),
+    (0x3952_69F1_9E3F_424E, 3),
+    (0x3952_69F1_9E3F_424E, 4),
 ];
 
 /// Checks a call's packed `slots` (string and out-value slots still 0) of kinds `kinds` before
