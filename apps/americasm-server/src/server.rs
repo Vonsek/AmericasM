@@ -7079,8 +7079,9 @@ impl Server {
             AdminApiRequest::GetSetup => (
                 200,
                 format!(
-                    r#"{{"name":"{}","preset":"{}","max_players":{},"visibility":"{}","bind":"{}","onesync_population_mode":"{}","web_panel_bind":"{}","hot_reload":{}}}"#,
+                    r#"{{"name":"{}","description":"{}","preset":"{}","max_players":{},"visibility":"{}","bind":"{}","onesync_population_mode":"{}","web_panel_bind":"{}","hot_reload":{}}}"#,
                     escape_json_str(&self.config.name),
+                    escape_json_str(self.config.description.as_deref().unwrap_or("")),
                     self.config.preset,
                     self.config.max_players,
                     self.config.visibility,
@@ -7098,11 +7099,15 @@ impl Server {
                     || patch
                         .bind
                         .as_deref()
+                        .is_some_and(|v| !is_setup_toml_string_safe(v))
+                    || patch
+                        .description
+                        .as_deref()
                         .is_some_and(|v| !is_setup_toml_string_safe(v)) =>
             {
                 (
                     400,
-                    r#"{"ok":false,"error":"name and bind must not contain quotes, backslashes or control characters"}"#
+                    r#"{"ok":false,"error":"name, description and bind must not contain quotes, backslashes or control characters"}"#
                         .to_owned(),
                 )
             }
@@ -7118,6 +7123,15 @@ impl Server {
                 {
                     toml_updates.push(("server", &["name"][..], format!("\"{name}\"")));
                     self.config.name = name;
+                }
+                if let Some(desc) = patch.description {
+                    let clean = americasm_proto::browser::sanitize_server_description(&desc);
+                    toml_updates.push((
+                        "server",
+                        &["description", "sv_description"][..],
+                        format!("\"{}\"", clean.as_deref().unwrap_or("")),
+                    ));
+                    self.config.description = clean;
                 }
                 if let Some(preset_str) = patch.preset
                     && let Ok(p) = preset_str.parse::<WorldPreset>()

@@ -261,6 +261,8 @@ impl WhitelistPatch {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SetupWizardPatch {
     pub name: Option<String>,
+    /// One-line server-list description (`Some("")` clears it).
+    pub description: Option<String>,
     pub preset: Option<String>,
     pub max_players: Option<u16>,
     pub visibility: Option<String>,
@@ -5199,6 +5201,9 @@ fn parse_setup_wizard_patch(body: &str) -> SetupWizardPatch {
         name: parse_json_str(body, "name")
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty() && s.len() <= MAX_STRING_LEN),
+        description: parse_json_str(body, "description")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| s.chars().count() <= 500),
         preset: parse_json_str(body, "preset")
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty()),
@@ -5256,6 +5261,7 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
         <button type="button" class="tab-btn active" role="tab" aria-selected="true" aria-controls="tab-overview" data-tab="overview">Overview &amp; Resmon</button>
         <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-onesync" data-tab="onesync">OneSync Infinity</button>
         <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-anticheat" data-tab="anticheat">Anti-Cheat v2 &amp; Backups</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-features" data-tab="features">Game features</button>
       </nav>
 
       <div id="tab-overview" class="tab-pane stack" role="tabpanel">
@@ -5345,6 +5351,15 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
         </section>
       </div>
 
+      <div id="tab-features" class="tab-pane stack hidden" role="tabpanel">
+        <section class="card">
+          <div class="card-h"><h2>Game features</h2></div>
+          <p class="muted">Switch parts of the game on or off for everyone on this server. Changes apply right away and last until the server restarts.</p>
+          <div id="feat-groups" class="stack"><p class="muted">Loading...</p></div>
+          <div id="feat-msg" class="msg" role="status" aria-live="polite"></div>
+        </section>
+      </div>
+
       <div id="tab-anticheat" class="tab-pane stack hidden" role="tabpanel">
         <div class="kpis">
           <div class="kpi"><div class="kpi-l">Anti-Cheat v2</div><div id="ac-state" class="kpi-v">Enabled</div></div>
@@ -5384,7 +5399,7 @@ pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>AmericasM First-Run Setup Wizard</title>
+  <title>Set up your AmericasM server</title>
   <link rel="stylesheet" href="/panel.css">
 </head>
 <body data-page="setup">
@@ -5393,81 +5408,92 @@ pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
       <div class="brand">
         <span class="logo">AM</span>
         <div>
-          <h1>AmericasM Setup Wizard</h1>
-          <div class="muted">Configure server.cfg or server.toml without editing files manually</div>
+          <h1>Set up your server</h1>
+          <div class="muted">Four short questions. You can change everything later.</div>
         </div>
       </div>
-      <a href="/" class="btn">Back to Admin Panel</a>
+      <a href="/" class="btn">Control panel</a>
     </header>
 
-    <section class="card">
-      <h2>Admin Token</h2>
-      <p class="muted">Required to read and save <code>server.cfg</code> or <code>server.toml</code> (copied from <code>admin_token.txt</code>).</p>
+    <section id="setup-auth" class="card hidden">
+      <h2>Sign in first</h2>
+      <p>Open the <strong>Your control panel</strong> link shown in the server window. It signs you in with one click.</p>
+      <p class="muted">Link used up? Type <code>panel</code> in the server window for a new one, or paste the admin token from <code>admin_token.txt</code>.</p>
       <div class="row">
-        <input id="setup-token" type="password" class="input" placeholder="Admin token" aria-label="Admin token" autocomplete="off">
-        <button id="setup-load-btn" type="button" class="btn">Load current settings</button>
+        <input id="setup-token" type="password" class="input" placeholder="Admin token (optional)" aria-label="Admin token" autocomplete="off">
+        <button id="setup-load-btn" type="button" class="btn">Sign in</button>
       </div>
+      <div id="setup-auth-msg" class="msg" role="status" aria-live="polite"></div>
     </section>
 
-    <section class="card">
-      <h2>Server Profile</h2>
-      <form id="setup-form" class="stack">
-        <label class="field"><span>Server Name</span><input id="s-name" type="text" class="input" value="AmericasM Dedicated Server" required></label>
-        <div class="grid2">
-          <label class="field"><span>Max Players (1 to 1024)</span><input id="s-max" type="number" min="1" max="1024" class="input" value="64"></label>
-          <label class="field"><span>UDP Bind Address</span><input id="s-bind" type="text" class="input mono" value="0.0.0.0:30120"></label>
+    <ol class="steps" aria-label="Setup steps">
+      <li data-step="1" class="active">Name</li>
+      <li data-step="2">Kind</li>
+      <li data-step="3">Players</li>
+      <li data-step="4">Done</li>
+    </ol>
+
+    <form id="setup-form" class="stack" autocomplete="off">
+      <section class="card stack step" data-step="1">
+        <h2>1. What is your server called?</h2>
+        <label class="field"><span>Name</span><input id="s-name" type="text" class="input" maxlength="64" placeholder="Sunny Bay Roleplay" required></label>
+        <label class="field"><span>One line about it (shown in the server list)</span><input id="s-desc" type="text" class="input" maxlength="200" placeholder="Friendly roleplay, jobs and cars. Everyone welcome."></label>
+      </section>
+
+      <section class="card stack step hidden" data-step="2">
+        <h2>2. What kind of server?</h2>
+        <div class="cards" role="radiogroup" aria-label="Kind of server">
+          <label class="choice"><input type="radio" name="kind" value="freeroam"><strong>Freeroam</strong><span>Drive, explore and chat. No rules, no jobs.</span></label>
+          <label class="choice"><input type="radio" name="kind" value="roleplay"><strong>Roleplay</strong><span>Characters, jobs, money, houses and cars.</span></label>
+          <label class="choice"><input type="radio" name="kind" value="racing"><strong>Racing</strong><span>Checkpoint races with a leaderboard.</span></label>
+          <label class="choice"><input type="radio" name="kind" value="empty"><strong>Empty</strong><span>Nothing switched on. Build your own with scripts.</span></label>
+          <label class="choice choice-wide"><input type="radio" name="kind" value="keep" checked><strong>Keep what it has now</strong><span>Don't change the scripts that start with the server.</span></label>
         </div>
-        <div class="grid2">
-          <label class="field"><span>Visibility</span>
-            <select id="s-vis" class="input">
-              <option value="private">private (Direct Connect / LAN)</option>
-              <option value="public">public (Listed on americasm.tech)</option>
-              <option value="public-whitelisted">public-whitelisted (Listed + Whitelist)</option>
-            </select>
-          </label>
-          <label class="field"><span>OneSync Population Mode</span>
-            <select id="s-onesync" class="input">
-              <option value="infinity">infinity (V3 80m Spatial Grid + 4-Tier LOD)</option>
-              <option value="vehicles" selected>vehicles (Synced parked &amp; street cars)</option>
-              <option value="full">full (Synced ambient vehicles + NPC peds)</option>
-              <option value="off">off (Server-spawned entities only)</option>
-            </select>
-          </label>
+      </section>
+
+      <section class="card stack step hidden" data-step="3">
+        <h2>3. Who can join?</h2>
+        <div class="cards" role="radiogroup" aria-label="Who can join">
+          <label class="choice"><input type="radio" name="who" value="private" checked><strong>Only people I give the address to</strong><span>Not listed anywhere. Share the address with friends.</span></label>
+          <label class="choice"><input type="radio" name="who" value="public"><strong>Everyone</strong><span>Listed on americasm.tech and in the game's server list.</span></label>
+          <label class="choice"><input type="radio" name="who" value="public-whitelisted"><strong>Everyone who applies</strong><span>Listed, but players apply first and you accept them.</span></label>
         </div>
-        <div class="card" id="setup-port-hint">Public Hosting: Open UDP 30120 (gameplay) + TCP 30122 (resource assets)</div>
-        <button id="setup-save-btn" type="submit" class="btn btn-primary">Save Configuration</button>
+        <label class="field"><span>Most players at once</span><input id="s-max" type="number" min="1" max="1024" class="input" value="64"></label>
+        <p class="muted">64 is fine for most servers.</p>
+      </section>
+
+      <section class="card stack step hidden" data-step="4">
+        <h2>4. Check and save</h2>
+        <ul id="s-summary" class="summary"></ul>
+        <div class="row">
+          <button id="setup-save-btn" type="submit" class="btn btn-primary">Save and restart now</button>
+          <button id="setup-save-only" type="button" class="btn">Save, restart later</button>
+        </div>
         <div id="setup-msg" class="msg" role="status" aria-live="polite"></div>
-      </form>
-    </section>
-    <section class="card stack">
-      <h2>Resources for next start</h2>
-      <p>Current server setting <strong id="active-starter">Unknown</strong></p>
-      <p>Save a bundled startup list and its economy settings separately. Running scripts stay active until restart. Edit custom lists in server.toml.</p>
-      <label class="field"><span>Startup mode</span>
-        <select id="s-preset" class="input">
-          <option value="" selected>Choose a mode</option>
-          <option value="rp-starter">RP Starter</option>
-          <option value="freeroam">Freeroam</option>
-          <option value="blank-sandbox">Blank Sandbox (no resources)</option>
-        </select>
-      </label>
-      <button id="starter-save-btn" type="button" class="btn btn-primary">Save for next start</button>
-      <div id="starter-msg" class="msg" role="status" aria-live="polite"></div>
-    </section>
-    <section class="card stack">
-      <h2>Recipes</h2>
-      <p>Turn this server into a ready roleplay, freeroam or race server. The recipe sets the startup resources and world rules in server.toml and keeps your name, ports and admins. The old file is saved as server.toml.before-recipe. Restart the server to start it.</p>
-      <label class="field"><span>Recipe</span>
-        <select id="s-recipe" class="input">
-          <option value="" selected>Choose a recipe</option>
-          <option value="rp">Roleplay: characters, jobs, money, houses and cars (ASX)</option>
-          <option value="freeroam">Freeroam: open world with cars and chat</option>
-          <option value="race">Race: checkpoint races with a leaderboard</option>
-        </select>
-      </label>
-      <button id="recipe-btn" type="button" class="btn btn-primary">Use this recipe</button>
-      <div id="recipe-msg" class="msg" role="status" aria-live="polite"></div>
-    </section>
+      </section>
+
+      <div class="row step-nav">
+        <button id="step-back" type="button" class="btn">Back</button>
+        <button id="step-next" type="button" class="btn btn-primary">Next</button>
+      </div>
+    </form>
+
+    <details id="advanced" class="card">
+      <summary>Advanced</summary>
+      <div class="stack adv">
+        <label class="field"><span>Traffic and people in the streets</span>
+          <select id="s-onesync" class="input">
+            <option value="off">None: only cars and people that scripts make</option>
+            <option value="vehicles">Parked cars and street traffic</option>
+            <option value="full">Cars and people everywhere</option>
+            <option value="infinity">Cars and people everywhere, big servers (100+ players)</option>
+          </select>
+        </label>
+        <label class="field"><span>The door players use (address and port)</span><input id="s-bind" type="text" class="input mono" value="0.0.0.0:30120"></label>
+        <p class="muted" id="setup-port-hint">Friends over the internet: open UDP 30120 and TCP 30122 on your router.</p>
+        <p class="muted">Engine names: the first setting is the OneSync population mode; the address is the UDP bind address. Changes here are saved with the rest and need a restart.</p>
+      </div>
+    </details>
   </div>
   <script src="/panel.js"></script>
 </body>
@@ -5538,6 +5564,25 @@ td.cell-actions { white-space: nowrap; }
   .row { flex-wrap: wrap; }
   .row .btn { flex: 1 1 auto; }
 }
+.steps { display: flex; gap: 6px; list-style: none; counter-reset: none; }
+.steps li { flex: 1 1 0; text-align: center; padding: 6px 4px; border: 1px solid #2E3A4B; background-color: #1B222C; color: #8B99AD; font-size: 12px; font-weight: 600; }
+.steps li.active { border-color: #4C7A17; color: #FFFFFF; background-color: #26361A; }
+.steps li.done { color: #C9D4E3; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
+.choice { display: flex; flex-direction: column; gap: 4px; padding: 12px; border: 1px solid #2E3A4B; background-color: #161C24; cursor: pointer; }
+.choice input { position: absolute; opacity: 0; pointer-events: none; }
+.choice span { color: #9AB0C4; font-size: 13px; }
+.choice:has(input:checked) { border-color: #4C7A17; background-color: #26361A; }
+.choice:has(input:focus-visible) { outline: 2px solid #4CA3E8; outline-offset: 2px; }
+.choice-wide { grid-column: 1 / -1; }
+.summary { display: flex; flex-direction: column; gap: 6px; padding-left: 18px; }
+.step-nav { justify-content: space-between; }
+details.card > summary { cursor: pointer; font-weight: 700; }
+details.card .adv { margin-top: 12px; }
+.banner { border: 1px solid #D94444; background-color: #2A1414; padding: 12px 16px; display: flex; gap: 12px; align-items: center; justify-content: space-between; }
+.switch-list { display: flex; flex-direction: column; gap: 8px; }
+.switch-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid #2E3A4B; background-color: #161C24; }
+.switch-row .muted { display: block; }
 .hidden { display: none; }
 "#;
 
@@ -5616,100 +5661,148 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   if (page === "setup") {
     const tokIn = el("setup-token");
     if (token) { tokIn.value = token; }
+    let step = 1;
+    let loaded = null;
+    const KINDS = {
+      freeroam: { label: "Freeroam", sentence: "with cars and chat, free to explore", body: { recipe: "freeroam" } },
+      roleplay: { label: "Roleplay", sentence: "with characters, jobs, money, houses and cars", body: { recipe: "rp" } },
+      racing: { label: "Racing", sentence: "with checkpoint races and a leaderboard", body: { recipe: "race" } },
+      empty: { label: "Empty", sentence: "with nothing switched on, ready for your own scripts", body: { starter: "blank-sandbox" } },
+      keep: { label: "Keep", sentence: "with the scripts it has now", body: null }
+    };
+    const WHO = {
+      "private": "not listed: only people you give the address to can join",
+      "public": "listed on americasm.tech, everyone can join",
+      "public-whitelisted": "listed on americasm.tech, players apply and you accept them"
+    };
+    function picked(name) {
+      const n = document.querySelector("input[name=" + name + "]:checked");
+      return n ? n.value : "";
+    }
+    function showStep(n) {
+      step = Math.max(1, Math.min(4, n));
+      for (const s of document.querySelectorAll(".step")) { s.classList.toggle("hidden", Number(s.dataset.step) !== step); }
+      for (const li of document.querySelectorAll(".steps li")) {
+        const k = Number(li.dataset.step);
+        li.classList.toggle("active", k === step);
+        li.classList.toggle("done", k < step);
+      }
+      el("step-back").disabled = step === 1;
+      el("step-next").classList.toggle("hidden", step === 4);
+      if (step === 4) { renderSummary(); }
+    }
+    function renderSummary() {
+      const ul = el("s-summary");
+      const name = el("s-name").value.trim() || "Your server";
+      const kind = KINDS[picked("kind")] || KINDS.keep;
+      const who = WHO[picked("who")] || WHO["private"];
+      const max = Number(el("s-max").value) || 64;
+      const lines = [
+        "Your server will be called " + name + ", " + kind.sentence + ".",
+        "It is " + who + ".",
+        "Up to " + max + " players can play at once."
+      ];
+      const desc = el("s-desc").value.trim();
+      if (desc) { lines.push("The server list shows: " + desc); }
+      if (picked("kind") !== "keep") { lines.push("Your old settings file is kept as a backup next to the new one."); }
+      ul.textContent = "";
+      for (const t of lines) { const li = document.createElement("li"); li.textContent = t; ul.appendChild(li); }
+    }
     function updatePortHint() {
       const bindVal = (el("s-bind").value || "").trim();
       const parts = bindVal.split(":");
       const parsed = Number(parts[parts.length - 1]);
       const udpPort = Number.isInteger(parsed) && parsed > 0 && parsed <= 65535 ? parsed : 30120;
       const assetPort = Math.min(65535, udpPort + 2);
-      const hint = el("setup-port-hint");
-      if (hint) {
-        hint.textContent = "Public Hosting: Open UDP " + udpPort + " (gameplay) + TCP " + assetPort + " (resource assets)";
-      }
+      el("setup-port-hint").textContent = "Friends over the internet: open UDP " + udpPort + " and TCP " + assetPort + " on your router.";
     }
     el("s-bind").addEventListener("input", updatePortHint);
     async function loadSetup() {
-      token = tokIn.value.trim();
-      const msg = el("setup-msg");
-      if (!token) { setMsg(msg, "Paste the admin token first.", "err"); tokIn.focus(); return; }
-      sessionStorage.setItem(KEY, token);
+      const typed = tokIn.value.trim();
+      if (typed) { token = typed; sessionStorage.setItem(KEY, token); }
       const r = await api("GET", "/v1/setup");
-      if (r.status === 401) { sessionStorage.removeItem(KEY); }
-      if (!r.ok) { setMsg(msg, describe(r), "err"); return; }
+      if (r.status === 401 && token) { token = ""; sessionStorage.removeItem(KEY); }
+      if (!r.ok) {
+        el("setup-auth").classList.remove("hidden");
+        if (typed || r.status !== 401) { setMsg(el("setup-auth-msg"), describe(r), "err"); }
+        return false;
+      }
+      el("setup-auth").classList.add("hidden");
       const d = r.data || {};
+      loaded = d;
       if (d.name) { el("s-name").value = d.name; }
-      el("active-starter").textContent = d.preset || "Unknown";
+      if (typeof d.description === "string") { el("s-desc").value = d.description; }
       if (d.max_players) { el("s-max").value = String(d.max_players); }
       if (d.bind) { el("s-bind").value = d.bind; }
-      if (d.visibility) { el("s-vis").value = d.visibility; }
+      if (d.visibility) {
+        const v = document.querySelector("input[name=who][value='" + String(d.visibility).replace(/[^a-z-]/g, "") + "']");
+        if (v) { v.checked = true; }
+      }
       if (d.onesync_population_mode) { el("s-onesync").value = d.onesync_population_mode; }
       updatePortHint();
-      setMsg(msg, "Loaded the current settings.", "");
+      return true;
     }
-    updatePortHint();
     el("setup-load-btn").addEventListener("click", loadSetup);
-    const starterBtn = el("starter-save-btn");
-    starterBtn.addEventListener("click", async function () {
-      token = tokIn.value.trim();
-      const msg = el("starter-msg");
-      const starter = el("s-preset").value;
-      if (!token) { setMsg(msg, "Paste the admin token first.", "err"); tokIn.focus(); return; }
-      if (!starter) { setMsg(msg, "Choose a startup mode.", "err"); return; }
-      starterBtn.disabled = true;
-      const r = await api("POST", "/v1/setup", { starter });
-      starterBtn.disabled = false;
-      if (r.ok && r.data && r.data.restart_required === true) {
-        el("active-starter").textContent = starter + " (restart required)";
-        setMsg(msg, "Saved " + starter + " to server.toml. Restart required to apply — running resources are unchanged.", "ok");
-      } else {
-        setMsg(msg, r.ok ? "The server did not confirm the startup list." : describe(r), "err");
-      }
+    el("step-back").addEventListener("click", function () { showStep(step - 1); });
+    el("step-next").addEventListener("click", function () {
+      if (step === 1 && !el("s-name").value.trim()) { el("s-name").focus(); el("s-name").reportValidity(); return; }
+      showStep(step + 1);
     });
-    el("setup-form").addEventListener("submit", async function (ev) {
-      ev.preventDefault();
-      token = tokIn.value.trim();
+    async function save(restart) {
       const msg = el("setup-msg");
-      if (!token) { setMsg(msg, "Paste the admin token first.", "err"); tokIn.focus(); return; }
-      sessionStorage.setItem(KEY, token);
-      const saveBtn = el("setup-save-btn");
-      saveBtn.disabled = true;
-      saveBtn.textContent = "Saving...";
-      const r = await api("POST", "/v1/setup", {
+      const btns = [el("setup-save-btn"), el("setup-save-only")];
+      for (const b of btns) { b.disabled = true; }
+      setMsg(msg, "Saving...", "");
+      const settings = {
         name: el("s-name").value.trim(),
-        max_players: Number(el("s-max").value) || 64,
+        description: el("s-desc").value.trim(),
+        max_players: Math.max(1, Math.min(1024, Number(el("s-max").value) || 64)),
+        visibility: picked("who") || "private",
         bind: el("s-bind").value.trim(),
-        visibility: el("s-vis").value,
         onesync_population_mode: el("s-onesync").value
-      });
-      saveBtn.disabled = false;
-      saveBtn.textContent = "Save Configuration";
-      if (r.ok && r.data && r.data.saved_file === false) {
-        setMsg(msg, "Applied to the running server, but not saved: the config file is not writable. Put the same values in it to keep them after a restart.", "err");
-      } else if (r.ok && r.data && r.data.restart_required === true) {
-        setMsg(msg, "Saved to the config file. Restart required for changes to take effect.", "ok");
-      } else if (r.ok) {
-        setMsg(msg, "Saved to the config file.", "ok");
-      } else {
+      };
+      const r = await api("POST", "/v1/setup", settings);
+      if (!r.ok) {
+        for (const b of btns) { b.disabled = false; }
         setMsg(msg, "Couldn't save: " + describe(r), "err");
+        return;
       }
-    });
-    const recipeBtn = el("recipe-btn");
-    recipeBtn.addEventListener("click", async function () {
-      token = tokIn.value.trim();
-      const msg = el("recipe-msg");
-      const recipe = el("s-recipe").value;
-      if (!token) { setMsg(msg, "Paste the admin token first.", "err"); tokIn.focus(); return; }
-      if (!recipe) { setMsg(msg, "Choose a recipe.", "err"); return; }
-      recipeBtn.disabled = true;
-      const r = await api("POST", "/v1/setup", { recipe });
-      recipeBtn.disabled = false;
-      if (r.ok && r.data && r.data.restart_required === true) {
-        setMsg(msg, "Saved with " + r.data.resource_count + " resources. Restart the server to start it. The old file is " + r.data.backup + ".", "ok");
+      if (r.data && r.data.saved_file === false) {
+        for (const b of btns) { b.disabled = false; }
+        setMsg(msg, "Applied to the running server, but not saved: the settings file can't be written. Check that the server folder isn't read-only.", "err");
+        return;
+      }
+      const kind = KINDS[picked("kind")] || KINDS.keep;
+      if (kind.body) {
+        const k = await api("POST", "/v1/setup", kind.body);
+        if (!k.ok || !k.data || k.data.restart_required !== true) {
+          for (const b of btns) { b.disabled = false; }
+          setMsg(msg, "Saved your settings, but couldn't switch to " + kind.label + ": " + (k.ok ? "the server did not confirm it." : describe(k)), "err");
+          return;
+        }
+      }
+      if (!restart) {
+        for (const b of btns) { b.disabled = false; }
+        setMsg(msg, "Saved. Restart required: the new settings are used the next time the server starts.", "ok");
+        return;
+      }
+      const rs = await api("POST", "/v1/schedule", { enabled: true, in_secs: 5, reason: "Applying new server settings" });
+      for (const b of btns) { b.disabled = false; }
+      if (rs.ok) {
+        setMsg(msg, "Saved. The server restarts in 5 seconds; this page reconnects by itself.", "ok");
+        window.setTimeout(function () { window.location.href = "/"; }, 15000);
       } else {
-        setMsg(msg, r.ok ? "The server did not confirm the recipe." : describe(r), "err");
+        setMsg(msg, "Saved. Restart required: close the server window and start it again (or press Restart on the launcher's Host page).", "ok");
       }
+    }
+    el("setup-form").addEventListener("submit", function (ev) { ev.preventDefault(); save(true); });
+    el("setup-save-only").addEventListener("click", function () { save(false); });
+    updatePortHint();
+    showStep(1);
+    signIn.then(function (err) {
+      if (err) { el("setup-auth").classList.remove("hidden"); setMsg(el("setup-auth-msg"), err, "err"); }
+      loadSetup();
     });
-    if (token) { loadSetup(); }
     return;
   }
 
@@ -5868,6 +5961,61 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     }
   }
 
+  // Game features: renders whatever /v1/switches returns. With per-switch metadata
+  // ({switches:[{key,label,description,category,value}]}) it uses those words; otherwise it
+  // shows each true/false setting with a readable name.
+  function featureName(key) {
+    const k = key.replace(/^disable_/, "").replace(/^sp_/, "single-player ").replace(/_/g, " ");
+    return k.charAt(0).toUpperCase() + k.slice(1);
+  }
+  function featureList(data) {
+    if (Array.isArray(data.switches)) {
+      return data.switches.filter(function (w) { return w && typeof w.key === "string"; }).map(function (w) {
+        return { key: w.key, label: String(w.label || featureName(w.key)), help: String(w.description || ""), group: String(w.category || "Other"), on: !!w.value, invert: false };
+      });
+    }
+    const out = [];
+    for (const key of Object.keys(data)) {
+      if (typeof data[key] !== "boolean" || key === "ok") { continue; }
+      const invert = key.indexOf("disable_") === 0;
+      const group = key.indexOf("server_controls_") === 0 ? "Server control" : (invert ? "Single-player parts" : "Other");
+      out.push({ key: key, label: featureName(key.replace(/^server_controls_/, "server controls ").replace(/^block_/, "block ")), help: "", group: group, on: invert ? !data[key] : data[key], invert: invert });
+    }
+    return out;
+  }
+  async function loadFeatures() {
+    const box = el("feat-groups");
+    const r = await api("GET", "/v1/switches");
+    if (!r.ok) { setMsg(el("feat-msg"), describe(r), "err"); return; }
+    const groups = {};
+    for (const f of featureList(r.data || {})) { (groups[f.group] = groups[f.group] || []).push(f); }
+    const nodes = [];
+    for (const name of Object.keys(groups)) {
+      const h = document.createElement("h2"); h.textContent = name; nodes.push(h);
+      const list = document.createElement("div"); list.className = "switch-list";
+      for (const f of groups[name]) {
+        const row = document.createElement("label"); row.className = "switch-row";
+        const text = document.createElement("span");
+        const t = document.createElement("strong"); t.textContent = f.label; text.appendChild(t);
+        if (f.help) { const d = document.createElement("span"); d.className = "muted"; d.textContent = f.help; text.appendChild(d); }
+        const box2 = document.createElement("input"); box2.type = "checkbox"; box2.checked = f.on;
+        box2.setAttribute("aria-label", f.label);
+        box2.addEventListener("change", async function () {
+          box2.disabled = true;
+          const body = {}; body[f.key] = f.invert ? !box2.checked : box2.checked;
+          const w = await api("POST", "/v1/switches", body);
+          box2.disabled = false;
+          if (!w.ok) { box2.checked = !box2.checked; setMsg(el("feat-msg"), "Couldn't change " + f.label + ": " + describe(w), "err"); return; }
+          setMsg(el("feat-msg"), f.label + (box2.checked ? " is on." : " is off."), "ok");
+        });
+        row.appendChild(text); row.appendChild(box2); list.appendChild(row);
+      }
+      nodes.push(list);
+    }
+    if (!nodes.length) { const p = document.createElement("p"); p.className = "muted"; p.textContent = "This server has no game feature switches."; nodes.push(p); }
+    box.replaceChildren.apply(box, nodes);
+  }
+
   for (const btn of document.querySelectorAll(".tab-btn")) {
     btn.addEventListener("click", function () {
       const target = btn.dataset.tab;
@@ -5876,6 +6024,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
         b.setAttribute("aria-selected", b === btn ? "true" : "false");
       }
       for (const p of document.querySelectorAll(".tab-pane")) { p.classList.toggle("hidden", p.id !== ("tab-" + target)); }
+      if (target === "features") { loadFeatures(); }
     });
   }
   const btnBackup = el("btn-backup");
@@ -6303,6 +6452,38 @@ mod tests {
         assert!(api.issue_panel_login_code(std::time::Instant::now()).is_none());
         let mut open = AdminHttpServer::bind_web_panel("0.0.0.0:0", "test-admin").unwrap();
         assert!(open.issue_panel_login_code(std::time::Instant::now()).is_none());
+    }
+
+    #[test]
+    fn setup_wizard_uses_plain_words_outside_advanced() {
+        let html = super::BUILTIN_SETUP_HTML;
+        let start = html.find("<details id=\"advanced\"").expect("advanced section");
+        let end = html[start..].find("</details>").expect("advanced end") + start;
+        let outside = format!("{}{}", &html[..start], &html[end..]);
+        for word in ["OneSync", "onesync", "bind", "UDP", "TCP", "tick", "LMP", "toml"] {
+            // Element ids and attribute values are not shown to people.
+            let shown: String = outside
+                .split('<')
+                .filter_map(|part| part.split_once('>').map(|(_, text)| text))
+                .collect();
+            assert!(!shown.contains(word), "engine word {word} shown outside Advanced");
+        }
+        for step in ["What is your server called?", "What kind of server?", "Who can join?", "Check and save"] {
+            assert!(html.contains(step), "missing step {step}");
+        }
+        for kind in ["Freeroam", "Roleplay", "Racing", "Empty"] {
+            assert!(html.contains(&format!("<strong>{kind}</strong>")));
+        }
+        assert!(html.contains("64 is fine for most servers."));
+    }
+
+    #[test]
+    fn setup_patch_reads_description() {
+        let p = super::parse_setup_wizard_patch(r#"{"description":"  Chill RP  "}"#);
+        assert_eq!(p.description.as_deref(), Some("Chill RP"));
+        assert!(!p.is_empty());
+        let long = format!(r#"{{"description":"{}"}}"#, "x".repeat(501));
+        assert!(super::parse_setup_wizard_patch(&long).description.is_none());
     }
 
     fn upload_body(name: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
@@ -6981,9 +7162,8 @@ mod tests {
         );
         // Both /setup save handlers must explicitly surface restart_required: true.
         assert!(
-            BUILTIN_PANEL_JS.contains("Restart required to apply")
-                && BUILTIN_PANEL_JS.contains("(restart required)")
-                && BUILTIN_PANEL_JS.contains("Restart required for changes to take effect."),
+            BUILTIN_PANEL_JS.contains("restart_required !== true")
+                && BUILTIN_PANEL_JS.contains("Restart required: "),
             "BUILTIN_PANEL_JS must clearly surface restart_required: true on /setup"
         );
         // Preserve strict CSP & Flat Design #2 invariants.
