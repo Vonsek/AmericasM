@@ -2,9 +2,9 @@
 //!
 //! "Start your own server" in three clicks: the launcher downloads the server package of its own
 //! version from the GitHub release, checks it against the release's `SHA256SUMS.txt`, unpacks it
-//! into a folder, sets it up with `americasm-server --init` (name, kind, max players), and runs it
-//! without a console window. The server's own start block (see the server's `main.rs`) is the
-//! source for the join address and the one-click control panel link.
+//! into a folder, sets it up with `americasm-server --init` (name, kind, max players), and starts
+//! it in its own console window. Status and the one-click control panel link come from the
+//! server's loopback API.
 //!
 //! The steps that touch the network, the archive tool or a process go through [`HostIo`], so the
 //! whole flow is unit tested on any OS with a fake release.
@@ -16,8 +16,8 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// The Windows server package in every release.
 pub const SERVER_ZIP: &str = "americasm-windows-x86_64.zip";
@@ -26,7 +26,6 @@ pub const SUMS_FILE: &str = "SHA256SUMS.txt";
 /// The server program inside the package.
 pub const SERVER_EXE: &str = "americasm-server.exe";
 /// Log file the launcher writes the server's output to, in the server folder.
-pub const LOG_FILE: &str = "server-log.txt";
 /// Largest server package accepted.
 pub const MAX_ZIP_BYTES: usize = 512 * 1024 * 1024;
 /// Where releases are downloaded from.
@@ -305,53 +304,96 @@ pub fn create_server(
 
 // ------------------------------------------------------------------------------------------
 // The running server.
+//
+// The server runs in its own console window, the same window a hand-started server has: the
+// owner sees its start block and can type commands there, and it keeps running when the
+// launcher closes (for example to join it). The launcher talks to it through its own loopback
+// control panel API with the `admin_token.txt` in its folder.
 
-/// What the server's start block says (read from its log).
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct StartInfo {
+/// File in the server folder with the process id the launcher started.
+pub const PID_FILE: &str = ".launcher-pid";
+
+/// A server's name and where it listens, read from its config file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Endpoints {
     pub name: Option<String>,
-    /// `127.0.0.1:30120`
-    pub local_join: Option<String>,
-    /// `192.168.1.20:30120`
-    pub lan_join: Option<String>,
-    /// Newest one-time panel link.
-    pub panel_link: Option<String>,
-    /// The newest problem code (`AM-101`) printed, with its line.
-    pub problem: Option<String>,
+    pub game_port: u16,
+    /// The control panel on this PC, `None` when it is switched off.
+    pub panel: Option<SocketAddr>,
 }
 
-/// Reads the start block and later `panel` answers out of the server's log text.
-pub fn parse_start_info(log: &str) -> StartInfo {
-    let mut info = StartInfo::default();
-    for line in log.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_suffix(" is running") {
-            info.name = Some(rest.trim().to_owned());
-        } else if let Some(rest) = t.strip_prefix("Join from this PC:") {
-            info.local_join = Some(rest.trim().to_owned());
-        } else if let Some(rest) = t.strip_prefix("Players on your network join:") {
-            info.lan_join = Some(rest.trim().to_owned());
-        } else if let Some(rest) = t.strip_prefix("Your control panel:") {
-            let url = rest.trim();
-            if url.starts_with("http://") && url.contains("?code=") {
-                info.panel_link = Some(url.to_owned());
-            }
-        } else if t.starts_with("[AM-") {
-            info.problem = Some(t.to_owned());
+impl Default for Endpoints {
+    fn default() -> Self {
+        Self {
+            name: None,
+            game_port: 30120,
+            panel: Some(SocketAddr::from(([127, 0, 0, 1], 40120))),
         }
     }
-    info
 }
 
-/// The panel address (`127.0.0.1:40120`) of a panel link.
-pub fn panel_addr(link: &str) -> Option<SocketAddr> {
-    let rest = link.strip_prefix("http://")?;
-    let host_port = rest.split('/').next()?;
-    host_port.parse().ok()
+/// Reads the game port and panel address from `server.toml` (when there is one, as the server
+/// does) or `server.cfg`. Missing settings keep the server's defaults.
+pub fn read_endpoints(folder: &Path) -> Endpoints {
+    let mut out = Endpoints::default();
+    let (text, toml) = match fs::read_to_string(folder.join("server.toml")) {
+        Ok(t) => (t, true),
+        Err(_) => (
+            fs::read_to_string(folder.join("server.cfg")).unwrap_or_default(),
+            false,
+        ),
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        let (key, value) = if toml {
+            match line.split_once('=') {
+                Some((k, v)) => (k.trim(), v.trim()),
+                None => continue,
+            }
+        } else {
+            let line = line.strip_prefix("set ").unwrap_or(line);
+            match line.split_once(char::is_whitespace) {
+                Some((k, v)) => (k.trim(), v.trim()),
+                None => continue,
+            }
+        };
+        let value = value
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"');
+        match key {
+            "sv_hostname" | "name" if out.name.is_none() && !value.is_empty() => {
+                out.name = Some(value.to_owned());
+            }
+            "bind" | "endpoint_add_udp" => {
+                if let Some(port) = value.rsplit(':').next().and_then(|p| p.parse().ok()) {
+                    out.game_port = port;
+                }
+            }
+            "web_panel_bind" => {
+                out.panel = if value.is_empty() || value.eq_ignore_ascii_case("off") {
+                    None
+                } else {
+                    value
+                        .rsplit(':')
+                        .next()
+                        .and_then(|p| p.parse::<u16>().ok())
+                        .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+                };
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
-/// Players online and uptime from the server's own API, using `admin_token.txt` in its folder.
-pub fn query_status(folder: &Path, panel: SocketAddr) -> Option<(u32, u32, u64)> {
+/// One request to the server's own API on this PC, as the holder of `admin_token.txt`.
+fn api_call(folder: &Path, panel: SocketAddr, method: &str, path: &str) -> Option<(u16, String)> {
     if !panel.ip().is_loopback() {
         return None;
     }
@@ -359,119 +401,132 @@ pub fn query_status(folder: &Path, panel: SocketAddr) -> Option<(u32, u32, u64)>
     let token = token.trim();
     let mut stream = TcpStream::connect_timeout(&panel, Duration::from_millis(400)).ok()?;
     stream
-        .set_read_timeout(Some(Duration::from_millis(800)))
+        .set_read_timeout(Some(Duration::from_millis(1500)))
         .ok()?;
     write!(
         stream,
-        "GET /v1/status HTTP/1.1\r\nHost: {panel}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {panel}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     )
     .ok()?;
     let mut buf = Vec::new();
     stream.take(64 * 1024).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
-    let body = text.split_once("\r\n\r\n")?.1;
-    let num = |key: &str| -> Option<u64> {
-        let i = body.find(&format!("\"{key}\":"))? + key.len() + 3;
-        body[i..]
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect::<String>()
-            .parse()
-            .ok()
-    };
-    Some((
-        u32::try_from(num("players")?).ok()?,
-        u32::try_from(num("max_players")?).ok()?,
-        num("uptime_secs").unwrap_or(0),
-    ))
+    let code = text.split_whitespace().nth(1)?.parse().ok()?;
+    let body = text.split_once("\r\n\r\n")?.1.to_owned();
+    Some((code, body))
 }
 
-/// A server the launcher started.
-pub struct RunningServer {
-    pub folder: PathBuf,
-    child: Child,
-    stdin: Option<ChildStdin>,
-    pub started: Instant,
+/// A whole number after `"key":` in a small JSON body.
+fn json_num(body: &str, key: &str) -> Option<u64> {
+    let i = body.find(&format!("\"{key}\":"))? + key.len() + 3;
+    body[i..]
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()
 }
 
-impl RunningServer {
-    /// Starts `americasm-server --supervise` in `folder` with no console window. Output goes to
-    /// [`LOG_FILE`] in the folder (replaced each start).
-    pub fn start(folder: &Path) -> Result<Self, String> {
-        let exe = folder.join(SERVER_EXE);
-        if !exe.is_file() {
-            return Err(format!("{} has no {SERVER_EXE}.", folder.display()));
+/// What a running server says about itself.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LiveStatus {
+    pub players: u32,
+    pub max_players: u32,
+    pub uptime_secs: u64,
+}
+
+/// Players online and uptime, or `None` when the server doesn't answer (not running yet).
+pub fn query_status(folder: &Path, panel: SocketAddr) -> Option<LiveStatus> {
+    let (code, body) = api_call(folder, panel, "GET", "/v1/status")?;
+    if code != 200 {
+        return None;
+    }
+    Some(LiveStatus {
+        players: u32::try_from(json_num(&body, "players")?).ok()?,
+        max_players: u32::try_from(json_num(&body, "max_players")?).ok()?,
+        uptime_secs: json_num(&body, "uptime_secs").unwrap_or(0),
+    })
+}
+
+/// A new one-time control panel link (`http://127.0.0.1:40120/?code=...`).
+pub fn request_panel_link(folder: &Path, panel: SocketAddr) -> Result<String, String> {
+    let (code, body) = api_call(folder, panel, "POST", "/v1/panel/link")
+        .ok_or_else(|| "The server doesn't answer yet. Wait a few seconds.".to_owned())?;
+    let link = body
+        .split_once("\"link\":\"")
+        .and_then(|(_, rest)| rest.split('"').next())
+        .filter(|l| l.starts_with("http://127.0.0.1:") && l.contains("/?code="));
+    match (code, link) {
+        (200, Some(link)) => Ok(link.to_owned()),
+        _ => {
+            Err("The server didn't give a panel link. Type panel in the server window.".to_owned())
         }
-        let log = fs::File::create(folder.join(LOG_FILE))
-            .map_err(|e| format!("Couldn't write the server log: {e}"))?;
-        let log2 = log
-            .try_clone()
-            .map_err(|e| format!("Couldn't write the server log: {e}"))?;
-        let mut cmd = Command::new(&exe);
-        cmd.arg("--supervise")
-            .arg("--no-browser")
-            .current_dir(folder)
-            .stdin(Stdio::piped())
-            .stdout(log)
-            .stderr(log2);
-        hide_window(&mut cmd);
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Couldn't start the server: {e}"))?;
-        let stdin = child.stdin.take();
-        Ok(Self {
-            folder: folder.to_owned(),
-            child,
-            stdin,
-            started: Instant::now(),
-        })
-    }
-
-    /// Sends one console command (`panel`, `quit` ...).
-    pub fn command(&mut self, line: &str) -> bool {
-        self.stdin
-            .as_mut()
-            .is_some_and(|s| writeln!(s, "{line}").and_then(|()| s.flush()).is_ok())
-    }
-
-    /// `None` while running, else the exit code.
-    pub fn exited(&mut self) -> Option<Option<i32>> {
-        match self.child.try_wait() {
-            Ok(Some(status)) => Some(status.code()),
-            Ok(None) => None,
-            Err(_) => Some(None),
-        }
-    }
-
-    pub fn log_text(&self) -> String {
-        fs::read(self.folder.join(LOG_FILE))
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default()
-    }
-
-    /// Asks the server to stop, waits up to `grace`, then ends it. Leaves no server process.
-    pub fn stop(&mut self, grace: Duration) {
-        self.command("quit");
-        // Closing the console also tells the supervisor its launcher is gone.
-        self.stdin = None;
-        let deadline = Instant::now() + grace;
-        while Instant::now() < deadline {
-            if self.exited().is_some() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
-impl Drop for RunningServer {
-    fn drop(&mut self) {
-        if self.exited().is_none() {
-            self.stop(Duration::from_secs(8));
-        }
+/// Starts `americasm-server --supervise` in `folder` in its own console window and remembers
+/// its process id in [`PID_FILE`].
+pub fn start_server(folder: &Path) -> Result<u32, String> {
+    let exe = folder.join(SERVER_EXE);
+    if !exe.is_file() {
+        return Err(format!("{} has no {SERVER_EXE}.", folder.display()));
     }
+    let mut cmd = Command::new(&exe);
+    cmd.arg("--supervise")
+        .arg("--no-browser")
+        .current_dir(folder);
+    own_console(&mut cmd);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Couldn't start the server: {e}"))?;
+    let pid = child.id();
+    // Not waited for: the server outlives the launcher.
+    drop(child);
+    let _ = fs::write(folder.join(PID_FILE), pid.to_string());
+    Ok(pid)
+}
+
+/// The process id the launcher started in `folder`, if any.
+pub fn started_pid(folder: &Path) -> Option<u32> {
+    fs::read_to_string(folder.join(PID_FILE))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Stops the server the launcher started. Ending its supervisor closes the server's console
+/// input, which makes the server save and shut down by itself.
+pub fn stop_server(folder: &Path) -> Result<(), String> {
+    let pid = started_pid(folder).ok_or_else(|| {
+        "This server wasn't started from the launcher. Type quit in its window.".to_owned()
+    })?;
+    let mut cmd = Command::new("taskkill");
+    cmd.args([
+        "/PID",
+        &pid.to_string(),
+        "/FI",
+        &format!("IMAGENAME eq {SERVER_EXE}"),
+    ]);
+    hide_window(&mut cmd);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Couldn't stop the server: {e}"))?;
+    let _ = fs::remove_file(folder.join(PID_FILE));
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err("Couldn't stop the server. Type quit in its window.".to_owned())
+    }
+}
+
+/// This PC's address on the home network, for friends on the same Wi-Fi. No packet is sent.
+pub fn lan_ip() -> Option<std::net::IpAddr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.0.2.1:9").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
 }
 
 #[cfg(windows)]
@@ -483,6 +538,18 @@ fn hide_window(cmd: &mut Command) {
 
 #[cfg(not(windows))]
 fn hide_window(_cmd: &mut Command) {}
+
+#[cfg(windows)]
+fn own_console(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    cmd.creation_flags(CREATE_NEW_CONSOLE);
+}
+
+#[cfg(not(windows))]
+fn own_console(cmd: &mut Command) {
+    cmd.stdin(Stdio::null());
+}
 
 /// Unpacks a zip with Windows' own `tar.exe` (Windows 10 1803 and later), which refuses paths
 /// that leave the folder.
@@ -575,7 +642,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!(
             "am-host-{tag}-{}-{:?}",
             std::process::id(),
-            Instant::now()
+            std::time::Instant::now()
         ));
         let d = PathBuf::from(d.to_string_lossy().replace([':', ' '], "_"));
         let _ = fs::remove_dir_all(&d);
@@ -739,32 +806,42 @@ mod tests {
     }
 
     #[test]
-    fn start_block_is_read_from_the_log() {
-        let log = "\
-INFO something\n\
-========\n\
-  Race Night is running\n\
-\n\
-  Join from this PC:            127.0.0.1:30120\n\
-  Players on your network join: 192.168.1.20:30120\n\
-  Your control panel:           http://127.0.0.1:40120/?code=AAAA-BBBB\n\
-Your control panel: http://127.0.0.1:40120/?code=CCCC-DDDD\n\
-  (works once, for 10 minutes)\n";
-        let info = parse_start_info(log);
-        assert_eq!(info.name.as_deref(), Some("Race Night"));
-        assert_eq!(info.local_join.as_deref(), Some("127.0.0.1:30120"));
-        assert_eq!(info.lan_join.as_deref(), Some("192.168.1.20:30120"));
+    fn endpoints_are_read_from_the_config() {
+        let dir = tmp("ends");
+        assert_eq!(read_endpoints(&dir), Endpoints::default());
+        fs::write(
+            dir.join("server.cfg"),
+            "sv_hostname \"Race Night\"\n# endpoint_add_udp \"0.0.0.0:1\"\nendpoint_add_udp \"0.0.0.0:30200\"\nweb_panel_bind \"127.0.0.1:40200\"\n",
+        )
+        .unwrap();
+        let e = read_endpoints(&dir);
+        assert_eq!(e.game_port, 30200);
+        assert_eq!(e.name.as_deref(), Some("Race Night"));
+        assert_eq!(e.panel, Some("127.0.0.1:40200".parse().unwrap()));
+        fs::write(
+            dir.join("server.toml"),
+            "bind = \"0.0.0.0:30300\"\nweb_panel_bind = \"\"\n",
+        )
+        .unwrap();
+        let e = read_endpoints(&dir);
+        assert_eq!(e.game_port, 30300, "server.toml wins, as in the server");
+        assert_eq!(e.panel, None);
+    }
+
+    #[test]
+    fn api_answers_are_read() {
         assert_eq!(
-            info.panel_link.as_deref(),
-            Some("http://127.0.0.1:40120/?code=CCCC-DDDD"),
-            "newest link wins"
+            json_num(r#"{"players": 3,"max_players":64}"#, "players"),
+            Some(3)
         );
         assert_eq!(
-            panel_addr(info.panel_link.as_deref().unwrap()),
-            Some("127.0.0.1:40120".parse().unwrap())
+            json_num(r#"{"players":3,"max_players":64}"#, "max_players"),
+            Some(64)
         );
-        let bad = parse_start_info("[AM-101] Another program already uses the server's port.\n");
-        assert!(bad.problem.unwrap().starts_with("[AM-101]"));
+        assert_eq!(json_num("{}", "players"), None);
+        let dir = tmp("api");
+        assert!(query_status(&dir, "127.0.0.1:9".parse().unwrap()).is_none());
+        assert!(request_panel_link(&dir, "10.0.0.1:40120".parse().unwrap()).is_err());
     }
 
     #[test]

@@ -305,6 +305,7 @@ pub fn paint(st: &mut State, g: &mut Gfx) {
         Page::Servers => servers(st, g, y0),
         Page::Detail => detail(st, g, y0),
         Page::Direct => direct(st, g, y0),
+        Page::Host => host_page(st, g, y0),
         Page::Settings => settings(st, g, y0),
     };
     g.alpha = 1.0;
@@ -395,10 +396,11 @@ fn rail(st: &mut State, g: &mut Gfx, h: f32, rw: f32) {
         y += 24.0;
     }
 
-    let items: [(Page, &str, Icon); 4] = [
+    let items: [(Page, &str, Icon); 5] = [
         (Page::Home, "Home", Icon::Home),
         (Page::Servers, "Servers", Icon::Globe),
         (Page::Direct, "Direct Connect", Icon::Link),
+        (Page::Host, "Host a Server", Icon::Lan),
         (Page::Settings, "Settings", Icon::Sliders),
     ];
     let active_page = if st.page == Page::Detail {
@@ -601,6 +603,7 @@ fn topbar(st: &mut State, g: &mut Gfx, main_x: f32, main_w: f32, solid: f32) {
             Page::Servers => "Server Browser",
             Page::Detail => "Server Details",
             Page::Direct => "Direct Connect",
+            Page::Host => "Host a Server",
             Page::Settings => "Settings",
         };
         let title_t = T::new(15.5, Weight::Semi);
@@ -3848,6 +3851,12 @@ fn toggle_for(st: &mut State, g: &mut Gfx, r: R, id: Id, value: bool) {
     let on = st.anim.to(&id, 2, if value { 1.0 } else { 0.0 }, 14.0);
     ui::paint_toggle(g, r, on, hv, focused(st, &id));
 }
+
+// ------------------------------------------------------------------ host a server
+
+#[path = "host_page.rs"]
+mod host_page;
+use host_page::host_page;
 
 // ------------------------------------------------------------------ settings
 
