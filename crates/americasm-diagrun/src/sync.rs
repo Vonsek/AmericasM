@@ -822,15 +822,18 @@ pub fn instance_id(addr: usize) -> Option<u32> {
     Some(id)
 }
 
-/// Forgets an instance address (the next instance at that address gets a new id).
+/// Ends this body's detector history and forgets its address. Call before
+/// the address can be reused so the next body receives a fresh ID.
 pub fn instance_retired(addr: usize) {
     if !enabled() {
         return;
     }
-    if let Ok(mut g) = INSTANCES.lock()
-        && let Some(inst) = g.as_mut()
-    {
-        inst.by_addr.remove(&addr);
+    let retired = INSTANCES
+        .lock()
+        .ok()
+        .and_then(|mut g| g.as_mut()?.by_addr.remove(&addr));
+    if let Some(id) = retired {
+        crate::detect::retire_instance(id);
     }
 }
 

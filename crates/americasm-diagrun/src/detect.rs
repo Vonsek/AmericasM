@@ -64,6 +64,7 @@ struct Episode {
 
 #[derive(Default)]
 struct EntState {
+    entity: Ent,
     episodes: HashMap<&'static str, Episode>,
     hard_corrections: Vec<Instant>,
     storm_until: Option<Instant>,
@@ -79,19 +80,31 @@ pub fn started() -> u64 {
 
 static STATES: Mutex<Option<HashMap<String, EntState>>> = Mutex::new(None);
 
-fn with_state<R>(e: &Ent, f: impl FnOnce(&mut EntState) -> R) -> R {
+fn with_state<R>(e: &Ent, now: Instant, f: impl FnOnce(&mut EntState) -> R) -> R {
     let mut g = STATES.lock().unwrap_or_else(|p| p.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
     if map.len() > 4096 {
         // Entities that stopped reporting for a minute are gone.
-        let now = Instant::now();
         map.retain(|_, s| {
             s.last_seen
                 .is_some_and(|t| now.duration_since(t).as_secs() < 60)
         });
     }
     let s = map.entry(e.key()).or_default();
-    s.last_seen = Some(Instant::now());
+    // A network ID can outlive its body or a visit to this scope. Preserve
+    // known IDs across partial samples, but never carry timers across reuse.
+    let changed =
+        |old: Option<u32>, new: Option<u32>| matches!((old, new), (Some(a), Some(b)) if a != b);
+    if changed(s.entity.instance, e.instance) || changed(s.entity.generation, e.generation) {
+        close_episodes(s, now, "entity_replaced");
+        *s = EntState::default();
+    }
+    s.entity = Ent {
+        instance: e.instance.or(s.entity.instance),
+        generation: e.generation.or(s.entity.generation),
+        ..*e
+    };
+    s.last_seen = Some(now);
     f(s)
 }
 
@@ -138,7 +151,7 @@ pub fn ped(e: &Ent, b: &Body<'_>) {
 }
 
 pub(crate) fn ped_at(e: &Ent, b: &Body<'_>, now: Instant) {
-    with_state(e, |s| {
+    with_state(e, now, |s| {
         if let Some(p) = b.body_after {
             let d = [
                 p[0] - b.target.pos[0],
@@ -187,10 +200,11 @@ pub fn vehicle(e: &Ent, v: &VehBody) {
 }
 
 pub(crate) fn vehicle_at(e: &Ent, v: &VehBody, now: Instant) {
-    let (Some(t), Some(b)) = (v.target, v.body) else {
-        return;
-    };
-    with_state(e, |s| {
+    with_state(e, now, |s| {
+        // A replacement may be known before both poses are readable.
+        let (Some(t), Some(b)) = (v.target, v.body) else {
+            return;
+        };
         let err = len3([
             b.pos[0] - t.pos[0],
             b.pos[1] - t.pos[1],
@@ -200,25 +214,43 @@ pub(crate) fn vehicle_at(e: &Ent, v: &VehBody, now: Instant) {
     });
 }
 
+fn close_episodes(s: &mut EntState, now: Instant, reason: &str) {
+    for (&name, ep) in &mut s.episodes {
+        if ep.open {
+            let since = ep.since.unwrap_or(now);
+            crate::emit(streams::INCIDENTS, name, |r| {
+                s.entity.put(r);
+                r.str("phase", "end")
+                    .str("reason", reason)
+                    .uint("duration_ms", now.duration_since(since).as_millis() as u64)
+                    .num("worst", f64::from(ep.worst));
+            });
+            ep.open = false;
+        }
+    }
+}
+
+/// A destroyed body may never be sampled again. End its incidents now.
+pub(crate) fn retire_instance(instance: u32) {
+    let now = Instant::now();
+    let mut g = STATES.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(map) = g.as_mut() else { return };
+    map.retain(|_, s| {
+        if s.entity.instance != Some(instance) {
+            return true;
+        }
+        close_episodes(s, now, "instance_retired");
+        false
+    });
+}
+
 /// Closes all open episodes (end of run), so every `start` has an `end`.
 pub fn flush() {
     let now = Instant::now();
     let mut g = STATES.lock().unwrap_or_else(|p| p.into_inner());
     let Some(map) = g.as_mut() else { return };
-    for (key, s) in map.iter_mut() {
-        for (name, ep) in s.episodes.iter_mut() {
-            if ep.open {
-                let (since, worst) = (ep.since.unwrap_or(now), ep.worst);
-                crate::emit(streams::INCIDENTS, name, |r| {
-                    r.str("entity", key)
-                        .str("phase", "end")
-                        .str("reason", "run_finished")
-                        .uint("duration_ms", now.duration_since(since).as_millis() as u64)
-                        .num("worst", f64::from(worst));
-                });
-                ep.open = false;
-            }
-        }
+    for s in map.values_mut() {
+        close_episodes(s, now, "run_finished");
     }
 }
 
@@ -279,6 +311,97 @@ mod tests {
             50.0,
         );
         assert!(!s.episodes[HEADING.name].open);
+    }
+
+    #[test]
+    fn replacement_ped_starts_a_new_correction_window() {
+        let old = Ent {
+            instance: Some(801),
+            ..Ent::player(80)
+        };
+        let next = Ent {
+            instance: Some(802),
+            ..old
+        };
+        let snap = Body {
+            correction: Some(crate::sync::Correction {
+                vector: [17.0, 0.0, 0.0],
+                reason: "teleport",
+                hard: true,
+            }),
+            ..Body::default()
+        };
+        let now = Instant::now();
+        let storm = || {
+            let g = STATES.lock().unwrap();
+            g.as_ref().unwrap()[&next.key()].storm_until.is_some()
+        };
+        ped_at(&old, &snap, now);
+        ped_at(&old, &snap, now + Duration::from_millis(100));
+        ped_at(&next, &snap, now + Duration::from_millis(200));
+        assert!(!storm(), "corrections from the previous body counted");
+        ped_at(&next, &snap, now + Duration::from_millis(300));
+        ped_at(&next, &snap, now + Duration::from_millis(400));
+        assert!(storm(), "three corrections on the same body must count");
+    }
+
+    #[test]
+    fn vehicle_generation_must_hold_its_own_position_error() {
+        let old = Ent {
+            instance: Some(811),
+            generation: Some(1),
+            ..Ent::vehicle(81)
+        };
+        let next = Ent {
+            generation: Some(2),
+            ..old
+        };
+        let drift = VehBody {
+            target: Some(Pose::at([0.0; 3])),
+            body: Some(Pose::at([2.0, 0.0, 0.0])),
+            ..VehBody::default()
+        };
+        let now = Instant::now();
+        let open = || {
+            let g = STATES.lock().unwrap();
+            g.as_ref().unwrap()[&next.key()].episodes[VEH_POS.name].open
+        };
+        vehicle_at(&old, &drift, now);
+        vehicle_at(&next, &drift, now + Duration::from_millis(350));
+        assert!(!open(), "the previous visit started this timer");
+        vehicle_at(&next, &drift, now + Duration::from_millis(650));
+        assert!(open());
+    }
+
+    #[test]
+    fn retirement_tracks_replacements_even_before_the_first_vehicle_pose() {
+        let old = Ent {
+            instance: Some(821),
+            ..Ent::vehicle(82)
+        };
+        let next = Ent {
+            instance: Some(822),
+            ..old
+        };
+        let other = Ent {
+            instance: Some(831),
+            ..Ent::vehicle(83)
+        };
+        let now = Instant::now();
+        let drift = VehBody {
+            target: Some(Pose::at([0.0; 3])),
+            body: Some(Pose::at([2.0, 0.0, 0.0])),
+            ..VehBody::default()
+        };
+        vehicle_at(&old, &drift, now);
+        vehicle_at(&other, &drift, now);
+        vehicle_at(&next, &VehBody::default(), now);
+        retire_instance(822);
+        retire_instance(822);
+        let g = STATES.lock().unwrap();
+        let states = g.as_ref().unwrap();
+        assert!(!states.contains_key(&next.key()), "the old timer survived");
+        assert_eq!(states[&other.key()].episodes[VEH_POS.name].since, Some(now));
     }
 
     #[test]
