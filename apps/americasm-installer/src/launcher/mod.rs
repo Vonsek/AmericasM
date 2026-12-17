@@ -3076,6 +3076,16 @@ impl State {
             return;
         }
         if self.anim.busy {
+            // Windows makes WM_TIMER only when no WM_PAINT is waiting, so a nonstop
+            // animation (a spinner) starves every timer. Do the timer work here too:
+            // otherwise a server stays "Starting..." forever (its status poll never
+            // runs) and toasts never close.
+            if !self.toasts.is_empty() {
+                self.tick_toasts();
+            }
+            if self.page == Page::Host {
+                self.host_poll();
+            }
             self.invalidate();
         } else {
             self.last_frame = None;
