@@ -2310,12 +2310,11 @@ fn init_stall_watch(mp_enabled: bool) -> bool {
     armed
 }
 
-/// Records a main-script-thread heartbeat for the background stall watcher (lock-free, ~1 ns).
+/// Records a script-tick heartbeat for the background stall watcher and keeps the authorized
+/// script-tick thread ID synced with RAGE9's active worker/fiber thread (lock-free, ~1 ns).
 #[inline]
 fn record_script_tick_heartbeat() {
-    if crate::native_invoker::script_main_thread_id() == 0 {
-        crate::native_invoker::register_current_as_script_main_thread();
-    }
+    crate::native_invoker::register_current_as_script_main_thread();
     if STALL_WATCH_ENABLED.load(Ordering::Relaxed) {
         STALL_WATCH_LAST_TICK_MS.store(stall_watch_now_ms(), Ordering::Release);
     }
@@ -17866,5 +17865,55 @@ mod f06_production_wiring_tests {
             Ok(0),
             "quit watchdog must trigger hard termination even if detach stalls"
         );
+    }
+
+    #[test]
+    fn record_script_tick_heartbeat_updates_registered_tid_across_worker_threads() {
+        use std::sync::mpsc;
+
+        crate::native_invoker::clear_script_main_thread();
+
+        // Keep worker A alive while worker B ticks so the OS cannot recycle worker A's TID.
+        let (a_done_tx, a_done_rx) = mpsc::channel();
+        let (a_release_tx, a_release_rx) = mpsc::channel();
+        let worker_a = std::thread::spawn(move || {
+            record_script_tick_heartbeat();
+            let tid = crate::native_invoker::script_main_thread_id();
+            let on = crate::native_invoker::is_on_script_main_thread();
+            a_done_tx.send((tid, on)).expect("send worker A result");
+            let _ = a_release_rx.recv();
+        });
+        let (tid_a, on_a) = a_done_rx.recv().expect("recv worker A result");
+        assert_ne!(tid_a, 0);
+        assert!(on_a);
+
+        // Tick 2 is dispatched by RAGE9's fiber/worker pool on a different OS thread B:
+        // the heartbeat must update SCRIPT_MAIN_TID so synchronous native calls do not fail
+        // with `SyncInvokeError::WrongThread`.
+        let (b_done_tx, b_done_rx) = mpsc::channel();
+        let (b_release_tx, b_release_rx) = mpsc::channel();
+        let worker_b = std::thread::spawn(move || {
+            record_script_tick_heartbeat();
+            let tid = crate::native_invoker::script_main_thread_id();
+            let on = crate::native_invoker::is_on_script_main_thread();
+            b_done_tx.send((tid, on)).expect("send worker B result");
+            let _ = b_release_rx.recv();
+        });
+        let (tid_b, on_b) = b_done_rx.recv().expect("recv worker B result");
+        assert_ne!(tid_b, 0);
+        assert_ne!(tid_a, tid_b, "concurrent OS worker threads have distinct TIDs");
+        assert!(on_b, "current script-tick worker thread B must be authorized");
+
+        // An unrelated background thread C that never ran a script tick stays unauthorized.
+        let on_c = std::thread::spawn(crate::native_invoker::is_on_script_main_thread)
+            .join()
+            .expect("worker C joined");
+        assert!(!on_c, "unrelated background thread must remain rejected");
+
+        let _ = a_release_tx.send(());
+        let _ = b_release_tx.send(());
+        worker_a.join().expect("worker A joined");
+        worker_b.join().expect("worker B joined");
+        crate::native_invoker::clear_script_main_thread();
     }
 }
