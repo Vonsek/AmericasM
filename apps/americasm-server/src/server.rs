@@ -19420,6 +19420,14 @@ impl Server {
         now: Instant,
         client_quit: bool,
     ) {
+        if !self.clients.contains_key(&client_id) {
+            return;
+        }
+        // Refresh the Lua snapshot before removing the client so `playerDropped` handlers see
+        // the departing player's exact final coordinates, routing bucket, and identity.
+        if !self.resource_mgr.catalog().running().is_empty() {
+            self.sync_script_snapshot();
+        }
         let Some(mut client) = self.clients.remove(&client_id) else {
             return;
         };

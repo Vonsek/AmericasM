@@ -45,9 +45,17 @@ end
 -- Join spawn ---------------------------------------------------------------------------
 
 local KVP_DEFAULT_SPAWN = "default_spawn"
+local KVP_LAST_POS_PREFIX = "last_pos:"
 local MAX_SPAWN_XY = 16000.0
 local MIN_SPAWN_Z = -500.0
 local MAX_SPAWN_Z = 5000.0
+-- Matches americasm_proto::CREATOR_STAGE (rooftop stage) so leaving during Character Creator
+-- never persists the stage coordinates as a player's rejoin position.
+local CREATOR_STAGE_X = -822.0
+local CREATOR_STAGE_Y = -676.0
+local CREATOR_STAGE_Z = 82.26
+local CREATOR_STAGE_RADIUS_SQ = 6.0 * 6.0
+local CREATOR_STAGE_HEIGHT = 30.0
 
 -- Parses "x, y, z[, headingDegrees]" into a spawn point (heading converted to radians).
 local function parseSpawnSpec(raw)
@@ -86,6 +94,100 @@ local function getJoinSpawn()
         saved = GetResourceKvpString(KVP_DEFAULT_SPAWN)
     end
     return parseSpawnSpec(saved) or parseSpawnSpec(GetConvar("amspawn_default", "")) or SpawnConfig.joinSpawn
+end
+
+local function isAsxManagingSpawns()
+    if type(GetResourceState) == "function" and GetResourceState("asx-core") == "started" then
+        return true
+    end
+    if type(GlobalState) == "table" and GlobalState.asx_ready == true then
+        return true
+    end
+    return false
+end
+
+local function shouldPersistLastPos()
+    if isAsxManagingSpawns() then
+        return false
+    end
+    if type(GetConvar) == "function" then
+        local setting = tostring(GetConvar("amspawn_save_last_pos", "on")):lower()
+        if setting == "off" or setting == "false" or setting == "0" then
+            return false
+        end
+    end
+    return true
+end
+
+local function isCreatorStagePos(x, y, z)
+    local dx = x - CREATOR_STAGE_X
+    local dy = y - CREATOR_STAGE_Y
+    return (dx * dx + dy * dy) <= CREATOR_STAGE_RADIUS_SQ and math.abs(z - CREATOR_STAGE_Z) <= CREATOR_STAGE_HEIGHT
+end
+
+local function playerIdentityOf(pid)
+    if type(GetPlayerIdentifier) ~= "function" then
+        return nil
+    end
+    local ok, id = pcall(GetPlayerIdentifier, pid)
+    if ok and type(id) == "string" and id ~= "" and #id <= 80 then
+        return id
+    end
+    return nil
+end
+
+local function loadPlayerLastPos(pid)
+    if not shouldPersistLastPos() or type(GetResourceKvpString) ~= "function" then
+        return nil
+    end
+    local id = playerIdentityOf(pid)
+    if id == nil then
+        return nil
+    end
+    local saved = GetResourceKvpString(KVP_LAST_POS_PREFIX .. id)
+    local sp = parseSpawnSpec(saved)
+    if sp == nil then
+        return nil
+    end
+    sp.id = "last_pos"
+    sp.label = "Last Location"
+    sp.region = "saved"
+    return sp
+end
+
+local function savePlayerLastPos(pid)
+    if not shouldPersistLastPos() or type(SetResourceKvp) ~= "function" or type(GetPlayerCoords) ~= "function" then
+        return
+    end
+    if type(GetPlayerRoutingBucket) == "function" and GetPlayerRoutingBucket(pid) ~= 0 then
+        return
+    end
+    local bag = "player:" .. tostring(pid)
+    if GetStateBag(bag, "spawn:alive") == false or isDownedByDeathResource(pid) then
+        return
+    end
+    local id = playerIdentityOf(pid)
+    if id == nil then
+        return
+    end
+    local x, y, z = GetPlayerCoords(pid)
+    if not (isFiniteNumber(x) and isFiniteNumber(y) and isFiniteNumber(z)) then
+        return
+    end
+    if x == 0.0 and y == 0.0 and z == 0.0 then
+        return
+    end
+    if math.abs(x) > MAX_SPAWN_XY or math.abs(y) > MAX_SPAWN_XY or z < MIN_SPAWN_Z or z > MAX_SPAWN_Z then
+        return
+    end
+    if isCreatorStagePos(x, y, z) then
+        return
+    end
+    local hdg = type(GetPlayerHeading) == "function" and tonumber(GetPlayerHeading(pid)) or 0.0
+    if not isFiniteNumber(hdg) then
+        hdg = 0.0
+    end
+    SetResourceKvp(KVP_LAST_POS_PREFIX .. id, formatSpawnSpec(x, y, z, math.deg(hdg) % 360.0))
 end
 
 local function sendSpawnDirective(pid, sp, reason)
@@ -186,7 +288,7 @@ AddEventHandler("playerJoining", function(playerId)
     if pid == nil then
         return
     end
-    local sp = getJoinSpawn()
+    local sp = loadPlayerLastPos(pid) or getJoinSpawn()
     if sp ~= nil then
         sendSpawnDirective(pid, sp, "join")
     end
@@ -259,8 +361,20 @@ end)
 AddEventHandler("playerDropped", function(playerId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
     if pid ~= nil then
+        savePlayerLastPos(pid)
         playerSpawnHistory[pid] = nil
         lastClientRespawnAt[pid] = nil
+    end
+end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-spawnmanager" and type(GetPlayers) == "function" then
+        for _, raw in ipairs(GetPlayers()) do
+            local pid = parsePlayerId(raw)
+            if pid ~= nil then
+                savePlayerLastPos(pid)
+            end
+        end
     end
 end)
 

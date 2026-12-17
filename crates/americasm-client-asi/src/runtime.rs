@@ -2616,6 +2616,10 @@ pub struct AsiRuntime {
     /// Set by the session reset: checks on the next ticks that the player really left the last
     /// server's spot, and holds their state back from the next server until they have.
     session_placement: Option<crate::session_switch::SessionPlacement>,
+    /// Set whenever a session ends (`end_session_state`) and cleared only once a new connected
+    /// session has completed placement. Ensures leaving Server A via F8 `disconnect` and later
+    /// joining Server B still arms a fresh local session reset in `install_transport`.
+    needs_clean_spawn_on_connect: bool,
     /// Undoes a move of the player that the game's story script made (see `story_moves`).
     move_keeper: crate::story_moves::MoveKeeper,
     /// The seat the player sits in, given back when the story script's start takes it.
@@ -3535,6 +3539,7 @@ impl AsiRuntime {
         self.join_ready = false;
         self.pending_despawn_all = true;
         self.pending_local_session_reset = true;
+        self.needs_clean_spawn_on_connect = true;
         self.clear_session_intents();
         self.pending_respawn = None;
         self.pending_force_teleport = None;
@@ -3590,6 +3595,16 @@ impl AsiRuntime {
             self.end_session_state();
         } else {
             self.clear_session_intents();
+            if self.needs_clean_spawn_on_connect {
+                // The previous session already ended (for example via F8 `disconnect`) before
+                // this connect: re-arm the local session reset so stale position, vehicle seat,
+                // or weapons from the old server can never leak into the new one.
+                self.pending_despawn_all = true;
+                self.pending_local_session_reset = true;
+                self.session_placement = None;
+                self.move_keeper.reset();
+                self.seat_keeper.reset();
+            }
         }
         self.resmon_entries.clear();
         // Auto-connect and manual switches must select the same isolated
@@ -3696,6 +3711,7 @@ impl AsiRuntime {
             last_server_placement: None,
             server_join_spawn: None,
             session_placement: None,
+            needs_clean_spawn_on_connect: false,
             move_keeper: crate::story_moves::MoveKeeper::default(),
             seat_keeper: crate::story_moves::SeatKeeper::default(),
             creator_ped_yaw: 0.0,
@@ -5488,6 +5504,7 @@ pub fn detach() {
         rt.world_ready_since = None;
         rt.pending_despawn_all = false;
         rt.pending_local_session_reset = false;
+        rt.needs_clean_spawn_on_connect = false;
         rt.pending_respawn = None;
         rt.pending_force_teleport = None;
         rt.pending_local_health = None;
@@ -8712,6 +8729,7 @@ fn run_script_tick_inner(paused: bool) {
     // makes the game pull their character out on this screen, while the server keeps them in
     // the seat and rejects ours. Move over to a free seat (or out) so both screens agree.
     let mut synced_ptr_nid = local_veh_ptr.and_then(|p| rt.world_sync.net_id_for_veh_ptr(p));
+    let mut server_placed_this_tick = false;
     let held_seat = local_veh_ptr
         .zip(local_state.as_ref().map(|s| s.seat_idx))
         .filter(|&(_, seat)| in_play && rt.world_ready && seat >= 0)
@@ -9604,13 +9622,28 @@ fn run_script_tick_inner(paused: bool) {
                     tp.pos[2]
                 ),
             );
+            let verifying_reset = rt.pending_local_session_reset || rt.session_placement.is_some();
             if ok && driven.is_none() {
+                server_placed_this_tick = true;
                 rt.move_keeper.accept(tp.pos, false, now);
                 start_landing_guard(&mut rt, title, tp.pos, tp.heading, now);
                 rt.last_server_placement = Some((tp.pos, tp.heading));
             }
             // The server placed the player itself: that spot wins over the clean spawn.
-            rt.session_placement = None;
+            // If a session reset was in flight, keep verifying until the ped settles on it.
+            rt.session_placement = if ok && driven.is_none() && verifying_reset {
+                Some(crate::session_switch::SessionPlacement::new(
+                    tp.pos, tp.heading, now,
+                ))
+            } else {
+                None
+            };
+            if ok
+                && rt.transport.status() == ConnectionStatus::Connected
+                && rt.session_placement.is_none()
+            {
+                rt.needs_clean_spawn_on_connect = false;
+            }
             let capture_ms = rt.transport.local_tick_ms();
             (local_state, local_veh_ptr) = read_local_player_state_with_vehicle(
                 title.base,
@@ -9698,13 +9731,33 @@ fn run_script_tick_inner(paused: bool) {
             } else {
                 true
             };
+            let verifying_reset = rt.pending_local_session_reset || rt.session_placement.is_some();
             if need_tp && ok {
+                rt.move_keeper.accept(respawn.pos, false, now);
                 start_landing_guard(&mut rt, title, respawn.pos, respawn.heading, now);
             } else {
                 crate::local_action::settle(now);
             }
+            if ok {
+                server_placed_this_tick = true;
+            }
             // The server's own spawn wins over the clean spawn of the session reset.
-            rt.session_placement = None;
+            // If a session reset was in flight, keep verifying until the ped settles on it.
+            rt.session_placement = if need_tp && ok && verifying_reset {
+                Some(crate::session_switch::SessionPlacement::new(
+                    respawn.pos,
+                    respawn.heading,
+                    now,
+                ))
+            } else {
+                None
+            };
+            if ok
+                && rt.transport.status() == ConnectionStatus::Connected
+                && rt.session_placement.is_none()
+            {
+                rt.needs_clean_spawn_on_connect = false;
+            }
             rt.reset_foot_motion();
             if rt.local_downed {
                 if !need_tp && rt.downed_anchor.is_some() {
@@ -10631,32 +10684,42 @@ fn run_script_tick_inner(paused: bool) {
         rt.pending_local_weapon = None;
         rt.pending_body_loadout_sync = false;
 
-        // (b) Eject local ped from any Server-A vehicle and teleport to a clean spawn point.
+        // (b) Eject local ped from any Server-A vehicle and teleport to a clean spawn point,
+        //     unless the new server already placed the player authoritatively this tick.
         let had_veh = local_veh_ptr.is_some();
-        if let Some(veh_ptr) = local_veh_ptr.take() {
-            let _ = unsafe {
-                rt.world_sync
-                    .unseat_local_ped(base, ext, cv, local_ped, veh_ptr, now)
+        let (spawn_pos, tp_ok) = if server_placed_this_tick {
+            (
+                local_state.as_ref().map_or(DEFAULT_SAVEFREE_SPAWN_POS, |lp| lp.pos),
+                true,
+            )
+        } else {
+            if let Some(veh_ptr) = local_veh_ptr.take() {
+                let _ = unsafe {
+                    rt.world_sync
+                        .unseat_local_ped(base, ext, cv, local_ped, veh_ptr, now)
+                };
+                synced_ptr_nid = None;
+            }
+            let (spawn_pos, spawn_heading) = rt
+                .server_join_spawn
+                .or(americasm_proto::NEW_CHARACTER_SPAWN)
+                .unwrap_or((DEFAULT_SAVEFREE_SPAWN_POS, 0.0));
+            let tp_ok = unsafe {
+                StandaloneWorldSync::teleport_local_ped(title, local_ped, spawn_pos, spawn_heading)
             };
-            synced_ptr_nid = None;
-        }
-        let (spawn_pos, spawn_heading) = rt
-            .server_join_spawn
-            .or(americasm_proto::NEW_CHARACTER_SPAWN)
-            .unwrap_or((DEFAULT_SAVEFREE_SPAWN_POS, 0.0));
-        let tp_ok = unsafe {
-            StandaloneWorldSync::teleport_local_ped(title, local_ped, spawn_pos, spawn_heading)
+            if tp_ok {
+                rt.move_keeper.accept(spawn_pos, false, now);
+                start_landing_guard(&mut rt, title, spawn_pos, spawn_heading, now);
+            }
+            // A teleport is not always applied (still seated, or a model swap recreates the ped
+            // where it was): check on the next ticks that the old server's spot was really left.
+            rt.session_placement = Some(crate::session_switch::SessionPlacement::new(
+                spawn_pos,
+                spawn_heading,
+                now,
+            ));
+            (spawn_pos, tp_ok)
         };
-        if tp_ok {
-            start_landing_guard(&mut rt, title, spawn_pos, spawn_heading, now);
-        }
-        // A teleport is not always applied (still seated, or a model swap recreates the ped
-        // where it was): check on the next ticks that the old server's spot was really left.
-        rt.session_placement = Some(crate::session_switch::SessionPlacement::new(
-            spawn_pos,
-            spawn_heading,
-            now,
-        ));
 
         // (c) Restore full health, clear downed/ragdoll, and unfreeze.
         rt.local_health = SERVER_FULL_HEALTH;
@@ -10712,6 +10775,7 @@ fn run_script_tick_inner(paused: bool) {
                     )
                 };
                 if tp_ok {
+                    rt.move_keeper.accept(placement.target, false, now);
                     start_landing_guard(&mut rt, title, placement.target, placement.heading, now);
                 }
                 crate::diag_log::log(
@@ -10729,17 +10793,24 @@ fn run_script_tick_inner(paused: bool) {
                 );
                 rt.session_placement = Some(placement);
             }
-            action => crate::diag_log::log(
-                "session_placement_done",
-                &format!(
-                    "placed={} retries={} at=[{:.1},{:.1},{:.1}]",
-                    action == crate::session_switch::PlacementAction::Done,
-                    placement.retries(),
-                    pos[0],
-                    pos[1],
-                    pos[2]
-                ),
-            ),
+            action => {
+                if action == crate::session_switch::PlacementAction::Done
+                    && rt.transport.status() == ConnectionStatus::Connected
+                {
+                    rt.needs_clean_spawn_on_connect = false;
+                }
+                crate::diag_log::log(
+                    "session_placement_done",
+                    &format!(
+                        "placed={} retries={} at=[{:.1},{:.1},{:.1}]",
+                        action == crate::session_switch::PlacementAction::Done,
+                        placement.retries(),
+                        pos[0],
+                        pos[1],
+                        pos[2]
+                    ),
+                );
+            }
         }
     }
 
@@ -10902,7 +10973,6 @@ fn run_script_tick_inner(paused: bool) {
     if rt.world_ready && in_play {
         if rt.pending_despawn_all {
             rt.pending_despawn_all = false;
-        rt.pending_local_session_reset = false;
             for (_, native_handle) in rt.script_to_native_blips.drain() {
                 mp_blip_allowlist_remove(native_handle);
                 // SAFETY: running on main script tick thread with valid `title`.
@@ -15764,6 +15834,52 @@ mod tests {
         assert!(rt.server_join_spawn.is_none());
         assert!(rt.creator_return.is_none());
         assert!(rt.session_placement.is_none());
+    }
+
+    #[test]
+    fn f8_disconnect_then_connect_to_another_server_still_arms_local_session_reset() {
+        // Player left Server A via F8 `disconnect` (`end_session_state`), waited in the browser
+        // long enough for the disconnected tick/placement to finish or give up, then joined
+        // Server B: connecting to Server B must STILL arm a fresh local session reset and hold
+        // back local state so Server A's position can never leak to Server B.
+        let mut rt = AsiRuntime::new();
+        rt.world_ready = true;
+        rt.config.server = "127.0.0.1:30120".to_owned();
+        rt.connected_at = Some(Instant::now());
+        rt.join_ready = true;
+
+        // F8 `disconnect` calls `end_session_state()`.
+        rt.end_session_state();
+        assert!(rt.pending_local_session_reset);
+        assert!(rt.pending_despawn_all);
+        assert!(rt.connected_at.is_none());
+
+        // Simulate disconnected ticks clearing the initial flags / placement timing out while
+        // the player sits in the browser before picking Server B.
+        rt.pending_local_session_reset = false;
+        rt.pending_despawn_all = false;
+        rt.session_placement = None;
+
+        // Now connect to Server B.
+        rt.config.server = "127.0.0.1:30130".to_owned();
+        rt.install_transport(ClientTransport::new(), "connect server B");
+        assert!(
+            rt.pending_local_session_reset,
+            "joining Server B after F8 disconnect must re-arm pending_local_session_reset"
+        );
+        assert!(
+            rt.pending_despawn_all,
+            "joining Server B after F8 disconnect must re-arm pending_despawn_all"
+        );
+        assert!(
+            !should_send_local_state(
+                true,
+                ConnectionStatus::Connected,
+                rt.pending_despawn_all,
+                rt.pending_local_session_reset,
+            ),
+            "stale Server A position must not be transmitted to Server B before reset runs"
+        );
     }
 
     #[test]
