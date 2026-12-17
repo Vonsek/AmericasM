@@ -322,6 +322,8 @@ pub enum AdminApiRequest {
         target: String,
     },
     GetSetup,
+    /// `GET /v1/problems`: known problems (AM-xxx codes) among recent warnings and errors.
+    Problems,
     StageStarter(crate::config::WorldPreset),
     /// `POST /v1/setup {"recipe":"rp|freeroam|race"}`: rewrite server.toml for the next start.
     ApplyRecipe(crate::recipes::Recipe),
@@ -1438,6 +1440,7 @@ impl AdminHttpServer {
                 }
             }
             ("GET", "/v1/setup") => AdminApiRequest::GetSetup,
+            ("GET", "/v1/problems") => AdminApiRequest::Problems,
             ("POST", "/v1/hot-reload") => match parse_json_bool(body_str, "enabled") {
                 Some(on) => AdminApiRequest::SetHotReload(on),
                 None => {
@@ -5257,6 +5260,7 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
     </section>
 
     <main id="panel-main" class="hidden">
+      <div id="problems" class="stack" role="alert" aria-live="polite"></div>
       <nav class="tabbar" role="tablist" aria-label="Panel sections">
         <button type="button" class="tab-btn active" role="tab" aria-selected="true" aria-controls="tab-overview" data-tab="overview">Overview &amp; Resmon</button>
         <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-onesync" data-tab="onesync">OneSync Infinity</button>
@@ -5579,7 +5583,9 @@ td.cell-actions { white-space: nowrap; }
 .step-nav { justify-content: space-between; }
 details.card > summary { cursor: pointer; font-weight: 700; }
 details.card .adv { margin-top: 12px; }
-.banner { border: 1px solid #D94444; background-color: #2A1414; padding: 12px 16px; display: flex; gap: 12px; align-items: center; justify-content: space-between; }
+.banner { border: 1px solid #D94444; background-color: #2A1414; padding: 12px 16px; }
+.banner .row { justify-content: space-between; margin-top: 0; }
+.banner a { color: #7DC4FF; }
 .switch-list { display: flex; flex-direction: column; gap: 8px; }
 .switch-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid #2E3A4B; background-color: #161C24; }
 .switch-row .muted { display: block; }
@@ -5834,6 +5840,32 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     refresh();
   }
 
+  // Red banners for known problems (AM-xxx), each with how to fix it.
+  const openFix = {};
+  function renderProblems(r) {
+    const box = el("problems");
+    if (!r.ok || !r.data || !Array.isArray(r.data.problems)) { return; }
+    const nodes = [];
+    for (const p of r.data.problems.slice(0, 3)) {
+      const key = String(p.code) + ":" + String(p.resource || "");
+      const card = document.createElement("div"); card.className = "banner stack";
+      const top = document.createElement("div"); top.className = "row";
+      const t = document.createElement("strong");
+      t.textContent = String(p.code) + " " + String(p.title) + (p.resource ? " (" + String(p.resource) + ")" : "");
+      const b = document.createElement("button"); b.type = "button"; b.className = "btn btn-sm"; b.textContent = openFix[key] ? "Hide" : "How to fix";
+      const fix = document.createElement("div"); fix.className = "stack"; fix.hidden = !openFix[key];
+      const f1 = document.createElement("p"); f1.textContent = String(p.fix);
+      const f2 = document.createElement("p"); f2.className = "muted mono"; f2.textContent = String(p.detail || "");
+      const a = document.createElement("a"); a.href = String(p.url); a.target = "_blank"; a.rel = "noopener"; a.textContent = "Read more about " + String(p.code);
+      fix.appendChild(f1); fix.appendChild(f2); fix.appendChild(a);
+      b.addEventListener("click", function () { openFix[key] = !openFix[key]; fix.hidden = !openFix[key]; b.textContent = openFix[key] ? "Hide" : "How to fix"; });
+      top.appendChild(t); top.appendChild(b);
+      card.appendChild(top); card.appendChild(fix);
+      nodes.push(card);
+    }
+    box.replaceChildren.apply(box, nodes);
+  }
+
   async function refresh() {
     // One request first: a wrong token must cost one failed attempt, not three (the server
     // locks the address out after five), and must not stay saved for the next poll.
@@ -5914,6 +5946,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
         appendLog("[" + String(e.level || "INFO") + "] [" + String(e.target || "server") + "] " + String(e.message || ""));
       }
     }
+    renderProblems(await api("GET", "/v1/problems"));
     const [os, ac] = await Promise.all([api("GET", "/v1/onesync"), api("GET", "/v1/anticheat")]);
     if (os.ok && os.data) {
       el("os-mode").textContent = String(os.data.mode || "vehicles");

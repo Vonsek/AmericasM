@@ -7058,6 +7058,18 @@ impl Server {
                 self.log_buffer
                     .to_json_page(since, before, limit, &level, &target),
             ),
+            AdminApiRequest::Problems => (
+                200,
+                crate::friendly_errors::problems_json(
+                    &self
+                        .log_buffer
+                        .tail_since(0, 2000)
+                        .1
+                        .iter()
+                        .map(|e| (e.level.as_str(), e.message.as_str(), e.unix_secs))
+                        .collect::<Vec<_>>(),
+                ),
+            ),
             AdminApiRequest::StageStarter(mode) => {
                 crate::config::stage_starter(self.config.config_path.as_deref(), mode)
             }

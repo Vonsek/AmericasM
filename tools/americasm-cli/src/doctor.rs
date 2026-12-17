@@ -227,10 +227,25 @@ impl std::fmt::Display for DoctorCheck {
         let detail = one_line(&self.detail);
         match &self.fix {
             Some(fix) if !fix.trim().is_empty() => {
-                write!(f, "{tag} {}: {detail} -- Fix: {}", self.name, one_line(fix))
+                write!(f, "{tag} {}: {detail} -- Fix: {}", self.name, one_line(fix))?;
             }
-            _ => write!(f, "{tag} {}: {detail}", self.name),
+            _ => write!(f, "{tag} {}: {detail}", self.name)?,
         }
+        if let Some(code) = self.code() {
+            write!(f, " [{}: {}]", code.code, crate::friendly_errors::doc_url(code.code))?;
+        }
+        Ok(())
+    }
+}
+
+impl DoctorCheck {
+    /// The server error code (`AM-101` ...) for a failed or warning check, when it is a known
+    /// problem. The same codes appear in the server window and the control panel.
+    pub fn code(&self) -> Option<&'static crate::friendly_errors::FriendlyError> {
+        if self.status == CheckStatus::Ok {
+            return None;
+        }
+        crate::friendly_errors::classify(&self.detail)
     }
 }
 
@@ -254,8 +269,11 @@ pub fn checks_to_json(checks: &[DoctorCheck]) -> String {
                 .fix
                 .as_ref()
                 .map_or("null".to_owned(), |f| format!("\"{}\"", esc(f)));
+            let code = c
+                .code()
+                .map_or("null".to_owned(), |e| format!("\"{}\"", e.code));
             format!(
-                "{{\"status\":\"{status}\",\"name\":\"{}\",\"detail\":\"{}\",\"fix\":{fix}}}",
+                "{{\"status\":\"{status}\",\"name\":\"{}\",\"detail\":\"{}\",\"fix\":{fix},\"code\":{code}}}",
                 esc(&c.name),
                 esc(&c.detail)
             )

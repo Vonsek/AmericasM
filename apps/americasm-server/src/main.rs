@@ -160,6 +160,7 @@ fn main() -> ExitCode {
     match run_server() {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
+            let msg = americasm_server::friendly_errors::decorate(&msg);
             let _ = writeln!(io::stderr(), "{msg}");
             ExitCode::FAILURE
         }
