@@ -158,11 +158,14 @@ mod tests {
     #[test]
     fn a_misspelled_native_gets_its_hint_in_f8() {
         let mut log = ScriptErrorLog::default();
-        let err = runtime_error(
-            "client.lua:4: attempt to call a nil value (global 'GetEntityCoord')",
-        );
+        let err =
+            runtime_error("client.lua:4: attempt to call a nil value (global 'GetEntityCoord')");
         let lines = log.lines(&err, &[], Instant::now());
-        assert!(lines[0].1.contains("did you mean GetEntityCoords?"), "{}", lines[0].1);
+        assert!(
+            lines[0].1.contains("did you mean GetEntityCoords?"),
+            "{}",
+            lines[0].1
+        );
     }
 
     #[test]
