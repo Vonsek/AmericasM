@@ -10,26 +10,50 @@ local function finite(n)
     return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
 end
 
-local function allowed(src, action)
+--- Whether src may run action. `memo` (optional) keeps answers for one batch of checks: each
+--- ACE check is a call into americasm-permissions, and the full set used to take ~10 ms.
+local function allowed(src, action, memo)
     if not known[action] then
         return false
     end
     if Config.everyone[action] then
         return true
     end
+    memo = memo or {}
+    local function ace(perm)
+        local v = memo[perm]
+        if v == nil then
+            v = lib.isAllowed(src, perm) == true
+            memo[perm] = v
+        end
+        return v
+    end
     local section = action:match("^([^.]+)%.")
-    return lib.isAllowed(src, "menu." .. action) or lib.isAllowed(src, "menu." .. section) or lib.isAllowed(src, "menu.all")
+    return ace("menu.all") or ace("menu." .. section) or ace("menu." .. action)
 end
 
+-- The set a player's menu shows, kept 10 s so opening the menu again costs nothing.
+local setCache = {}
+
 local function allowedSet(src)
-    local out = {}
+    local now = GetGameTimer()
+    local hit = setCache[src]
+    if hit ~= nil and now - hit.at < 10000 then
+        return hit.set
+    end
+    local out, memo = {}, {}
     for _, a in ipairs(Config.actions) do
-        if allowed(src, a) then
+        if allowed(src, a, memo) then
             out[a] = true
         end
     end
+    setCache[src] = { at = now, set = out }
     return out
 end
+
+AddEventHandler("playerDropped", function()
+    setCache[source] = nil
+end)
 
 local function playerName(id)
     if type(GetPlayerCharacterName) == "function" then
