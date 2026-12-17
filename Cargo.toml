@@ -105,3 +105,11 @@ lto = "thin"
 # One codegen unit: the client DLL is 9% smaller and its hot paths about 8% faster, for about a
 # minute more per release build (debug builds and CI checks are unaffected).
 codegen-units = 1
+
+# The developer diagnostics build: the release build with full debug info, so crash dumps and
+# profilers show every function and line. Build with `--profile diag --features diag`
+# (output in target/<triple>/diag/). Never shipped to players.
+[profile.diag]
+inherits = "release"
+debug = "full"
+split-debuginfo = "packed"

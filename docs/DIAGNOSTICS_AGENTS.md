@@ -1,0 +1,53 @@
+# Diagnostics build: guide for AI agents
+
+You are helping develop AmericasM (a multiplayer mod) on a Windows PC that has, or can get, the
+private diagnostics build. Human guide: DIAGNOSTICS.md. Run format: DIAG_SCHEMA.md.
+
+## Rules
+
+- Every `AmericasM-Setup.exe diag ...` command takes `--json` and then prints exactly one JSON
+  object on stdout. Always pass it and parse the JSON; exit code 0 means `"ok": true`.
+- Never share the kit, its files or download links outside this PC. The repo is private.
+- Never edit files in the game's `data\` folder (singleplayer data).
+- Close the game before `diag install`, `diag update` or `diag off`.
+
+## Setup (once)
+
+```powershell
+gh auth status                                  # must be signed in and invited to Vonsek/AmericasM-Diag
+$setup = "$env:LOCALAPPDATA\AmericasM\AmericasM.app\AmericasM.exe"   # the installed launcher
+& $setup diag status --target "<game folder>" --json
+```
+
+`status` returns `{"ok":true,"action":"status","channel":"diagnostics|stable|experimental",
+"installed_version":"3.5.1-diag.2","diag_installed":true,"tools_dir":"...\\diag\\bin","tools":[...]}`.
+If `diag_installed` is false: `& $setup diag update --target "<game folder>" --json` (downloads
+the newest kit with the gh login and installs it). If the launcher is not installed yet, use the
+`AmericasM-Setup.exe` inside an unzipped kit with `diag install --kit <folder>`.
+
+## A test run
+
+1. Pick a run id and set it for every process of the test:
+   `$env:AMERICASM_DIAG_RUN = "run-$(Get-Date -Format yyyyMMdd-HHmmss)"`,
+   optionally `$env:AMERICASM_DIAG = "full"`.
+2. Server (optional): `$env:AMERICASM_DIAG_TAG="server"; & "<tools_dir>\americasm-server.exe"`.
+3. Client: start the launcher's Play, or the game the way the launcher does. Tag defaults to
+   `client`; use `client-A`, `client-B` for several clients.
+4. After the test, the run is in `%LOCALAPPDATA%\AmericasM\diag\runs\<run id>\` with one folder
+   per process (`manifest.json`, `summary.json`, `<stream>.jsonl`, `files\`).
+
+## Reading a run
+
+- Start with `summary.json` of each process: record counts per stream and event, errors and
+  drops. It is rewritten every 10 s, so it is valid while the game runs.
+- `<tools_dir>\am-diag.exe summary <run folder>`: machine summary of the whole run;
+  `report <run folder>` writes `report.html`; `diff <runA> <runB>` compares two runs;
+  `replay` and `synth` as `--help` describes. Prefer these over reading raw jsonl.
+- `& $setup diag report --json` gives the newest run's report path.
+- Raw records: one JSON object per line, envelope `event`, `mono_us`, `utc_us`, `rec`
+  (gaps in `rec` = dropped records), see DIAG_SCHEMA.md.
+- Attach the run folder (zipped) or `summary.json` + `report.html` when reporting a bug.
+
+## Leave
+
+`& $setup diag off --target "<game folder>" --json` installs the normal player build again.

@@ -4080,6 +4080,41 @@ fn settings(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     let on = st.experimental;
     toggle_for(st, g, R::new(rr.right() - 66.0, rr.y, 44.0, rr.h), Id::ExperimentalToggle, on);
     y += rr.h + 10.0;
+    // Only on a PC where a developer installed the diagnostics build.
+    if st.diag {
+        let rr = R::new(x, y, w, 84.0);
+        row_card(g, rr);
+        let bl = rr.right() - 86.0;
+        let bl = button_rtl(
+            st,
+            g,
+            Id::DiagReport,
+            bl,
+            rr.cy() - 20.0,
+            40.0,
+            "Last report",
+            None,
+            BtnKind::Secondary,
+        );
+        let bl = button_rtl(
+            st,
+            g,
+            Id::DiagUpdate,
+            bl - 10.0,
+            rr.cy() - 20.0,
+            40.0,
+            "Update",
+            Some(Icon::Download),
+            BtnKind::Secondary,
+        );
+        let detail = format!(
+            "Installed: {}. Records every game start. Turn off to go back to the player build.",
+            st.diag_version
+        );
+        row_text(g, rr, "Developer diagnostics build", &detail, rr.right() - bl + 10.0);
+        toggle_for(st, g, R::new(rr.right() - 66.0, rr.y, 44.0, rr.h), Id::DiagToggle, true);
+        y += rr.h + 10.0;
+    }
     y += 20.0;
 
     // Player.
