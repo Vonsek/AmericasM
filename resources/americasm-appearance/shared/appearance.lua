@@ -85,7 +85,9 @@ end
 --- Lower-case "0x" + 16 hex digits for a model given as such a string or as a number.
 function Appearance.modelKey(model)
     if type(model) == "string" then
-        local hex = model:lower():match("^%s*0x(%x+)%s*$")
+        -- One quantifier per pattern: the script sandbox refuses patterns such as "(%x+)%s*".
+        local trimmed = model:lower():gsub("^%s+", ""):gsub("%s+$", "")
+        local hex = trimmed:match("^0x(%x+)$")
         if hex and #hex <= 16 then
             return "0x" .. string.rep("0", 16 - #hex) .. hex
         end
