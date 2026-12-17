@@ -31,6 +31,7 @@ Then, on your server's card in the launcher:
 - **Control panel** opens the server's control panel in your web browser, already signed in. There you change settings, switch scripts on and off, and see players. The panel only works from this PC.
 - **Invite friends** copies your join code and your address, ready to paste in a chat.
 - **Allow through firewall** adds a Windows Firewall rule so friends on your network can reach the server. Windows asks you first.
+- **Update to x.y.z** shows up when the launcher is newer than your server. It stops the server (it saves first), downloads the new server package, checks its checksum and copies it in. Your config, database and own scripts stay as they are; every file it replaces is kept in `update-backup\<old version>` inside the server folder. Then it starts the server again.
 - **Edit config** opens the server's config file (`server.cfg`) in Notepad. Every setting is explained in it.
 
 **Join code.** While the server runs, its card shows its address and a join code such as `AM-K7QP-3XWD`. Friends type either one in the launcher's Direct Connect. The code stays the same between restarts. Public servers and private ones both get a code; a private server is still kept off the server list. To keep a private server completely offline (no code), put `join_code = false` under `[visibility]` in `server.toml`. A code finds your server, it doesn't open your router: friends over the internet still need the ports below.

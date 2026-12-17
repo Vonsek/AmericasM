@@ -299,7 +299,153 @@ pub fn create_server(
             req.folder.display()
         ))
     })?;
+    let _ = fs::write(req.folder.join(VERSION_FILE), version);
     Ok(req.folder.clone())
+}
+
+/// `true` when version `a` (`3.5.1`, `4.0.0-diag.2`) is older than `b`. Only the three numbers
+/// count; anything that doesn't read as a version is never "older".
+pub fn version_older(a: &str, b: &str) -> bool {
+    fn nums(v: &str) -> Option<(u32, u32, u32)> {
+        let core = v.trim().trim_start_matches('v').split(['-', '+']).next()?;
+        let mut it = core.split('.').map(|n| n.parse::<u32>().ok());
+        Some((it.next()??, it.next()??, it.next().flatten().unwrap_or(0)))
+    }
+    matches!((nums(a), nums(b)), (Some(x), Some(y)) if x < y)
+}
+
+/// File in a server folder with the version of the package the launcher put there.
+pub const VERSION_FILE: &str = ".launcher-version";
+
+/// The server package version in `folder`, as the launcher last installed it.
+pub fn installed_version(folder: &Path) -> Option<String> {
+    let v = fs::read_to_string(folder.join(VERSION_FILE)).ok()?;
+    let v = v.trim();
+    (!v.is_empty() && v.len() <= 32).then(|| v.to_owned())
+}
+
+/// Folder inside a server folder where an update keeps the files it replaced.
+pub const UPDATE_BACKUP_DIR: &str = "update-backup";
+
+/// Updates a stopped server in `folder` to the server package of `version`.
+///
+/// Downloads and checks it exactly like [`create_server`], unpacks it next to the folder, then
+/// copies every file of the package into the folder. A file that already exists is first moved
+/// to `update-backup/<old version>/`, so an owner's edits to a bundled script are never lost.
+/// Files the package doesn't have (config, database, keys, the owner's own resources) are not
+/// touched. Returns the backup folder.
+pub fn update_server(
+    folder: &Path,
+    from_version: &str,
+    version: &str,
+    io: &HostIo<'_>,
+    progress: &mut dyn FnMut(Step),
+) -> Result<PathBuf, String> {
+    if !folder.join(SERVER_EXE).is_file() {
+        return Err(format!("{} has no {SERVER_EXE}.", folder.display()));
+    }
+    let (zip_url, sums_url) = release_urls(version);
+    progress(Step::Download);
+    let sums = (io.fetch)(&sums_url, 64 * 1024)
+        .map_err(|e| format!("Couldn't download the checksums for {version}: {e}"))?;
+    let expected = parse_sha256sums(&String::from_utf8_lossy(&sums), SERVER_ZIP)
+        .ok_or_else(|| format!("The {version} release has no checksum for the server package."))?;
+    let zip = (io.fetch)(&zip_url, MAX_ZIP_BYTES)
+        .map_err(|e| format!("Couldn't download the server for {version}: {e}"))?;
+    progress(Step::Check);
+    if sha256(&zip) != expected {
+        return Err(
+            "The download is damaged or was changed (its checksum doesn't match). Nothing was changed. Try again."
+                .to_owned(),
+        );
+    }
+    progress(Step::Unpack);
+    let mut staging_name = folder.file_name().unwrap_or_default().to_os_string();
+    staging_name.push(".update");
+    let staging = folder
+        .parent()
+        .ok_or_else(|| "The server folder has no parent folder.".to_owned())?
+        .join(staging_name);
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging)
+        .map_err(|e| format!("Couldn't make {}: {e}", staging.display()))?;
+    let cleanup = |e: String| {
+        let _ = fs::remove_dir_all(&staging);
+        e
+    };
+    let zip_path = staging.join(SERVER_ZIP);
+    fs::write(&zip_path, &zip).map_err(|e| cleanup(format!("Couldn't save the download: {e}")))?;
+    drop(zip);
+    (io.unpack)(&zip_path, &staging).map_err(|e| cleanup(format!("Couldn't unpack: {e}")))?;
+    let _ = fs::remove_file(&zip_path);
+    if !staging.join(SERVER_EXE).is_file() {
+        return Err(cleanup(format!(
+            "The package has no {SERVER_EXE}. Nothing was changed."
+        )));
+    }
+    progress(Step::SetUp);
+    let backup = folder.join(UPDATE_BACKUP_DIR).join(safe_part(from_version));
+    let mut files = Vec::new();
+    collect_files(&staging, &staging, &mut files)
+        .map_err(|e| cleanup(format!("Couldn't read the package: {e}")))?;
+    for rel in &files {
+        let src = staging.join(rel);
+        let dst = folder.join(rel);
+        let step = || -> std::io::Result<()> {
+            if let Some(dir) = dst.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            if dst.is_file() {
+                let keep = backup.join(rel);
+                if let Some(dir) = keep.parent() {
+                    fs::create_dir_all(dir)?;
+                }
+                fs::copy(&dst, &keep)?;
+            }
+            fs::copy(&src, &dst)?;
+            Ok(())
+        };
+        step().map_err(|e| {
+            cleanup(format!(
+                "Couldn't update {}: {e}. Your old files are in {}.",
+                rel.display(),
+                backup.display()
+            ))
+        })?;
+    }
+    let _ = fs::remove_dir_all(&staging);
+    let _ = fs::write(folder.join(VERSION_FILE), version);
+    Ok(backup)
+}
+
+fn safe_part(v: &str) -> String {
+    let s: String = v
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.is_empty() { "old".to_owned() } else { s }
+}
+
+fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            collect_files(root, &path, out)?;
+        } else if ty.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_owned());
+        }
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------
@@ -441,6 +587,8 @@ pub struct LiveStatus {
     pub players: u32,
     pub max_players: u32,
     pub uptime_secs: u64,
+    /// The server's own version (`3.5.1`), from servers that report it.
+    pub version: Option<String>,
     /// `AM-ABCD-EFGH` once the server list answered.
     pub join_code: Option<String>,
     /// `ip:port` from `public_endpoint` or the last reach test.
@@ -459,6 +607,7 @@ pub fn query_status(folder: &Path, panel: SocketAddr) -> Option<LiveStatus> {
         players: u32::try_from(json_num(&body, "players")?).ok()?,
         max_players: u32::try_from(json_num(&body, "max_players")?).ok()?,
         uptime_secs: json_num(&body, "uptime_secs").unwrap_or(0),
+        version: json_plain_str(&body, "version").filter(|v| v.len() <= 32),
         join_code: json_plain_str(&body, "join_code")
             .and_then(|c| crate::hub::catalog::join_code_of(&c)),
         public_address: json_plain_str(&body, "public_address").filter(|a| {
@@ -515,6 +664,24 @@ pub fn started_pid(folder: &Path) -> Option<u32> {
         .trim()
         .parse()
         .ok()
+}
+
+/// Waits until the server in `folder` has exited: Windows keeps a running program's exe locked
+/// against writing, so the exe opening for writing means it's gone. Gives up after `limit`.
+pub fn wait_until_stopped(folder: &Path, limit: Duration) -> Result<(), String> {
+    let exe = folder.join(SERVER_EXE);
+    let start = std::time::Instant::now();
+    loop {
+        if fs::OpenOptions::new().append(true).open(&exe).is_ok() {
+            // A little longer for the database files to be closed.
+            std::thread::sleep(Duration::from_millis(500));
+            return Ok(());
+        }
+        if start.elapsed() > limit {
+            return Err("The server is still running. Stop it (type quit in its window), then press Update again.".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 /// Stops the server the launcher started. It gets Ctrl+C in its own console, the same as
@@ -886,6 +1053,102 @@ mod tests {
         assert_eq!(steps, [Step::Download, Step::Check]);
         assert!(!r.folder.exists() && !dir.join("S.partial").exists());
         assert!(fake.ran.borrow().is_empty());
+    }
+
+    #[test]
+    fn versions_compare_by_their_numbers() {
+        assert!(version_older("3.5.1", "4.0.0"));
+        assert!(version_older("v3.5.0", "3.5.1"));
+        assert!(version_older("3.5.1-diag.1", "3.6.0"));
+        assert!(!version_older("4.0.0", "4.0.0"));
+        assert!(!version_older("4.0.0", "3.9.9"));
+        assert!(!version_older("dev", "4.0.0"));
+    }
+
+    #[test]
+    fn update_keeps_config_and_backs_up_what_it_replaces() {
+        let dir = tmp("update");
+        let folder = dir.join("My Server");
+        fs::create_dir_all(folder.join("resources/americasm-chat")).unwrap();
+        fs::create_dir_all(folder.join("resources/my-own")).unwrap();
+        fs::write(folder.join(SERVER_EXE), "old exe").unwrap();
+        fs::write(folder.join("server.cfg"), "my config").unwrap();
+        fs::write(folder.join("americasm.db"), "players").unwrap();
+        fs::write(
+            folder.join("resources/americasm-chat/server.lua"),
+            "my edit",
+        )
+        .unwrap();
+        fs::write(folder.join("resources/my-own/server.lua"), "mine").unwrap();
+
+        let zip = b"new zip".to_vec();
+        let sums = format!("{}  {SERVER_ZIP}\n", hex(&sha256(&zip)));
+        let fetch = |url: &str, _max: usize| -> Result<Vec<u8>, String> {
+            Ok(if url.ends_with(SUMS_FILE) {
+                sums.clone().into_bytes()
+            } else {
+                zip.clone()
+            })
+        };
+        let unpack = |_zip: &Path, dest: &Path| -> Result<(), String> {
+            fs::create_dir_all(dest.join("resources/americasm-chat")).unwrap();
+            fs::write(dest.join(SERVER_EXE), "new exe").unwrap();
+            fs::write(dest.join("resources/americasm-chat/server.lua"), "new chat").unwrap();
+            fs::write(dest.join("resources/americasm-chat/extra.lua"), "added").unwrap();
+            Ok(())
+        };
+        let run = |_: &Path, _: &[String]| -> Result<(), String> { Ok(()) };
+        let io = HostIo {
+            fetch: &fetch,
+            unpack: &unpack,
+            run_server: &run,
+        };
+        let mut steps = Vec::new();
+        let backup = update_server(&folder, "3.5.1", "4.0.0", &io, &mut |s| steps.push(s)).unwrap();
+
+        assert_eq!(
+            steps,
+            [Step::Download, Step::Check, Step::Unpack, Step::SetUp]
+        );
+        let read = |p: &Path| fs::read_to_string(p).unwrap();
+        assert_eq!(read(&folder.join(SERVER_EXE)), "new exe");
+        assert_eq!(
+            read(&folder.join("resources/americasm-chat/server.lua")),
+            "new chat"
+        );
+        assert_eq!(
+            read(&folder.join("resources/americasm-chat/extra.lua")),
+            "added"
+        );
+        assert_eq!(read(&folder.join("server.cfg")), "my config");
+        assert_eq!(read(&folder.join("americasm.db")), "players");
+        assert_eq!(read(&folder.join("resources/my-own/server.lua")), "mine");
+        assert_eq!(backup, folder.join(UPDATE_BACKUP_DIR).join("3.5.1"));
+        assert_eq!(read(&backup.join(SERVER_EXE)), "old exe");
+        assert_eq!(
+            read(&backup.join("resources/americasm-chat/server.lua")),
+            "my edit"
+        );
+        assert!(!dir.join("My Server.update").exists());
+        assert_eq!(installed_version(&folder).as_deref(), Some("4.0.0"));
+
+        // A changed download leaves the server as it was.
+        let bad_sums = format!("{}  {SERVER_ZIP}\n", hex(&sha256(b"other")));
+        let fetch_bad = |url: &str, _max: usize| -> Result<Vec<u8>, String> {
+            Ok(if url.ends_with(SUMS_FILE) {
+                bad_sums.clone().into_bytes()
+            } else {
+                zip.clone()
+            })
+        };
+        let io = HostIo {
+            fetch: &fetch_bad,
+            unpack: &unpack,
+            run_server: &run,
+        };
+        let err = update_server(&folder, "4.0.0", "4.0.1", &io, &mut |_| {}).unwrap_err();
+        assert!(err.contains("Nothing was changed"));
+        assert_eq!(read(&folder.join(SERVER_EXE)), "new exe");
     }
 
     #[test]

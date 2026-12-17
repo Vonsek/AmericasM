@@ -6920,7 +6920,7 @@ impl Server {
                 (
                     200,
                     format!(
-                        r#"{{"name":"{}","profile":"{}","players":{},"bots":{},"max_players":{},"tick_rate_hz":{},"server_tick":{},"uptime_secs":{},"active_bans":{},"running_resources":{},"whitelist_only":{},"whitelist_count":{},"capacity":{},"join_code":{},"public_address":{},"server_list":{}}}"#,
+                        r#"{{"name":"{}","profile":"{}","players":{},"bots":{},"max_players":{},"tick_rate_hz":{},"server_tick":{},"uptime_secs":{},"active_bans":{},"running_resources":{},"whitelist_only":{},"whitelist_count":{},"capacity":{},"join_code":{},"public_address":{},"server_list":{},"version":"{}"}}"#,
                         escape_json_str(&s.name),
                         s.server_profile,
                         s.real_players,
@@ -6937,6 +6937,7 @@ impl Server {
                         json_opt_str(self.masterlist_join_code.as_deref()),
                         json_opt_str(self.public_join_address().as_deref()),
                         self.heartbeat_tx.is_some(),
+                        env!("CARGO_PKG_VERSION"),
                     ),
                 )
             }

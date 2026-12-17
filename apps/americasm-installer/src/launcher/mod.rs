@@ -2853,6 +2853,7 @@ impl State {
             Id::HostOpenFolder(i) => self.host_open_folder(i),
             Id::HostEditConfig(i) => self.host_edit_config(i),
             Id::HostFirewall(i) => self.host_firewall(i),
+            Id::HostUpdate(i) => self.host_update(i),
             Id::ToastClose => {
                 let now = Instant::now();
                 for t in &mut self.toasts {

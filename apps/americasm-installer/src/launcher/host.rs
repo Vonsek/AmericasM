@@ -33,6 +33,10 @@ pub struct HostedServer {
     pub live: Option<LiveStatus>,
     /// Set when Start was pressed, until it answers (or gives up).
     pub starting: Option<Instant>,
+    /// Package version: what the server reports, else what the launcher installed.
+    pub version: Option<String>,
+    /// Set while an update runs.
+    pub updating: bool,
 }
 
 impl HostedServer {
@@ -52,6 +56,8 @@ pub enum HostEvent {
     Status(Vec<(PathBuf, Option<LiveStatus>)>),
     /// What the server list said a typed join code points to: name and `host:port`.
     Code(Result<(String, String), String>),
+    /// An update finished: the folder and the backup folder or what went wrong.
+    Updated(PathBuf, Result<PathBuf, String>),
 }
 
 pub struct HostState {
@@ -108,6 +114,10 @@ impl HostState {
                 ends: server_host::read_endpoints(&folder),
                 live: prev.and_then(|p| p.live.clone()),
                 starting: prev.and_then(|p| p.starting),
+                version: prev
+                    .and_then(|p| p.version.clone())
+                    .or_else(|| server_host::installed_version(&folder)),
+                updating: prev.is_some_and(|p| p.updating),
                 folder,
             });
         }
@@ -285,6 +295,8 @@ impl State {
                             ends: server_host::read_endpoints(&folder),
                             live: None,
                             starting: None,
+                            version: server_host::installed_version(&folder),
+                            updating: false,
                             folder: folder.clone(),
                         });
                     }
@@ -313,6 +325,28 @@ impl State {
                     self.code_lookup = false;
                     self.toast(e, ToastKind::Error);
                 }
+                HostEvent::Updated(folder, result) => {
+                    let i = self.host.servers.iter().position(|s| s.folder == folder);
+                    if let Some(s) = i.and_then(|i| self.host.servers.get_mut(i)) {
+                        s.updating = false;
+                        s.version = server_host::installed_version(&folder);
+                    }
+                    match result {
+                        Ok(backup) => {
+                            self.toast(
+                                format!(
+                                    "Updated. Files it replaced are in {}. Starting the server.",
+                                    backup.display()
+                                ),
+                                ToastKind::Success,
+                            );
+                            if let Some(i) = i {
+                                self.host_start(i);
+                            }
+                        }
+                        Err(e) => self.toast(e, ToastKind::Error),
+                    }
+                }
                 HostEvent::Status(list) => {
                     self.host.polling = false;
                     for (folder, live) in list {
@@ -322,6 +356,9 @@ impl State {
                                 .is_some_and(|t| t.elapsed() > Duration::from_secs(90));
                             if live.is_some() || gave_up {
                                 s.starting = None;
+                            }
+                            if let Some(v) = live.as_ref().and_then(|l| l.version.clone()) {
+                                s.version = Some(v);
                             }
                             s.live = live;
                         }
@@ -366,6 +403,70 @@ impl State {
             Err(e) => self.toast(e, ToastKind::Error),
         }
         self.host.last_poll = None;
+    }
+
+    /// Updates a server to this launcher's version: stops it if it runs, waits until its files
+    /// are free, downloads and checks the package, keeps a backup, then starts it again.
+    pub(super) fn host_update(&mut self, i: usize) {
+        let Some(s) = self.host.servers.get(i) else {
+            return;
+        };
+        if s.updating {
+            return;
+        }
+        let folder = s.folder.clone();
+        let from = s.version.clone().unwrap_or_else(|| "old".to_owned());
+        if s.live.is_some() {
+            if let Err(e) = server_host::stop_server(&folder) {
+                self.toast(e, ToastKind::Error);
+                return;
+            }
+            if let Some(s) = self.host.servers.get_mut(i) {
+                s.live = None;
+                s.starting = None;
+            }
+        }
+        if let Some(s) = self.host.servers.get_mut(i) {
+            s.updating = true;
+        }
+        let version = env!("CARGO_PKG_VERSION").to_owned();
+        self.toast(
+            format!("Updating to {version}. The server saves and stops first."),
+            ToastKind::Info,
+        );
+        let tx = self.host.tx.clone();
+        let notify = self.host_notifier();
+        let spawned = std::thread::Builder::new()
+            .name("host-update".to_owned())
+            .spawn(move || {
+                let result = (|| {
+                    server_host::wait_until_stopped(&folder, Duration::from_secs(90))?;
+                    let fetch = |url: &str, max: usize| {
+                        https_get_bytes(
+                            url,
+                            GITHUB_ASSET_ALLOWED_HOSTS,
+                            "application/octet-stream",
+                            max,
+                            Duration::from_secs(900),
+                        )
+                        .map_err(|e| e.to_string())
+                    };
+                    let run = |_: &std::path::Path, _: &[String]| -> Result<(), String> { Ok(()) };
+                    let io = HostIo {
+                        fetch: &fetch,
+                        unpack: &server_host::unpack_with_tar,
+                        run_server: &run,
+                    };
+                    server_host::update_server(&folder, &from, &version, &io, &mut |_| {})
+                })();
+                let _ = tx.send(HostEvent::Updated(folder, result));
+                notify();
+            });
+        if spawned.is_err()
+            && let Some(s) = self.host.servers.get_mut(i)
+        {
+            s.updating = false;
+        }
     }
 
     pub(super) fn host_join(&mut self, i: usize) {

@@ -113,6 +113,7 @@ pub enum Id {
     HostOpenFolder(usize),
     HostEditConfig(usize),
     HostFirewall(usize),
+    HostUpdate(usize),
 }
 
 impl Id {

@@ -101,7 +101,7 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     if !st.host.servers.is_empty() {
         y = group(g, "Your servers", x, y, w);
         for i in 0..st.host.servers.len() {
-            let (name, folder, port, live, starting) = {
+            let (name, folder, port, live, starting, updating, outdated) = {
                 let s = &st.host.servers[i];
                 (
                     s.name(),
@@ -109,6 +109,13 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
                     s.ends.game_port,
                     s.live.clone(),
                     s.starting.is_some(),
+                    s.updating,
+                    s.version.as_deref().is_some_and(|v| {
+                        americasm_installer::server_host::version_older(
+                            v,
+                            env!("CARGO_PKG_VERSION"),
+                        )
+                    }),
                 )
             };
             let rr = R::new(x, y, w, 150.0);
@@ -123,6 +130,7 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
                     ),
                     OK,
                 ),
+                (None, _) if updating => ("Updating...".to_owned(), WARN),
                 (None, true) => ("Starting...".to_owned(), WARN),
                 (None, false) => ("Stopped".to_owned(), TEXT_3),
             };
@@ -132,7 +140,7 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
                 left(ts::H3),
                 WHITE,
             );
-            if starting && live.is_none() {
+            if (starting || updating) && live.is_none() {
                 spinner(st, g, rr.x + 30.0, rr.y + 55.0, 6.0, WARN);
                 g.text(
                     &status,
@@ -207,9 +215,19 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
                     Icon::Users,
                     BtnKind::Secondary,
                 );
+                if outdated {
+                    put(
+                        st,
+                        g,
+                        Id::HostUpdate(i),
+                        &format!("Update to {}", env!("CARGO_PKG_VERSION")),
+                        Icon::Download,
+                        BtnKind::Secondary,
+                    );
+                }
                 put(st, g, Id::HostStop(i), "Stop", Icon::Close, BtnKind::Ghost);
             } else {
-                if !starting {
+                if !starting && !updating {
                     put(
                         st,
                         g,
@@ -218,6 +236,16 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
                         Icon::Play,
                         BtnKind::Primary,
                     );
+                    if outdated {
+                        put(
+                            st,
+                            g,
+                            Id::HostUpdate(i),
+                            &format!("Update to {}", env!("CARGO_PKG_VERSION")),
+                            Icon::Download,
+                            BtnKind::Secondary,
+                        );
+                    }
                 }
                 put(
                     st,

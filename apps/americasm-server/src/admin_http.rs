@@ -6219,7 +6219,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     }
     el("auth-card").classList.add("hidden");
     el("panel-main").classList.remove("hidden");
-    el("srv-sub").textContent = String(st.data.name || "AmericasM Server") + " · " + String(st.data.profile || "high");
+    el("srv-sub").textContent = String(st.data.name || "AmericasM Server") + " · " + String(st.data.profile || "high") + (st.data.version ? " · version " + String(st.data.version) : "");
     el("k-players").textContent = String(st.data.players || 0) + " / " + String(st.data.max_players || 64);
     el("k-res").textContent = String(st.data.running_resources || 0);
     el("k-addr").textContent = st.data.public_address ? String(st.data.public_address) : "Not tested yet";
