@@ -26,15 +26,17 @@ Set-Location $root
 if (-not (Test-Path $Key)) { throw "Release key not found: $Key" }
 
 # 1. Version.
-if ($Build -le 0) {
-  $Build = 1
-  $tags = gh release list --repo $Repo --limit 100 --json tagName --jq ".[].tagName" 2>$null
-  foreach ($t in $tags) { if ($t -match '-diag\.(\d+)$') { $Build = [math]::Max($Build, [int]$Matches[1] + 1) } }
-}
 $m = Select-String -Path Cargo.toml -Pattern '^version = "(\d+)\.(\d+)\.(\d+)"' | Select-Object -First 1
 if (-not $m) { throw "No workspace version in Cargo.toml" }
 $g = $m.Matches[0].Groups
-$ver = "$($g[1].Value).$($g[2].Value).$([int]$g[3].Value + 1)-diag.$Build"
+$base = "$($g[1].Value).$($g[2].Value).$([int]$g[3].Value + 1)"
+if ($Build -le 0) {
+  # Next number for this release line (3.5.1-diag.1, .2, ...).
+  $Build = 1
+  $tags = gh release list --repo $Repo --limit 100 --json tagName --jq ".[].tagName" 2>$null
+  foreach ($t in $tags) { if ($t -match ('^v' + [regex]::Escape($base) + '-diag\.(\d+)$')) { $Build = [math]::Max($Build, [int]$Matches[1] + 1) } }
+}
+$ver = "$base-diag.$Build"
 Write-Host "== Diag kit $ver" -ForegroundColor Cyan
 $sha = (git rev-parse --short HEAD).Trim()
 
