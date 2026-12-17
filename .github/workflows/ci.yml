@@ -78,6 +78,11 @@ jobs:
         run: |
           cargo run --locked -p americasm-cli -- validate resources
           cargo run --locked -p americasm-cli -- conflicts resources
+      - name: Server smoke (boots, listens, keeps running; private, local ports)
+        shell: bash
+        run: |
+          cargo build --locked -p americasm-server
+          tools/ci/server-smoke.sh target/debug/americasm-server.exe
       - name: Idle performance budget gate (resources/ <= 0.02 ms)
         run: cargo run --locked --release -p americasm-cli -- test resources --profile --budget-ms 0.02
       - name: Design #2 Flat Industrial CSS lint (zero gradients in resources/)
@@ -101,6 +106,10 @@ jobs:
           - name: macOS arm64 (server / webpanel / cli / diag)
             os: macos-latest
             target: aarch64-apple-darwin
+          # Free on public repositories. Servers on arm64 VPSes (Ampere, Graviton) run this build.
+          - name: Linux arm64 (server / webpanel / cli / diag)
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -141,6 +150,7 @@ jobs:
           -p americasm-script-wasm
           -p americasm-pcap
           -p americasm-bench
+          -p americasm-assetconv
           -- -D warnings
       - name: Test (cross-platform server, CLI & shared crates)
         # One test at a time: the server tests run real sockets and per-tick time budgets,
@@ -167,10 +177,15 @@ jobs:
           -p americasm-script-wasm
           -p americasm-pcap
           -p americasm-bench
+          -p americasm-assetconv
           -- --test-threads=1
       - name: Generated API docs and editor types are up to date
         if: runner.os == 'Linux'
         run: sh tools/gen-api.sh --check
+      - name: Server smoke (boots, listens, keeps running; private, local ports)
+        run: |
+          cargo build --locked --target ${{ matrix.target }} -p americasm-server
+          tools/ci/server-smoke.sh target/${{ matrix.target }}/debug/americasm-server
       - name: Validate bundled 29-resource V2 RP pack & check conflicts
         run: |
           cargo run --locked --target ${{ matrix.target }} -p americasm-cli -- validate resources

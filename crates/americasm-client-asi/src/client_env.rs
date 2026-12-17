@@ -256,7 +256,7 @@ pub fn version_from_pe_bytes(bytes: &[u8]) -> Option<String> {
         // Value follows after padding to a 4-byte boundary (relative to the struct, which is
         // itself 4-aligned in the file).
         let mut at = pos + needle.len();
-        while at % 4 != 0 {
+        while !at.is_multiple_of(4) {
             at += 1;
         }
         let mut out = String::new();
@@ -557,7 +557,7 @@ mod tests {
             .flat_map(u16::to_le_bytes)
             .collect();
         pe.extend_from_slice(&key);
-        while pe.len() % 4 != 0 {
+        while !pe.len().is_multiple_of(4) {
             pe.push(0);
         }
         pe.extend("0.7.0\0".encode_utf16().flat_map(u16::to_le_bytes));

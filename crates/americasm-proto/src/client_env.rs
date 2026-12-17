@@ -223,10 +223,10 @@ pub fn console_mode_from_conf(text: &str) -> Option<ConsoleMode> {
             continue;
         };
         let key = key.trim().to_ascii_uppercase();
-        if key == "CONSOLE" || key.ends_with("_CONSOLE") {
-            if let Some(mode) = ConsoleMode::parse(value) {
-                found = Some(mode);
-            }
+        if (key == "CONSOLE" || key.ends_with("_CONSOLE"))
+            && let Some(mode) = ConsoleMode::parse(value)
+        {
+            found = Some(mode);
         }
     }
     found
