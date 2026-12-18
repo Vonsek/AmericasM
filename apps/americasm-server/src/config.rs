@@ -1368,6 +1368,18 @@ pub fn format_startup_summary_card_with_asset_port(
     )
 }
 
+/// Adds the experimental-build warning (#293) to a startup summary card when `version` is a
+/// prerelease; a stable version returns the card unchanged.
+pub fn with_prerelease_warning(card: String, version: &str) -> String {
+    let Some(warning) = americasm_proto::prerelease_warning(version) else {
+        return card;
+    };
+    match card.rfind('\n') {
+        Some(last) => format!("{}\n|  WARNING          : {warning}{}", &card[..last], &card[last..]),
+        None => format!("{card}\n|  WARNING          : {warning}"),
+    }
+}
+
 /// Atomically creates a default `server.toml` at `path` if it does not already exist.
 /// Returns `Ok(true)` if a new file was written, or `Ok(false)` if it already existed.
 pub fn write_default_server_toml(path: &Path) -> io::Result<bool> {
@@ -4827,6 +4839,26 @@ disabled_resources = ["americasm-economy"]
 
         let _ = fs::remove_file(&cfg_path);
         let _ = fs::remove_dir(&tmp_dir);
+    }
+
+    #[test]
+    fn startup_card_warns_on_experimental_builds_only() {
+        let card = format_startup_summary_card(
+            "Test",
+            "0.0.0.0:30120",
+            None,
+            None,
+            None,
+            0,
+            32,
+            ServerProfile::default(),
+            OneSyncPopulationMode::default(),
+        );
+        assert_eq!(with_prerelease_warning(card.clone(), "3.6.2"), card);
+        let warned = with_prerelease_warning(card.clone(), "3.6.1-exp.42");
+        assert!(warned.contains("WARNING") && warned.contains("3.6.1-exp.42"));
+        assert!(warned.ends_with(card.lines().last().unwrap()));
+        assert_eq!(warned.matches("WARNING").count(), 1);
     }
 
     #[test]
