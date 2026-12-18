@@ -555,7 +555,7 @@ mod tests {
         assert_eq!(rows[0].last_connected_unix, 99);
         assert_eq!(rows[0].players, Some((7, 64)));
         assert_eq!(rows[0].ping_ms, Some(13));
-        assert_eq!(rows[0].name, "Local name");
+        assert_eq!(rows[0].name, "Listed");
         for tab in [
             HubTab::Internet,
             HubTab::Lan,
