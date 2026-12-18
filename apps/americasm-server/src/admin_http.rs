@@ -5299,6 +5299,25 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
           </table></div>
         </section>
         <section class="card">
+          <div class="card-h"><h2>Player moderation</h2></div>
+          <p class="muted">Select a connected player with a known identity. The selection is checked again after confirmation.</p>
+          <form id="moderation-form" autocomplete="off">
+            <fieldset id="moderation-fields" class="moderation-fields stack">
+              <div class="grid2">
+                <label class="field"><span>Player</span><select id="moderation-player" class="input" required><option value="">Choose player</option></select></label>
+                <label class="field"><span>Action</span><select id="moderation-action" class="input"><option value="warn">Warn</option><option value="kick">Kick</option><option value="ban">Ban</option></select></label>
+              </div>
+              <label class="field"><span>Reason (required)</span><input id="moderation-reason" class="input" required maxlength="256" placeholder="Reason for the player and staff history"></label>
+              <div id="moderation-ban-options" class="row" hidden>
+                <label class="field"><span>Ban duration (minutes)</span><input id="moderation-minutes" type="number" class="input" min="1" max="525600" step="1" value="60" required disabled></label>
+                <label class="check"><input id="moderation-permanent" type="checkbox"> Permanent ban</label>
+              </div>
+              <div class="actions"><button id="moderation-submit" type="submit" class="btn btn-danger" disabled>Review action</button></div>
+            </fieldset>
+          </form>
+          <div id="moderation-status" class="msg" role="status" aria-live="polite"></div>
+        </section>
+        <section class="card">
           <div class="card-h"><h2>Player history</h2><span class="muted">Latest 100 matching records</span></div>
           <form id="player-history-form" class="row" autocomplete="off">
             <input id="player-history-q" type="search" class="input" placeholder="Nickname, identity or reason" aria-label="Search player history" maxlength="64">
@@ -5513,6 +5532,7 @@ td.cell-actions { white-space: nowrap; }
 .console-box { background-color: #11161E; border: 1px solid #2E3A4B; height: 240px; overflow-y: auto; padding: 10px; font-family: Consolas, ui-monospace, monospace; font-size: 12px; }
 .log-row { white-space: pre-wrap; margin-bottom: 3px; }
 .telemetry-plot { display: block; width: 100%; height: auto; border: 1px solid #2E3A4B; background: #11161E; }
+.moderation-fields { border: 0; min-width: 0; margin-top: 12px; }
 [hidden] { display: none !important; }
 .console-box.file-list { height: auto; min-height: 0; max-height: 240px; }
 .tabbar { display: flex; gap: 6px; border-bottom: 1px solid #2E3A4B; padding-bottom: 8px; overflow-x: auto; }
@@ -5805,14 +5825,140 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     }
     el(id).replaceChildren(...output);
   }
+  function moderationTargetValid(player) {
+    return !!player && Number.isInteger(player.id) && player.id > 0 && player.id <= 65535 &&
+      typeof player.identity_id === "string" && !!player.identity_id.trim() && typeof player.nickname === "string";
+  }
+  function sameModerationTarget(a, b) {
+    return moderationTargetValid(a) && moderationTargetValid(b) && a.id === b.id &&
+      a.identity_id === b.identity_id && a.nickname === b.nickname;
+  }
+  function moderationBody(target, action, reason, minutes, permanent) {
+    if (!moderationTargetValid(target)) { throw new Error("Choose a player with a known identity."); }
+    if (!["warn", "kick", "ban"].includes(action)) { throw new Error("Choose a valid action."); }
+    const text = reason.trim();
+    if (!text || /[\u0000-\u001f\u007f-\u009f]/.test(text) || new TextEncoder().encode(text).length > 256) {
+      throw new Error("Enter a single-line reason of 1–256 UTF-8 bytes.");
+    }
+    const body = {player_id: target.id, reason: text};
+    if (action === "ban" && !permanent) {
+      if (!Number.isInteger(minutes) || minutes < 1 || minutes > 525600) {
+        throw new Error("Ban duration must be from 1 to 525600 minutes.");
+      }
+      body.minutes = minutes;
+    }
+    return body;
+  }
+  async function executeModeration(target, action, body, confirm, request, isCurrent) {
+    const duration = action === "ban" ? (body.minutes === undefined ? " permanently" : " for " + body.minutes + " minutes") : "";
+    const message = action.toUpperCase() + " " + target.nickname + " (player " + target.id + ")" + duration + "?\nReason: " + body.reason;
+    if (!confirm(message)) { return {kind: "cancelled"}; }
+    const fresh = await request("GET", "/v1/players");
+    if (!isCurrent()) { return {kind: "stale"}; }
+    if (!fresh.ok) { return {kind: "result", stage: "check", result: fresh}; }
+    const latest = Array.isArray(fresh.data) ? fresh.data.filter(p => p.id === target.id) : [];
+    if (latest.length !== 1 || !sameModerationTarget(latest[0], target)) { return {kind: "stale"}; }
+    return {kind: "result", stage: "action", result: await request("POST", "/v1/" + action, body)};
+  }
+  let moderationPlayers = [];
+  let moderationBusy = false;
+  function updateModerationPlayers(players) {
+    const select = el("moderation-player");
+    const previous = moderationPlayers.find(p => String(p.id) === select.value);
+    const valid = players.filter(moderationTargetValid);
+    const matching = valid.filter(p => sameModerationTarget(p, previous));
+    const unchanged = valid.length === moderationPlayers.length && valid.every((p, i) => sameModerationTarget(p, moderationPlayers[i]));
+    moderationPlayers = valid;
+    if (!unchanged) {
+      const placeholder = document.createElement("option");
+      placeholder.value = ""; placeholder.textContent = "Choose player";
+      const options = valid.map(p => {
+        const option = document.createElement("option");
+        option.value = String(p.id); option.textContent = p.nickname + " (player " + p.id + ")";
+        return option;
+      });
+      select.replaceChildren(placeholder, ...options);
+      select.value = matching.length === 1 ? String(matching[0].id) : "";
+      if (previous && !matching.length) {
+        setMsg(el("moderation-status"), "Selected player changed or disconnected. Choose the player again.", "err");
+      }
+    }
+    updateModerationControls();
+  }
+  function updateModerationControls() {
+    const ban = el("moderation-action").value === "ban";
+    el("moderation-ban-options").hidden = !ban;
+    el("moderation-minutes").disabled = !ban || el("moderation-permanent").checked;
+    el("moderation-submit").disabled = moderationBusy || !el("moderation-player").value;
+  }
+  el("moderation-player").addEventListener("change", updateModerationControls);
+  el("moderation-action").addEventListener("change", updateModerationControls);
+  el("moderation-permanent").addEventListener("change", updateModerationControls);
+  el("moderation-form").addEventListener("submit", async function (ev) {
+    ev.preventDefault();
+    if (!token || moderationBusy) { return; }
+    const selection = el("moderation-player").value;
+    const targets = moderationPlayers.filter(p => String(p.id) === selection);
+    const target = targets.length === 1 ? targets[0] : null;
+    const action = el("moderation-action").value;
+    const notice = el("moderation-status");
+    let body;
+    try {
+      body = moderationBody(target, action, el("moderation-reason").value,
+        el("moderation-minutes").valueAsNumber, el("moderation-permanent").checked);
+    } catch (error) {
+      setMsg(notice, error.message, "err");
+      return;
+    }
+    const currentToken = token;
+    moderationBusy = true;
+    el("moderation-fields").disabled = true;
+    updateModerationControls();
+    try {
+      const outcome = await executeModeration(target, action, body, message => window.confirm(message), api,
+        () => token === currentToken && el("moderation-player").value === selection &&
+          moderationPlayers.some(p => sameModerationTarget(p, target)));
+      if (outcome.kind === "cancelled") {
+        setMsg(notice, "Action cancelled.", "");
+      } else if (outcome.kind === "stale") {
+        el("moderation-player").value = "";
+        setMsg(notice, "Player or session changed. Refresh and choose the player again.", "err");
+      } else {
+        const r = outcome.result;
+        const receipt = {warn: "queued", kick: "kicked", ban: "banned"}[action];
+        if (outcome.stage === "action" && r.ok && r.data.ok === true && r.data[receipt] === target.id) {
+          setMsg(notice, (action === "warn" ? "Warning queued for " : action === "kick" ? "Kicked " : "Banned ") + target.nickname + ".", "ok");
+          el("moderation-reason").value = "";
+          el("moderation-player").value = "";
+          el("moderation-permanent").checked = false;
+          el("moderation-minutes").value = "60";
+        } else if (r.data && r.data.requires_approval === true) {
+          setMsg(notice, "Dual approval is required by server policy. Action was blocked.", "err");
+        } else if (outcome.stage === "check") {
+          setMsg(notice, "Could not recheck selected player: " + describe(r), "err");
+        } else if (r.status === 0 || r.ok) {
+          setMsg(notice, "The action outcome is unknown. Check player history before retrying.", "err");
+        } else {
+          setMsg(notice, "Action rejected: " + describe(r), "err");
+        }
+      }
+    } finally {
+      moderationBusy = false;
+      el("moderation-fields").disabled = false;
+      updateModerationControls();
+      refresh();
+    }
+  });
   function renderPlayers(result) {
     if (!result.ok || !Array.isArray(result.data)) {
       setMsg(el("player-status"), describe(result), "err");
       drawPlayerPlot([]);
+      updateModerationPlayers([]);
       tableRows("player-rows", 6, "Player list unavailable.", []);
       return;
     }
     const players = result.data;
+    updateModerationPlayers(players);
     setMsg(el("player-status"), players.length + " player records · updated " + new Date().toLocaleTimeString(), "");
     drawPlayerPlot(players);
     tableRows("player-rows", 6, "No connected players.", players.map(p => [p.id, p.nickname, p.rtt_ms,
@@ -5957,6 +6103,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       api("GET", "/v1/players")
     ]) : [{ ok: false }, { ok: false }, { ok: false }];
     if (!st.ok) {
+      updateModerationPlayers([]);
       el("auth-card").classList.remove("hidden");
       el("panel-main").classList.add("hidden");
       el("auth-err").textContent = describe(st);
