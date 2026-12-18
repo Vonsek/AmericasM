@@ -775,3 +775,46 @@ fn file_cache_skips_unchanged_files_across_restarts() {
     assert_ne!(before, after);
     assert_eq!(after, blake3::hash(b"print('v22')\n").to_hex().to_string());
 }
+
+#[test]
+fn resource_toml_script_globs_are_expanded_on_every_load() {
+    let root = std::env::temp_dir().join(format!("am_toml_glob_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for f in [
+        "shared/a.lua",
+        "shared/sub/b.lua",
+        "server/main.lua",
+        "server/jobs/j.lua",
+        "server/jobs/j.test.lua",
+        "client/[ui]/c.lua",
+    ] {
+        let p = root.join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "-- x").unwrap();
+    }
+    std::fs::write(
+        root.join("resource.toml"),
+        "[resource]\nname = \"globby\"\n\n[scripts]\nshared = [\"shared/**/*.lua\"]\nserver = [\"server/main.lua\", \"server/**/*.lua\"]\nclient = [\"client/**/*.lua\"]\nignore = [\"**/*.test.lua\"]\n",
+    )
+    .unwrap();
+    let b = americasm_resources::ResourceBundle::load_from_dir(&root).unwrap();
+    assert_eq!(
+        b.manifest.scripts.shared,
+        ["shared/a.lua", "shared/sub/b.lua"]
+    );
+    assert_eq!(
+        b.manifest.scripts.server,
+        ["server/main.lua", "server/jobs/j.lua"]
+    );
+    assert_eq!(b.manifest.scripts.client, ["client/[ui]/c.lua"]);
+    // A script added later is picked up by the next load.
+    std::fs::write(root.join("server/new.lua"), "-- x").unwrap();
+    let b = americasm_resources::ResourceBundle::load_from_dir(&root).unwrap();
+    assert!(
+        b.manifest
+            .scripts
+            .server
+            .contains(&"server/new.lua".to_owned())
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -11,9 +11,11 @@
 //! [`render_resource_toml`] writes the equivalent `resource.toml`.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::ResourceError;
+pub use crate::glob::glob_matches;
+use crate::glob::{MAX_GLOB_WALK_FILES, is_glob, walk_files};
 use crate::manifest::{
     CURRENT_API_VERSION, DependencySpec, ExportSignatureDoc, NuiLayer, ResourceManifest, Semver,
     validate_relative_path, validate_resource_name,
@@ -34,9 +36,6 @@ pub const MYSQL_BRIDGE_RESOURCE: &str = "americasm-mysql";
 
 /// Largest manifest accepted by the reader (real manifests are a few KiB).
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
-/// Upper bound on files walked while expanding globs, so a stray `node_modules` cannot stall a scan.
-const MAX_GLOB_WALK_FILES: usize = 20_000;
-const MAX_GLOB_WALK_DEPTH: usize = 24;
 
 /// Well-known FiveM ecosystem resources and the AmericasM resource that replaces each one.
 /// `(fivem_name, americasm_name, [(fivem_import_path, americasm_import_path)])`.
@@ -771,104 +770,6 @@ pub fn normalize_fx_version(raw: &str) -> Option<String> {
     Semver::parse(&joined).ok().map(|v| v.to_string())
 }
 
-fn is_glob(pattern: &str) -> bool {
-    pattern.contains('*') || pattern.contains('?')
-}
-
-/// Matches one path segment against a pattern segment with `*` and `?` wildcards.
-fn segment_matches(pattern: &[u8], text: &[u8]) -> bool {
-    let (mut p, mut t) = (0usize, 0usize);
-    let (mut star_p, mut star_t) = (usize::MAX, 0usize);
-    while t < text.len() {
-        if p < pattern.len() && (pattern[p] == b'?' || pattern[p].eq_ignore_ascii_case(&text[t])) {
-            p += 1;
-            t += 1;
-        } else if p < pattern.len() && pattern[p] == b'*' {
-            star_p = p;
-            star_t = t;
-            p += 1;
-        } else if star_p != usize::MAX {
-            p = star_p + 1;
-            star_t += 1;
-            t = star_t;
-        } else {
-            return false;
-        }
-    }
-    while p < pattern.len() && pattern[p] == b'*' {
-        p += 1;
-    }
-    p == pattern.len()
-}
-
-/// Matches a `/`-separated relative path against a FiveM glob (`*`, `?`, `**`).
-pub fn glob_matches(pattern: &str, path: &str) -> bool {
-    let pat: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    // Suffix DP (`next[si]` = rest of the pattern matches `segs[si..]`): naive `**` recursion is
-    // exponential in the number of `**` segments and patterns come from untrusted fxmanifests.
-    let n = segs.len();
-    let mut next = vec![false; n + 1];
-    next[n] = true;
-    for p in pat.iter().rev() {
-        let mut cur = vec![false; n + 1];
-        if *p == "**" {
-            let mut any = false;
-            for si in (0..=n).rev() {
-                any |= next[si];
-                cur[si] = any;
-            }
-        } else {
-            for si in 0..n {
-                cur[si] = next[si + 1] && segment_matches(p.as_bytes(), segs[si].as_bytes());
-            }
-        }
-        next = cur;
-    }
-    next[0]
-}
-
-/// Lists every regular file under `root` as sorted `/`-separated relative paths
-/// (symlinks and reparse points are skipped, like the resource scanner does).
-fn walk_files(root: &Path) -> Result<Vec<String>, ResourceError> {
-    let mut out = Vec::new();
-    let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
-    while let Some((dir, prefix, depth)) = stack.pop() {
-        let entries = fs::read_dir(&dir).map_err(|source| ResourceError::Io {
-            path: dir.display().to_string(),
-            source,
-        })?;
-        for entry in entries.flatten() {
-            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            let rel = if prefix.is_empty() {
-                name.clone()
-            } else {
-                format!("{prefix}/{name}")
-            };
-            if meta.is_dir() {
-                if depth < MAX_GLOB_WALK_DEPTH && name != ".git" && name != "node_modules" {
-                    stack.push((entry.path(), rel, depth + 1));
-                }
-            } else if meta.is_file() {
-                out.push(rel);
-                if out.len() > MAX_GLOB_WALK_FILES {
-                    return Err(ResourceError::InvalidManifest(format!(
-                        "more than {MAX_GLOB_WALK_FILES} files under '{}'; narrow the manifest globs",
-                        root.display()
-                    )));
-                }
-            }
-        }
-    }
-    out.sort();
-    Ok(out)
-}
 
 /// Expands manifest entries (plain paths and globs) against the resource folder.
 fn expand_entries(

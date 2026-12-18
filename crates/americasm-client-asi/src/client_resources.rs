@@ -3434,6 +3434,7 @@ fn run_sync_job(
                         shared: keep_declared(&decl.scripts.shared, &shared),
                         server: Vec::new(),
                         client: keep_declared(&decl.scripts.client, &client),
+                        ignore: Vec::new(),
                     },
                     nui: NuiManifest {
                         page: decl.nui.page,
@@ -3476,6 +3477,7 @@ fn run_sync_job(
                         shared,
                         server: Vec::new(),
                         client,
+                        ignore: Vec::new(),
                     },
                     nui: NuiManifest {
                         page: None,

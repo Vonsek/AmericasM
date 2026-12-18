@@ -10,6 +10,7 @@ pub mod config_schema;
 pub mod conflict_detector;
 pub mod file_hash_cache;
 pub mod fxmanifest;
+pub mod glob;
 pub mod graph;
 pub mod index;
 pub mod locale;
