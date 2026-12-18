@@ -24101,6 +24101,116 @@ mod tests {
         );
     }
 
+    /// A server running the real `americasm-death-respawn` resource from this repository.
+    fn life_cycle_server(convars: &[(&str, &str)]) -> Server {
+        let mut server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            asset_http_bind: None,
+            web_panel_bind: None,
+            enable_anticheat: true,
+            resources_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources"),
+            convars: convars
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        server.ensure_resource("americasm-death-respawn").unwrap();
+        server
+    }
+
+    /// The server's own death hook, as a lethal hit runs it.
+    fn life_cycle_kill(server: &mut Server, pid: PlayerId) {
+        server.lag_comp.set_player_health(pid, 0.0);
+        server.sync_script_snapshot();
+        server
+            .resource_mgr
+            .dispatch_server_hook(
+                "playerDied",
+                None,
+                vec![
+                    ScriptValue::Int(i64::from(pid.raw())),
+                    ScriptValue::Int(0),
+                    ScriptValue::Int(0),
+                    ScriptValue::Float(1.0),
+                    ScriptValue::Float(2.0),
+                    ScriptValue::Float(30.0),
+                ],
+            )
+            .unwrap();
+        server.flush_script_outputs(Instant::now());
+    }
+
+    fn life_flag(server: &Server, pid: PlayerId, key: &str) -> Option<BagValue> {
+        server.state_bags.get(BagTarget::Player(pid), key).cloned()
+    }
+
+    #[test]
+    fn stopping_death_respawn_brings_a_downed_player_back_alive() {
+        use americasm_scripting::ScriptHostApi;
+        let mut server = life_cycle_server(&[]);
+        let (pid, _client) = review_connect(&mut server);
+        // americasm-spawnmanager marks every death like this.
+        server
+            .resource_mgr
+            .host()
+            .set_state_bag(
+                "americasm-spawnmanager",
+                BagTarget::Player(pid),
+                "spawn:alive",
+                BagValue::Bool(false),
+                true,
+            )
+            .unwrap();
+        life_cycle_kill(&mut server, pid);
+        assert_eq!(life_flag(&server, pid, "player:downed"), Some(BagValue::Bool(true)));
+        assert!(server.lag_comp.is_dead(pid));
+
+        // The real onResourceStop handler runs here.
+        assert!(server.stop_resource("americasm-death-respawn").unwrap());
+        for _ in 0..5 {
+            server.step(Instant::now());
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(life_flag(&server, pid, "player:downed"), Some(BagValue::Bool(false)));
+        assert_ne!(
+            life_flag(&server, pid, "death:respawnPending"),
+            Some(BagValue::Bool(true))
+        );
+        assert_eq!(
+            life_flag(&server, pid, "player:recoveryPending"),
+            Some(BagValue::Bool(false))
+        );
+        assert_eq!(life_flag(&server, pid, "spawn:alive"), Some(BagValue::Bool(true)));
+        assert!(!server.lag_comp.is_dead(pid), "still dead after the stop");
+        assert!(!server.has_pending_respawn(pid));
+    }
+
+    #[test]
+    fn restarting_death_respawn_leaves_no_one_stuck_and_downs_again_later() {
+        let mut server = life_cycle_server(&[]);
+        let (pid, _client) = review_connect(&mut server);
+        life_cycle_kill(&mut server, pid);
+        assert_eq!(life_flag(&server, pid, "player:downed"), Some(BagValue::Bool(true)));
+        server
+            .restart_resource("americasm-death-respawn")
+            .unwrap();
+        server.flush_script_outputs(Instant::now());
+        assert_eq!(life_flag(&server, pid, "player:downed"), Some(BagValue::Bool(false)));
+        assert!(!server.lag_comp.is_dead(pid));
+        // The restarted resource owns the next death, with a newer generation.
+        let before = life_flag(&server, pid, "player:recoveryGen");
+        life_cycle_kill(&mut server, pid);
+        assert_eq!(life_flag(&server, pid, "player:downed"), Some(BagValue::Bool(true)));
+        let generation = |v: Option<BagValue>| match v {
+            Some(BagValue::Int(n)) => n,
+            Some(BagValue::Float(f)) => f as i64,
+            _ => 0,
+        };
+        assert!(generation(life_flag(&server, pid, "player:recoveryGen")) > generation(before));
+    }
+
     #[test]
     fn abandoned_respawn_timers_recover_once_without_affecting_a_live_owner() {
         use americasm_proto::WorldSyncEvent;

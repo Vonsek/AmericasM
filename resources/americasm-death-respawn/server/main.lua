@@ -24,7 +24,12 @@ local downedPlayers = {} -- [playerId] = { downedAt, canRespawnAt, bleedoutAt, h
 local recoveryGenerations = {} -- [playerId] = monotonic integer per death/recovery claim
 
 local function nextRecoveryGeneration(pid)
-    local gen = (recoveryGenerations[pid] or 0) + 1
+    local last = recoveryGenerations[pid]
+    if last == nil and type(GetStateBag) == "function" then
+        -- After a restart the client still remembers the old generation: keep counting up.
+        last = math.floor(tonumber(GetStateBag("player:" .. tostring(pid), "player:recoveryGen")) or 0)
+    end
+    local gen = (last or 0) + 1
     recoveryGenerations[pid] = gen
     return gen
 end
@@ -516,19 +521,24 @@ OnTick(function(_dtMs)
     dispatchDistress()
 end)
 
--- A restart during the freeroam delay drops its timer: release the server-only claim, or the
--- Rust fallback would never respawn that player again.
+-- A stop or restart drops every timer and the downed list. Releasing only the flags would
+-- leave the patient dead with nobody owning the respawn (spawnmanager still has
+-- `spawn:alive = false`), so bring each patient back at their hospital right now.
 AddEventHandler("onResourceStop", function(resName)
     if resName ~= "americasm-death-respawn" then
         return
     end
-    for pid, entry in pairs(downedPlayers) do
-        SetStateBag("player:" .. tostring(pid), "death:respawnPending", false, false)
-        SetStateBag("player:" .. tostring(pid), "player:recoveryPending", false, true)
-        SetStateBag("player:" .. tostring(pid), "player:downed", false, true)
-        TriggerClientEvent("cta:death:respawnCancelled", pid, {
-            generation = (entry and entry.generation) or (recoveryGenerations[pid] or 0),
-        })
+    local patients = {}
+    for pid in pairs(downedPlayers) do
+        patients[#patients + 1] = pid
+    end
+    for i = 1, #patients do
+        local pid = patients[i]
+        local ok, err = pcall(respawnPlayerAtHospital, pid, true)
+        if not ok then
+            print("[americasm-death-respawn] stop: could not respawn #" .. tostring(pid) .. ": " .. tostring(err))
+            clearDownedState(pid)
+        end
     end
     downedPlayers = {}
     pendingDistress = {}
