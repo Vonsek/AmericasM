@@ -40,11 +40,13 @@ fn gamemode(tags: &[String]) -> String {
 }
 
 fn label(text: &str) -> String {
-    text.trim()
+    // Same BiDi / zero-width / control stripping as server descriptions, then trim after filtering.
+    let cleaned: String = americasm_proto::sanitize_server_description(text)
+        .unwrap_or_default()
         .chars()
-        .filter(|c| !c.is_control())
         .take(128)
-        .collect()
+        .collect();
+    cleaned.trim().to_owned()
 }
 
 /// Only the official directory's opaque join IDs may be opened in the browser.
@@ -104,19 +106,31 @@ fn normalize_tags(raw: &[String], include_lan: bool) -> Vec<String> {
     out
 }
 
+/// Keeps only valid rows (sane player counts, joinable endpoint, non-empty name), orders them by
+/// players descending and only then applies the `MAX_LISTED` cap, so junk can never push real rows out.
+fn select_listings(listings: Vec<ServerListing>) -> Vec<(ServerListing, String)> {
+    let mut valid: Vec<(ServerListing, String)> = listings
+        .into_iter()
+        .filter(|l| {
+            (1..=MAX_ALLOWED_PLAYERS).contains(&l.max_players)
+                && l.players <= l.max_players
+                && !label(&l.name).is_empty()
+        })
+        .filter_map(|l| {
+            let endpoint = accepted_endpoint(&l.endpoint)?;
+            Some((l, endpoint))
+        })
+        .collect();
+    valid.sort_by(|a, b| b.0.players.cmp(&a.0.players));
+    valid.truncate(MAX_LISTED);
+    valid
+}
+
 fn apply_listings(
     by_endpoint: &mut BTreeMap<String, HubServerEntry>,
     listings: Vec<ServerListing>,
 ) {
-    for listing in listings.into_iter().take(MAX_LISTED) {
-        if !(1..=MAX_ALLOWED_PLAYERS).contains(&listing.max_players)
-            || listing.players > listing.max_players
-        {
-            continue;
-        }
-        let Some(endpoint) = accepted_endpoint(&listing.endpoint) else {
-            continue;
-        };
+    for (listing, endpoint) in select_listings(listings) {
         let key = canonical_endpoint_key(&endpoint);
         let row = by_endpoint
             .entry(key)
@@ -129,8 +143,9 @@ fn apply_listings(
         }
         row.listed = true;
         row.server_id = label(&listing.server_id);
-        if row.name.is_empty() {
-            row.name = label(&listing.name);
+        let listed_name = label(&listing.name);
+        if !listed_name.is_empty() && (row.name.is_empty() || is_persistent(row)) {
+            row.name = listed_name;
         }
         if !row.lan {
             row.profile = listing.profile.to_string();
@@ -361,7 +376,7 @@ impl DiscoverySourceCache {
         match result {
             Ok(listings) => {
                 let capped: Vec<ServerListing> =
-                    listings.into_iter().take(MAX_LISTED).collect();
+                    select_listings(listings).into_iter().map(|(l, _)| l).collect();
                 self.internet_source = Some(key);
                 self.internet_listings = capped.clone();
                 self.internet_status = SourceStatus {
@@ -555,6 +570,47 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].ping_ms, None);
         assert_eq!(rows[0].players, None);
+    }
+
+    #[test]
+    fn hub_catalog_strips_bidi_drops_empty_names_and_caps_after_filtering() {
+        let mut spoof = listing("a.example:30120");
+        spoof.name = "  Evil\u{202E}Name\u{200B}  ".into();
+        let mut empty = listing("b.example:30120");
+        empty.name = "\u{202E}\u{200B} ".into();
+        let mut rows = Vec::new();
+        merge_discovery(&mut rows, vec![spoof, empty], vec![]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "EvilName");
+
+        let mut many: Vec<ServerListing> = (0..MAX_LISTED + 10)
+            .map(|i| {
+                let mut l = listing(&format!("junk{i}.example:30120"));
+                l.players = 70; // invalid, would have filled the cap before filtering
+                l
+            })
+            .collect();
+        let mut good = listing("good.example:30120");
+        good.players = 5;
+        many.push(good);
+        let mut rows = Vec::new();
+        merge_discovery(&mut rows, many, vec![]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].endpoint, "good.example:30120");
+    }
+
+    #[test]
+    fn hub_catalog_saved_row_takes_newer_directory_name() {
+        let mut rows = vec![HubServerEntry {
+            endpoint: "play.example:30120".into(),
+            name: "Old".into(),
+            saved: true,
+            ..Default::default()
+        }];
+        let mut l = listing("play.example:30120");
+        l.name = "New".into();
+        merge_discovery(&mut rows, vec![l], vec![]);
+        assert_eq!(rows[0].name, "New");
     }
 
     #[test]
