@@ -1342,7 +1342,7 @@ function IsPrincipalAceAllowed(principal, ace) end
 ---@return integer
 function NetworkGetEntityOwner(entity) end
 
---- [server] Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item). Returns false, and changes nothing, for a model that is not one of the playable characters (a misspelt name).
+--- [server] Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item). Returns false, and changes nothing, for a model that is neither one of the playable characters nor streamed by a running resource (a misspelt name).
 ---@param src integer Player id.
 ---@param patch table Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories.
 ---@return boolean

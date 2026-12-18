@@ -288,7 +288,7 @@ declare function MySqlTransaction(
 ): boolean;
 
 /**
- * Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item). Returns false, and changes nothing, for a model that is not one of the playable characters (a misspelt name).
+ * Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item). Returns false, and changes nothing, for a model that is neither one of the playable characters nor streamed by a running resource (a misspelt name).
  * @param src - Player id.
  * @param patch - Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories.
  */
