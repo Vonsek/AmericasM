@@ -64,7 +64,18 @@ Test.setLocalPlayerPos(cps[2].x, cps[2].y, cps[2].z)
 Test.advanceTicks(10, 200)
 Test.assertEq(scoreOf(id, 3), 0, "a checkpoint out of order does not count")
 
-for i = 1, #cps do
+-- Too fast between two checkpoints: 0.8 s for the ~67 m from checkpoint 1 to 2 is a teleport.
+Test.setLocalPlayerPos(cps[1].x, cps[1].y, cps[1].z)
+Test.advanceTicks(1, 200)
+Test.setLocalPlayerPos(cps[2].x, cps[2].y, cps[2].z)
+Test.advanceTicks(4, 200)
+for i = 3, #cps do
+    Test.setLocalPlayerPos(cps[i].x, cps[i].y, cps[i].z)
+    Test.advanceTicks(10, 200)
+end
+Test.assertEq(scoreOf(id, 3), 0, "a checkpoint reached faster than a car can drive does not count")
+
+for i = 2, #cps do
     Test.setLocalPlayerPos(cps[i].x, cps[i].y, cps[i].z)
     Test.advanceTicks(10, 200)
 end
@@ -109,13 +120,50 @@ Test.triggerServerEvent(3, "gamemodes:join", "race")
 Test.advanceTicks(2)
 Test.assertEq(lobbyOf(3), dm, "second join is refused while in a game")
 
+-- A late joiner waits for the next round and does not keep this one going.
+Test.connectPlayer(5, "Late")
+Test.triggerServerEvent(5, "gamemodes:join", "deathmatch")
+Test.advanceTicks(2)
+Test.assertEq(lobbyOf(5), dm, "a late joiner waits in the lobby")
+Test.assertEq(lobby(dm).state, "running", "the round goes on")
+
 Test.triggerServerEvent(3, "gamemodes:leave")
 Test.advanceTicks(2)
 Test.assertEq(lobbyOf(3), nil, "leave takes the player out")
-Test.assertEq(lobby(dm).state, "results", "a deathmatch with one player left ends")
+Test.assertEq(lobby(dm).state, "results", "a deathmatch with one player left in the round ends, late joiner or not")
 
 Test.assert(Test.callServerExport(RES, "LeaveLobby", 4) == true, "LeaveLobby export")
+Test.assert(Test.callServerExport(RES, "LeaveLobby", 5) == true, "the late joiner leaves too")
 Test.assertEq(lobby(dm), nil, "an empty lobby is removed")
+
+------------------------------------------------------------------------------------------------
+-- A lone racer who never drives and never votes does not loop rounds forever.
+------------------------------------------------------------------------------------------------
+
+-- Joins from here on go through the export: the join event allows 4 quick tries per player.
+Test.callServerExport(RES, "JoinMode", 3, "race")
+Test.advanceTicks(2)
+local idle = lobbyOf(3)
+Test.assert(idle ~= nil, "the idle racer joins")
+Test.setLocalPlayerPos(-5000.0, 3000.0, 60.0)
+Test.advanceTicks(60, 200) -- countdown
+Test.assertEq(lobby(idle).state, "running", "the idle race starts")
+Test.advanceTicks(1520, 200) -- the 5 minute race runs out
+Test.assertEq(lobby(idle).state, "results", "the idle race ends on time")
+Test.advanceTicks(45 + 80, 200) -- results and a vote nobody uses
+Test.assertEq(lobbyOf(3), nil, "nobody played and nobody voted: back to the open world")
+
+------------------------------------------------------------------------------------------------
+-- Taking a mode away closes lobbies that wait for it.
+------------------------------------------------------------------------------------------------
+
+Test.callServerExport(RES, "JoinMode", 3, "tag")
+Test.advanceTicks(2)
+Test.assert(lobbyOf(3) ~= nil and lobby(lobbyOf(3)).state == "waiting", "one player waits for tag")
+local tagGone = Test.callServerExport(RES, "RemoveMode", "tag")
+Test.advanceTicks(2)
+Test.assert(tagGone == true, "a mode nobody plays is removed")
+Test.assertEq(lobbyOf(3), nil, "its waiting lobby closes")
 
 ------------------------------------------------------------------------------------------------
 -- A track from Studio becomes its own race mode.
@@ -137,7 +185,29 @@ Test.triggerServerEvent(3, "gamemodes:join", "race_harbor_loop")
 Test.advanceTicks(2)
 local hl = lobbyOf(3)
 Test.assert(hl ~= nil and lobby(hl).mode == "race_harbor_loop", "players can race the new track")
-Test.assert(Test.callServerExport(RES, "RemoveMode", "race_harbor_loop") == false, "a mode in use can't be removed")
+
+-- Taken down while a round of it is on: out of the menu at once, gone when the round is over.
+Test.assert(Test.callServerExport(RES, "RemoveMode", "race_harbor_loop") == true, "a mode in use is queued for removal")
+local listed = false
+for _, m in ipairs(Test.callServerExport(RES, "ListModes")) do
+    listed = listed or m.id == "race_harbor_loop"
+end
+Test.assert(not listed, "it leaves the menu at once")
+Test.triggerServerEvent(4, "gamemodes:join", "race_harbor_loop")
+Test.advanceTicks(2)
+Test.assertEq(lobbyOf(4), nil, "nobody new can join it")
+Test.assertEq(lobbyOf(3), hl, "the racer already in it stays")
 Test.triggerServerEvent(3, "gamemodes:leave")
 Test.advanceTicks(2)
-Test.assert(Test.callServerExport(RES, "RemoveMode", "race_harbor_loop") == true, "then it can")
+Test.assert(Test.callServerExport(RES, "RemoveMode", "race_harbor_loop") == false, "after the round it is gone")
+
+-- Published again: back as a mode.
+Test.assert(Test.callServerExport(RES, "RegisterRaceTrack", "harbor_loop", "Harbor Loop", {
+    grid = { { x = -5340.0, y = 3495.0, z = 66.8, heading = 0.0 } },
+    checkpoints = { { x = -5364.0, y = 3456.1, z = 66.8 }, { x = -5340.0, y = 3495.0, z = 66.8 } },
+}) == true, "a removed track can be published again")
+Test.triggerServerEvent(4, "gamemodes:join", "race_harbor_loop")
+Test.advanceTicks(2)
+Test.assert(lobbyOf(4) ~= nil, "and raced")
+Test.triggerServerEvent(4, "gamemodes:leave")
+Test.advanceTicks(2)
