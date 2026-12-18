@@ -667,15 +667,18 @@ function actions.exit(pid)
 end
 
 function actions.publish(pid, id)
+    id = tostring(id)
     local s = sessions[pid]
     if s and s.scene.id == id and s.dirty then
         Storage.save(s.scene)
         s.dirty = false
     end
-    local ok, msg = publish(tostring(id))
+    local ok, msg = publish(id)
     tell(pid, ok and ("Published. " .. (msg or "Everyone sees it now.")) or msg, ok and "success" or "error")
     if s then
-        s.scene.published = ok or s.scene.published
+        if ok and s.scene.id == id then
+            s.scene.published = true
+        end
         sendState(pid)
     else
         sendHome(pid)
@@ -683,7 +686,8 @@ function actions.publish(pid, id)
 end
 
 function actions.unpublish(pid, id)
-    if unpublish(tostring(id)) then
+    id = tostring(id)
+    if unpublish(id) then
         tell(pid, "Taken down. Only you see it while building.")
     end
     local s = sessions[pid]
