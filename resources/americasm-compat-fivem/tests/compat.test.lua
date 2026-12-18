@@ -240,3 +240,16 @@ do
     Test.assertEq(r.native, true, "a native handle passes through")
     Test.assertEq(r.wrapped, true, "the runtime's GetVehicleTypeRaw is wrapped")
 end
+
+-- Vehicle classes from data_file classes and the game's boat and train checks.
+do
+    local r = Test.callClientExport("americasm-compat-fivem", "CallCompat", "VehicleClassProbe")
+    Test.assertEq(r.heli, 15, "a vehicles.meta VC_HELICOPTER is class 15")
+    Test.assertEq(r.van, 12, "a lower-case class name and an upper-case model name")
+    Test.assertEq(r.boat, 14, "the game's boat check gives 14")
+    Test.assertEq(r.train, 21, "the game's train check gives 21")
+    Test.assertEq(r.car, 1, "other vehicles read as sedans")
+    Test.assertEq(r.unknown, 0, "a name the game has no model for reads 0")
+    Test.assertEq(r.noVehicle, 0, "no vehicle reads 0")
+    Test.assertEq(r.text, 5, "VC_SPORT_CLASSIC is 5")
+end

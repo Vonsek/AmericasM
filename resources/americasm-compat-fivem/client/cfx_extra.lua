@@ -627,6 +627,110 @@ function Compat.FindWalk(kind)
     return { handle = handle, entities = out, open = Compat.OpenFinderCount() }
 end
 
+-- Vehicle classes. This game has no vehicle classes, so FiveM's class comes from the class a
+-- resource's vehicles.meta gives the model (`data_file`), else from the game's own boat and
+-- train checks; any other vehicle reads as 1 (sedans).
+local VEHICLE_CLASSES = {
+    compact = 0, sedan = 1, suv = 2, coupe = 3, muscle = 4, sport_classic = 5, sports_classic = 5,
+    sport = 6, sports = 6, super = 7, motorcycle = 8, off_road = 9, offroad = 9, industrial = 10,
+    utility = 11, van = 12, cycle = 13, boat = 14, helicopter = 15, plane = 16, service = 17,
+    emergency = 18, military = 19, commercial = 20, rail = 21, train = 21, open_wheel = 22,
+}
+Compat.VEHICLE_CLASS_SEDAN = 1
+
+--- The FiveM class id for a vehicles.meta class text (`VC_SEDAN`, `sedan`), or nil.
+function Compat.VehicleClassFromText(text)
+    if type(text) ~= "string" then
+        return nil
+    end
+    local t = text:lower():gsub("^vc_", "")
+    return VEHICLE_CLASSES[t]
+end
+
+-- `n` holds modelKey(name) -> the game's model key, isBoat(key), isTrain(key).
+function Compat.MakeVehicleClass(n)
+    local function classOfKey(key)
+        if key == nil or key == 0 then
+            return nil
+        end
+        for name, v in pairs(Compat.DataVehicles or {}) do
+            local c = Compat.VehicleClassFromText(v.class)
+            if c ~= nil and n.modelKey(name) == key then
+                return c
+            end
+        end
+        if n.isBoat(key) then
+            return 14
+        end
+        if n.isTrain(key) then
+            return 21
+        end
+        return Compat.VEHICLE_CLASS_SEDAN
+    end
+    local s = {}
+    s.GetVehicleClass = function(vehicle)
+        local st = Compat.VehicleState(vehicle)
+        return st and classOfKey(math.tointeger(st.model)) or 0
+    end
+    s.GetVehicleClassFromName = function(model)
+        local name = type(model) == "string" and model:lower() or Compat.NameForHash(model)
+        if name ~= nil then
+            local c = Compat.VehicleClassFromText((Compat.DataVehicles or {})[name]
+                and Compat.DataVehicles[name].class)
+            if c ~= nil then
+                return c
+            end
+            return classOfKey(n.modelKey(name)) or 0
+        end
+        return 0
+    end
+    return s
+end
+
+Compat._registerSideInstaller(function(installIfMissing)
+    if type(Compat.MakeNamedNative) ~= "function" or type(InvokeNative) ~= "function" then
+        return {}
+    end
+    local s = Compat.MakeVehicleClass({
+        modelKey = function(name)
+            return type(GetModelKey) == "function" and math.tointeger(GetModelKey(name)) or nil
+        end,
+        isBoat = Compat.MakeNamedNative(0xA48BC4EA86630383, "b", "h"),
+        isTrain = Compat.MakeNamedNative(0x3E120E8B03F73707, "b", "h"),
+    })
+    local added = {}
+    for _, name in ipairs({ "GetVehicleClass", "GetVehicleClassFromName" }) do
+        if installIfMissing(name, s[name]) then
+            added[#added + 1] = name
+        end
+    end
+    return added
+end)
+
+--- Test hook: classes with fake game checks (key 14 is a boat, 21 a train).
+function Compat.VehicleClassProbe()
+    local saved = Compat.DataVehicles
+    Compat.DataVehicles = { polmav = { class = "VC_HELICOPTER" }, myvan = { class = "van" } }
+    local keys = { polmav = 1515, myvan = 1212, dinghy = 14, freight = 21, sultan = 33 }
+    local s = Compat.MakeVehicleClass({
+        modelKey = function(name) return keys[name] end,
+        isBoat = function(k) return k == 14 end,
+        isTrain = function(k) return k == 21 end,
+    })
+    local r = {
+        heli = s.GetVehicleClassFromName("polmav"),
+        van = s.GetVehicleClassFromName("MYVAN"),
+        boat = s.GetVehicleClassFromName("dinghy"),
+        train = s.GetVehicleClassFromName("freight"),
+        car = s.GetVehicleClassFromName("sultan"),
+        unknown = s.GetVehicleClassFromName("nope"),
+        noVehicle = s.GetVehicleClass(0),
+        text = Compat.VehicleClassFromText("VC_SPORT_CLASSIC"),
+    }
+    Compat.DataVehicles = saved
+    return r
+end
+
 -- Runtime natives that take a vehicle (a network id or a native handle) as their first
 -- argument. A FiveM script passes the compat vehicle handle instead, so these get the network id
 -- behind it.
