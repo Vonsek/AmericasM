@@ -46,8 +46,7 @@ pub fn gfx_to_ttf(file: &[u8]) -> Result<GfxFont, String> {
     r.skip_bytes(4)?;
     let mut best: Option<(Vec<u8>, bool)> = None;
     let mut compacted = false;
-    loop {
-        let Ok(head) = r.u16() else { break };
+    while let Ok(head) = r.u16() {
         let code = head >> 6;
         let mut len = usize::from(head & 0x3f);
         if len == 0x3f {
@@ -57,12 +56,11 @@ pub fn gfx_to_ttf(file: &[u8]) -> Result<GfxFont, String> {
         match code {
             0 => break,
             48 | 75 => {
-                let glyphs = body.get(5 + body.get(4).copied().unwrap_or(0) as usize..)
+                let glyphs = body
+                    .get(5 + body.get(4).copied().unwrap_or(0) as usize..)
                     .and_then(|b| b.get(..2))
                     .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
-                let better = best
-                    .as_ref()
-                    .is_none_or(|(b, _)| glyph_count(b) < glyphs);
+                let better = best.as_ref().is_none_or(|(b, _)| glyph_count(b) < glyphs);
                 if better {
                     best = Some((body.to_vec(), code == 75));
                 }
@@ -160,7 +158,10 @@ fn parse_define_font(t: &[u8], font3: bool) -> Result<Font, String> {
         .to_owned();
     let mut p = 5 + name_len;
     let n = usize::from(u16::from_le_bytes(
-        t.get(p..p + 2).ok_or_else(bad)?.try_into().map_err(|_| bad())?,
+        t.get(p..p + 2)
+            .ok_or_else(bad)?
+            .try_into()
+            .map_err(|_| bad())?,
     ));
     p += 2;
     let table = p;
@@ -248,7 +249,8 @@ fn parse_define_font(t: &[u8], font3: bool) -> Result<Font, String> {
                 let Some((b, lb)) = code(p + la) else { break };
                 let Some(adj) = rd16(p + la + lb) else { break };
                 p += la + lb + 2;
-                font.kerning.push((a, b, s(i32::from(i16::from_le_bytes(adj)))));
+                font.kerning
+                    .push((a, b, s(i32::from(i16::from_le_bytes(adj)))));
             }
         }
     } else {
@@ -562,9 +564,22 @@ fn build_ttf(font: &Font) -> Result<Vec<u8>, String> {
     put_i16(&mut hhea, descent);
     put_i16(&mut hhea, line_gap);
     put_u16(&mut hhea, max_adv.clamp(0, 0xFFFF) as u16);
-    put_i16(&mut hhea, clamp16(if min_lsb == i32::MAX { 0 } else { min_lsb }));
-    put_i16(&mut hhea, clamp16(if min_rsb == i32::MAX { 0 } else { min_rsb }));
-    put_i16(&mut hhea, clamp16(if max_extent == i32::MIN { 0 } else { max_extent }));
+    put_i16(
+        &mut hhea,
+        clamp16(if min_lsb == i32::MAX { 0 } else { min_lsb }),
+    );
+    put_i16(
+        &mut hhea,
+        clamp16(if min_rsb == i32::MAX { 0 } else { min_rsb }),
+    );
+    put_i16(
+        &mut hhea,
+        clamp16(if max_extent == i32::MIN {
+            0
+        } else {
+            max_extent
+        }),
+    );
     put_i16(&mut hhea, 1); // caretSlopeRise
     put_i16(&mut hhea, 0);
     put_i16(&mut hhea, 0);
@@ -1104,9 +1119,8 @@ pub mod test_support {
         for (_, _, adv) in glyphs {
             t.extend_from_slice(&adv.to_le_bytes());
         }
-        for _ in glyphs {
-            t.push(0); // empty RECT (nbits 0)
-        }
+        // One empty RECT (nbits 0) per glyph.
+        t.extend(std::iter::repeat_n(0, glyphs.len()));
         t.extend_from_slice(&(kerning.len() as u16).to_le_bytes());
         for (a, b, v) in kerning {
             t.extend_from_slice(&a.to_le_bytes());
@@ -1151,7 +1165,6 @@ pub mod test_support {
         );
         movie(&[(75, font)], compressed)
     }
-
 }
 
 #[cfg(test)]
@@ -1235,8 +1248,14 @@ mod tests {
             .zip(&ys)
             .map(|(&x, &y)| Point { x, y, on: true })
             .collect();
-        assert!(signed_area2(&pts[..4]) < 0, "outer contour must be clockwise");
-        assert!(signed_area2(&pts[4..]) > 0, "hole must be counter-clockwise");
+        assert!(
+            signed_area2(&pts[..4]) < 0,
+            "outer contour must be clockwise"
+        );
+        assert!(
+            signed_area2(&pts[4..]) > 0,
+            "hole must be counter-clockwise"
+        );
         // Outer square spans 0..1000 x 0..1000 (y flipped up).
         assert_eq!(xs[..4].iter().min(), Some(&0));
         assert_eq!(xs[..4].iter().max(), Some(&1000));
@@ -1300,7 +1319,10 @@ mod tests {
         let id = font_id("Gfx Test Font").unwrap();
         assert!(id >= FIRST_CUSTOM_FONT_ID);
         assert_eq!(font_bytes(id), None);
-        assert_eq!(register_font(&["gfx test font", "gfxtestfile"], vec![1, 2, 3]), 2);
+        assert_eq!(
+            register_font(&["gfx test font", "gfxtestfile"], vec![1, 2, 3]),
+            2
+        );
         assert_eq!(font_id("GFX TEST FONT"), Some(id));
         assert_eq!(font_bytes(id), Some(&[1u8, 2, 3][..]));
         let by_file = font_id("gfxtestfile").unwrap();

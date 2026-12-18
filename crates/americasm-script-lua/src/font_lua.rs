@@ -29,9 +29,8 @@ fn find_gfx(res: &ResourceBundle, file: &str) -> Option<String> {
 /// Loads `<file>.gfx` of `res` and registers its font under its own name and the file name.
 /// Returns the font's own name.
 pub(crate) fn load_font_file(res: &ResourceBundle, file: &str) -> Result<String, String> {
-    let path = find_gfx(res, file).ok_or_else(|| {
-        format!("no file '{file}.gfx' in this resource (put it in stream/)")
-    })?;
+    let path = find_gfx(res, file)
+        .ok_or_else(|| format!("no file '{file}.gfx' in this resource (put it in stream/)"))?;
     if res
         .files
         .get(&path)

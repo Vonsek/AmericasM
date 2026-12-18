@@ -124,23 +124,39 @@ fn converted_fivem_resource_gets_the_whole_compat_layer() {
         assert_eq!(out.get("ok"), Some(&ScriptValue::Bool(true)), "{side:?}");
         let logs: Vec<String> = host.drain_logs().into_iter().map(|(_, t)| t).collect();
         if side == ScriptSide::Client {
-            assert_eq!(out.get("hits"), Some(&ScriptValue::Int(1)), "removed handler ran again");
+            assert_eq!(
+                out.get("hits"),
+                Some(&ScriptValue::Int(1)),
+                "removed handler ran again"
+            );
             assert_eq!(out.get("loaded"), Some(&ScriptValue::Bool(true)));
             assert_eq!(out.get("zone"), Some(&ScriptValue::Str(String::new())));
-            assert!(matches!(out.get("sin"), Some(ScriptValue::Float(f)) if (f - 1.0).abs() < 1e-9));
+            assert!(
+                matches!(out.get("sin"), Some(ScriptValue::Float(f)) if (f - 1.0).abs() < 1e-9)
+            );
             assert_eq!(out.get("build"), Some(&ScriptValue::Int(3258)));
-            assert_eq!(out.get("finder"), Some(&ScriptValue::Str("function".to_owned())));
+            assert_eq!(
+                out.get("finder"),
+                Some(&ScriptValue::Str("function".to_owned()))
+            );
             let warned = logs
                 .iter()
                 .filter(|l| l.contains("PlaySoundFrontend is not available"))
                 .count();
             assert_eq!(warned, 1, "{logs:?}");
         } else {
-            assert_eq!(out.get("colshape"), Some(&ScriptValue::Str("function".to_owned())));
-            assert_eq!(out.get("getter"), Some(&ScriptValue::Str("function".to_owned())));
+            assert_eq!(
+                out.get("colshape"),
+                Some(&ScriptValue::Str("function".to_owned()))
+            );
+            assert_eq!(
+                out.get("getter"),
+                Some(&ScriptValue::Str("function".to_owned()))
+            );
             assert!(matches!(out.get("year"), Some(ScriptValue::Int(y)) if *y >= 2026));
             assert!(
-                logs.iter().any(|l| l.contains("SetVehicleMod is not available")),
+                logs.iter()
+                    .any(|l| l.contains("SetVehicleMod is not available")),
                 "{logs:?}"
             );
         }
