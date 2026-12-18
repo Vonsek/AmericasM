@@ -84,7 +84,7 @@ pub use config::{
     DEFAULT_WEB_PANEL_BIND, MAX_ALLOWED_CLIENT_BUILDS, MAX_SERVER_NAME_BYTES, OneSyncPopulationMode, ServerConfig,
     ServerVisibility, SetupWizardConfig, WorldPreset, derive_asset_http_bind,
     ensure_admin_token_file, format_port_forwarding_hint, format_startup_summary_card,
-    format_startup_summary_card_with_asset_port, generate_admin_token, parse_anticheat_action,
+    format_startup_summary_card_with_asset_port, with_prerelease_warning, generate_admin_token, parse_anticheat_action,
     parse_bind_port, render_server_toml, render_server_toml_from_config, resolve_client_build_hash,
 };
 pub use db::{
