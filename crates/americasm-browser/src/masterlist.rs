@@ -253,7 +253,15 @@ pub fn fetch_masterlist_servers_cached(
 }
 
 fn parse_listings(body: &str) -> Result<Vec<ServerListing>, BrowserError> {
-    parse_server_listings_json(body).map_err(|e| BrowserError::MalformedResponse(e.to_owned()))
+    let servers = parse_server_listings_json(body)
+        .map_err(|e| BrowserError::MalformedResponse(e.to_owned()))?;
+    // Every entry bad: an error, so the last-good cache is not overwritten by an empty list.
+    if servers.is_empty() && !body.chars().filter(|c| !c.is_whitespace()).eq("[]".chars()) {
+        return Err(BrowserError::MalformedResponse(
+            "directory answer holds no valid listings".to_owned(),
+        ));
+    }
+    Ok(servers)
 }
 
 type Validators = (Option<String>, Option<String>);
@@ -796,17 +804,27 @@ mod tests {
             "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
             body.len()
         );
-        let (url, h) = serve_once(vec![ok]);
+        let bad = "[{\"name\":\"x\",\"players\":-1}]";
+        let bad_resp = format!("HTTP/1.0 200 OK\r\n\r\n{bad}");
+        let (url, h) = serve_once(vec![ok, chunked.clone(), bad_resp]);
         let r1 = fetch_masterlist_servers_cached(&url, Duration::from_secs(2), &cache).unwrap();
         assert!(!r1.stale);
-        // Chunked answer: a clean error from the plain fetch; the cached path serves last-good.
+        // Chunked answer: the cached path falls back to the last-good Alpha row, marked stale.
+        let r2 = fetch_masterlist_servers_cached(&url, Duration::from_secs(2), &cache).unwrap();
+        assert!(r2.stale);
+        assert_eq!(r2.servers[0].name, "Alpha");
+        // An answer whose entries are all bad must not replace the last-good cache either.
+        let r3 = fetch_masterlist_servers_cached(&url, Duration::from_secs(2), &cache).unwrap();
+        assert!(r3.stale);
+        assert_eq!(r3.servers[0].name, "Alpha");
+        let _ = h.join();
+        // The plain fetch reports a clean error.
         let (url2, h2) = serve_once(vec![chunked]);
         assert!(matches!(
             fetch_masterlist_servers(&url2, Duration::from_secs(2)),
             Err(BrowserError::MalformedResponse(_))
         ));
         let _ = h2.join();
-        let _ = h.join();
         let _ = std::fs::remove_file(&cache);
     }
 
