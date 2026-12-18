@@ -4029,7 +4029,9 @@ pub fn sanitize_client_kvp_filename(resource: &str) -> Result<String, ScriptErro
     }
     if !exact || is_windows_device_name(&out) {
         let digest = blake3::hash(valid.to_ascii_lowercase().as_bytes()).to_hex();
-        out.push('-');
+        // Use '.' (outside plain-name alphabet `[A-Za-z0-9_-]`) so no plain resource name can
+        // ever collide with a hashed filename.
+        out.push('.');
         out.push_str(&digest[..16]);
     }
     out.push_str(".json");
@@ -4810,7 +4812,14 @@ mod kvp_tests {
         // Windows device names would write into the device, not a file.
         for dev in ["nul", "CON", "com1", "lpt9"] {
             let f = file(dev);
-            assert!(f.contains('-'), "{dev} -> {f} must carry a hash suffix");
+            let stem = f.strip_suffix(".json").unwrap();
+            assert!(stem.contains('.'), "{dev} -> {f} must carry a hash suffix");
+        }
+        // Forged plain names matching a hashed filename stem must never collide with the original.
+        for orig in ["a.b", "nul", long_a.as_str()] {
+            let f = file(orig);
+            let forged = f.strip_suffix(".json").unwrap();
+            assert_ne!(file(forged), f, "forged name '{forged}' collided with '{orig}'");
         }
         assert_eq!(file("com10"), "com10.json");
         // Everything stays a flat, safe name.
