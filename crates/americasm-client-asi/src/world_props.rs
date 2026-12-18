@@ -211,7 +211,12 @@ trait PropBackend {
     fn model_info(&mut self, model_hash: u64) -> Option<(u32, u8)>;
     fn have_assets_loaded(&mut self, model_index: u32) -> bool;
     fn request_model(&mut self, model_index: u32, model_hash: u64);
-    fn create_object(&mut self, model_index: u32, pos: [f32; 3], heading: f32) -> Option<(usize, u32)>;
+    fn create_object(
+        &mut self,
+        model_index: u32,
+        pos: [f32; 3],
+        heading: f32,
+    ) -> Option<(usize, u32)>;
     fn delete_object(&mut self, o: &Shown) -> &'static str;
     fn object_alive(&mut self, o: &Shown) -> bool;
     fn is_going_away(&mut self, object: usize) -> bool;
@@ -247,10 +252,20 @@ impl PropBackend for LivePropBackend<'_> {
             1,
         );
         if let Err(e) = asked {
-            crate::diag_log::log(
-                "world_prop_request_failed",
-                &format!("model=0x{model_hash:016x}: {e}"),
-            );
+            // Logged once per model: the ask repeats every two seconds.
+            static LOGGED: std::sync::Mutex<Option<std::collections::HashSet<u64>>> =
+                std::sync::Mutex::new(None);
+            let first = LOGGED
+                .lock()
+                .map(|mut l| l.get_or_insert_with(Default::default).insert(model_hash))
+                .unwrap_or(false);
+            if first {
+                crate::diag_log::log(
+                    "world_prop_request_failed",
+                    &format!("model=0x{model_hash:016x}: {e}"),
+                );
+            }
+            // Only loads car models; a prop then waits for the next ask through the native.
             unsafe { engine_request_vehicle_model(self.base, self.ws, model_index) };
         }
     }
@@ -261,9 +276,8 @@ impl PropBackend for LivePropBackend<'_> {
         pos: [f32; 3],
         heading: f32,
     ) -> Option<(usize, u32)> {
-        let object = unsafe {
-            create_object(self.base, self.w3d, self.ws, model_index, pos, heading)
-        };
+        let object =
+            unsafe { create_object(self.base, self.w3d, self.ws, model_index, pos, heading) };
         let handle = read_u32_safe(object + ENTITY_HANDLE_OFF).filter(|_| object != 0)?;
         Some((object, handle))
     }
@@ -985,7 +999,11 @@ mod tests {
 
             now += CHECK_EVERY;
             mirror.tick_with_backend(&mut backend, &props, far, now);
-            assert_eq!(mirror.len(), 0, "visit {visit}: prop must cull beyond HIDE_BEYOND_M");
+            assert_eq!(
+                mirror.len(),
+                0,
+                "visit {visit}: prop must cull beyond HIDE_BEYOND_M"
+            );
             assert_eq!(backend.delete_calls, visit);
         }
     }
@@ -1108,7 +1126,10 @@ mod tests {
         // 1. In range, model not yet loaded -> Registered -> Streamed.
         now += CHECK_EVERY;
         mirror.tick_with_backend(&mut backend, &props, near, now);
-        assert_eq!(mirror.lifecycle_state(prop_id), Some(PropLifecycleState::Streamed));
+        assert_eq!(
+            mirror.lifecycle_state(prop_id),
+            Some(PropLifecycleState::Streamed)
+        );
         assert_eq!(backend.request_calls, 1);
 
         // 2. Model finishes loading -> Rendered with live handle.
@@ -1134,7 +1155,10 @@ mod tests {
         // 3. Player leaves beyond HIDE_BEYOND_M -> Culled.
         now += CHECK_EVERY;
         mirror.tick_with_backend(&mut backend, &props, far, now);
-        assert_eq!(mirror.lifecycle_state(prop_id), Some(PropLifecycleState::Culled));
+        assert_eq!(
+            mirror.lifecycle_state(prop_id),
+            Some(PropLifecycleState::Culled)
+        );
         assert_eq!(mirror.len(), 0);
 
         // 4. Player returns -> Rendered again.
@@ -1149,7 +1173,10 @@ mod tests {
         props.clear();
         now += CHECK_EVERY;
         mirror.tick_with_backend(&mut backend, &props, near, now);
-        assert_eq!(mirror.lifecycle_state(prop_id), Some(PropLifecycleState::Retired));
+        assert_eq!(
+            mirror.lifecycle_state(prop_id),
+            Some(PropLifecycleState::Retired)
+        );
         assert_eq!(mirror.len(), 0);
 
         let states: Vec<PropLifecycleState> = mirror
@@ -1173,9 +1200,13 @@ mod tests {
 
         const MODEL_VEHICLE: u64 = 0xCAFE_0001;
         const MODEL_STUCK_STREAM: u64 = 0xCAFE_0002;
-        backend.models.insert(MODEL_VEHICLE, (201, MODEL_TYPE_VEHICLE));
+        backend
+            .models
+            .insert(MODEL_VEHICLE, (201, MODEL_TYPE_VEHICLE));
         backend.loaded.insert(201, true);
-        backend.models.insert(MODEL_STUCK_STREAM, (202, MODEL_TYPE_OBJECT));
+        backend
+            .models
+            .insert(MODEL_STUCK_STREAM, (202, MODEL_TYPE_OBJECT));
         backend.loaded.insert(202, false);
 
         let id_missing = NetEntityId(201);
@@ -1185,8 +1216,14 @@ mod tests {
         let id_culled = NetEntityId(205);
 
         let mut props = BTreeMap::new();
-        props.insert(id_missing, make_prop(id_missing, MODEL_MISSING, [0.0, 0.0, 0.0]));
-        props.insert(id_vehicle, make_prop(id_vehicle, MODEL_VEHICLE, [1.0, 0.0, 0.0]));
+        props.insert(
+            id_missing,
+            make_prop(id_missing, MODEL_MISSING, [0.0, 0.0, 0.0]),
+        );
+        props.insert(
+            id_vehicle,
+            make_prop(id_vehicle, MODEL_VEHICLE, [1.0, 0.0, 0.0]),
+        );
         props.insert(
             id_timeout,
             make_prop(id_timeout, MODEL_STUCK_STREAM, [2.0, 0.0, 0.0]),

@@ -19,13 +19,16 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The natives that file what they make under the running game script thread.
-const OWNED_NATIVES: [u64; 6] = [
+const OWNED_NATIVES: [u64; 8] = [
     0xA5AE_6BE6_FB06_821B, // UiPromptRegisterBegin
     0x15B9_93B9_A832_0786, // CreateCamera
     0xD81D_29F4_6746_6460, // CreateCameraWithParams
     0x2802_AEBA_B198_1F49, // DestroyCam
     0x389B_C6BE_95B2_DDB0, // LoadCameraDataDict
     0x6C6C_9CD4_8674_1BC3, // UnloadCameraDataDict
+    // A model request is filed under the calling script; with none it is dropped at once.
+    0x9DB9_03CF_05D7_01C5, // RequestModel
+    0xD742_B065_B526_9106, // SetModelAsNoLongerNeeded
 ];
 
 /// Bytes before the hooked call that read and write the slot:

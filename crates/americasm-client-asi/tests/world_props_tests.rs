@@ -3,7 +3,9 @@
 
 use std::time::{Duration, Instant};
 
-use americasm::world_props::{ASK_EVERY, Ask, Asks, MAX_ASKS, RETRY_AFTER, dist, handle_good, heading_rows};
+use americasm::world_props::{
+    ASK_EVERY, Ask, Asks, MAX_ASKS, RETRY_AFTER, dist, handle_good, heading_rows,
+};
 
 #[test]
 fn heading_rows_turn_about_z() {
@@ -53,7 +55,10 @@ fn models_are_asked_for_every_two_seconds_until_loaded_given_up_then_retried() {
     assert!(asks.timed_out(7, t));
     // Left alone for a while, then asked for again from the start.
     let gave_up = t - ASK_EVERY;
-    assert_eq!(asks.due(7, gave_up + RETRY_AFTER - Duration::from_millis(1)), Ask::Wait);
+    assert_eq!(
+        asks.due(7, gave_up + RETRY_AFTER - Duration::from_millis(1)),
+        Ask::Wait
+    );
     t = gave_up + RETRY_AFTER;
     assert!(!asks.timed_out(7, t));
     assert_eq!(asks.due(7, t), Ask::First);
