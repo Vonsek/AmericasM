@@ -6097,11 +6097,19 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     b.dataset.key = key;
     return b;
   }
+  function stoppedResources(catalog, metrics) {
+    if (!catalog || !Array.isArray(catalog.running) || !Array.isArray(catalog.discovered)) return [];
+    // The catalog and monitor were sampled independently. Avoid duplicate controls on transitions.
+    const active = new Set([...catalog.running, ...metrics.map(r => r.name)]);
+    return [...new Set(catalog.discovered)].filter(
+      name => typeof name === "string" && name.length > 0 && !active.has(name)
+    ).sort();
+  }
   async function resourceAction(action, name, btn) {
     btn.disabled = true;
     const r = await api("POST", "/v1/resource/" + action, { resource: name });
     btn.disabled = false;
-    appendLog(r.ok ? ((action === "restart" ? "Restarted " : "Stopped ") + name) : ("Couldn't " + action + " " + name + ": " + describe(r)));
+    appendLog(r.ok ? ((action === "start" ? "Started " : action === "restart" ? "Restarted " : "Stopped ") + name) : ("Couldn't " + action + " " + name + ": " + describe(r)));
     refresh();
   }
 
@@ -6166,11 +6174,12 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       resetImportReport();
       sessionStorage.removeItem(KEY);
     }
-    const [rm, lg, players] = st.ok ? await Promise.all([
+    const [rm, lg, players, catalog] = st.ok ? await Promise.all([
       api("GET", "/v1/resmon"),
       api("GET", "/v1/logs?since=" + logSeq + "&limit=80"),
-      api("GET", "/v1/players")
-    ]) : [{ ok: false }, { ok: false }, { ok: false }];
+      api("GET", "/v1/players"),
+      api("GET", "/v1/resources")
+    ]) : [{ ok: false }, { ok: false }, { ok: false }, { ok: false }];
     if (signIn !== reportSignIn && st.ok) return;
     if (!st.ok) {
       updateModerationPlayers([]);
@@ -6223,6 +6232,19 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
         });
         tdA.appendChild(bR); tdA.appendChild(document.createTextNode(" ")); tdA.appendChild(bS);
         tr.appendChild(tdA);
+        rows.push(tr);
+      }
+      for (const name of stoppedResources(catalog.ok && catalog.data, rm.data.resources || [])) {
+        const tr = document.createElement("tr");
+        for (const value of [name, "—", "—", "—", "—", "stopped"]) {
+          tr.insertCell().textContent = value;
+        }
+        const cell = tr.insertCell();
+        cell.className = "cell-actions";
+        const start = rowButton("Start", "btn btn-sm", "start:" + name);
+        start.setAttribute("aria-label", "Start " + name);
+        start.addEventListener("click", () => resourceAction("start", name, start));
+        cell.appendChild(start);
         rows.push(tr);
       }
       if (rows.length === 0) {
