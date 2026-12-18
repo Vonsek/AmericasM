@@ -261,3 +261,11 @@ do
     Test.assertEq(m[1][4], 3.0, "to the given coordinates")
     Test.assertEq(m[2][1], 8, "a character on foot moves alone")
 end
+
+-- GiveWeaponToPed / RemoveWeaponFromPed on the server go through the player's loadout.
+Test.assertEq(Test.callServerExport("americasm-compat-fivem", "GiveWeaponToPed", 3, 0x1b06d571, 50, false, true), true,
+    "GiveWeaponToPed gives a connected player a weapon")
+Test.assertEq(Test.callServerExport("americasm-compat-fivem", "GiveWeaponToPed", 99, 0x1b06d571, 50), false,
+    "GiveWeaponToPed: unknown player")
+Test.assertEq(Test.callServerExport("americasm-compat-fivem", "RemoveWeaponFromPed", 3, 0x1b06d571), true,
+    "RemoveWeaponFromPed takes it away")
