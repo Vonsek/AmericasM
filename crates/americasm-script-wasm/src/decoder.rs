@@ -28,6 +28,12 @@ pub const DEFAULT_MAX_MEMORY_PAGES: u32 = 16;
 /// Hard cap on function parameters or results per WASM type signature.
 pub const MAX_FUNC_PARAMS: u32 = 256;
 
+/// Hard cap on nested `block`/`loop`/`if` control structures in a single function body.
+pub const MAX_CONTROL_DEPTH: usize = 256;
+
+/// Hard cap on decoded instructions in a single function body.
+pub const MAX_CODE_INSTRS: usize = 262_144;
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ValType {
     I32,
@@ -508,6 +514,11 @@ fn decode_code_body(bytes: &[u8], resource: &str) -> Result<CodeBody, ScriptErro
     let mut ctrl_stack: Vec<(u8, usize, Option<usize>)> = Vec::new();
 
     while !r.is_eof() {
+        if instrs.len() >= MAX_CODE_INSTRS {
+            return Err(ScriptError::SandboxViolation(format!(
+                "WASM module '{resource}': function exceeds max instruction count ({MAX_CODE_INSTRS})"
+            )));
+        }
         let op_offset = r.pos;
         let op = r.read_u8()?;
         let pc = instrs.len();
@@ -515,16 +526,31 @@ fn decode_code_body(bytes: &[u8], resource: &str) -> Result<CodeBody, ScriptErro
             0x00 => instrs.push(Instr::Unreachable),
             0x01 => instrs.push(Instr::Nop),
             0x02 => {
+                if ctrl_stack.len() >= MAX_CONTROL_DEPTH {
+                    return Err(ScriptError::SandboxViolation(format!(
+                        "WASM module '{resource}': control nesting depth exceeds {MAX_CONTROL_DEPTH}"
+                    )));
+                }
                 let _bt = r.read_u8()?;
                 ctrl_stack.push((0, pc, None));
                 instrs.push(Instr::Block { end_pc: 0 });
             }
             0x03 => {
+                if ctrl_stack.len() >= MAX_CONTROL_DEPTH {
+                    return Err(ScriptError::SandboxViolation(format!(
+                        "WASM module '{resource}': control nesting depth exceeds {MAX_CONTROL_DEPTH}"
+                    )));
+                }
                 let _bt = r.read_u8()?;
                 ctrl_stack.push((1, pc, None));
                 instrs.push(Instr::Loop { end_pc: 0 });
             }
             0x04 => {
+                if ctrl_stack.len() >= MAX_CONTROL_DEPTH {
+                    return Err(ScriptError::SandboxViolation(format!(
+                        "WASM module '{resource}': control nesting depth exceeds {MAX_CONTROL_DEPTH}"
+                    )));
+                }
                 let _bt = r.read_u8()?;
                 ctrl_stack.push((2, pc, None));
                 instrs.push(Instr::If {
