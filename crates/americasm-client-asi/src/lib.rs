@@ -401,6 +401,24 @@ pub unsafe extern "system" fn DllMain(
     reason: u32,
     reserved: *mut core::ffi::c_void,
 ) -> i32 {
+    // A panic must never unwind into the OS loader (it would abort the host under the loader
+    // lock): swallow it and report success so the host keeps running without the mod's start.
+    americasm_hook::ffi_guard("asi::DllMain", 1, || {
+        // SAFETY: same contract as `DllMain` itself.
+        unsafe { dll_main_impl(hinst, reason, reserved) }
+    })
+}
+
+/// The body of [`DllMain`], run under its panic guard.
+///
+/// # Safety
+/// Same contract as `DllMain`: called by the OS loader with a valid `HINSTANCE`.
+#[cfg(all(windows, target_arch = "x86_64", not(test)))]
+unsafe fn dll_main_impl(
+    hinst: *mut core::ffi::c_void,
+    reason: u32,
+    reserved: *mut core::ffi::c_void,
+) -> i32 {
     use windows_sys::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
     use windows_sys::Win32::System::Threading::TrySubmitThreadpoolCallback;
 
