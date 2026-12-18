@@ -162,7 +162,8 @@ local function sendState(pid, selected)
     }, { objects = objs, grid = scene.grid or {}, checkpoints = scene.checkpoints or {} })
 end
 
--- The server's per-area prop cap: warn once each time a spot goes over it.
+-- The server's per-area prop cap: warn when a spot goes over it, once per crowded area (a spot
+-- within the radius of the last warning counts as the same area).
 local function zoneCheck(pid, s, i)
     local o = s.scene.objects[i]
     if o == nil or o.t ~= "p" then
@@ -177,24 +178,30 @@ local function zoneCheck(pid, s, i)
             end
         end
     end
-    if n > cfg.zoneProps then
-        if not s.zoneWarned then
-            s.zoneWarned = true
-            tell(pid, n .. " props within " .. math.floor(cfg.zoneRadius) .. " m here. The server shows at most "
-                .. cfg.zoneProps .. " in one area: spread them out or some will not appear.", "warning")
-        end
-    else
-        s.zoneWarned = false
+    if n <= cfg.zoneProps then
+        return
     end
+    local w = s.zoneWarnedAt
+    if w then
+        local dx, dy, dz = w.x - o.x, w.y - o.y, w.z - o.z
+        if dx * dx + dy * dy + dz * dz <= r2 then
+            return
+        end
+    end
+    s.zoneWarnedAt = { x = o.x, y = o.y, z = o.z }
+    tell(pid, n .. " props within " .. math.floor(cfg.zoneRadius) .. " m here. The server shows at most "
+        .. cfg.zoneProps .. " in one area: spread them out or some will not appear.", "warning")
 end
 
 -- One object changed (or was added at the end): send just that one, not the whole scene.
-local function sendObject(pid, i)
+local function sendObject(pid, i, moved)
     local s = sessions[pid]
     if s == nil or s.scene.objects[i] == nil then
         return
     end
-    zoneCheck(pid, s, i)
+    if moved then
+        zoneCheck(pid, s, i)
+    end
     s.selected = i
     TriggerClientEvent("studio:obj", pid, {
         scene = s.scene.id,
@@ -512,7 +519,7 @@ function actions.place(pid, kind, model)
     if s.drafts[i] == nil then
         tell(pid, "'" .. model .. "' did not appear. The model may not exist in this game.", "warning")
     end
-    sendObject(pid, i)
+    sendObject(pid, i, true)
 end
 
 -- Mouse placement: how far from the player a point picked with the mouse may be.
@@ -550,7 +557,7 @@ function actions.placeAt(pid, kind, model, x, y, z, h)
     if s.drafts[i] == nil then
         tell(pid, "'" .. model .. "' did not appear. The model may not exist in this game.", "warning")
     end
-    sendObject(pid, i)
+    sendObject(pid, i, true)
 end
 
 -- Moves an object to where the mouse dropped it (the surface point; cars stand a bit above).
@@ -569,7 +576,7 @@ function actions.put(pid, i, x, y, z, h)
     o.x, o.y, o.z, o.h = x, y, o.t == "v" and z + 0.3 or z, h % 360
     s.dirty = true
     refresh(s, i)
-    sendObject(pid, i)
+    sendObject(pid, i, true)
 end
 
 function actions.select(pid, i)
@@ -601,7 +608,7 @@ function actions.nudge(pid, i, right, forward, up, turn)
     o.h = (o.h + turn) % 360
     s.dirty = true
     refresh(s, i)
-    sendObject(pid, i)
+    sendObject(pid, i, true)
 end
 
 function actions.set(pid, i, x, y, z, h)
@@ -618,7 +625,7 @@ function actions.set(pid, i, x, y, z, h)
     o.x, o.y, o.z, o.h = x, y, z, h % 360
     s.dirty = true
     refresh(s, i)
-    sendObject(pid, i)
+    sendObject(pid, i, true)
 end
 
 function actions.bring(pid, i)
@@ -635,7 +642,7 @@ function actions.bring(pid, i)
     o.x, o.y, o.z, o.h = x, y, o.t == "v" and z + 0.3 or z - 0.95, h
     s.dirty = true
     refresh(s, i)
-    sendObject(pid, i)
+    sendObject(pid, i, true)
 end
 
 function actions.visit(pid, i)
@@ -661,7 +668,7 @@ function actions.duplicate(pid, i)
     s.scene.objects[n] = copy
     s.drafts[n] = spawn(copy, s.bucket)
     s.dirty = true
-    sendObject(pid, n)
+    sendObject(pid, n, true)
 end
 
 function actions.remove(pid, i)
@@ -829,12 +836,21 @@ function actions.delete(pid, id)
     sendHome(pid)
 end
 
+local MENU_ACTIONS = { save = true, close = true, exit = true, publish = true, unpublish = true }
+
 RegisterNetEvent("studio:act", function(action, a, b, c, d, e, f)
     local pid = pidOf(source)
     if pid == nil or type(action) ~= "string" or actions[action] == nil then
         return
     end
-    if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("studio:act", pid, 20, 10) then
+    -- Building moves share one budget (about 10 a second); Save, Close, Publish and the like have
+    -- their own, so a builder who just dragged things around can always save and leave.
+    local bucket = MENU_ACTIONS[action] and "studio:menu" or "studio:act"
+    local burst, rate = 20, 10
+    if MENU_ACTIONS[action] then
+        burst, rate = 6, 2
+    end
+    if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle(bucket, pid, burst, rate) then
         return
     end
     -- Closing always works, so a builder whose permission was taken away is not stuck inside.
