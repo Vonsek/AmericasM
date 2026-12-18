@@ -773,9 +773,7 @@ mod tests {
             body.push(0x02); // block
             body.push(0x40); // void
         }
-        for _ in 0..depth {
-            body.push(0x0B); // end
-        }
+        body.resize(body.len() + depth, 0x0B); // end
         let f = b.add_func(t_void, body);
         b.export_func("deep", f);
         let bytes = b.finish();
