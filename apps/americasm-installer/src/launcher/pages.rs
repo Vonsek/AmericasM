@@ -4466,7 +4466,7 @@ fn store_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     y += 46.0;
     y += wrapped(
         g,
-        "Browse scripts, maps and vehicles shared by their authors. Open a listing for source files, instructions and comments. Installation, updates, removal, dependencies, ratings and purchases are unavailable in the launcher.",
+        "Browse scripts, maps and vehicles shared by their authors. Open a listing for source files, instructions and comments. Installation, updates, removal, dependencies, submitting ratings and purchases are unavailable in the launcher.",
         x,
         y,
         w,
@@ -4608,7 +4608,9 @@ fn store_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
                 meta.push_str(&format!(" · {} comments", item.comments));
                 let inner = w - 36.0;
                 let (_, summary_height) = g.measure(&item.summary, ts::BODY, inner);
-                let r = R::new(x, y, w, 104.0 + summary_height);
+                let rating = item.rating_average.zip(item.rating_count);
+                let rating_height = if rating.is_some() { 24.0 } else { 0.0 };
+                let r = R::new(x, y, w, 104.0 + summary_height + rating_height);
                 g.round(r, 8.0, BG_SURFACE);
                 g.round_stroke(r, 8.0, BORDER, 1.0);
                 g.text(
@@ -4634,7 +4636,24 @@ fn store_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
                     left(ts::SMALL),
                     TEXT_2,
                 );
-                wrapped(g, &item.summary, x + 18.0, y + 78.0, inner, ts::BODY, TEXT);
+                if let Some((average, count)) = rating {
+                    let unit = if count == 1 { "rating" } else { "ratings" };
+                    g.text(
+                        &format!("{average:.2}/5 from {count} user {unit}"),
+                        R::new(x + 18.0, y + 74.0, inner, 22.0),
+                        left(ts::SMALL),
+                        WHITE,
+                    );
+                }
+                wrapped(
+                    g,
+                    &item.summary,
+                    x + 18.0,
+                    y + 78.0 + rating_height,
+                    inner,
+                    ts::BODY,
+                    TEXT,
+                );
                 y += r.h + 12.0;
             }
         }

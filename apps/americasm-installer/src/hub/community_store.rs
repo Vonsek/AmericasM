@@ -51,7 +51,7 @@ pub fn detail_url(id: u64) -> String {
     format!("https://americasm.tech/scripts#script-{id}")
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CatalogItem {
     pub id: u64,
     pub title: String,
@@ -60,10 +60,12 @@ pub struct CatalogItem {
     pub author: String,
     pub version: Option<String>,
     pub github_stars: Option<u64>,
+    pub rating_count: Option<u64>,
+    pub rating_average: Option<f64>,
     pub comments: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CatalogPage {
     pub items: Vec<CatalogItem>,
     pub total: u64,
@@ -108,6 +110,13 @@ pub fn parse_catalog(bytes: &[u8]) -> Result<CatalogPage, String> {
         if !ids.insert(id) {
             return Err(error());
         }
+        // Older catalogs omit both fields. Never present an average without its sample size.
+        let rating = row["rating_count"].as_u64().filter(|&count| count > 0).zip(
+            row["rating_average"]
+                .as_f64()
+                .filter(|avg| (1.0..=5.0).contains(avg)),
+        );
+        let (rating_count, rating_average) = rating.unzip();
         items.push(CatalogItem {
             id,
             title: text(&row["title"], 80).ok_or_else(error)?,
@@ -116,6 +125,8 @@ pub fn parse_catalog(bytes: &[u8]) -> Result<CatalogPage, String> {
             author: text(&row["author"]["name"], 80).ok_or_else(error)?,
             version: text(&row["version"], 24),
             github_stars: row["stars"].as_u64(),
+            rating_count,
+            rating_average,
             comments: row["comment_count"].as_u64().ok_or_else(error)?,
         });
     }
@@ -170,6 +181,42 @@ mod tests {
                 .items
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn ratings_are_independent_of_github_stars() {
+        for average in [1.0, 4.25, 5.0] {
+            let raw = SAMPLE.replace(
+                "\"stars\":7",
+                &format!("\"stars\":7,\"rating_count\":12,\"rating_average\":{average}"),
+            );
+            let page = parse_catalog(raw.as_bytes()).unwrap();
+            let item = &page.items[0];
+            assert_eq!(item.github_stars, Some(7));
+            assert_eq!(item.rating_count, Some(12));
+            assert_eq!(item.rating_average, Some(average));
+        }
+    }
+
+    #[test]
+    fn incomplete_or_invalid_ratings_do_not_hide_the_listing() {
+        for fields in [
+            r#""stars":7"#,
+            r#""rating_count":3"#,
+            r#""rating_average":4.0"#,
+            r#""rating_count":0,"rating_average":null"#,
+            r#""rating_count":0,"rating_average":3"#,
+            r#""rating_count":-1,"rating_average":4"#,
+            r#""rating_count":2.5,"rating_average":3"#,
+            r#""rating_count":2,"rating_average":"5""#,
+            r#""rating_count":2,"rating_average":0.99"#,
+            r#""rating_count":2,"rating_average":5.01"#,
+        ] {
+            let raw = SAMPLE.replace("\"stars\":7", fields);
+            let page = parse_catalog(raw.as_bytes()).unwrap();
+            assert_eq!(page.items[0].rating_count, None, "{fields}");
+            assert_eq!(page.items[0].rating_average, None, "{fields}");
+        }
     }
 
     #[test]
