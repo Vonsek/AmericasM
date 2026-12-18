@@ -655,6 +655,19 @@ pub fn spawn_game_silent_with_appdata(
         _ => None,
     };
 
+    // The player's Graphics and Performance choices win over what the host settings brought.
+    {
+        use americasm_installer::launch_settings as ls;
+        let config_dir = match appdata_layout {
+            Some(layout) => layout.data_mp_dir.join("config"),
+            None => target_dir.join("data-mp").join("config"),
+        };
+        let chosen = ls::LaunchSettings::load(&config_dir);
+        chosen.apply_env(&mut spec.env, &spec.env_prefix, main_monitor_size());
+        set_gpu_preference(&spec.larp_exe, chosen.gpu);
+        set_gpu_preference(&spec.game_exe, chosen.gpu);
+    }
+
     let mut log_out = OpenOptions::new()
         .create(true)
         .write(true)
@@ -4879,6 +4892,44 @@ fn resolve_wizard_up_to_date_outcome(
         Err(err) => WizardOutcome::Failed {
             message: format!("{err}"),
         },
+    }
+}
+
+/// The main monitor's size in pixels.
+fn main_monitor_size() -> Option<(u32, u32)> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    // SAFETY: GetSystemMetrics takes an index and has no other input.
+    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    (w > 0 && h > 0).then_some((w as u32, h as u32))
+}
+
+/// Sets (or clears) Windows' graphics card choice for `exe` (per-app "Graphics settings",
+/// `HKCU\Software\Microsoft\DirectX\UserGpuPreferences`). Best effort.
+fn set_gpu_preference(exe: &Path, pref: americasm_installer::launch_settings::GpuPreference) {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW,
+    };
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let subkey = wide("Software\\Microsoft\\DirectX\\Useramericasm_installer::launch_settings::GpuPreferences");
+    let name = wide(&exe.to_string_lossy());
+    // SAFETY: all strings are NUL-terminated UTF-16 that outlive the calls.
+    unsafe {
+        match pref.registry_value() {
+            Some(data) => {
+                let data = wide(data);
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    subkey.as_ptr(),
+                    name.as_ptr(),
+                    REG_SZ,
+                    data.as_ptr().cast(),
+                    (data.len() * 2) as u32,
+                );
+            }
+            None => {
+                RegDeleteKeyValueW(HKEY_CURRENT_USER, subkey.as_ptr(), name.as_ptr());
+            }
+        }
     }
 }
 

@@ -109,6 +109,15 @@ pub enum Id {
     AlertConfirm(u64),
     AlertCancel(u64),
     ToastClose,
+    /// A choice pill on the Graphics or Performance page: (option, choice).
+    Opt(u8, u8),
+    /// A graphics preset pill.
+    Preset(u8),
+    GfxDefaults,
+    /// A key button on the Controls page (index into the list).
+    BindRow(usize),
+    BindReset(usize),
+    BindResetAll,
 }
 
 impl Id {
@@ -190,6 +199,9 @@ pub enum Icon {
     Globe,
     Link,
     Sliders,
+    Display,
+    Keyboard,
+    Pulse,
     Play,
     Search,
     Refresh,
@@ -249,6 +261,43 @@ pub fn icon(g: &mut Gfx, ic: Icon, x: f32, y: f32, size: f32, c: C) {
                 g.line(x + (kx + 2.6) * s, y + ly * s, x + 20.5 * s, y + ly * s, c, w);
                 g.circle_stroke(x + kx * s, y + ly * s, 2.3 * s, c, w);
             }
+        }
+        Icon::Display => {
+            g.polyline(
+                &[p(3.5, 5.5), p(20.5, 5.5), p(20.5, 16.0), p(3.5, 16.0)],
+                c,
+                w,
+                true,
+            );
+            g.line(x + 12.0 * s, y + 16.0 * s, x + 12.0 * s, y + 19.5 * s, c, w);
+            g.line(x + 8.0 * s, y + 19.5 * s, x + 16.0 * s, y + 19.5 * s, c, w);
+        }
+        Icon::Keyboard => {
+            g.polyline(
+                &[p(2.5, 6.5), p(21.5, 6.5), p(21.5, 17.5), p(2.5, 17.5)],
+                c,
+                w,
+                true,
+            );
+            for kx in [6.0f32, 10.0, 14.0, 18.0] {
+                g.line(x + kx * s, y + 10.5 * s, x + (kx + 0.2) * s, y + 10.5 * s, c, w);
+            }
+            g.line(x + 7.5 * s, y + 14.5 * s, x + 16.5 * s, y + 14.5 * s, c, w);
+        }
+        Icon::Pulse => {
+            g.polyline(
+                &[
+                    p(2.5, 12.5),
+                    p(7.0, 12.5),
+                    p(9.5, 5.5),
+                    p(13.5, 19.0),
+                    p(16.0, 12.5),
+                    p(21.5, 12.5),
+                ],
+                c,
+                w,
+                false,
+            );
         }
         Icon::Clock => {
             g.circle_stroke(x + 12.0 * s, y + 12.0 * s, 8.5 * s, c, w);
