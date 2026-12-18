@@ -1264,6 +1264,7 @@ mod tests {
             game_characters,
             locked_character_groups,
             lua_sandbox,
+            update_check,
         } = cfg;
         let mut out = BTreeMap::new();
         macro_rules! put {
@@ -1298,7 +1299,7 @@ mod tests {
             resource_signing_pubkeys,
             masterlist_v2_enabled, masterlist_region, masterlist_language, masterlist_tags,
             pcap_dir, backup_dir, loading_screen, shop_zones, game_characters,
-            locked_character_groups, lua_sandbox,
+            locked_character_groups, lua_sandbox, update_check,
         );
         out
     }

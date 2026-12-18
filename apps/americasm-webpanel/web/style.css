@@ -300,6 +300,29 @@ body {
   color: #FCA5A5;
 }
 
+/* Update notice (#290) */
+.update-banner {
+  margin: 0 var(--gutter) 16px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--status-warn);
+  background-color: var(--bg-surface);
+  color: var(--status-warn);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.update-banner a {
+  color: var(--text-primary);
+}
+
+.update-banner.quiet {
+  border-color: var(--border-subtle);
+  background-color: transparent;
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
 /* Overview */
 .kpi-grid {
   display: grid;

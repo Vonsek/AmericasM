@@ -8299,17 +8299,6 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
             // (only larp's camera turns).
             crate::overlay_d3d12::notify_entered_world();
         }
-        if let Some(text) = americasm_proto::version_mismatch_warning(
-            &americasm_proto::BuildInfo::local(),
-            rt.transport.server_build_info(),
-        ) {
-            crate::native_notify::show_notice(americasm_scripting::HudNotice::new(
-                "Version mismatch",
-                &text,
-                americasm_scripting::NoticeKind::Warning,
-                15_000,
-            ));
-        }
         crate::diag_log::log(
             "overlay_entered_world",
             &format!("world_ready={}", rt.world_ready),
@@ -8319,6 +8308,13 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
         }
         flush_pending_console_commands(rt);
     }
+    // Version notices (#291/#293): checked every poll, since the in-world latch can be set by
+    // the script tick before this block runs; held while the character creator is open.
+    crate::version_notice::tick(
+        rt.entered_world_notified && rt.transport.status() == ConnectionStatus::Connected,
+        &rt.last_connected_endpoint,
+        rt.transport.server_build_info(),
+    );
 }
 
 /// Where the join is, for the server's loading page.
