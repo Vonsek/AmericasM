@@ -24,6 +24,8 @@ pub struct HtmlSiteConfig {
     pub resources_dir: Option<PathBuf>,
     pub docs_dir: PathBuf,
     pub examples_dir: Option<PathBuf>,
+    /// Public address of this site, used in `llms.txt`.
+    pub site_url: String,
 }
 
 /// Summary report returned after generating the static HTML site.
@@ -97,6 +99,11 @@ const NAV_ITEMS: &[NavItem] = &[
     NavItem {
         href: "compatibility.html",
         label: "FiveM compatibility",
+        group: "Development",
+    },
+    NavItem {
+        href: "ai-agents.html",
+        label: "AI assistants",
         group: "Development",
     },
     NavItem {
@@ -259,6 +266,12 @@ pub fn generate_html_site(config: &HtmlSiteConfig) -> io::Result<HtmlSiteReport>
             examples_body,
         ),
         (
+            "ai-agents.html",
+            "AI assistants",
+            "Give an AI coding assistant the index of this documentation and the rules that keep its output correct.",
+            guide("AI_AGENTS.md")?,
+        ),
+        (
             "sdk.html",
             "Editor setup",
             "Add autocomplete for this build to your Lua or TypeScript project.",
@@ -272,6 +285,8 @@ pub fn generate_html_site(config: &HtmlSiteConfig) -> io::Result<HtmlSiteReport>
         write_tracked(&config.out_dir.join(filename), &html, &mut written_files)?;
         pages_written += 1;
     }
+
+    write_ai_files(config, &resource_exports, &mut written_files)?;
 
     Ok(HtmlSiteReport {
         pages_written,
@@ -469,6 +484,10 @@ fn render_index_body(
   <a href="compatibility.html">
     <h2>Check FiveM compatibility</h2>
     <p>See which calls the adapter supports and where its behavior differs.</p>
+  </a>
+  <a href="ai-agents.html">
+    <h2>Use an AI assistant</h2>
+    <p>Give your assistant the API index and the rules that keep its code correct.</p>
   </a>
   <a href="migrating-from-fivem.html">
     <h2>Move a FiveM resource</h2>
@@ -1120,6 +1139,7 @@ fn rewrite_doc_href(raw: &str) -> Option<String> {
         "migrating_from_fivem.md" => "migrating-from-fivem.html",
         "server_admin_guide.md" => "server-admin.html",
         "fivem_readiness.md" => "compatibility.html",
+        "ai_agents.md" => "ai-agents.html",
         "americasm_natives.lua" | "cta_natives.lua" => "sdk/americasm_natives.lua",
         "americasm.d.ts" => "sdk/americasm.d.ts",
         _ if path.contains("resources/") => "starter-framework.html",
@@ -1162,4 +1182,102 @@ fn escape_html(raw: &str) -> String {
         }
     }
     out
+}
+
+/// Markdown source of a guide with its links pointing at the flat `*.md` files of the site.
+fn markdown_for_site(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(at) = rest.find("](") {
+        out.push_str(&rest[..at + 2]);
+        rest = &rest[at + 2..];
+        let Some(end) = rest.find(')') else { break };
+        let target = &rest[..end];
+        match rewrite_doc_href(target) {
+            Some(new) if !new.starts_with("http") => {
+                let new = match new.split_once('#') {
+                    Some((page, frag)) => format!("{}#{frag}", page.replace(".html", ".md")),
+                    None => new.replace(".html", ".md"),
+                };
+                out.push_str(&new);
+            }
+            Some(_) => out.push_str(target),
+            // A link into the repository that has no page here: keep the text, drop the link.
+            None => out.push_str("https://github.com/Vonsek/AmericasM"),
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Writes the files for AI assistants into the site folder.
+fn write_ai_files(
+    config: &HtmlSiteConfig,
+    resource_exports: &[ResourceExportsEntry],
+    written: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    use crate::ai_docs::{Counts, Page, embedded_maturity, render_limits_section};
+    let read = |file: &str| -> io::Result<String> {
+        let path = config.docs_dir.join(file);
+        fs::read_to_string(&path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+    };
+    let maturity = embedded_maturity();
+    let mut api = crate::render_markdown_with_exports(BUILTIN_API_DOCS, resource_exports);
+    api.push_str(&render_limits_section(&maturity));
+    let named = match config.resources_dir.as_deref() {
+        Some(dir) => match fs::read_to_string(dir.join(crate::named_natives::NAMED_NATIVES_FILE)) {
+            Ok(text) => crate::named_natives::parse_named_natives(&text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        },
+        None => Vec::new(),
+    };
+    let sources: [(&'static str, &'static str, &'static str, String); 6] = [
+        ("api", "Lua 5.4 reference", "Every scripting function and resource export with parameters, side and an example.", api),
+        ("modding-sdk", "Modding and scripting", "Resource manifest, where scripts run, events, NUI, streaming, Node and TypeScript.", markdown_for_site(&read("MODDING_SDK.md")?)),
+        ("migrating-from-fivem", "Migrating from FiveM", "Convert a FiveM resource and check what differs.", markdown_for_site(&read("MIGRATING_FROM_FIVEM.md")?)),
+        ("compatibility", "FiveM compatibility", "What works as in FiveM, what is partial and what is missing.", markdown_for_site(&read("FIVEM_READINESS.md")?)),
+        ("server-admin", "Server administration", "Run and configure a server, permissions and admin tools.", markdown_for_site(&read("SERVER_ADMIN_GUIDE.md")?)),
+        ("ai-agents", "AI assistants", "Starter prompt, rules and the maturity levels of API names.", markdown_for_site(&read("AI_AGENTS.md")?)),
+    ];
+    let pages: Vec<Page> = sources
+        .into_iter()
+        .map(|(slug, title, summary, markdown)| Page { slug, title, summary, markdown })
+        .collect();
+    let counts = Counts {
+        functions: BUILTIN_API_DOCS.len(),
+        events: crate::events::BUILTIN_EVENTS.len(),
+        natives: named.len(),
+        exports: resource_exports.iter().map(|r| r.server.len() + r.client.len()).sum(),
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    for page in &pages {
+        write_tracked(&config.out_dir.join(format!("{}.md", page.slug)), &page.markdown, written)?;
+    }
+    write_tracked(
+        &config.out_dir.join("llms.txt"),
+        &crate::ai_docs::render_llms_txt(&config.site_url, version, counts, &pages),
+        written,
+    )?;
+    write_tracked(
+        &config.out_dir.join("llms-full.txt"),
+        &crate::ai_docs::render_llms_full(version, &pages),
+        written,
+    )?;
+    write_tracked(
+        &config.out_dir.join("AGENTS.md"),
+        &crate::ai_docs::render_sdk_agents(version, counts),
+        written,
+    )?;
+    let api_json = crate::json_api::render_json(
+        version,
+        BUILTIN_API_DOCS,
+        crate::events::BUILTIN_EVENTS,
+        resource_exports,
+        &named,
+        &maturity,
+    );
+    write_tracked(&config.out_dir.join(crate::json_api::JSON_FILE), &api_json, written)?;
+    Ok(())
 }

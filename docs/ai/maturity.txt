@@ -1,0 +1,13 @@
+# API maturity overrides. One entry per line: kind | name | level | note
+# kind: function, event, native, export (export names are resource.name)
+# level: partial, untested, stub  (everything else defaults: functions, events and exports
+# are "implemented", named natives are "mapped")
+# A name that is not in the generated API makes the docgen fail.
+native | SetCamCoord | untested | Script cameras are not checked in the game yet; rotation units and field of view may differ from FiveM.
+native | RenderScriptCams | untested | Script cameras are not checked in the game yet.
+native | PointCamAtCoord | untested | Script cameras are not checked in the game yet.
+native | SetCamFov | untested | Script cameras are not checked in the game yet.
+native | SetCamActive | untested | Script cameras are not checked in the game yet.
+native | SetCamRot | untested | Script cameras are not checked in the game yet.
+native | DestroyCam | untested | Script cameras are not checked in the game yet.
+native | StartShapeTestLosProbe | partial | The probe starts, but there is no named native to read the result yet, so raycasts cannot be finished.

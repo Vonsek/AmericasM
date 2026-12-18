@@ -8,6 +8,7 @@ Editor types for AmericasM resources, generated from the engine itself by
 | `americasm.d.ts` | TypeScript declarations: every scripting function, every resource export (`exports["name"].Fn`) and typed handlers for the built-in events (`AddEventHandler("playerDropped", (src, reason) => ...)`). |
 | `americasm_natives.lua` | LuaLS stubs for the same functions, exports and events. |
 | `americasm_named_natives.lua` | LuaLS stubs for the 2,100+ named game natives that converted FiveM resources get on clients (from americasm-compat-fivem). |
+| `AGENTS.md` | Rules for AI coding assistants that work with these files (look names up, check the side and the maturity, ask for the least permission). See [docs/AI_AGENTS.md](../docs/AI_AGENTS.md). |
 | `cta_natives.lua` | Old name of `americasm_natives.lua`, kept for existing setups. |
 | `typescript/` | Types for TypeScript scripts that the server compiles to Lua, one file per side. |
 

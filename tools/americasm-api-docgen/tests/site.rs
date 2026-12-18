@@ -82,7 +82,20 @@ fn cli_site_uses_the_same_bindings_and_resources_as_the_sdk() {
             }
         }
     }
-    assert_eq!(pages, 9);
+    assert_eq!(pages, 10);
+    // Files for AI assistants.
+    let index = fs::read_to_string(site.join("llms.txt")).unwrap();
+    assert!(index.starts_with("# AmericasM\n"));
+    for slug in ["api", "modding-sdk", "migrating-from-fivem", "compatibility", "server-admin", "ai-agents"] {
+        assert!(index.contains(&format!("/{slug}.md")), "{slug}");
+        let md = fs::read_to_string(site.join(format!("{slug}.md"))).unwrap();
+        assert!(!md.contains("](./") && !md.contains("](../"), "{slug} keeps relative repo links");
+    }
+    let full = fs::read_to_string(site.join("llms-full.txt")).unwrap();
+    assert!(full.contains("RegisterNetEvent") && full.contains("Starter prompt"));
+    let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(site.join("americasm-api.json")).unwrap()).unwrap();
+    assert_eq!(json["functions"][0]["maturity"], "implemented");
+    assert!(site.join("AGENTS.md").is_file());
     assert!(!examples.contains("exploit-proof"));
     assert!(!examples.contains("receive the arena loadout"));
     fs::remove_dir_all(dir).unwrap();

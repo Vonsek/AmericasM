@@ -23,6 +23,7 @@ use americasm_scripting::ts_types::{
 };
 use americasm_scripting::{ApiDocEntry, BUILTIN_API_DOCS};
 
+pub mod ai_docs;
 mod csharp;
 pub use csharp::render_csharp;
 pub mod events;
@@ -116,15 +117,36 @@ pub fn generate_docs(out_dir: &Path, resources_dir: Option<&Path>) -> io::Result
         None => Vec::new(),
     };
     let named_lua = named_natives::render_named_natives_luals(&named);
+    let maturity = ai_docs::embedded_maturity();
+    let mut known: std::collections::HashSet<(ai_docs::Kind, String)> = BUILTIN_API_DOCS
+        .iter()
+        .map(|e| (ai_docs::Kind::Function, e.name.to_owned()))
+        .chain(events::BUILTIN_EVENTS.iter().map(|e| (ai_docs::Kind::Event, e.name.to_owned())))
+        .collect();
+    known.extend(named.iter().map(|n| (ai_docs::Kind::Native, n.name.clone())));
+    if let Err(msg) = maturity.check_names_where(&known, !named.is_empty()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
+    }
     let api_json = json_api::render_json(
         env!("CARGO_PKG_VERSION"),
         BUILTIN_API_DOCS,
         events::BUILTIN_EVENTS,
         &resource_exports,
         &named,
+        &maturity,
     );
 
+    let sdk_agents = ai_docs::render_sdk_agents(
+        env!("CARGO_PKG_VERSION"),
+        ai_docs::Counts {
+            functions: BUILTIN_API_DOCS.len(),
+            events: events::BUILTIN_EVENTS.len(),
+            natives: named.len(),
+            exports: resource_exports.iter().map(|r| r.server.len() + r.client.len()).sum(),
+        },
+    );
     let mut files = vec![
+        (ai_docs::SDK_AGENTS_FILE, sdk_agents.as_str()),
         ("AMERICASM_LUA_API.md", md.as_str()),
         ("americasm_natives.lua", lua_meta.as_str()),
         ("americasm.d.ts", ts_dts.as_str()),
@@ -720,7 +742,7 @@ server = [
         let report = generate_docs(&out_dir, Some(&res_dir)).expect("generate docs");
         assert_eq!(report.resource_count, 1);
         assert_eq!(report.export_count, 2);
-        assert_eq!(report.written_files.len(), 15);
+        assert_eq!(report.written_files.len(), 16);
 
         let lua_meta = fs::read_to_string(out_dir.join("americasm_natives.lua")).expect("read lua");
         assert!(lua_meta.contains("---@class AmericasmExports_sample_bank"));

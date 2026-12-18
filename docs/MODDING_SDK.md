@@ -4,6 +4,7 @@ A resource is a folder under `resources/`. Each one has its own manifest and Lua
 
 - Look up function signatures and examples in the [Lua 5.4 reference](./AMERICASM_LUA_API.md).
 - For editor suggestions, add `sdk/` to `Lua.workspace.library` in VS Code or Neovim. The [LuaLS definitions](../sdk/americasm_natives.lua) live there.
+- Working with an AI assistant? See [Building with AI agents](./AI_AGENTS.md) for the index files and rules to give it.
 - See the [freeroam template](../resources/americasm-freeroam-template/) for a working resource.
 
 ---

@@ -44,10 +44,15 @@ struct Cli {
     /// Directory containing example gamemode resources (`examples/*/resource.toml`).
     #[arg(long, default_value = "examples")]
     examples_dir: PathBuf,
+
+    /// Public address of the generated site, written into llms.txt.
+    #[arg(long, default_value = "https://americasm.tech/docs")]
+    site_url: String,
 }
 
 /// Files `--check` compares.
 const CHECKED_FILES: &[&str] = &[
+    "SDK_AGENTS.md",
     "AMERICASM_LUA_API.md",
     "americasm_natives.lua",
     "americasm_named_natives.lua",
@@ -57,10 +62,20 @@ const CHECKED_FILES: &[&str] = &[
 
 /// Files copied to `--sdk-dir`.
 const SDK_FILES: &[&str] = &[
+    "SDK_AGENTS.md",
     "americasm_natives.lua",
     "americasm_named_natives.lua",
     "americasm.d.ts",
 ];
+
+/// Name a generated file gets inside the SDK folder.
+fn sdk_file_name(name: &str) -> &str {
+    if name == americasm_api_docgen::ai_docs::SDK_AGENTS_FILE {
+        "AGENTS.md"
+    } else {
+        name
+    }
+}
 
 fn main() -> io::Result<()> {
     let cli = Cli::parse();
@@ -85,11 +100,16 @@ fn main() -> io::Result<()> {
             let mut stale = Vec::new();
             for name in CHECKED_FILES {
                 let fresh = std::fs::read(tmp.join(name)).unwrap_or_default();
-                let mut targets = vec![out_dir.join(name)];
+                // The SDK's AGENTS.md exists only in the SDK folder.
+                let mut targets = if *name == americasm_api_docgen::ai_docs::SDK_AGENTS_FILE {
+                    Vec::new()
+                } else {
+                    vec![out_dir.join(name)]
+                };
                 if let Some(sdk) = &cli.sdk_dir
                     && SDK_FILES.contains(name)
                 {
-                    targets.push(sdk.join(name));
+                    targets.push(sdk.join(sdk_file_name(name)));
                 }
                 for t in targets {
                     if std::fs::read(&t).unwrap_or_default() != fresh {
@@ -123,7 +143,7 @@ fn main() -> io::Result<()> {
             for name in SDK_FILES {
                 let from = out_dir.join(name);
                 if from.is_file() {
-                    std::fs::copy(&from, sdk.join(name))?;
+                    std::fs::copy(&from, sdk.join(sdk_file_name(name)))?;
                 }
             }
             let types = sdk.join(TYPESCRIPT_DIR);
@@ -152,6 +172,7 @@ fn main() -> io::Result<()> {
             resources_dir,
             docs_dir: cli.docs_dir,
             examples_dir: cli.examples_dir.is_dir().then_some(cli.examples_dir),
+            site_url: cli.site_url,
         };
         let report = generate_html_site(&config)?;
         println!(

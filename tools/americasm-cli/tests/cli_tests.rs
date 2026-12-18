@@ -81,6 +81,8 @@ fn scaffold_validate_and_test_all_three_templates() {
     ] {
         let scaffold = scaffold_resource(name, tpl, &tmp).expect("scaffold");
         assert!(scaffold.root_dir.join("resource.toml").is_file());
+        let agents = fs::read_to_string(scaffold.root_dir.join("AGENTS.md")).expect("AGENTS.md");
+        assert!(agents.contains("americasm-api.json") && agents.contains("americasm-cli test"));
 
         let val = validate_path(&scaffold.root_dir, Some(&bundled_resources)).expect("validate");
         assert!(

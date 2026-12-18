@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use americasm_scripting::ApiDocEntry;
 
 use crate::ResourceExportsEntry;
+use crate::ai_docs::{Kind, Level, Maturity};
 use crate::events::BuiltinEvent;
 use crate::named_natives::{self, NamedNative};
 
@@ -34,11 +35,25 @@ pub fn render_json(
     events: &[BuiltinEvent],
     exports: &[ResourceExportsEntry],
     natives: &[NamedNative],
+    maturity: &Maturity,
 ) -> String {
+    let tag = |kind: Kind, name: &str, default: Level| -> Value {
+        let (level, note) = maturity.level(kind, name, default);
+        match note {
+            Some(note) => json!({ "maturity": level.as_str(), "maturityNote": note }),
+            None => json!({ "maturity": level.as_str() }),
+        }
+    };
+    let with = |mut base: Value, extra: Value| -> Value {
+        if let (Some(b), Some(e)) = (base.as_object_mut(), extra.as_object()) {
+            b.extend(e.clone());
+        }
+        base
+    };
     let functions: Vec<Value> = entries
         .iter()
         .map(|e| {
-            json!({
+            with(json!({
                 "name": e.name,
                 "category": e.category,
                 "side": e.side,
@@ -50,19 +65,19 @@ pub fn render_json(
                 })).collect::<Vec<_>>(),
                 "returns": e.returns,
                 "example": e.example,
-            })
+            }), tag(Kind::Function, e.name, Level::Implemented))
         })
         .collect();
     let events: Vec<Value> = events
         .iter()
         .map(|e| {
-            json!({
+            with(json!({
                 "name": e.name,
                 "side": e.side.tag(),
                 "cancellable": e.cancellable,
                 "params": e.params.iter().map(|(name, ty)| json!({ "name": name, "type": ty })).collect::<Vec<_>>(),
                 "description": e.description,
-            })
+            }), tag(Kind::Event, e.name, Level::Implemented))
         })
         .collect();
     let export_list = |list: &[americasm_resources::ExportSignatureDoc]| -> Vec<Value> {
@@ -73,6 +88,7 @@ pub fn render_json(
                     "params": x.params,
                     "returns": x.returns,
                     "description": x.description,
+                    "maturity": Level::Implemented.as_str(),
                 })
             })
             .collect()
@@ -93,14 +109,14 @@ pub fn render_json(
         .iter()
         .map(|n| {
             let (params, outs) = named_natives::signature(n);
-            json!({
+            with(json!({
                 "name": n.name,
                 "hash": n.hash,
                 "side": "client",
                 "params": params.iter().map(|(name, ty)| json!({ "name": name, "type": ty })).collect::<Vec<_>>(),
                 "returns": named_natives::return_type(n),
                 "outReturns": outs,
-            })
+            }), tag(Kind::Native, &n.name, Level::Mapped))
         })
         .collect();
     let sdk: serde_json::Map<String, Value> = SDK_FILES
@@ -124,6 +140,10 @@ pub fn render_json(
             "resources": resources.len(),
             "natives": natives.len(),
         },
+        "maturityLevels": Level::LEGEND
+            .iter()
+            .map(|(level, text)| (level.as_str().to_owned(), json!(text)))
+            .collect::<serde_json::Map<String, Value>>(),
         "sdk": sdk,
         "functions": functions,
         "events": events,
@@ -151,6 +171,7 @@ mod tests {
             crate::events::BUILTIN_EVENTS,
             &[],
             &natives,
+            &Maturity::default(),
         );
         let v: Value = serde_json::from_str(&text).expect("valid JSON");
         assert_eq!(v["schemaVersion"], SCHEMA_VERSION);
@@ -174,6 +195,9 @@ mod tests {
                 .unwrap()
                 .contains("/v4.0.0/sdk/americasm.d.ts")
         );
+        assert_eq!(v["functions"][0]["maturity"], "implemented");
+        assert_eq!(native["maturity"], "mapped");
+        assert!(v["maturityLevels"]["stub"].is_string());
         assert!(text.ends_with("}\n"));
     }
 }

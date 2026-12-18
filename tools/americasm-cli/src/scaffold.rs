@@ -67,6 +67,9 @@ pub struct InitServerReport {
 
 const EMBEDDED_ASX_RP_STARTER_TOML: &str =
     include_str!("../../../templates/asx-rp-starter/server.toml");
+/// `AGENTS.md` written into every new resource, for AI coding assistants.
+const RESOURCE_AGENTS_MD: &str = include_str!("../../../templates/resource-AGENTS.md");
+
 const EMBEDDED_ASX_RP_STARTER_README: &str =
     include_str!("../../../templates/asx-rp-starter/README.md");
 
@@ -332,6 +335,7 @@ pub fn scaffold_resource(
         }
     }
 
+    files.push(("AGENTS.md", RESOURCE_AGENTS_MD.to_owned()));
     let mut created_files = Vec::with_capacity(files.len());
     for (rel, content) in files {
         let full = root_dir.join(rel);
