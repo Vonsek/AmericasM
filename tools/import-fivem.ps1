@@ -15,7 +15,7 @@
 param(
     [string]$Source,
     [string]$Output,
-    [string]$AmericasMRoot = (Split-Path -Parent $PSScriptRoot),
+    [string]$AmericasMRoot,
     [string]$Sql,
     [switch]$ScriptCharacters,
     [switch]$NonInteractive,
@@ -24,6 +24,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $PSBoundParameters.ContainsKey('AmericasMRoot')) {
+    $AmericasMRoot = Split-Path -Parent $PSScriptRoot
+}
 
 function Get-AbsolutePath([string]$Path) {
     return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)

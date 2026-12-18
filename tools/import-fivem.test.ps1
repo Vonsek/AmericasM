@@ -33,6 +33,13 @@ try {
     Set-Content -LiteralPath (Join-Path $tools.FullName 'import-fivem.ps1') -Value 'Write-Output "picker reached"' -Encoding Ascii
     $result = & $entry
     if ($LASTEXITCODE -ne 0 -or $result -notcontains 'picker reached') { throw 'Launcher did not reach the bundled picker' }
+    # Windows PowerShell -File binds defaults before PSScriptRoot is set.
+    $bundled = Join-Path $tools.FullName 'import-fivem.ps1'
+    Copy-Item -LiteralPath $scriptPath -Destination $bundled -Force
+    $bundledPlan = & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -STA -OutputFormat XML -File $bundled -Source $source -NonInteractive -DryRun
+    if ($LASTEXITCODE -ne 0 -or $bundledPlan.Executable -ne (Join-Path $trusted 'americasm-cli.exe')) {
+        throw 'Bundled picker did not resolve its own installation root'
+    }
     $dump = Join-Path $source 'explicit dump.sql'
     New-Item -ItemType File -Path $dump | Out-Null
     $plan = & $scriptPath -Source $source -Output $dest -AmericasMRoot $trusted -Sql $dump -NonInteractive -DryRun
