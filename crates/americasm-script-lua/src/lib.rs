@@ -6255,6 +6255,17 @@ impl LuaScriptRuntime {
                         if !target_id.is_valid() || patch.is_empty() {
                             return Ok(false);
                         }
+                        // A model no player character exists for (a misspelt name) is refused
+                        // here, so the caller (and compat `SetPlayerModel`) gets `false`.
+                        if patch.ped_model.is_some_and(|m| {
+                            m != 0 && !americasm_proto::ped_catalog::is_playable(m)
+                        }) {
+                            tracing::warn!(
+                                resource = %res,
+                                "SetPlayerAppearance: not a playable character model; refused"
+                            );
+                            return Ok(false);
+                        }
                         let mut br = bridge.lock_recover();
                         if br.world_ops.len() >= MAX_PENDING_OPS {
                             return Ok(false);

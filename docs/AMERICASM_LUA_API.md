@@ -2515,7 +2515,7 @@ if IsPlayerInVehicle() then print('Driving') end
 
 ### `SetPlayerAppearance(src: integer, patch: table) -> boolean` (`server`)
 
-Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item).
+Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item). Returns false, and changes nothing, for a model that is not one of the playable characters (a misspelt name).
 
 | Parameter | Type | Description |
 |---|---|---|

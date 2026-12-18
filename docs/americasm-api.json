@@ -3909,7 +3909,7 @@
       ],
       "returns": "boolean",
       "side": "server",
-      "summary": "Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item)."
+      "summary": "Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item). Returns false, and changes nothing, for a model that is not one of the playable characters (a misspelt name)."
     },
     {
       "aliases": [],
