@@ -159,12 +159,12 @@ pub fn clock_after(
 
 pub type AuthenticatedManifestMap = BTreeMap<String, BTreeMap<String, ([u8; 32], u64)>>;
 
-const MAX_ASSET_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ASSET_BYTES: usize = americasm_resources::CLIENT_MAX_FILE_BYTES as usize;
 /// Same limits as the transport's manifest table (`americasm-proto` client.rs
 /// `MAX_MANIFEST_RESOURCES` / `MAX_MANIFEST_FILES_PER_RESOURCE`); `MAX_TOTAL_SYNC_BYTES` still
 /// bounds the work per job.
 const MAX_SYNC_RESOURCES: usize = 128;
-const MAX_FILES_PER_RESOURCE: usize = 1024;
+const MAX_FILES_PER_RESOURCE: usize = americasm_resources::CLIENT_MAX_FILES_PER_RESOURCE;
 const MAX_TOTAL_SYNC_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Disk budget of the client's resource cache (`<data-mp>\resource-cache`), shared by every

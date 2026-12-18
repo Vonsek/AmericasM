@@ -838,3 +838,22 @@ fn resource_toml_nui_and_stream_globs_are_expanded() {
     assert_eq!(b.manifest.stream.assets, ["stream/car.yft", "stream/car.ytd"]);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn bundle_over_the_client_file_limit_is_refused_with_a_clear_error() {
+    let root = std::env::temp_dir().join(format!("americasm_client_limit_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("web")).unwrap();
+    for i in 0..=americasm_resources::CLIENT_MAX_FILES_PER_RESOURCE {
+        std::fs::write(root.join(format!("web/{i}.png")), b"x").unwrap();
+    }
+    std::fs::write(
+        root.join("resource.toml"),
+        "[resource]\nname = \"bigui\"\nversion = \"1.0.0\"\n[nui]\nfiles = [\"web/*.png\"]\n",
+    )
+    .unwrap();
+    let err = americasm_resources::ResourceBundle::load_from_dir(&root)
+        .expect_err("more files than a client accepts");
+    assert!(err.to_string().contains("split it"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
