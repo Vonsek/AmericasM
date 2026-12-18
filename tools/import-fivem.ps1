@@ -17,6 +17,7 @@ param(
     [string]$Output,
     [string]$AmericasMRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$Sql,
+    [switch]$ScriptCharacters,
     [switch]$NonInteractive,
     [switch]$TrustScripts,
     [switch]$DryRun
@@ -98,6 +99,14 @@ if ($Sql) {
 
 $arguments = @('import-server', $Source, '--output', $Output, '--adapters', $adapters)
 if ($Sql) { $arguments += @('--sql', $Sql) }
+if (-not $NonInteractive -and -not $ScriptCharacters -and -not $DryRun) {
+    $choice = [System.Windows.Forms.MessageBox]::Show(
+        'Does the imported framework manage character selection? Choose Yes to disable the built-in creator for this server.',
+        'Character selection', 'YesNoCancel', 'Question', 'Button2')
+    if ($choice -eq [System.Windows.Forms.DialogResult]::Cancel) { return }
+    $ScriptCharacters = $choice -eq [System.Windows.Forms.DialogResult]::Yes
+}
+if ($ScriptCharacters) { $arguments += '--script-characters' }
 $arguments += @('--start', $server)
 $report = Join-Path $Output 'compat-report.json'
 

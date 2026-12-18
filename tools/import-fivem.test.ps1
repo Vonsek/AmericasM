@@ -17,6 +17,8 @@ try {
     if ($plan.Executable -ne (Join-Path $trusted 'americasm-cli.exe')) { throw 'Wrong CLI' }
     if ($plan.Report -ne (Join-Path $dest 'compat-report.json')) { throw 'Wrong report path' }
     if (Test-Path -LiteralPath $dest) { throw 'Dry run created destination' }
+    $custom = & $scriptPath -Source $source -AmericasMRoot $trusted -NonInteractive -ScriptCharacters -DryRun
+    if ($custom.Arguments -notcontains '--script-characters') { throw 'Missing creator choice' }
     $defaultPlan = & $scriptPath -Source $source -AmericasMRoot $trusted -NonInteractive -DryRun
     if ($defaultPlan.Arguments -contains '--sql') { throw 'SQL must be explicitly selected' }
     if ($defaultPlan.Arguments[3] -ne (Join-Path $fixture 'FiveM server-americasm')) { throw 'Expected a new sibling destination' }

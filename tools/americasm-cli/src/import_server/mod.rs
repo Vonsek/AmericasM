@@ -48,7 +48,13 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn stage(source: &Path, out: &Path, adapters: &Path, sql: Option<&Path>) -> io::Result<bool> {
+fn stage(
+    source: &Path,
+    out: &Path,
+    adapters: &Path,
+    sql: Option<&Path>,
+    script_characters: bool,
+) -> io::Result<bool> {
     let cfg = config::Config::read(source)?;
     let resources = out.join("resources");
     copy_tree(&source.join("resources"), &resources)?;
@@ -157,7 +163,12 @@ fn stage(source: &Path, out: &Path, adapters: &Path, sql: Option<&Path>) -> io::
     )?;
     // Keep an imported world private until the owner deliberately chooses public endpoints.
     let defaults = "visibility private\nbind 127.0.0.1:30120\nasset_http_bind 127.0.0.1:30122\nweb_panel_bind 127.0.0.1:40120\n";
-    fs::write(out.join("server.cfg"), format!("{}{defaults}", cfg.text))?;
+    let creator = if script_characters {
+        "builtin_character_creator false\n"
+    } else {
+        ""
+    };
+    fs::write(out.join("server.cfg"), format!("{}{defaults}{creator}", cfg.text))?;
     if let Some(file) = sql {
         import_sql(file, &out.join("americasm.db")).map_err(io::Error::other)?;
     }
@@ -180,6 +191,7 @@ pub fn run(
     output: &Path,
     adapters: &Path,
     sql: Option<&Path>,
+    script_characters: bool,
     start: Option<&Path>,
 ) -> io::Result<()> {
     let source = source.canonicalize()?;
@@ -213,7 +225,7 @@ pub fn run(
     }
     let temp = parent.join(format!(".am-import-{}", std::process::id()));
     fs::create_dir(&temp)?;
-    let result = stage(&source, &temp, &adapters, sql).and_then(|ready| {
+    let result = stage(&source, &temp, &adapters, sql, script_characters).and_then(|ready| {
         fs::rename(&temp, &dest)?;
         Ok(ready)
     });

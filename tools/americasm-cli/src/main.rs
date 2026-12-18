@@ -28,25 +28,31 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Debug, clap::Args)]
+struct ImportServerArgs {
+    /// FiveM folder containing server.cfg and resources/.
+    source: PathBuf,
+    /// New destination with an existing parent directory.
+    #[arg(long)]
+    output: PathBuf,
+    /// Trusted AmericasM resources directory containing the compatibility adapters.
+    #[arg(long)]
+    adapters: PathBuf,
+    /// Explicit offline MySQL export (supported CREATE and INSERT statements).
+    #[arg(long)]
+    sql: Option<PathBuf>,
+    /// Let the imported framework own character selection instead of opening the built-in creator.
+    #[arg(long)]
+    script_characters: bool,
+    /// Run this installed server executable after import. Only use trusted scripts.
+    #[arg(long)]
+    start: Option<PathBuf>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Import a trusted FiveM server into a new directory, leaving the source untouched.
-    ImportServer {
-        /// FiveM folder containing server.cfg and resources/.
-        source: PathBuf,
-        /// New destination with an existing parent directory.
-        #[arg(long)]
-        output: PathBuf,
-        /// Trusted AmericasM resources directory containing the compatibility adapters.
-        #[arg(long)]
-        adapters: PathBuf,
-        /// Explicit offline MySQL export (supported CREATE and INSERT statements).
-        #[arg(long)]
-        sql: Option<PathBuf>,
-        /// Run this installed server executable after import. Only use trusted scripts.
-        #[arg(long)]
-        start: Option<PathBuf>,
-    },
+    ImportServer(ImportServerArgs),
     /// Scaffold a new api_version = 2 resource with Flat Industrial strict-CSP NUI and smoke tests.
     New {
         /// Canonical resource name (e.g. "my-coffee-shop").
@@ -413,9 +419,9 @@ fn main() -> ExitCode {
 #[inline(never)]
 fn dispatch(cli: Cli) -> ExitCode {
     match cli.command {
-        Commands::ImportServer { source, output, adapters, sql, start } => {
+        Commands::ImportServer(ImportServerArgs { source, output, adapters, sql, script_characters, start }) => {
             match americasm_cli::import_server::run(
-                &source, &output, &adapters, sql.as_deref(), start.as_deref(),
+                &source, &output, &adapters, sql.as_deref(), script_characters, start.as_deref(),
             ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {

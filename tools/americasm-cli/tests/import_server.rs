@@ -88,6 +88,23 @@ fn import_is_isolated_ordered_and_does_not_publish_credentials() {
         imported
     );
     fs::remove_dir_all(&output).unwrap();
+    assert!(!imported.contains("builtin_character_creator false"));
+    let result = Command::new(env!("CARGO_BIN_EXE_americasm-cli"))
+        .arg("import-server")
+        .arg(&source)
+        .arg("--output")
+        .arg(&output)
+        .arg("--adapters")
+        .arg(&adapters)
+        .arg("--sql")
+        .arg(&sql)
+        .arg("--script-characters")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let cfg = fs::read_to_string(output.join("server.cfg")).unwrap();
+    assert!(cfg.lines().any(|line| line == "builtin_character_creator false"));
+    fs::remove_dir_all(&output).unwrap();
     for invalid in ["exec ../server.cfg", "exec server.cfg"] {
         fs::write(&nested, invalid).unwrap();
         assert!(!run().status.success());
