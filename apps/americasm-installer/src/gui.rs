@@ -4473,8 +4473,8 @@ fn run_quick_play_launch_splash(
     run_splash_window(Some(target_dir), None, connect_target, true, pending_watch)
 }
 
-const ALREADY_STARTING_MESSAGE: &str =
-    "AmericasM is already starting. Close it and open the link again.";
+const ALREADY_RUNNING_MESSAGE: &str =
+    "AmericasM is already running. Close it first, then try again.";
 
 /// Named mutex serialising launches; `was_taken` means another launcher already holds it.
 struct LaunchMutexGuard {
@@ -4532,7 +4532,7 @@ fn run_splash_window(
         }
         if connect_target.is_some() {
             // The running launcher keeps its own target; say so instead of dropping the link silently.
-            show_info_box("AmericasM", ALREADY_STARTING_MESSAGE);
+            show_info_box("AmericasM", ALREADY_RUNNING_MESSAGE);
         }
         return Ok(());
     }
