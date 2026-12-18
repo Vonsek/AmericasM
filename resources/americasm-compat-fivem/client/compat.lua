@@ -20,10 +20,10 @@ function Compat.LocalServerId()
     return 0
 end
 
---- True when `id` is the local player's known server id (never for 0 / unknown / nil).
+--- True when `id` is our own handle: the known server id, or 0 while the host has not told us
+--- yet (what PlayerPedId() hands out then). Never player 1 by default, never nil.
 function Compat.IsLocalServerId(id)
-    local local_id = Compat.LocalServerId()
-    return local_id > 0 and id == local_id
+    return id ~= nil and id == Compat.LocalServerId()
 end
 
 --- Ped handles are player server IDs: omitted / -1 / PlayerId() -> the local player's ped,
@@ -72,8 +72,7 @@ end
 
 local function isLocalPed(ped)
     local n = tonumber(ped)
-    -- 0 is what PlayerPedId() hands out before the host reports our id: still "my ped".
-    return n == nil or n == -1 or Compat.IsLocalServerId(n) or (n == 0 and Compat.LocalServerId() == 0)
+    return n == nil or n == -1 or Compat.IsLocalServerId(n)
 end
 
 --- `TaskPlayAnim(ped, dict, clip, blendIn, blendOut, duration, flag, ...)` for the local ped:
@@ -384,7 +383,7 @@ end
 -- ============================================================================
 
 local function knownPlayer(pid)
-    if Compat.IsLocalServerId(pid) then
+    if pid > 0 and Compat.IsLocalServerId(pid) then
         return true
     end
     if type(GetPlayerCoords) == "function" then
@@ -1745,7 +1744,7 @@ local function toEntity(value)
         return value
     end
     local n = math.tointeger(tonumber(value))
-    if not n or n <= 0 then
+    if not n or n < 0 or (n == 0 and Compat.LocalServerId() ~= 0) then
         return nil
     end
     local h
