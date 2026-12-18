@@ -73,6 +73,20 @@ local function isPlayerOnline(pid)
     return true
 end
 
+-- An id counts as online when it joined (activePlayers) or the engine still knows it. Only online
+-- ids may be marked active, so a stale id can never become a ghost player or leave a ledger that the
+-- next player on that slot inherits.
+local function isEconomyOnline(pid)
+    if activePlayers[pid] then
+        return true
+    end
+    if isPlayerOnline(pid) then
+        activePlayers[pid] = true
+        return true
+    end
+    return false
+end
+
 local function isBridgeUnavailable(err)
     return type(err) == "string" and string.find(err, "economy bridge is not available", 1, true) ~= nil
 end
@@ -90,7 +104,6 @@ local function ensureLedger(playerId)
     if pid == nil then
         return nil
     end
-    activePlayers[pid] = true
     if playerAccounts[pid] == nil then
         local ledger = {}
         for acct, startVal in pairs(EconomyConfig.startingAccounts) do
@@ -138,10 +151,9 @@ end
 local function getMoney(playerId, account)
     local pid = parsePlayerId(playerId)
     local acct = NormalizeAccountName(account or "cash")
-    if pid == nil or acct == nil then
+    if pid == nil or acct == nil or not isEconomyOnline(pid) then
         return 0
     end
-    activePlayers[pid] = true
     if hasNativeEconomy() then
         local bal, err = GetPlayerMoney(pid, acct)
         if bal ~= nil then
@@ -165,7 +177,9 @@ local function setMoney(playerId, account, amount)
     if amt < 0 or amt > EconomyConfig.maxBalance then
         return false, "amount out of allowed bounds"
     end
-    activePlayers[pid] = true
+    if not isEconomyOnline(pid) then
+        return false, "player is not online"
+    end
     if hasNativeEconomy() then
         local ok, res = SetPlayerMoney(pid, acct, amt)
         if ok then
@@ -192,7 +206,9 @@ local function addMoney(playerId, account, amount)
     if amt <= 0 or amt > EconomyConfig.maxBalance then
         return false, "amount must be positive"
     end
-    activePlayers[pid] = true
+    if not isEconomyOnline(pid) then
+        return false, "player is not online"
+    end
     if hasNativeEconomy() then
         local ok, res = AddPlayerMoney(pid, acct, amt)
         if ok then
@@ -223,7 +239,9 @@ local function removeMoney(playerId, account, amount)
     if amt <= 0 or amt > EconomyConfig.maxBalance then
         return false, "amount must be positive"
     end
-    activePlayers[pid] = true
+    if not isEconomyOnline(pid) then
+        return false, "player is not online"
+    end
     if hasNativeEconomy() then
         local ok, res = RemovePlayerMoney(pid, acct, amt)
         if ok then
@@ -259,7 +277,9 @@ local function transferMoney(fromId, toId, account, amount)
     if not isPlayerOnline(toPid) then
         return false, "recipient player is not online"
     end
-    activePlayers[fromPid] = true
+    if not isEconomyOnline(fromPid) then
+        return false, "sender player is not online"
+    end
     activePlayers[toPid] = true
     if hasNativeEconomy() then
         local ok, resFrom, resTo = TransferPlayerMoney(fromPid, toPid, acct, amt)
@@ -572,7 +592,7 @@ end)
 
 exports("GetAllAccounts", function(src)
     local pid = parsePlayerId(src)
-    if pid == nil then
+    if pid == nil or not isEconomyOnline(pid) then
         return nil
     end
     local ledger = ensureLedger(pid)
