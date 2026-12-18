@@ -33,7 +33,7 @@ server = [
     { name = "GetSlotIdWithItem", params = ["inv: integer|string", "item: string"], returns = "integer?", description = "First slot id holding an item." },
     { name = "GetSlotIdsWithItem", params = ["inv: integer|string", "item: string"], returns = "integer[]", description = "Slot ids holding an item." },
     { name = "GetEmptySlot", params = ["inv: integer|string"], returns = "integer?", description = "First free slot id." },
-    { name = "RegisterStash", params = ["id: string", "label: string", "slots?: integer", "maxWeight?: integer", "owner?: boolean|string", "groups?: table"], returns = "nil", description = "Registers a stash; contents are kept in resource KVP." },
+    { name = "RegisterStash", params = ["id: string", "label: string", "slots?: integer", "maxWeight?: integer", "owner?: boolean|string", "groups?: table", "coords?: table"], returns = "nil", description = "Registers a stash; contents are kept in resource KVP. With coords a client standing there may open it; without, only forceOpenInventory opens it." },
     { name = "ClearInventory", params = ["inv: integer|string", "keep?: string|string[]"], returns = "nil", description = "Empties an inventory, keeping the named items." },
     { name = "RegisterItems", params = ["items: table"], returns = "table", description = "Adds ox-format item definitions at runtime." },
     { name = "SetMetadata", params = ["inv: integer|string", "slot: integer", "metadata: table"], returns = "nil", description = "Accepted and ignored: item metadata is not stored." },

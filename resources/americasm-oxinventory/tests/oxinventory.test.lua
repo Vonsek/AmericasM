@@ -7,3 +7,13 @@ if not result.ok then
     error("oxinventory SelfTest failed: " .. table.concat(result.failures or {}, "; "))
 end
 Test.assert((result.checks or 0) >= 25, "SelfTest ran its checks")
+
+-- Stash callbacks need a server-side session: no point and no server open means refused.
+Test.callServerExport("americasm-oxinventory", "RegisterStash", "sess_locker", "Locker", 5, 2000)
+local okCall, closed = Test.awaitCallback(3, "americasm-oxinventory:stash", "sess_locker")
+Test.assert(okCall and closed == nil, "a coord-less stash does not open for a bare client request")
+local okMove, moved = Test.awaitCallback(3, "americasm-oxinventory:move", "sess_locker", "bread", 1, true)
+Test.assert(okMove and moved == false, "moves into a stash without a session are refused")
+Test.callServerExport("americasm-oxinventory", "forceOpenInventory", 3, "stash", "sess_locker")
+local okOpen, opened = Test.awaitCallback(3, "americasm-oxinventory:stash", "sess_locker")
+Test.assert(okOpen and type(opened) == "table" and opened.id == "sess_locker", "a server-opened stash opens for its player")

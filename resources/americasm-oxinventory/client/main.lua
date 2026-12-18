@@ -101,7 +101,10 @@ local function openInventory(kind, data)
     if kind == "stash" then
         local id = type(data) == "table" and data.id or data
         if id ~= nil then
-            openStash(id)
+            -- The stash callback waits for the server, which needs a thread.
+            CreateThread(function()
+                openStash(id)
+            end)
         end
         return
     end
