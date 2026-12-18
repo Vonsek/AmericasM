@@ -121,7 +121,7 @@ fn select_listings(listings: Vec<ServerListing>) -> Vec<(ServerListing, String)>
             Some((l, endpoint))
         })
         .collect();
-    valid.sort_by(|a, b| b.0.players.cmp(&a.0.players));
+    valid.sort_by_key(|(l, _)| std::cmp::Reverse(l.players));
     valid.truncate(MAX_LISTED);
     valid
 }
