@@ -656,8 +656,31 @@ pub fn run_resource_tests_profiled(
     pool.insert(target_name.clone(), target_bundle);
 
     // Compute transitive dependency closure for target_name.
+    // A test file may ask for more resources with a `-- test-resources: a, b` line, for a
+    // resource that optionally talks to another one (and so does not depend on it).
+    let mut roots = vec![target_name.clone()];
+    if let Ok(entries) = fs::read_dir(target_dir.join("tests")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("lua") {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            for line in text.lines() {
+                if let Some(list) = line.trim().strip_prefix("-- test-resources:") {
+                    for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                        if !roots.iter().any(|r| r == name) {
+                            roots.push(name.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut closure: BTreeSet<String> = BTreeSet::new();
-    let mut stack = vec![target_name.clone()];
+    let mut stack = roots.clone();
     while let Some(cur) = stack.pop() {
         if !closure.insert(cur.clone()) {
             continue;
@@ -676,7 +699,7 @@ pub fn run_resource_tests_profiled(
         .iter()
         .filter_map(|n| pool.get(n).map(|b| (n.clone(), b.manifest.clone())))
         .collect();
-    let load_order = resolve_start_order(&manifests, std::slice::from_ref(&target_name))
+    let load_order = resolve_start_order(&manifests, &roots)
         .map_err(|e| format!("dependency resolution failed: {e}"))?;
 
     // Static & manifest conflict preflight across the target resource and its dependency closure,
