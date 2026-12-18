@@ -2219,7 +2219,7 @@ impl LuaScriptRuntime {
 
     /// Updates the cached server-authoritative player health read by `GetPlayerHealth(id)`.
     pub fn sync_player_healths(&self, healths: HashMap<PlayerId, f32>) {
-        self.bridge.lock().expect("bridge lock").player_healths = healths;
+        self.bridge.lock().unwrap_or_else(|e| e.into_inner()).player_healths = healths;
     }
 
     /// Updates cached player routing buckets for synchronous `GetPlayerRoutingBucket` reads.
