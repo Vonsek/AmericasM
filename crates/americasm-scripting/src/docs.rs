@@ -4816,13 +4816,13 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         params: &[
             DUI_PARAM,
             ApiParamDoc {
-                name: "json",
-                lua_type: "string",
-                description: "A JSON text.",
+                name: "message",
+                lua_type: "string|table",
+                description: "A JSON text (as in FiveM), or a table/object that is JSON-encoded for you.",
             },
         ],
         returns: "nil",
-        example: "SendDuiMessage(dui, json.encode({ channel = 3 }))",
+        example: "SendDuiMessage(dui, { channel = 3 })",
     },
     ApiDocEntry {
         name: "IsDuiAvailable",

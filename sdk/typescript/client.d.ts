@@ -1193,9 +1193,9 @@ declare function SetDuiUrl(this: void, dui: number, url: string): boolean;
 /**
  * Posts a JSON message to the DUI page (window 'message' event); held until the page has loaded.
  * @param dui - DUI id from CreateDui.
- * @param json - A JSON text.
+ * @param message - A JSON text (as in FiveM), or a table/object that is JSON-encoded for you.
  */
-declare function SendDuiMessage(this: void, dui: number, json: string): void;
+declare function SendDuiMessage(this: void, dui: number, message: string | Record<string, any>): void;
 
 /**
  * True while the DUI exists and belongs to this resource.

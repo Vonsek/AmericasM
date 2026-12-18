@@ -2228,8 +2228,8 @@ function SetDuiUrl(dui, url) end
 
 --- [client] Posts a JSON message to the DUI page (window 'message' event); held until the page has loaded.
 ---@param dui integer DUI id from CreateDui.
----@param json string A JSON text.
-function SendDuiMessage(dui, json) end
+---@param message string|table A JSON text (as in FiveM), or a table/object that is JSON-encoded for you.
+function SendDuiMessage(dui, message) end
 
 --- [client] True while the DUI exists and belongs to this resource.
 ---@param dui integer DUI id from CreateDui.

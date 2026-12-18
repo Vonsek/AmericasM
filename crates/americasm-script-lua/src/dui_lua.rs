@@ -160,7 +160,8 @@ fn mouse_button(name: Option<&str>) -> Option<u8> {
 
 /// A page pixel value from Lua, or `None` when it is not a finite number.
 fn pixels(v: f64) -> Option<i32> {
-    v.is_finite().then(|| v.clamp(-1_000_000.0, 1_000_000.0).round() as i32)
+    v.is_finite()
+        .then(|| v.clamp(-1_000_000.0, 1_000_000.0).round() as i32)
 }
 
 impl LuaScriptRuntime {
@@ -263,7 +264,14 @@ impl LuaScriptRuntime {
             let push = push.clone();
             globals.set(
                 "SendDuiMessage",
-                lua.create_function(move |_, (id, json): (u32, String)| {
+                lua.create_function(move |_, (id, payload): (u32, mlua::Value)| {
+                    // FiveM takes a JSON string; a table/object is encoded here.
+                    let json = match payload {
+                        mlua::Value::String(s) => s.to_str()?.to_owned(),
+                        other => crate::convert::lua_to_script_value(other, 0)?
+                            .to_json()
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?,
+                    };
                     if owned(id) && json.len() <= MAX_MESSAGE {
                         push(DuiOp::Message { id, json });
                     }
@@ -440,19 +448,17 @@ impl LuaScriptRuntime {
             let (target, push) = (target.clone(), push.clone());
             globals.set(
                 "SendDuiMouseWheel",
-                lua.create_function(
-                    move |_, (dui, dy, dx): (mlua::Value, f64, Option<f64>)| {
-                        if let (Some(id), Some(dy), Some(dx)) =
-                            (target(&dui), pixels(dy), pixels(dx.unwrap_or(0.0)))
-                        {
-                            push(DuiOp::Mouse {
-                                id,
-                                input: DuiMouse::Wheel { dx, dy },
-                            });
-                        }
-                        Ok(())
-                    },
-                )?,
+                lua.create_function(move |_, (dui, dy, dx): (mlua::Value, f64, Option<f64>)| {
+                    if let (Some(id), Some(dy), Some(dx)) =
+                        (target(&dui), pixels(dy), pixels(dx.unwrap_or(0.0)))
+                    {
+                        push(DuiOp::Mouse {
+                            id,
+                            input: DuiMouse::Wheel { dx, dy },
+                        });
+                    }
+                    Ok(())
+                })?,
             )?;
         }
         {
@@ -466,12 +472,14 @@ impl LuaScriptRuntime {
                     if args.len() < 24 {
                         return Ok(());
                     }
-                    let num = |i: usize| match &args[i] {
-                        mlua::Value::Integer(v) => Some(*v as f32),
-                        mlua::Value::Number(v) => Some(*v as f32),
-                        _ => None,
-                    }
-                    .filter(|v| v.is_finite());
+                    let num = |i: usize| {
+                        match &args[i] {
+                            mlua::Value::Integer(v) => Some(*v as f32),
+                            mlua::Value::Number(v) => Some(*v as f32),
+                            _ => None,
+                        }
+                        .filter(|v| v.is_finite())
+                    };
                     let text = |i: usize| match &args[i] {
                         mlua::Value::String(s) => s.to_str().ok().map(|s| s.to_owned()),
                         _ => None,
@@ -502,7 +510,10 @@ impl LuaScriptRuntime {
                     let Some(id) = st.textures.get(&key).copied() else {
                         return Ok(());
                     };
-                    let quad = st.poly_tris.get(&key).and_then(|prev| poly_quad(prev, &tri));
+                    let quad = st
+                        .poly_tris
+                        .get(&key)
+                        .and_then(|prev| poly_quad(prev, &tri));
                     if let Some(corners) = quad {
                         st.poly_tris.remove(&key);
                         drop(st);
@@ -563,6 +574,33 @@ mod tests {
             .into_iter()
             .map(|(_, op)| op)
             .collect()
+    }
+
+    #[test]
+    fn send_dui_message_accepts_string_and_table() {
+        let (rt, lua) = runtime_with("tv");
+        let id: u32 = lua
+            .load("return CreateDui('nui://tv/a.html', 64, 64)")
+            .eval::<u32>()
+            .ok()
+            .unwrap_or(0);
+        let _ = ops(&rt);
+        lua.load(&format!(
+            "SendDuiMessage({id}, '{{\"a\":1}}'); SendDuiMessage({id}, {{ channel = 3 }}); SendDuiMessage({id}, {{1,2}})"
+        ))
+        .exec()
+        .expect("exec");
+        let msgs: Vec<String> = ops(&rt)
+            .into_iter()
+            .filter_map(|o| match o {
+                DuiOp::Message { json, .. } => Some(json),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(msgs.len(), 3, "{msgs:?}");
+        assert_eq!(msgs[0], "{\"a\":1}");
+        assert_eq!(msgs[1], "{\"channel\":3}");
+        assert_eq!(msgs[2], "[1,2]");
     }
 
     #[test]
@@ -638,7 +676,12 @@ mod tests {
         };
         assert_eq!(
             corners,
-            [[2.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0], [2.0, 0.0, 0.0]]
+            [
+                [2.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0]
+            ]
         );
     }
 

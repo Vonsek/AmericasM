@@ -1083,17 +1083,17 @@ Loads another page into a DUI (same URL rules as CreateDui).
 SetDuiUrl(dui, 'nui://my-tv/html/off.html')
 ```
 
-### `SendDuiMessage(dui: integer, json: string) -> nil` (`client`)
+### `SendDuiMessage(dui: integer, message: string|table) -> nil` (`client`)
 
 Posts a JSON message to the DUI page (window 'message' event); held until the page has loaded.
 
 | Parameter | Type | Description |
 |---|---|---|
 | `dui` | `integer` | DUI id from CreateDui. |
-| `json` | `string` | A JSON text. |
+| `message` | `string|table` | A JSON text (as in FiveM), or a table/object that is JSON-encoded for you. |
 
 ```lua
-SendDuiMessage(dui, json.encode({ channel = 3 }))
+SendDuiMessage(dui, { channel = 3 })
 ```
 
 ### `IsDuiAvailable(dui: integer) -> boolean` (`client`)

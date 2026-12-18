@@ -13689,7 +13689,7 @@
     {
       "aliases": [],
       "category": "DUI",
-      "example": "SendDuiMessage(dui, json.encode({ channel = 3 }))",
+      "example": "SendDuiMessage(dui, { channel = 3 })",
       "name": "SendDuiMessage",
       "overloads": [],
       "params": [
@@ -13700,10 +13700,10 @@
           "type": "integer"
         },
         {
-          "description": "A JSON text.",
-          "name": "json",
+          "description": "A JSON text (as in FiveM), or a table/object that is JSON-encoded for you.",
+          "name": "message",
           "optional": false,
-          "type": "string"
+          "type": "string|table"
         }
       ],
       "returnValues": [],
