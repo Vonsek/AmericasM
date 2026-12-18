@@ -14361,8 +14361,18 @@ impl Server {
                     self.apply_client_strike_action(client_id, "chat flood", action);
                     return;
                 }
-                let trimmed = message.trim();
-                if let Some(rest) = trimmed.strip_prefix('/') {
+                // Escapes and hidden characters never reach the log or other players, and an
+                // empty message is dropped.
+                let cleaned = strip_hidden_text(&message);
+                let trimmed = cleaned.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                // A command name must follow the slash directly: "/ foo" is chat, not `foo`.
+                if let Some(rest) = trimmed
+                    .strip_prefix('/')
+                    .filter(|rest| !rest.starts_with(char::is_whitespace))
+                {
                     let mut parts = rest.split_whitespace();
                     if let Some(cmd) = parts.next() {
                         let args: Vec<String> = parts.map(str::to_owned).collect();
@@ -14399,6 +14409,7 @@ impl Server {
                         return;
                     }
                 }
+                let message = trimmed.to_owned();
                 tracing::info!(%client_id, %sender_name, %message, "[Chat]");
                 let mut recipients: Vec<PlayerId> = self.clients.keys().collect();
                 self.player_blocks.filter_text_recipients(
@@ -28519,6 +28530,48 @@ mod tests {
         assert!(server.scratch_resends.is_empty(), "poll refilled the budget");
         server.step(server.next_broadcast_at());
         assert_eq!(server.scratch_resends.len(), 3);
+    }
+
+    #[test]
+    fn servernet_chat_is_cleaned_and_empty_or_spaced_slash_is_not_a_command() {
+        use americasm_proto::ClientEvent;
+        let mut server = review_server();
+        let (sender, mut sender_cli) = review_connect(&mut server);
+        let (_peer, mut peer_cli) = review_connect(&mut server);
+        servernet_pump(&mut server, &mut [&mut sender_cli, &mut peer_cli]);
+        let _ = peer_cli.poll();
+        for (i, text) in ["  \u{1B}[31mhi\u{202E}  ", " \u{200B}\t ", "/ foo"]
+            .into_iter()
+            .enumerate()
+        {
+            server.handle_client_reliable(
+                sender,
+                ReliableMsg::Chat {
+                    sender_id: sender,
+                    sender_name: String::new(),
+                    message: text.to_owned(),
+                },
+                Instant::now() + Duration::from_secs(5 * i as u64),
+            );
+        }
+        let mut seen = Vec::new();
+        let until = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < until {
+            server.step(Instant::now());
+            let _ = sender_cli.poll();
+            for ev in peer_cli.poll().events {
+                if let ClientEvent::Chat {
+                    sender_id, message, ..
+                } = ev
+                    && sender_id == sender
+                {
+                    seen.push(message);
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(seen, vec!["hi".to_owned(), "/ foo".to_owned()]);
+        server.shutdown();
     }
 
     #[test]
