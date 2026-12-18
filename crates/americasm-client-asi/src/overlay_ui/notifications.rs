@@ -12,8 +12,7 @@ use std::ops::Range;
 use super::*;
 use crate::notification_center::{
     InboxFilter, MAX_ACTIVE_TOASTS, MAX_NOTIFICATION_HISTORY, NotificationCategory,
-    NotificationEntry, NotificationRequest, PushOutcome, ResourceNotificationMode,
-    current_utc_secs,
+    NotificationRequest, PushOutcome, ResourceNotificationMode, current_utc_secs,
 };
 use crate::pad_input::PadState;
 
@@ -1349,17 +1348,4 @@ pub(super) fn wrap_text_into(
     if out.is_empty() && !text.is_empty() {
         out.push(0..text.len());
     }
-}
-
-/// Helper verifying that `NotificationEntry` matches zero-alloc invariants when formatted.
-#[allow(dead_code)]
-pub fn format_entry_summary_into(entry: &NotificationEntry, out: &mut String) {
-    out.clear();
-    let _ = write!(
-        out,
-        "[{}] {}: {}",
-        entry.category.icon_badge(),
-        entry.title,
-        entry.body
-    );
 }

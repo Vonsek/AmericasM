@@ -252,11 +252,6 @@ static SCRIPT_THREAD_SEEN: AtomicBool = AtomicBool::new(false);
 /// callee-clobbered volatile `rcx` register!
 static ACTIVE_SCRIPT_TICK: AtomicBool = AtomicBool::new(true);
 
-#[allow(dead_code)]
-const PROTAGONIST_JASON_HASH: u64 = 0xfbf1_dae4_1545_b75d;
-#[allow(dead_code)]
-const PROTAGONIST_LUCIA_HASH: u64 = 0x6b13_b6b4_3f95_9856;
-
 /// Lock-free counter bumped by the optional AOB-resolved `weapon_fire_event_site` hook.
 static PENDING_LOCAL_SHOTS: AtomicU32 = AtomicU32::new(0);
 /// The local player's ped, for the fire hook: the fire call runs for every armed ped and
