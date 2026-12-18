@@ -12294,7 +12294,11 @@ impl Server {
         // refused at join and can still be picked in the Creator. A refused model becomes 0
         // (no model yet), the same as a client that sent none.
         let hello_ped_model = if ped_model != 0
-            && let Some(reason) = self.character_model_refusal(player_id, ped_model)
+            && let Some(reason) = self.character_model_refusal(
+                player_id,
+                ped_model,
+                persisted_char.as_ref().map(|a| a.ped_model),
+            )
         {
             tracing::warn!(
                 security_event = "hello_model_refused",
@@ -14492,7 +14496,12 @@ impl Server {
                 // Same model policy as character creation: a refused model is neither stored
                 // nor broadcast, so the player keeps the current model. Server scripts change
                 // models through `apply_script_appearance`, not through this message.
-                if let Some(reason) = self.character_model_refusal(client_id, ped_model) {
+                let saved_model = self
+                    .character_store
+                    .get(identity_id.as_str())
+                    .map(|rec| rec.appearance.ped_model);
+                if let Some(reason) = self.character_model_refusal(client_id, ped_model, saved_model)
+                {
                     tracing::warn!(
                         security_event = "set_model_refused",
                         %client_id,
@@ -15399,7 +15408,15 @@ impl Server {
                     self.apply_client_strike_action(client_id, "character create flood", action);
                     return;
                 }
-                let res = match self.character_model_refusal(client_id, req.appearance.ped_model) {
+                let saved_model = self
+                    .character_store
+                    .get(identity_id.as_str())
+                    .map(|rec| rec.appearance.ped_model);
+                let res = match self.character_model_refusal(
+                    client_id,
+                    req.appearance.ped_model,
+                    saved_model,
+                ) {
                     Some(reason) => CharacterResult {
                         accepted: false,
                         locked: false,
@@ -21346,17 +21363,30 @@ impl Server {
     }
 
     /// Why `ped_model` may not be this player's new character, or `None` when it may: one of
-    /// the four player bodies, an add-on model a running resource streams, or (with
+    /// the four player bodies, an add-on model a running resource streams that a server script
+    /// already gave this character (`saved_model`, the saved character's model), or (with
     /// `[characters] game_characters`) a listed game character whose group is open or for which
-    /// the player holds `character.group.<name>`.
-    fn character_model_refusal(&self, client_id: PlayerId, ped_model: u64) -> Option<String> {
+    /// the player holds `character.group.<name>`. A player cannot pick a streamed model
+    /// themselves.
+    fn character_model_refusal(
+        &self,
+        client_id: PlayerId,
+        ped_model: u64,
+        saved_model: Option<u64>,
+    ) -> Option<String> {
         use americasm_proto::ped_catalog::{is_creator_body, ped_model_info};
         if is_creator_body(ped_model) {
             return None;
         }
         let Some(info) = ped_model_info(ped_model) else {
             if self.resource_mgr.is_streamed_model(ped_model) {
-                return None;
+                if saved_model == Some(ped_model) {
+                    return None;
+                }
+                if !self.config.game_characters {
+                    return Some("this server only allows the player bodies".to_owned());
+                }
+                return Some("that character can only be given by the server".to_owned());
             }
             return Some("that character is not available on this server".to_owned());
         };
@@ -26316,7 +26346,7 @@ mod tests {
     }
 
     #[test]
-    fn set_model_takes_a_streamed_add_on_model_and_refuses_an_unknown_one() {
+    fn set_model_takes_a_streamed_model_only_when_a_script_assigned_it() {
         let root = std::env::temp_dir().join(format!(
             "americasm_addon_ped_{}_{}",
             std::process::id(),
@@ -26346,7 +26376,9 @@ mod tests {
         let _ = server.resource_mgr.refresh();
         server.resource_mgr.start("addon-peds").unwrap();
         let addon = americasm_proto::weapon_drops::rage9_model_key_u64("my_addon_ped");
+        let body = americasm_proto::ped_catalog::CREATOR_BODIES[0];
         let (pid, _c1) = review_connect(&mut server);
+        let identity = server.clients.get(&pid).unwrap().identity_id.as_str().to_owned();
         let mut now = server.started_at + Duration::from_secs(1);
         let mut set_model = |server: &mut Server, ped_model: u64| {
             now += Duration::from_secs(1);
@@ -26360,12 +26392,45 @@ mod tests {
             );
             server.clients.get(&pid).unwrap().ped_model
         };
+        let saved_as = |server: &mut Server, ped_model: u64| {
+            server.character_store =
+                crate::character_store::CharacterStore::from_records(vec![
+                    crate::character_store::CharacterRecord {
+                        cta_id: identity.clone(),
+                        locked: false,
+                        appearance: americasm_proto::CharacterAppearance {
+                            first_name: "Add".to_owned(),
+                            last_name: "On".to_owned(),
+                            ped_model,
+                            ..americasm_proto::CharacterAppearance::default()
+                        },
+                    },
+                ]);
+        };
         assert_eq!(set_model(&mut server, 0xdead_beef_cafe_babe), 0, "unknown model refused");
-        assert_eq!(set_model(&mut server, addon), addon, "streamed add-on model taken");
-        // Once the resource stops, its model is unknown again.
-        assert!(server.resource_mgr.stop("addon-peds").unwrap());
-        let body = americasm_proto::ped_catalog::CREATOR_BODIES[0];
+        // The player cannot pick a streamed model themselves.
+        assert_eq!(set_model(&mut server, addon), 0, "self-selected add-on model refused");
+        assert_eq!(
+            server.character_model_refusal(pid, addon, Some(body)).as_deref(),
+            Some("that character can only be given by the server")
+        );
+        // A server script gave the character the add-on model: the client's echo is taken.
+        saved_as(&mut server, addon);
+        assert_eq!(set_model(&mut server, addon), addon, "script-assigned add-on model taken");
+        // Without game characters, a self-selected add-on model gets the player-bodies refusal.
+        server.config.game_characters = false;
+        saved_as(&mut server, body);
         assert_eq!(set_model(&mut server, body), body);
+        assert_eq!(set_model(&mut server, addon), body, "refused without game characters");
+        assert_eq!(
+            server.character_model_refusal(pid, addon, Some(body)).as_deref(),
+            Some("this server only allows the player bodies")
+        );
+        assert_eq!(server.character_model_refusal(pid, addon, Some(addon)), None);
+        server.config.game_characters = true;
+        // Once the resource stops, its model is unknown again, even when saved.
+        saved_as(&mut server, addon);
+        assert!(server.resource_mgr.stop("addon-peds").unwrap());
         assert_eq!(set_model(&mut server, addon), body, "no longer streamed");
         server.shutdown();
         let _ = std::fs::remove_dir_all(root);
