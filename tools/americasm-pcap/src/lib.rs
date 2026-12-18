@@ -31,6 +31,9 @@ pub const MAX_PCAP_RECORD_PAYLOAD: usize = 4096;
 /// Maximum records allowed in a single `.ampcap` file.
 pub const MAX_PCAP_RECORDS: usize = 1_000_000;
 
+/// Maximum `.ampcap` file size read from disk (64 MiB), preventing OOM on untrusted inputs.
+pub const MAX_PCAP_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Record flag bit indicating payload contains a compact `TransformSample` (29 bytes).
 pub const PCAP_FLAG_TRANSFORM_SAMPLE: u8 = 1 << 0;
 
@@ -51,6 +54,8 @@ pub enum PcapError {
     TooManyRecords { count: usize, max: usize },
     #[error("record payload length {len} exceeds maximum {max}")]
     PayloadTooLarge { len: usize, max: usize },
+    #[error(".ampcap file size {len} bytes exceeds maximum {max} bytes")]
+    FileTooLarge { len: u64, max: u64 },
     #[error("unexpected {0} trailing byte(s) in .ampcap file")]
     TrailingBytes(usize),
     #[error("non-finite float encountered during replay")]
@@ -335,9 +340,27 @@ pub fn write_ampcap_file(path: &Path, file: &PcapFile) -> Result<(), PcapError> 
     Ok(())
 }
 
-/// Reads and parses a [`PcapFile`] from disk.
+/// Reads and parses a [`PcapFile`] from disk with a strict file size cap.
 pub fn read_ampcap_file(path: &Path) -> Result<PcapFile, PcapError> {
-    let bytes = fs::read(path)?;
+    use std::io::Read;
+
+    let file = fs::File::open(path)?;
+    let meta_len = file.metadata()?.len();
+    if meta_len > MAX_PCAP_FILE_BYTES {
+        return Err(PcapError::FileTooLarge {
+            len: meta_len,
+            max: MAX_PCAP_FILE_BYTES,
+        });
+    }
+    let mut bytes = Vec::with_capacity(meta_len as usize);
+    file.take(MAX_PCAP_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PCAP_FILE_BYTES {
+        return Err(PcapError::FileTooLarge {
+            len: bytes.len() as u64,
+            max: MAX_PCAP_FILE_BYTES,
+        });
+    }
     read_ampcap(&bytes)
 }
 
@@ -1207,6 +1230,31 @@ mod tests {
             jitter_report
                 .to_json()
                 .contains(&format!("\"jitter_ms\":{}", jitter_report.jitter_ms))
+        );
+    }
+
+    #[test]
+    fn read_ampcap_file_rejects_oversized_input() {
+        let dir = std::env::temp_dir().join(format!(
+            "americasm-pcap-oversize-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("huge.ampcap");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_PCAP_FILE_BYTES + 1).unwrap();
+        drop(file);
+
+        let err = read_ampcap_file(&path).expect_err("oversized .ampcap must be rejected");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(
+                err,
+                PcapError::FileTooLarge { len, max }
+                    if len == MAX_PCAP_FILE_BYTES + 1 && max == MAX_PCAP_FILE_BYTES
+            ),
+            "unexpected error: {err:?}"
         );
     }
 }
