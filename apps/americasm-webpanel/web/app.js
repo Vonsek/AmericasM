@@ -2224,12 +2224,14 @@
     if (!out) {
       return;
     }
-    const filtered = state.logs;
+    const search = byId("logs-message-search").value.trim().toLowerCase();
+    const filtered = search ? state.logs.filter(entry =>
+      String(entry.message || "").toLowerCase().includes(search)) : state.logs;
     byId("logs-older-btn").disabled = !state.logsHasMore;
     if (filtered.length === 0) {
       const empty = document.createElement("div");
       empty.className = "console-line sys";
-      empty.textContent = "No log entries match these filters.";
+      empty.textContent = search ? "No loaded log entries match this search." : "No log entries match these filters.";
       out.replaceChildren(empty);
       return;
     }
@@ -2624,6 +2626,7 @@
     state.logsTarget = String(ev.target.value || "").trim();
     resetLogs();
   });
+  byId("logs-message-search").addEventListener("input", renderLiveLogs);
   byId("logs-older-btn").addEventListener("click", function () {
     loadLogs(true);
   });

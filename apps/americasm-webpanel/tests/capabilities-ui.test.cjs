@@ -369,3 +369,30 @@ test("O07: UI enforces server capabilities for nav, player actions, and hot back
     "backup receipt must display returned backup path"
   );
 });
+
+test("searching fetched logs is case insensitive and does not request or discard log pages", async () => {
+  const env = createPanelEnv({ authenticated: true, username: "logs", role: "superadmin", capabilities: ["status.read", "logs.read", "console.execute"] }, {
+    "/api/logs?since=0&limit=100": { entries: [
+      { seq: 1, level: "WARN", target: "chat", message: "Failed to LOAD resource" },
+      { seq: 2, level: "INFO", target: "inventory", message: "Ready" },
+    ], latest_seq: 2, has_more: true },
+  });
+  await flushMicrotasks();
+  await env.navButtons.find(b => b.dataset.view === "console").click();
+  await flushMicrotasks();
+  const search = env.getOrCreate("logs-message-search");
+  const input = search.listeners.get("input");
+  assert.ok(input && input.length, "message search should be wired");
+  const before = env.fetchCalls.length;
+  search.value = "  load RESOURCE  ";
+  for (const fn of input) fn({ target: search });
+  assert.deepEqual(env.getOrCreate("live-logs-output").children.map(n => n.textContent), ["[--:--:--] [WARN] [chat] Failed to LOAD resource"]);
+  assert.equal(env.getOrCreate("logs-older-btn").disabled, false);
+  search.value = "unmatched";
+  for (const fn of input) fn({ target: search });
+  assert.match(env.getOrCreate("live-logs-output").children[0].textContent, /No loaded log entries match/);
+  search.value = "";
+  for (const fn of input) fn({ target: search });
+  assert.equal(env.getOrCreate("live-logs-output").children.length, 2);
+  assert.equal(env.fetchCalls.length, before);
+});
