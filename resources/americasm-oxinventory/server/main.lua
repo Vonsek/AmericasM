@@ -137,7 +137,7 @@ local function ownedStash(template, owner)
     end
     stash = {
         id = key, label = template.label, slots = template.slots, maxWeight = template.maxWeight,
-        groups = template.groups, coords = template.coords, items = {}, type = "stash",
+        groups = template.groups, coords = template.coords, owned = true, items = {}, type = "stash",
     }
     if type(GetResourceKvpString) == "function" then
         local ok, text = pcall(GetResourceKvpString, KVP_PREFIX .. key)
@@ -594,9 +594,9 @@ local function playerStash(src, id)
     return stash
 end
 
--- A stash is used only in a session: the server opened it for the player, or the player stood at
--- its registered point. Moves then need the player still near that point.
-local STASH_REACH, STASH_SESSION_SECONDS = 8.0, 600
+-- A stash is used only in a session: the server opened it for the player, the player stood at
+-- its registered point, or its group or owner rule passed. Moves then need the player still near that point.
+local STASH_REACH, STASH_SESSION_SECONDS = 10.0, 600
 local stashSessions = {} -- [src] = { id, x, y, z, at }
 
 local function coordsOf(src)
@@ -636,6 +636,12 @@ local function clientMayOpen(src, stash)
     end
     if stash.coords ~= nil and within(me, stash.coords, STASH_REACH) then
         stashSessions[src] = { id = stash.id, x = stash.coords.x, y = stash.coords.y, z = stash.coords.z, at = os.time() }
+        return true
+    end
+    -- Like ox_inventory: a stash with a group or owner rule opens from the client once that rule
+    -- passed (playerStash checked it); the session starts where the player stands.
+    if stash.groups ~= nil or stash.owned == true then
+        stashSessions[src] = { id = stash.id, x = me.x, y = me.y, z = me.z, at = os.time() }
         return true
     end
     return false
