@@ -72909,7 +72909,7 @@
           "returns": "integer?"
         },
         {
-          "description": "Registers a stash; contents are kept in resource KVP.",
+          "description": "Registers a stash; contents are kept in resource KVP. With coords a client standing there may open it, as may a client that passes its groups or owner rule; a stash with none of these opens only through forceOpenInventory.",
           "name": "RegisterStash",
           "parameters": [
             {
@@ -72941,6 +72941,11 @@
               "name": "groups",
               "optional": true,
               "type": "table"
+            },
+            {
+              "name": "coords",
+              "optional": true,
+              "type": "table"
             }
           ],
           "params": [
@@ -72949,7 +72954,8 @@
             "slots?: integer",
             "maxWeight?: integer",
             "owner?: boolean|string",
-            "groups?: table"
+            "groups?: table",
+            "coords?: table"
           ],
           "returnValues": [],
           "returns": "nil"
@@ -78962,7 +78968,31 @@
           "returns": "table?"
         },
         {
-          "description": "The closest spawned owned vehicle to a player within the radius: plate, net id, owner, distance.",
+          "description": "The spawned owned vehicle with that network id: plate, net id, owner, locked.",
+          "name": "SpawnedByNetId",
+          "parameters": [
+            {
+              "name": "netId",
+              "optional": false,
+              "type": "integer"
+            }
+          ],
+          "params": [
+            "netId: integer"
+          ],
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": true,
+              "type": "table",
+              "variadic": false
+            }
+          ],
+          "returns": "table?"
+        },
+        {
+          "description": "The closest spawned owned vehicle to a player within the radius: plate, net id, owner, distance, occupied.",
           "name": "NearestSpawned",
           "parameters": [
             {
