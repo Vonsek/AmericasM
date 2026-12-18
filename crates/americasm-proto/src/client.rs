@@ -3942,7 +3942,9 @@ impl ClientTransport {
                 );
             }
             ReliableMsg::ResourceManifest(manifest) => {
-                const MAX_MANIFEST_RESOURCES: usize = 128;
+                // Big roleplay servers run 150-300 resources; every running resource sends a
+                // manifest, so a lower cap silently left the last ones without client files.
+                const MAX_MANIFEST_RESOURCES: usize = 1024;
                 const MAX_MANIFEST_FILES_PER_RESOURCE: usize = 1024;
                 if manifest.total_chunks == 0 || manifest.chunk_index >= manifest.total_chunks {
                     tracing::warn!(
@@ -3958,8 +3960,14 @@ impl ClientTransport {
                         .authenticated_manifests
                         .contains_key(&manifest.resource)
                 {
+                    tracing::warn!(
+                        resource = %manifest.resource,
+                        limit = MAX_MANIFEST_RESOURCES,
+                        "dropping ResourceManifest: too many resources, its client files will not load"
+                    );
                     return;
                 }
+                let resource_name = manifest.resource.clone();
                 let incoming_meta = ManifestAssemblyMeta {
                     revision: manifest.revision,
                     total_chunks: manifest.total_chunks,
@@ -3984,6 +3992,13 @@ impl ClientTransport {
                             || entry.contains_key(&file.path)
                         {
                             entry.insert(file.path, (file.blake3, file.size));
+                        } else {
+                            tracing::warn!(
+                                resource = %resource_name,
+                                path = %file.path,
+                                limit = MAX_MANIFEST_FILES_PER_RESOURCE,
+                                "dropping ResourceManifest file: too many files in one resource"
+                            );
                         }
                     }
                 } else {
@@ -4008,6 +4023,13 @@ impl ClientTransport {
                             || entry.contains_key(&file.path)
                         {
                             entry.insert(file.path, (file.blake3, file.size));
+                        } else {
+                            tracing::warn!(
+                                resource = %resource_name,
+                                path = %file.path,
+                                limit = MAX_MANIFEST_FILES_PER_RESOURCE,
+                                "dropping ResourceManifest file: too many files in one resource"
+                            );
                         }
                     }
                 }
