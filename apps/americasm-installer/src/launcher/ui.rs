@@ -50,6 +50,10 @@ pub enum Id {
     Resume,
     HomeServer(usize),
     NewsTab(usize),
+    StoreCategory(americasm_installer::hub::community_store::Category),
+    StorePage(u32),
+    StoreRefresh,
+    StoreOpen(u64),
     Filter(u8),
     /// A language pill (`hub::language::LANGUAGE_FILTERS`).
     LangFilter(u8),

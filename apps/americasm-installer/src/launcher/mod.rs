@@ -27,6 +27,7 @@ use americasm_installer::hub::alerts::{
     availability_alerts_path_for_target, load_alert_config, save_alert_config,
 };
 use americasm_installer::hub::catalog::canonical_endpoint_key;
+use americasm_installer::hub::community_store::{self, CatalogPage, Category};
 use americasm_installer::hub::language::{LANGUAGE_FILTERS, LanguageFilter};
 use americasm_installer::hub::media::{
     MEDIA_FETCH_TIMEOUT, default_media_cache_dir, fetch_server_media_bytes,
@@ -103,6 +104,7 @@ const WM_APP_CACHE_SCAN: u32 = WM_APP + 46;
 const WM_APP_SERVER_INFO: u32 = WM_APP + 47;
 const WM_APP_BUG_REPORTS: u32 = WM_APP + 48;
 const WM_APP_DIRECT_INFO: u32 = WM_APP + 49;
+const WM_APP_STORE: u32 = WM_APP + 50;
 
 const TIMER_CARET: usize = 3102;
 const TIMER_TOAST: usize = 3103;
@@ -127,6 +129,7 @@ pub enum Page {
     Servers,
     Detail,
     Direct,
+    Store,
     Settings,
 }
 
@@ -470,6 +473,10 @@ pub struct State {
     pub news: NewsFeed,
     news_rx: Option<Receiver<Result<NewsFeed, String>>>,
     pub news_tab: usize,
+    pub store_category: Category,
+    pub store_page: u32,
+    pub store_catalog: Option<Result<CatalogPage, String>>,
+    pub store_rx: Option<Receiver<Result<CatalogPage, String>>>,
     pub preflight: PreflightReport,
     preflight_rx: Option<Receiver<PreflightReport>>,
     pub media: HashMap<String, Media>,
@@ -690,6 +697,10 @@ impl State {
             news: load_initial_news(default_news_cache_path().as_deref()),
             news_rx: None,
             news_tab: 0,
+            store_category: Category::All,
+            store_page: 1,
+            store_catalog: None,
+            store_rx: None,
             preflight: PreflightReport::checking(),
             preflight_rx: None,
             media: HashMap::new(),
@@ -1224,6 +1235,46 @@ impl State {
         if changed {
             self.invalidate();
         }
+    }
+
+    fn load_store(&mut self, category: Category, page: u32) {
+        if self.store_rx.is_some() {
+            return;
+        }
+        self.store_category = category;
+        self.store_page = page.clamp(1, 500);
+        self.store_catalog = None;
+        self.scroll.insert(Page::Store, (0.0, 0.0));
+        let (tx, rx) = mpsc::channel();
+        let hwnd = self.hwnd as usize;
+        let page = self.store_page;
+        match std::thread::Builder::new()
+            .name("community-store".into())
+            .spawn(move || {
+                let result =
+                    community_store::fetch_catalog(category, page).map_err(|e| e.to_string());
+                if tx.send(result).is_ok() {
+                    unsafe { PostMessageW(hwnd as HWND, WM_APP_STORE, 0, 0) };
+                }
+            }) {
+            Ok(_) => self.store_rx = Some(rx),
+            Err(e) => self.store_catalog = Some(Err(e.to_string())),
+        }
+        self.invalidate();
+    }
+
+    fn apply_store(&mut self) {
+        let Some(rx) = &self.store_rx else { return };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("The catalog request ended unexpectedly.".to_owned())
+            }
+        };
+        self.store_catalog = Some(result);
+        self.store_rx = None;
+        self.invalidate();
     }
 
     fn apply_news(&mut self) {
@@ -1801,6 +1852,9 @@ impl State {
         self.anim.forget_rows();
         if self.focus.as_ref().is_some_and(Id::is_input) {
             self.focus = None;
+        }
+        if page == Page::Store && self.store_catalog.is_none() {
+            self.load_store(self.store_category, self.store_page);
         }
         if page == Page::Direct {
             self.focus = Some(Id::DirectInput);
@@ -2973,6 +3027,14 @@ impl State {
                 }
             }
             Id::NewsTab(i) => self.news_tab = i,
+            Id::StoreCategory(category) => self.load_store(category, 1),
+            Id::StorePage(page) => self.load_store(self.store_category, page),
+            Id::StoreRefresh => self.load_store(self.store_category, self.store_page),
+            Id::StoreOpen(id) => {
+                if !self.shell_open("open", &community_store::detail_url(id)) {
+                    self.toast("Couldn't open the community resource.", ToastKind::Error);
+                }
+            }
             Id::Filter(i) => {
                 self.filter = usize::from(i).min(FILTERS.len() - 1);
                 self.scroll.insert(Page::Servers, (0.0, 0.0));
@@ -3655,13 +3717,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         }
                     }
                     TIMER_TOAST => st.tick_toasts(),
-                    TIMER_POLL => st.refresh_servers(),
+                    TIMER_POLL => {
+                        st.apply_store();
+                        st.refresh_servers();
+                    }
                     _ => {}
                 }
                 0
             }
             WM_APP_REFRESH => {
                 st.apply_updates();
+                0
+            }
+            WM_APP_STORE => {
+                st.apply_store();
                 0
             }
             WM_APP_NEWS => {

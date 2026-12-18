@@ -1,4 +1,4 @@
-//! Painting for the sidebar, the five pages, alerts and toasts.
+//! Painting for the sidebar, launcher pages, alerts and toasts.
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -305,6 +305,7 @@ pub fn paint(st: &mut State, g: &mut Gfx) {
         Page::Servers => servers(st, g, y0),
         Page::Detail => detail(st, g, y0),
         Page::Direct => direct(st, g, y0),
+        Page::Store => store_page(st, g, y0),
         Page::Settings => settings(st, g, y0),
     };
     g.alpha = 1.0;
@@ -616,10 +617,11 @@ fn rail(st: &mut State, g: &mut Gfx, h: f32, rw: f32) {
         y += 24.0;
     }
 
-    let items: [(Page, &str, Icon); 4] = [
+    let items: [(Page, &str, Icon); 5] = [
         (Page::Home, "Home", Icon::Home),
         (Page::Servers, "Servers", Icon::Globe),
         (Page::Direct, "Direct Connect", Icon::Link),
+        (Page::Store, "Resources", Icon::Folder),
         (Page::Settings, "Settings", Icon::Sliders),
     ];
     let active_page = if st.page == Page::Detail {
@@ -822,6 +824,7 @@ fn topbar(st: &mut State, g: &mut Gfx, main_x: f32, main_w: f32, solid: f32) {
             Page::Servers => "Server Browser",
             Page::Detail => "Server Details",
             Page::Direct => "Direct Connect",
+            Page::Store => "Resources",
             Page::Settings => "Settings",
         };
         let title_t = T::new(15.5, Weight::Semi);
@@ -4430,6 +4433,196 @@ fn settings(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         TEXT_3,
     );
     y + 60.0 - y0
+}
+
+fn store_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
+    use americasm_installer::hub::community_store::Category;
+
+    let (x, w) = content_column(st, 860.0);
+    let mut y = y0 + 32.0;
+    g.text(
+        "Community resources",
+        R::new(x, y, w, 40.0),
+        left(ts::H1),
+        WHITE,
+    );
+    y += 46.0;
+    y += wrapped(
+        g,
+        "Browse scripts, maps and vehicles shared by their authors. Open a listing for source files, instructions and comments. Installation, updates, removal, dependencies, ratings and purchases are unavailable in the launcher.",
+        x,
+        y,
+        w,
+        ts::BODY,
+        TEXT_2,
+    ) + 22.0;
+
+    let loading = st.store_rx.is_some();
+    let mut bx = x;
+    for (category, label) in Category::CHOICES {
+        let bw = ui::button_width(g, label, false);
+        let r = R::new(bx, y, bw, 36.0);
+        let kind = if category == st.store_category {
+            BtnKind::Primary
+        } else {
+            BtnKind::Secondary
+        };
+        if loading {
+            ui::paint_button(
+                g,
+                r,
+                &Btn {
+                    label,
+                    icon: None,
+                    kind,
+                    hover: 0.0,
+                    press: 0.0,
+                    focus: false,
+                    enabled: false,
+                },
+            );
+        } else {
+            button(st, g, Id::StoreCategory(category), r, label, None, kind);
+        }
+        bx += bw + 8.0;
+    }
+    if !loading {
+        button_rtl(
+            st,
+            g,
+            Id::StoreRefresh,
+            x + w,
+            y,
+            36.0,
+            "Refresh",
+            Some(Icon::Refresh),
+            BtnKind::Ghost,
+        );
+    }
+    y += 52.0;
+
+    match st.store_catalog.clone() {
+        None if loading => {
+            g.text(
+                "Loading resources…",
+                R::new(x, y, w, 28.0),
+                left(ts::BODY),
+                TEXT_2,
+            );
+            y += 28.0;
+        }
+        None => {
+            g.text(
+                "Choose a category to browse.",
+                R::new(x, y, w, 28.0),
+                left(ts::BODY),
+                TEXT_2,
+            );
+            y += 28.0;
+        }
+        Some(Err(_)) => {
+            y += wrapped(
+                g,
+                "Couldn't load the resource catalog. Use Refresh to try again.",
+                x,
+                y,
+                w,
+                ts::BODY,
+                WARN,
+            );
+        }
+        Some(Ok(page)) => {
+            g.text(
+                &format!(
+                    "{} resources · Page {} of {}",
+                    page.total, page.page, page.pages
+                ),
+                R::new(x, y, w - 190.0, 36.0),
+                left(ts::SMALL),
+                TEXT_2,
+            );
+            let mut right = x + w;
+            if page.page < page.pages {
+                right = button_rtl(
+                    st,
+                    g,
+                    Id::StorePage(page.page + 1),
+                    right,
+                    y,
+                    36.0,
+                    "Next",
+                    None,
+                    BtnKind::Secondary,
+                ) - 8.0;
+            }
+            if page.page > 1 {
+                button_rtl(
+                    st,
+                    g,
+                    Id::StorePage(page.page - 1),
+                    right,
+                    y,
+                    36.0,
+                    "Previous",
+                    None,
+                    BtnKind::Secondary,
+                );
+            }
+            y += 48.0;
+            if page.items.is_empty() {
+                g.text(
+                    "No resources on this page.",
+                    R::new(x, y, w, 28.0),
+                    left(ts::BODY),
+                    TEXT_2,
+                );
+                y += 28.0;
+            }
+            for item in page.items {
+                let mut meta = format!("{} · {}", item.category, item.author);
+                if let Some(version) = &item.version {
+                    meta.push_str(&format!(" · Version {version}"));
+                } else {
+                    meta.push_str(" · Version unspecified");
+                }
+                if let Some(stars) = item.github_stars {
+                    meta.push_str(&format!(" · {stars} GitHub stars"));
+                }
+                meta.push_str(&format!(" · {} comments", item.comments));
+                let inner = w - 36.0;
+                let (_, summary_height) = g.measure(&item.summary, ts::BODY, inner);
+                let r = R::new(x, y, w, 104.0 + summary_height);
+                g.round(r, 8.0, BG_SURFACE);
+                g.round_stroke(r, 8.0, BORDER, 1.0);
+                g.text(
+                    &item.title,
+                    R::new(x + 18.0, y + 12.0, inner - 170.0, 24.0),
+                    left(ts::H3),
+                    WHITE,
+                );
+                button_rtl(
+                    st,
+                    g,
+                    Id::StoreOpen(item.id),
+                    x + w - 18.0,
+                    y + 12.0,
+                    36.0,
+                    "View listing",
+                    Some(Icon::Link),
+                    BtnKind::Secondary,
+                );
+                g.text(
+                    &meta,
+                    R::new(x + 18.0, y + 50.0, inner, 22.0),
+                    left(ts::SMALL),
+                    TEXT_2,
+                );
+                wrapped(g, &item.summary, x + 18.0, y + 78.0, inner, ts::BODY, TEXT);
+                y += r.h + 12.0;
+            }
+        }
+    }
+    y + 32.0 - y0
 }
 
 fn group(g: &mut Gfx, title: &str, x: f32, y: f32, w: f32) -> f32 {
