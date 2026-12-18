@@ -177,6 +177,12 @@ pub const COMMANDS: &[CommandSpec] = &[
     ),
     cmd("openlog", "openlog", "Open the client log in the text editor", false),
     cmd(
+        "bug",
+        "bug <what happened>",
+        "Report a bug to the developers with a screenshot and your game logs (no name, IP or player ID)",
+        false,
+    ),
+    cmd(
         "connect",
         "connect <host>",
         "Join a server (host or host:port)",

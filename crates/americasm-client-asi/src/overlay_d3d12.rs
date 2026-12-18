@@ -339,6 +339,36 @@ pub fn photo_mode_state() -> (bool, bool) {
 }
 
 /// Returns `true` while the game's native frontend / pause menu is active.
+/// When the `F8` console should open on a `bug ` line ("Report a bug" on the pause menu). It
+/// waits a moment, so the menu's B press goes through before the console takes the input.
+static BUG_PROMPT_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// "Report a bug" was clicked on the pause menu.
+pub fn request_bug_prompt() {
+    if let Ok(mut at) = BUG_PROMPT_AT.lock() {
+        *at = Some(std::time::Instant::now() + std::time::Duration::from_millis(400));
+    }
+}
+
+/// True once, when the console should open for a bug report.
+fn take_bug_prompt() -> bool {
+    let Ok(mut at) = BUG_PROMPT_AT.try_lock() else {
+        return false;
+    };
+    match *at {
+        Some(t) if std::time::Instant::now() >= t && !is_game_paused() => {
+            *at = None;
+            true
+        }
+        // The menu didn't close (the press was lost): give up after a few seconds.
+        Some(t) if t.elapsed() > std::time::Duration::from_secs(4) => {
+            *at = None;
+            false
+        }
+        _ => false,
+    }
+}
+
 pub fn is_game_paused() -> bool {
     GAME_PAUSED.load(Ordering::Acquire)
 }
@@ -2326,6 +2356,9 @@ mod d3d12_backend {
                     return true;
                 };
                 st.drain_messages();
+                if super::take_bug_prompt() {
+                    st.ui.open_bug_prompt();
+                }
                 st.ui.poll_directory_results();
                 // F8 console: sequences whose `wait` ended and commands binds produced.
                 let console_cmds = st.ui.tick_dev_console(std::time::Instant::now());
@@ -2437,7 +2470,21 @@ mod d3d12_backend {
             // Clip the blend to the boxes the texture holds (and to the swapchain): the canvas
             // content, or the content of the last upload while a deferred one waits.
             let draw_rects = comp.uploaded_content.clipped(desc.Width, desc.Height);
-            let qa_capture_req = poll_qa_capture_request();
+            // A player's bug report wants this frame first; the QA capture waits a frame.
+            // Only 4-byte formats: the copy's row pitch assumes 4 bytes a pixel.
+            let four_byte = [
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+            ]
+            .contains(&desc.Format);
+            let qa_capture_req = if four_byte && crate::player_report::want_shot() {
+                Some(CaptureOut::BugReport)
+            } else {
+                poll_qa_capture_request().map(CaptureOut::Bmp)
+            };
             if !do_gpu_upload && draw_rects.is_empty() && qa_capture_req.is_none() {
                 // A fully transparent overlay with nothing new: no GPU work at all this frame.
                 crate::perf_stats::record_overlay_idle_frame();
@@ -2591,7 +2638,7 @@ mod d3d12_backend {
                 u32,
                 u32,
                 DXGI_FORMAT,
-                std::path::PathBuf,
+                CaptureOut,
             )> = None;
             if !touch_bb {
                 // Upload only: the backbuffer stays untouched in PRESENT.
@@ -2693,7 +2740,10 @@ mod d3d12_backend {
                 if let Some((rb, rw, rh, pitch, fmt, out_path)) = qa_readback
                     && wait_for_fence_value(&comp.fence, comp.fence_event, fence_val)
                 {
-                    save_readback_bmp(&rb, rw, rh, pitch, fmt, &out_path);
+                    match out_path {
+                        CaptureOut::Bmp(p) => save_readback_bmp(&rb, rw, rh, pitch, fmt, &p),
+                        CaptureOut::BugReport => store_bug_report_shot(&rb, rw, rh, pitch, fmt),
+                    }
                 }
             }
         }
@@ -2761,6 +2811,55 @@ mod d3d12_backend {
             safe.parent().map(std::path::Path::to_path_buf)
         })
         .as_ref()
+    }
+
+    /// Where a captured frame goes.
+    enum CaptureOut {
+        /// QA capture: a full-size BMP at this path.
+        Bmp(std::path::PathBuf),
+        /// "Report a bug": scaled down and handed to [`crate::player_report`].
+        BugReport,
+    }
+
+    /// Scales the captured frame for a player's bug report (the JPEG is made off this thread).
+    unsafe fn store_bug_report_shot(
+        rb: &ID3D12Resource,
+        width: u32,
+        height: u32,
+        row_pitch: u32,
+        fmt: DXGI_FORMAT,
+    ) {
+        use crate::player_report::PixelLayout;
+        let layout = if fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB {
+            PixelLayout::Bgra8
+        } else if fmt == DXGI_FORMAT_R10G10B10A2_UNORM {
+            PixelLayout::Rgb10A2
+        } else if fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB {
+            PixelLayout::Rgba8
+        } else {
+            // HDR float formats and the like: the report goes without a picture.
+            return;
+        };
+        let mut mapped: *mut c_void = ptr::null_mut();
+        // SAFETY: `rb` is a committed READBACK buffer whose GPU copy fence has completed.
+        if unsafe { rb.Map(0, None, Some(&mut mapped)) }.is_err() || mapped.is_null() {
+            return;
+        }
+        let len = row_pitch as usize * height as usize;
+        // SAFETY: the readback buffer holds `row_pitch * height` bytes (see its creation).
+        let src = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), len) };
+        let shot = crate::player_report::scale_frame(
+            src,
+            width,
+            height,
+            row_pitch as usize,
+            layout,
+            crate::player_report::SHOT_MAX_W,
+        );
+        unsafe { rb.Unmap(0, None) };
+        if let Some(s) = shot {
+            crate::player_report::store_shot(s);
+        }
     }
 
     fn poll_qa_capture_request() -> Option<std::path::PathBuf> {

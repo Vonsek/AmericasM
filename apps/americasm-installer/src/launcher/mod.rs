@@ -451,6 +451,10 @@ pub struct State {
     pub crash_notice: Option<americasm_installer::session_health::CrashNotice>,
     /// "Send this crash" running on a worker thread.
     crash_send_rx: Option<Receiver<Result<(), String>>>,
+    /// "Report a bug" (Settings → Help): what the player is writing.
+    pub bug_note: TextBox,
+    /// "Report a bug" requests (the game's and the launcher's own) being sent.
+    player_send_rx: Option<Receiver<(americasm_installer::bug_report::PlayerOutcome, bool)>>,
     pub onboarding_dismissed: bool,
     pub onboarding_active: bool,
     pub force_show_onboarding: bool,
@@ -666,6 +670,8 @@ impl State {
                 })
             },
             crash_send_rx: None,
+            bug_note: TextBox::default(),
+            player_send_rx: None,
             onboarding_dismissed,
             onboarding_active: false,
             force_show_onboarding: false,
@@ -813,6 +819,103 @@ impl State {
         self.start_local_resource_cache_scan();
         self.refresh_servers();
         self.start_bug_reports();
+        self.send_player_reports(false);
+    }
+
+    /// Sends the "Report a bug" requests waiting in the outbox (the game's, left when it couldn't
+    /// send them itself, and the launcher's own). `asked` is true when the player just pressed
+    /// Send here, so a failure is shown.
+    fn send_player_reports(&mut self, asked: bool) {
+        use americasm_installer::bug_report;
+        if self.player_send_rx.is_some() {
+            return;
+        }
+        let layouts: Vec<AppDataLayout> = AppDataLayout::resolve().into_iter().collect();
+        let (mps, logs, plays) = bug_report::player_paths(&layouts, self.target_dir.as_deref());
+        if !asked
+            && mps
+                .iter()
+                .all(|d| bug_report::player_requests(d).is_empty())
+        {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.player_send_rx = Some(rx);
+        let hwnd = self.hwnd as usize;
+        std::thread::spawn(move || {
+            let out = bug_report::send_player_outbox(&mps, &logs, &plays, &bug_report::send_report);
+            let _ = tx.send((out, asked));
+            unsafe {
+                PostMessageW(hwnd as HWND, WM_APP_BUG_REPORTS, 0, 0);
+            }
+        });
+    }
+
+    /// "Report a bug" → Send in Settings → Help.
+    fn submit_bug_note(&mut self) {
+        use americasm_installer::bug_report;
+        let note = self.bug_note.text.trim().to_owned();
+        if note.chars().count() < 4 {
+            self.toast("Write a few words about the bug first.", ToastKind::Error);
+            return;
+        }
+        if self.player_send_rx.is_some() {
+            return;
+        }
+        let Some(layout) = AppDataLayout::resolve() else {
+            self.toast("Couldn't save the bug report.", ToastKind::Error);
+            return;
+        };
+        let version = self
+            .target_dir
+            .as_deref()
+            .map(americasm_installer::updater::read_installed_version)
+            .unwrap_or_default();
+        match bug_report::write_player_request(&layout.data_mp_dir, &note, "", &version, None) {
+            Ok(_) => {
+                self.bug_note = TextBox::default();
+                self.send_player_reports(true);
+            }
+            Err(e) => self.toast(
+                format!("Couldn't save the bug report: {e}"),
+                ToastKind::Error,
+            ),
+        }
+        self.invalidate();
+    }
+
+    /// "Report a bug" is on its way.
+    pub fn bug_note_sending(&self) -> bool {
+        self.player_send_rx.is_some()
+    }
+
+    fn apply_player_send(&mut self) {
+        let Some(rx) = &self.player_send_rx else {
+            return;
+        };
+        let Ok((out, asked)) = rx.try_recv() else {
+            return;
+        };
+        self.player_send_rx = None;
+        if out.sent > 0 {
+            self.toast(
+                if out.sent == 1 {
+                    "Bug report sent to the developers. Thanks for helping!".to_owned()
+                } else {
+                    format!(
+                        "Sent {} bug reports to the developers. Thanks for helping!",
+                        out.sent
+                    )
+                },
+                ToastKind::Success,
+            );
+        } else if asked && let Some(e) = &out.error {
+            self.toast(
+                format!("Couldn't send the bug report now ({e}). It goes out on the next start."),
+                ToastKind::Error,
+            );
+        }
+        self.invalidate();
     }
 
     /// Launcher app folder plus the log and crash-log files the game may have written.
@@ -953,6 +1056,7 @@ impl State {
 
     fn apply_bug_reports(&mut self) {
         self.apply_crash_send();
+        self.apply_player_send();
         let Some(rx) = &self.bug_rx else { return };
         let Ok(out) = rx.try_recv() else { return };
         self.bug_rx = None;
@@ -2264,6 +2368,7 @@ impl State {
             Some(Id::WhitelistDisplayName) => {
                 self.whitelist.as_mut().map(|w| &mut w.display_name)
             }
+            Some(Id::BugNoteInput) => Some(&mut self.bug_note),
             Some(Id::WhitelistTextField(idx)) => self.whitelist.as_mut().and_then(|w| {
                 match w.answers.get_mut(idx) {
                     Some(WhitelistAnswer::Text(tb)) => Some(tb),
@@ -2963,6 +3068,11 @@ impl State {
             Id::CrashNoticeCopy | Id::CrashNoticeSend | Id::CrashNoticeClose => {
                 self.crash_notice_action(id)
             }
+            Id::BugNoteInput => {
+                self.focus = Some(Id::BugNoteInput);
+                self.start_caret();
+            }
+            Id::BugNoteSend => self.submit_bug_note(),
             Id::Recent(i) => {
                 if let Some(e) = self.recents().get(i).map(|e| e.endpoint.clone()) {
                     self.connect(&e);
@@ -3648,6 +3758,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     VK_ESCAPE => st.on_escape(),
                     VK_RETURN => match st.focus.clone() {
                         Some(Id::DirectInput) => st.click(Id::Connect),
+                        Some(Id::BugNoteInput) => st.click(Id::BugNoteSend),
                         Some(Id::Search) => {}
                         Some(id) if st.focus_visible => st.click(id),
                         _ => {}

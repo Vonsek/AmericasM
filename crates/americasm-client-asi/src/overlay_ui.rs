@@ -1142,6 +1142,8 @@ pub enum HitAction {
     ConsoleLog,
     /// F8 console: copies the whole log.
     ConsoleCopyAll,
+    /// "Report bug" in the console's prompt bar: starts a `bug ` line.
+    ConsoleReportBug,
     /// Resource monitor: close, fold, grab the title bar, sort by a column, anything else.
     ResmonClose,
     ResmonFold,
@@ -1238,6 +1240,8 @@ pub enum OverlayCommand {
     ExportDiagnostics,
     /// Opens the client log in the text editor.
     OpenLog,
+    /// "Report a bug" (`bug <text>` in F8): the player's line and the server they're on.
+    ReportBug { note: String, server: String },
     /// Unblockable `Shift+Esc` emergency escape hatch releasing WebView2 NUI focus & cursor.
     EmergencyReleaseNuiFocus,
     /// Game client window moved or resized (`WM_SIZE` / `WM_MOVE`) -> resize WebView2 child HWND.
@@ -4700,6 +4704,13 @@ impl StandaloneOverlayUi {
                 self.copy_console_all(now);
                 None
             }
+            HitAction::ConsoleReportBug => {
+                self.console_input = "bug ".to_owned();
+                self.push_console_log(
+                    "Say what went wrong after \"bug \" and press Enter. A screenshot and your game logs go with it.",
+                );
+                None
+            }
             HitAction::ResmonClose => self.execute_console_command("resmon false"),
             HitAction::ResmonFold => {
                 self.resmon_window.collapsed = !self.resmon_window.collapsed;
@@ -7203,6 +7214,35 @@ impl StandaloneOverlayUi {
                 crate::pause_ui::compute_pause_logo_slot_rect(canvas.width, canvas.height)
         {
             canvas.draw_pause_brand_logo(slot);
+            // "Report a bug" under the menu's entries (clicks: `crate::pad_input`).
+            if let Some((x, y, bw, bh)) =
+                crate::pause_mouse::bug_button_rect(canvas.width as f32, canvas.height as f32)
+            {
+                let (x, y, bw, bh) = (x as i32, y as i32, bw as i32, bh as i32);
+                canvas.fill_rect(x, y, bw, bh, COL_BG_SURFACE);
+                canvas.stroke_rect(x, y, bw, bh, 1, COL_BORDER);
+                let px = (bh * 2 / 5).clamp(12, 22);
+                canvas.draw_text_styled(
+                    x + px,
+                    y + (bh - px) / 2 - 2,
+                    "Report a bug",
+                    OverlayFont::SegoeUi,
+                    px as u16,
+                    600,
+                    COL_TEXT_PRIMARY,
+                );
+                let (tw, _) =
+                    OverlayCanvas::measure_text("Report a bug", OverlayFont::SegoeUi, px as u16, 600);
+                canvas.draw_text_styled(
+                    x + px + tw + px,
+                    y + (bh - px) / 2,
+                    "or F8: bug <text>",
+                    OverlayFont::SegoeUi,
+                    (px - 3).max(10) as u16,
+                    400,
+                    COL_TEXT_MUTED,
+                );
+            }
         }
 
         // 0a. The pause map's cursor rests on the player's own arrow: show their name beside it,
@@ -9011,6 +9051,7 @@ impl FnvHasher64 {
             Some(HitAction::ResmonBackdrop) => self.u8(120),
             Some(HitAction::ConsoleLog) => self.u8(121),
             Some(HitAction::ConsoleCopyAll) => self.u8(122),
+            Some(HitAction::ConsoleReportBug) => self.u8(123),
             Some(HitAction::CreatorPrevModel) => self.u8(15),
             Some(HitAction::CreatorNextModel) => self.u8(16),
             Some(HitAction::CreatorSubmit) => self.u8(17),

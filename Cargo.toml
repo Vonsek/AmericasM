@@ -77,6 +77,7 @@ serde_json = "1"
 symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "aac", "isomp4"] }
 # Radio wheel icons from resources (PNG): pure Rust, the same under Windows, Wine and Proton.
 png = "0.17"
+jpeg-encoder = "0.6"
 thiserror = "2.0.21"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

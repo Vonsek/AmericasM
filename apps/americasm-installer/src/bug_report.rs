@@ -17,6 +17,13 @@
 //!    per version, host and title build go out as a separate `americasm.sessions/1` report.
 //! 5. "Send this crash" on the launcher's crash notice sends one report on the player's say-so,
 //!    even with automatic reports off ([`send_crash_now`]).
+//! 6. "Report a bug" (the game's pause menu, `bug <text>` in the F8 console, or the launcher's
+//!    Settings → Help) leaves a request in `<data-mp>\bug-reports\outbox\` (see
+//!    [`PlayerRequest`]): the player's one line, the server's name and maybe a JPEG of the
+//!    screen. The game starts `AmericasM.exe --send-bug-reports` right away and the launcher
+//!    sends whatever is still waiting on its next start ([`send_player_outbox`]). Pressing send
+//!    is the player's consent for that one report, with automatic reports off too. The log lines
+//!    go anonymised like every report; the screenshot is what the player saw.
 //!
 //! Nothing here touches singleplayer `data/`.
 
@@ -168,6 +175,8 @@ pub enum ProblemKind {
     Script,
     Native,
     Nui,
+    /// The player wrote the report themselves ("Report a bug").
+    Player,
 }
 
 impl ProblemKind {
@@ -177,6 +186,7 @@ impl ProblemKind {
             Self::Script => "script",
             Self::Native => "native",
             Self::Nui => "nui",
+            Self::Player => "player",
         }
     }
 }
@@ -584,6 +594,18 @@ pub fn scan(
     crash_logs: &[PathBuf],
     own: &[String],
 ) -> Scan {
+    scan_with(settings, log_files, crash_logs, own, true)
+}
+
+/// [`scan`]; `around_problems` false keeps the newest log lines instead of only those around
+/// the problems found (a player's report is about what happened just now).
+fn scan_with(
+    settings: &BugReportSettings,
+    log_files: &[PathBuf],
+    crash_logs: &[PathBuf],
+    own: &[String],
+    around_problems: bool,
+) -> Scan {
     let mut out = Scan {
         newest_ts: settings.last_log_ts.clone(),
         newest_crash_mtime: settings.last_crash_mtime,
@@ -670,7 +692,7 @@ pub fn scan(
         }
     }
     // Keep the lines from two minutes before each problem until shortly after it.
-    let mut context: Vec<String> = if problem_times.is_empty() {
+    let mut context: Vec<String> = if problem_times.is_empty() || !around_problems {
         context.into_iter().map(|(_, l)| l).collect()
     } else {
         context
@@ -1291,6 +1313,391 @@ pub fn send_crash_now(
     send(&json)
 }
 
+/// Folder inside `data-mp` where "Report a bug" leaves requests for the launcher.
+pub const PLAYER_OUTBOX: &str = "bug-reports/outbox";
+/// First line of a request file.
+pub const PLAYER_REQUEST_SCHEMA: &str = "americasm.playerreport/1";
+/// Largest screenshot sent with a player's report (JPEG bytes; the intake takes 300 KiB).
+pub const MAX_PLAYER_SHOT: usize = 290 * 1024;
+/// Longest line a player can write.
+pub const MAX_PLAYER_NOTE: usize = 300;
+/// How far back the log goes in a player's report.
+const PLAYER_LOG_BACK_MS: i64 = 20 * 60 * 1000;
+/// Lines of `americasm-play.log` (the host's output) in a player's report.
+const PLAYER_PLAY_LOG_LINES: usize = 150;
+/// Requests older than this are dropped unsent.
+const PLAYER_REQUEST_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 3600);
+
+/// One "Report a bug" waiting in `<data-mp>\bug-reports\outbox\`.
+///
+/// `<id>.txt` holds `key=value` lines (`schema=americasm.playerreport/1`, `created_utc`,
+/// `client_version`, `server`, `note`; values on one line); `<id>.jpg` is the optional
+/// screenshot. The game writes the same files (`crates/americasm-client-asi/src/bug_report.rs`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PlayerRequest {
+    /// 16 lower-case hex digits (the file name).
+    pub id: String,
+    pub created_utc: String,
+    pub client_version: String,
+    pub server: String,
+    pub note: String,
+    /// The JPEG beside the request, when there is one.
+    pub shot: Option<PathBuf>,
+    /// Folders the game wrote `americasm.log` to (`log_dirs=a|b`): read first, so a game in
+    /// its own folder or sandbox sends its own log.
+    pub log_dirs: Vec<PathBuf>,
+}
+
+fn one_line(s: &str, max: usize) -> String {
+    clip_chars(&s.split_whitespace().collect::<Vec<_>>().join(" "), max)
+}
+
+fn is_request_id(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+impl PlayerRequest {
+    pub fn to_text(&self) -> String {
+        format!(
+            "schema={PLAYER_REQUEST_SCHEMA}\ncreated_utc={}\nclient_version={}\nserver={}\nnote={}\nlog_dirs={}\n",
+            one_line(&self.created_utc, 40),
+            one_line(&self.client_version, 40),
+            one_line(&self.server, 80),
+            one_line(&self.note, MAX_PLAYER_NOTE),
+            self.log_dirs
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join("|"),
+        )
+    }
+
+    /// Reads `<dir>/<id>.txt` (and notes `<id>.jpg`).
+    pub fn load(dir: &Path, id: &str) -> Option<Self> {
+        if !is_request_id(id) {
+            return None;
+        }
+        let path = dir.join(format!("{id}.txt"));
+        let m = fs::symlink_metadata(&path).ok()?;
+        if !m.is_file() || m.len() > 8 * 1024 {
+            return None;
+        }
+        let text = fs::read_to_string(&path).ok()?;
+        let mut r = Self {
+            id: id.to_owned(),
+            ..Self::default()
+        };
+        let mut schema_ok = false;
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            match k.trim() {
+                "schema" => schema_ok = v.trim() == PLAYER_REQUEST_SCHEMA,
+                "created_utc" => r.created_utc = one_line(v, 40),
+                "client_version" => r.client_version = one_line(v, 40),
+                "server" => r.server = one_line(v, 80),
+                "note" => r.note = one_line(v, MAX_PLAYER_NOTE),
+                "log_dirs" => {
+                    r.log_dirs = v
+                        .trim()
+                        .split('|')
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_absolute())
+                        .take(4)
+                        .collect();
+                }
+                _ => {}
+            }
+        }
+        if !schema_ok {
+            return None;
+        }
+        let shot = dir.join(format!("{id}.jpg"));
+        r.shot = fs::symlink_metadata(&shot)
+            .is_ok_and(|m| m.is_file() && m.len() as usize <= MAX_PLAYER_SHOT)
+            .then_some(shot);
+        Some(r)
+    }
+
+    /// Removes the request and its screenshot.
+    pub fn remove(&self, dir: &Path) {
+        let _ = fs::remove_file(dir.join(format!("{}.txt", self.id)));
+        let _ = fs::remove_file(dir.join(format!("{}.jpg", self.id)));
+    }
+}
+
+/// Leaves a request in `<data_mp>\bug-reports\outbox\` (the launcher's own "Report a bug").
+pub fn write_player_request(
+    data_mp: &Path,
+    note: &str,
+    server: &str,
+    client_version: &str,
+    shot_jpeg: Option<&[u8]>,
+) -> std::io::Result<PlayerRequest> {
+    let dir = data_mp.join(PLAYER_OUTBOX);
+    fs::create_dir_all(&dir)?;
+    let mut r = PlayerRequest {
+        id: new_report_id(),
+        created_utc: utc_ts(SystemTime::now()),
+        client_version: client_version.to_owned(),
+        server: server.to_owned(),
+        note: note.to_owned(),
+        shot: None,
+        log_dirs: Vec::new(),
+    };
+    if let Some(jpg) = shot_jpeg.filter(|j| j.len() <= MAX_PLAYER_SHOT) {
+        let p = dir.join(format!("{}.jpg", r.id));
+        fs::write(&p, jpg)?;
+        r.shot = Some(p);
+    }
+    // The text goes last: a reader only picks up requests whose `.txt` exists.
+    let tmp = dir.join(format!("{}.txt.tmp", r.id));
+    fs::write(&tmp, r.to_text())?;
+    fs::rename(&tmp, dir.join(format!("{}.txt", r.id)))?;
+    Ok(r)
+}
+
+/// Requests waiting in `data_mp`'s outbox, oldest first.
+pub fn player_requests(data_mp: &Path) -> Vec<PlayerRequest> {
+    let dir = data_mp.join(PLAYER_OUTBOX);
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut v: Vec<(SystemTime, PlayerRequest)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let id = name.strip_suffix(".txt")?;
+            let r = PlayerRequest::load(&dir, id)?;
+            let t = e.metadata().ok()?.modified().unwrap_or(UNIX_EPOCH);
+            Some((t, r))
+        })
+        .collect();
+    v.sort_by_key(|a| a.0);
+    v.into_iter().map(|(_, r)| r).collect()
+}
+
+/// The server's name for a report. A bare address (direct connect, a LAN or private server)
+/// is not shown: the issue is public.
+fn server_label(server: &str, own: &[String]) -> String {
+    let s = one_line(server, 80);
+    let host = s.rsplit_once(':').map_or(s.as_str(), |(h, port)| {
+        if port.bytes().all(|b| b.is_ascii_digit()) {
+            h
+        } else {
+            s.as_str()
+        }
+    });
+    let host = host.trim_matches(['[', ']']);
+    let looks_like_address = host.parse::<std::net::IpAddr>().is_ok()
+        || (host.contains('.')
+            && !host.contains(' ')
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'));
+    if s.is_empty() {
+        String::new()
+    } else if looks_like_address {
+        "direct connect (address not shown)".to_owned()
+    } else {
+        anonymise(&s, own)
+    }
+}
+
+/// The JSON report for a player's request. `play_logs` are `americasm-play.log` candidates.
+pub fn build_player_report(
+    req: &PlayerRequest,
+    log_files: &[PathBuf],
+    play_logs: &[PathBuf],
+    report_id: &str,
+    launcher_version: &str,
+    now: &str,
+) -> Option<String> {
+    let own = own_names();
+    let from = ts_ms(&req.created_utc)
+        .map(|ms| ms - PLAYER_LOG_BACK_MS)
+        .and_then(|ms| u64::try_from(ms).ok())
+        .map(|ms| utc_ts(UNIX_EPOCH + Duration::from_millis(ms)))
+        .unwrap_or_default();
+    let settings = BugReportSettings {
+        last_log_ts: from,
+        last_crash_mtime: u64::MAX,
+        ..BugReportSettings::default()
+    };
+    // The game's own log folders first; `scan` keeps the log with the newest line.
+    let mut logs: Vec<PathBuf> = req
+        .log_dirs
+        .iter()
+        .map(|d| d.join("americasm.log"))
+        .collect();
+    logs.extend(log_files.iter().cloned());
+    let mut plays: Vec<PathBuf> = req
+        .log_dirs
+        .iter()
+        .map(|d| d.join("americasm-play.log"))
+        .collect();
+    plays.extend(play_logs.iter().cloned());
+    let mut s = scan_with(&settings, &logs, &[], &own, false);
+    let note = anonymise(&one_line(&req.note, MAX_PLAYER_NOTE), &own);
+    s.problems.insert(
+        0,
+        Problem {
+            kind: ProblemKind::Player,
+            ts: req.created_utc.clone(),
+            category: "report".to_owned(),
+            text: if note.is_empty() {
+                "(no text)".to_owned()
+            } else {
+                note.clone()
+            },
+            count: 1,
+        },
+    );
+    s.problems.truncate(MAX_PROBLEMS);
+    if s.client_version.is_none() && !req.client_version.is_empty() {
+        s.client_version = Some(req.client_version.clone());
+    }
+    if let Some(text) = plays.iter().find_map(|p| read_tail(p, 64 * 1024)) {
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let start = lines.len().saturating_sub(PLAYER_PLAY_LOG_LINES);
+        s.context
+            .push("----- americasm-play.log (end) -----".to_owned());
+        s.context
+            .extend(lines[start..].iter().map(|l| anonymise(l, &own)));
+    }
+    s.trigger = "player".to_owned();
+    let shot = req
+        .shot
+        .as_ref()
+        .and_then(|p| fs::read(p).ok())
+        .filter(|b| b.len() <= MAX_PLAYER_SHOT && b.starts_with(&[0xFF, 0xD8, 0xFF]));
+    let extra = |with_shot: bool| {
+        let mut e = format!(
+            ",\"note\":{},\"server_name\":{}",
+            json_str(&note),
+            json_str(&server_label(&req.server, &own))
+        );
+        if let (true, Some(b)) = (with_shot, &shot) {
+            e.push_str(&format!(
+                ",\"screenshot\":{{\"format\":\"jpeg\",\"base64\":{}}}",
+                json_str(&crate::session_health::base64(b))
+            ));
+        }
+        e
+    };
+    // The log shrinks first so the screenshot fits; without room for it, it stays home.
+    for with_shot in [true, false] {
+        let mut t = s.clone();
+        loop {
+            let json = build_report(&t, report_id, launcher_version, now)?;
+            let full = format!("{}{}}}", &json[..json.len() - 1], extra(with_shot));
+            if full.len() <= MAX_REPORT_BYTES {
+                return Some(full);
+            }
+            if t.context.is_empty() {
+                break;
+            }
+            let keep = t.context.len() / 2;
+            t.context.drain(..t.context.len() - keep);
+        }
+    }
+    None
+}
+
+/// Where "Report a bug" requests and the logs that go with them live: the AppData layout and
+/// the install folder (`target`, the game's own `data-mp`/`logs` in older setups).
+/// Returns `(data-mp folders, americasm.log candidates, americasm-play.log candidates)`.
+pub fn player_paths(
+    layouts: &[crate::AppDataLayout],
+    target: Option<&Path>,
+) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut mps, mut logs, mut plays) = (Vec::new(), Vec::new(), Vec::new());
+    for l in layouts {
+        mps.push(l.data_mp_dir.clone());
+        logs.push(l.logs_dir.join("americasm.log"));
+        logs.push(l.root.join("americasm.log"));
+        plays.push(l.logs_dir.join("americasm-play.log"));
+    }
+    if let Some(t) = target {
+        mps.push(t.join("data-mp"));
+        logs.push(t.join("logs").join("americasm.log"));
+        plays.push(t.join("logs").join("americasm-play.log"));
+    }
+    for v in [&mut mps, &mut logs, &mut plays] {
+        let mut seen = Vec::new();
+        v.retain(|p| {
+            let new = !seen.contains(p);
+            seen.push(p.clone());
+            new
+        });
+    }
+    (mps, logs, plays)
+}
+
+/// What sending the outbox did.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PlayerOutcome {
+    pub sent: usize,
+    pub still_waiting: usize,
+    pub error: Option<String>,
+}
+
+/// Sends every waiting "Report a bug" request in the `data_mps` outboxes, removing each one
+/// sent (and any too old or broken to send).
+pub fn send_player_outbox(
+    data_mps: &[PathBuf],
+    log_files: &[PathBuf],
+    play_logs: &[PathBuf],
+    send: &dyn Fn(&str) -> Result<(), String>,
+) -> PlayerOutcome {
+    let mut out = PlayerOutcome::default();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for d in data_mps {
+        let dir = d.join(PLAYER_OUTBOX);
+        if seen.contains(&dir) {
+            continue;
+        }
+        seen.push(dir.clone());
+        for r in player_requests(d) {
+            if out.error.is_some() {
+                out.still_waiting += 1;
+                continue;
+            }
+            let age = fs::metadata(dir.join(format!("{}.txt", r.id)))
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|a| a > PLAYER_REQUEST_MAX_AGE) {
+                r.remove(&dir);
+                continue;
+            }
+            let Some(json) = build_player_report(
+                &r,
+                log_files,
+                play_logs,
+                &r.id,
+                env!("CARGO_PKG_VERSION"),
+                &utc_ts(SystemTime::now()),
+            ) else {
+                r.remove(&dir);
+                continue;
+            };
+            match send(&json) {
+                Ok(()) => {
+                    r.remove(&dir);
+                    out.sent += 1;
+                }
+                Err(e) => {
+                    out.error = Some(e);
+                    out.still_waiting += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Sends one report to [`BUG_REPORT_URL`].
 pub fn send_report(json: &str) -> Result<(), String> {
     crate::winhttp::https_post_json(
@@ -1320,6 +1727,148 @@ mod tests {
         let d = std::env::temp_dir().join(format!("am-bugrep-{name}-{}", new_report_id()));
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn player_report_carries_note_shot_recent_log_and_play_log() {
+        let d = tmp("player");
+        let data_mp = d.join("data-mp");
+        let logs = d.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let now = utc_ts(SystemTime::now());
+        let old = utc_ts(SystemTime::now() - Duration::from_secs(3600));
+        fs::write(
+            logs.join("americasm.log"),
+            format!(
+                "[{old}] [v3.6.3 proto=7] [boot] too old to send\n\
+                 [{now}] [v3.6.3 proto=7] [story_guard] watch resurrect_ped 10.1.2.3\n\
+                 [{now}] [v3.6.3 proto=7] [script] [shop] SCRIPT ERROR: x.lua:1: nil\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            logs.join("americasm-play.log"),
+            "host line one\nhost line two\n",
+        )
+        .unwrap();
+        let jpg = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
+        let r = write_player_request(
+            &data_mp,
+            "Car   falls\nthrough the road",
+            "SixLife RP",
+            "3.6.3",
+            Some(&jpg),
+        )
+        .unwrap();
+        let waiting = player_requests(&data_mp);
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].note, "Car falls through the road");
+        assert!(waiting[0].shot.is_some());
+        let j = build_player_report(
+            &waiting[0],
+            &[logs.join("americasm.log")],
+            &[logs.join("americasm-play.log")],
+            &r.id,
+            "4.0.0",
+            &now,
+        )
+        .unwrap();
+        assert!(j.contains("\"trigger\":\"player\""));
+        assert!(j.contains("\"kind\":\"player\""));
+        assert!(j.contains("\"note\":\"Car falls through the road\""));
+        assert!(j.contains("\"server_name\":\"SixLife RP\""));
+        assert!(j.contains(&crate::session_health::base64(&jpg)));
+        assert!(j.contains("watch resurrect_ped"));
+        assert!(j.contains("host line two"));
+        assert!(!j.contains("too old to send"));
+        assert!(!j.contains("10.1.2.3"));
+        // Sending removes it; a failed send keeps it for the next launcher start.
+        let fail = send_player_outbox(
+            std::slice::from_ref(&data_mp),
+            &[logs.join("americasm.log")],
+            &[],
+            &|_| Err("offline".into()),
+        );
+        assert_eq!((fail.sent, fail.still_waiting), (0, 1));
+        let got = std::sync::Mutex::new(Vec::new());
+        let ok = send_player_outbox(
+            &[data_mp.clone(), data_mp.clone()],
+            &[logs.join("americasm.log")],
+            &[],
+            &|j| {
+                got.lock().unwrap().push(j.to_owned());
+                Ok(())
+            },
+        );
+        assert_eq!((ok.sent, ok.still_waiting), (1, 0));
+        assert!(got.lock().unwrap()[0].contains(&r.id));
+        assert!(player_requests(&data_mp).is_empty());
+        assert!(
+            !data_mp
+                .join(PLAYER_OUTBOX)
+                .join(format!("{}.jpg", r.id))
+                .exists()
+        );
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn server_addresses_stay_out_and_the_games_own_log_folder_is_read() {
+        let own: Vec<String> = Vec::new();
+        assert_eq!(server_label("SixLife RP", &own), "SixLife RP");
+        for addr in ["127.0.0.1:30410", "192.168.1.20", "[2001:db8::1]:30120", "play.example.net:30120"] {
+            assert_eq!(server_label(addr, &own), "direct connect (address not shown)", "{addr}");
+        }
+        assert_eq!(server_label("", &own), "");
+
+        let d = tmp("player-logdir");
+        let game_logs = d.join("sandbox-logs");
+        fs::create_dir_all(&game_logs).unwrap();
+        let now = utc_ts(SystemTime::now());
+        fs::write(
+            game_logs.join("americasm.log"),
+            format!("[{now}] [v4.0.0 proto=7] [story_guard] from the sandbox log\n"),
+        )
+        .unwrap();
+        let mut r = write_player_request(&d, "logs please", "127.0.0.1:30410", "4.0.0", None).unwrap();
+        r.log_dirs = vec![game_logs.clone()];
+        let dir = d.join(PLAYER_OUTBOX);
+        fs::write(dir.join(format!("{}.txt", r.id)), r.to_text()).unwrap();
+        let back = PlayerRequest::load(&dir, &r.id).unwrap();
+        assert_eq!(back.log_dirs, vec![game_logs]);
+        let j = build_player_report(&back, &[], &[], &r.id, "4.0.0", &now).unwrap();
+        assert!(j.contains("from the sandbox log"));
+        assert!(!j.contains("30410"));
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn big_logs_shrink_so_the_screenshot_fits() {
+        let d = tmp("player-big");
+        let logs = d.join("americasm.log");
+        let now = utc_ts(SystemTime::now());
+        let line = format!("[{now}] [v3.6.3 proto=7] [boot] {}\n", "x".repeat(250));
+        fs::write(&logs, line.repeat(3000)).unwrap();
+        let mut jpg = vec![0xFF, 0xD8, 0xFF];
+        jpg.resize(MAX_PLAYER_SHOT, 7);
+        let r = write_player_request(&d, "big", "", "", Some(&jpg)).unwrap();
+        let r = PlayerRequest::load(&d.join(PLAYER_OUTBOX), &r.id).unwrap();
+        let j = build_player_report(&r, &[logs], &[], &r.id, "4.0.0", &now).unwrap();
+        assert!(j.len() <= MAX_REPORT_BYTES);
+        assert!(j.contains("\"screenshot\""));
+        // Junk request files are skipped.
+        fs::write(
+            d.join(PLAYER_OUTBOX).join("0123456789abcdef.txt"),
+            "note=x\n",
+        )
+        .unwrap();
+        fs::write(
+            d.join(PLAYER_OUTBOX).join("../evil.txt"),
+            "schema=americasm.playerreport/1",
+        )
+        .unwrap();
+        assert_eq!(player_requests(&d).len(), 1);
+        let _ = fs::remove_dir_all(d);
     }
 
     #[test]

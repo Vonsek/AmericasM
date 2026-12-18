@@ -122,6 +122,15 @@ SOFTWARE.
 
 ---
 
+## jpeg-encoder
+
+- **Package:** jpeg-encoder 0.6.1
+- **Source:** https://github.com/vstroebel/jpeg-encoder
+- **License:** MIT OR Apache-2.0
+- **Used for:** saving the screenshot that goes with a player's bug report in `crates/americasm-client-asi/src/player_report.rs`.
+
+---
+
 ## Geckomacabre/vimp and ReVIved-MP (research reference only)
 
 - **Repositories:** https://github.com/Geckomacabre/vimp (commit `c4a47fe`, GPL-3.0), which credits ReVIved-MP (DerpyLeader) for several findings.

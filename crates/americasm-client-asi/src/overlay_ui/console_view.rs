@@ -414,7 +414,11 @@ impl StandaloneOverlayUi {
         let copy = HitRect::new(btn.x - cw - 18, y + 3, cw + 12, PROMPT_H - 6);
         self.console_button(canvas, copy, copy_label, HitAction::ConsoleCopyAll);
 
-        let max_w = (copy.x - PAD_X - 12).max(40);
+        let (bw, _) = OverlayCanvas::measure_text("Report bug", OverlayFont::Consolas, FONT_PX, 400);
+        let bug = HitRect::new(copy.x - bw - 18, y + 3, bw + 12, PROMPT_H - 6);
+        self.console_button(canvas, bug, "Report bug", HitAction::ConsoleReportBug);
+
+        let max_w = (bug.x - PAD_X - 12).max(40);
         let shown = visible_tail(&self.console_input, max_w).to_owned();
         let (sw, sh) = OverlayCanvas::measure_text(&shown, OverlayFont::Consolas, FONT_PX, 400);
         let text_y = y + (PROMPT_H - sh) / 2;
