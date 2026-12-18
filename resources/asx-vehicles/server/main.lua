@@ -132,7 +132,7 @@ local function spawn(src, plate, x, y, z, heading)
             pcall(DeleteServerVehicle, netId)
             return false, "that vehicle is already out"
         end
-        spawned[plate] = { netId = netId, owner = row.citizenid, locked = true, pos = { x = x, y = y, z = z } }
+        spawned[plate] = { netId = netId, at = os.time(), owner = row.citizenid, locked = true, pos = { x = x, y = y, z = z } }
         SetStateBag("entity:" .. netId, "veh:locked", true, true)
         SetStateBag("entity:" .. netId, "asx:plate", plate, true)
         return true, netId
@@ -179,7 +179,7 @@ local function spawnTemp(src, model, x, y, z, heading)
     if not okSpawn or type(netId) ~= "number" or netId <= 0 then
         return false, "the vehicle could not be brought out here"
     end
-    spawned[plate] = { netId = netId, owner = xPlayer.citizenid, locked = false, temp = true, pos = { x = x, y = y, z = z } }
+    spawned[plate] = { netId = netId, at = os.time(), owner = xPlayer.citizenid, locked = false, temp = true, pos = { x = x, y = y, z = z } }
     SetStateBag("entity:" .. netId, "asx:plate", plate, true)
     return true, plate
 end
@@ -367,6 +367,41 @@ AddEventHandler("playerDropped", function()
         if not live[car.owner] then
             parkFor(car.owner)
         end
+    end
+end)
+
+-- Every minute: a car whose entity is gone goes back to its garage, and so does an empty car whose
+-- owner is no longer playing (it may have been occupied when the owner left).
+local SWEEP_SECONDS, SWEEP_GRACE = 60, 30
+
+local function sweepSpawned()
+    local players = ASX.core("GetPlayers")
+    if type(players) ~= "table" then
+        return
+    end
+    local live = {}
+    for _, d in ipairs(players) do
+        live[d.citizenid] = true
+    end
+    local now = os.time()
+    local stale = {}
+    for plate, car in pairs(spawned) do
+        if now - (car.at or 0) >= SWEEP_GRACE and not busy[plate] then
+            local st = GetSpawnedVehicleState(car.netId)
+            if st == nil or (not live[car.owner] and next(st.seats or {}) == nil) then
+                stale[#stale + 1] = plate
+            end
+        end
+    end
+    for _, plate in ipairs(stale) do
+        despawn(plate, "stored")
+    end
+end
+
+CreateThread(function()
+    while true do
+        Wait(SWEEP_SECONDS * 1000)
+        pcall(sweepSpawned)
     end
 end)
 
