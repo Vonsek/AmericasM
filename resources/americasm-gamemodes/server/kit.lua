@@ -481,27 +481,24 @@ function Kit.takeLoadout(pid, owned)
     end
 end
 
--- The client lists the weapons the player owns when they first enter the round world (the
--- server has no list of its own). Only an answer to that one request is taken; the list is used
--- only to keep weapons, never to hand any out.
-function Kit.setOwnedWeapons(pid, list)
-    local lobby = lobbies[playerLobby[pid] or -1]
-    if lobby == nil or not lobby.askedOwned[pid] or type(list) ~= "table" then
-        return false
+-- The weapons on the player's account right now, from the server's own list (never the
+-- client's). nil when the server can't tell: the round's weapons are then taken back as before.
+function Kit.ownedWeapons(pid)
+    if type(GetPlayerWeapons) ~= "function" then
+        return nil
     end
-    lobby.askedOwned[pid] = nil
+    local ok, list = pcall(GetPlayerWeapons, pid)
+    if not ok or type(list) ~= "table" then
+        return nil
+    end
     local set = {}
-    for i, h in ipairs(list) do
-        if i > 64 then
-            break
-        end
+    for _, h in ipairs(list) do
         local k = hashKey(h)
         if k then
             set[k] = true
         end
     end
-    lobby.owned[pid] = set
-    return true
+    return set
 end
 
 function Kit.place(pid, p)
@@ -545,9 +542,8 @@ local function enterRoundWorld(lobby, pid)
     lobby.inWorld[pid] = true
     SetPlayerRoutingBucket(pid, lobby.bucket)
     SetStateBag(bag(pid), "gamemode:round", lobby.id, true)
-    lobby.owned[pid] = nil
-    lobby.askedOwned[pid] = true
-    TriggerClientEvent("gamemodes:ownedWeapons", pid)
+    -- Before any round weapon is handed out: what they own now stays theirs afterwards.
+    lobby.owned[pid] = Kit.ownedWeapons(pid)
 end
 
 local function revive(pid)
@@ -566,7 +562,7 @@ local function leaveRoundWorld(lobby, pid, teleport)
     lobby.inWorld[pid] = nil
     SetStateBag(bag(pid), "gamemode:round", false, true)
     Kit.takeLoadout(pid, lobby.owned[pid])
-    lobby.owned[pid], lobby.askedOwned[pid] = nil, nil
+    lobby.owned[pid] = nil
     local back = lobby.returnTo[pid]
     if teleport then
         SetPlayerRoutingBucket(pid, (back and back.bucket) or 0)
@@ -614,7 +610,6 @@ local function newLobby(modeId)
         players = {},
         inWorld = {},
         owned = {}, -- [pid] = { [weapon hash] = true } owned before the round
-        askedOwned = {},
         returnTo = {},
         scores = {},
         kills = {},
@@ -710,8 +705,6 @@ local function startRound(lobby)
     hook(mode, "onStart", lobby)
     if mode.loadout ~= false and mode.usesWeapons then
         for pid in pairs(lobby.inWorld) do
-            -- From now on the client's list would hold the round's own weapons: no answers taken.
-            lobby.askedOwned[pid] = nil
             Kit.giveLoadout(pid, mode.loadout)
         end
     end

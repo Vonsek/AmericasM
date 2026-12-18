@@ -61,15 +61,6 @@ RegisterNetEvent("gamemodes:leave", function()
     end
 end)
 
--- The weapons the player owned when they entered a round (answer to the server's request).
-RegisterNetEvent("gamemodes:ownedWeapons", function(list)
-    local pid = pidFrom(source)
-    if pid == nil or slowDown("gamemodes:owned", pid) then
-        return
-    end
-    Kit.setOwnedWeapons(pid, list)
-end)
-
 RegisterNetEvent("gamemodes:vote", function(modeId)
     local pid = pidFrom(source)
     if pid == nil or slowDown("gamemodes:vote", pid) or type(modeId) ~= "string" then

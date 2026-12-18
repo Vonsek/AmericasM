@@ -10,6 +10,17 @@ local function lobby(id)
     return Test.callServerExport(RES, "GetLobby", id)
 end
 
+local PISTOL = 703302368
+
+local function hasWeapon(pid, hash)
+    for _, h in ipairs(Test.getPlayerWeapons(pid)) do
+        if h == hash then
+            return true
+        end
+    end
+    return false
+end
+
 local function scoreOf(id, pid)
     for _, row in ipairs(lobby(id).scores) do
         if row.id == pid then
@@ -96,6 +107,9 @@ Test.assertEq(lobbyOf(3), nil, "not enough players for the vote winner: lobby cl
 
 Test.connectPlayer(4, "Shooter")
 Test.advanceTicks(2)
+-- Player 3 bought a pistol (and another gun) before; player 4 owns nothing.
+Test.setPlayerWeapons(3, { PISTOL, 12345 })
+Test.setPlayerWeapons(4, {})
 Test.triggerServerEvent(3, "gamemodes:join", "deathmatch")
 Test.advanceTicks(2)
 local dm = lobbyOf(3)
@@ -106,6 +120,7 @@ Test.assertEq(lobbyOf(4), dm, "the second player joins the same lobby")
 Test.assertEq(lobby(dm).state, "countdown", "two players start the countdown")
 Test.advanceTicks(60, 200)
 Test.assertEq(lobby(dm).state, "running", "deathmatch is live")
+Test.assert(hasWeapon(4, PISTOL), "the round hands out the pistol")
 
 Test.assert(Test.callServerExport(RES, "AddScore", dm, 4, 2) == true, "AddScore works in a running round")
 Test.assertEq(scoreOf(dm, 4), 2, "score added")
@@ -131,6 +146,8 @@ Test.triggerServerEvent(3, "gamemodes:leave")
 Test.advanceTicks(2)
 Test.assertEq(lobbyOf(3), nil, "leave takes the player out")
 Test.assertEq(lobby(dm).state, "results", "a deathmatch with one player left in the round ends, late joiner or not")
+Test.assert(hasWeapon(3, PISTOL) and hasWeapon(3, 12345), "a pistol owned before the round stays after leaving it")
+Test.assert(not hasWeapon(4, PISTOL), "the round's own pistol is taken back at the end")
 
 Test.assert(Test.callServerExport(RES, "LeaveLobby", 4) == true, "LeaveLobby export")
 Test.assert(Test.callServerExport(RES, "LeaveLobby", 5) == true, "the late joiner leaves too")
