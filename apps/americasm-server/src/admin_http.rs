@@ -5268,7 +5268,7 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
 
         <section id="compat-report" class="card compat-report">
           <div class="card-h"><h2>FiveM compatibility report</h2></div>
-          <p class="muted">Import a version 1 JSON report from your computer. The file stays in this browser.</p>
+          <p class="muted">The imported server report loads after sign-in when available. Choose a version 1 JSON report from your computer to inspect another report. The chosen file stays in this browser.</p>
           <p class="muted">Static mappings only. A "works" status indicates a static mapping, without gameplay certification.</p>
           <label class="field" for="compat-report-file">
             <span>Compatibility report (.json)</span>
@@ -5427,8 +5427,8 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
       </div>
     </main>
   </div>
-  <script src="/panel.js"></script>
   <script src="/compat_report.js"></script>
+  <script src="/panel.js"></script>
 </body>
 </html>
 "#;
@@ -6132,6 +6132,23 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     }
   }
 
+  let reportSignIn = 0;
+  let reportRequested = false;
+  function resetImportReport() {
+    reportSignIn++;
+    reportRequested = false;
+    window.dispatchEvent(new CustomEvent("americasm:import-report", { detail: { reset: true } }));
+  }
+  async function loadImportReport() {
+    if (reportRequested) return;
+    reportRequested = true;
+    const signIn = reportSignIn;
+    const requestToken = token;
+    const result = await api("GET", "/v1/import-report");
+    if (signIn !== reportSignIn || requestToken !== token) return;
+    window.dispatchEvent(new CustomEvent("americasm:import-report", { detail: result }));
+  }
+
   let refreshing = false;
   async function refresh() {
     if (!token || refreshing) { return; }
@@ -6141,9 +6158,12 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   async function refreshStatus() {
     // One request first: a wrong token must cost one failed attempt, not three (the server
     // locks the address out after five), and must not stay saved for the next poll.
+    const signIn = reportSignIn;
     const st = await api("GET", "/v1/status");
+    if (signIn !== reportSignIn) return;
     if (st.status === 401) {
       token = "";
+      resetImportReport();
       sessionStorage.removeItem(KEY);
     }
     const [rm, lg, players] = st.ok ? await Promise.all([
@@ -6151,6 +6171,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       api("GET", "/v1/logs?since=" + logSeq + "&limit=80"),
       api("GET", "/v1/players")
     ]) : [{ ok: false }, { ok: false }, { ok: false }];
+    if (signIn !== reportSignIn && st.ok) return;
     if (!st.ok) {
       updateModerationPlayers([]);
       el("auth-card").classList.remove("hidden");
@@ -6161,6 +6182,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     }
     el("auth-card").classList.add("hidden");
     el("panel-main").classList.remove("hidden");
+    loadImportReport();
     el("srv-sub").textContent = String(st.data.name || "AmericasM Server") + " · " + String(st.data.profile || "high") + (st.data.version ? " · v" + String(st.data.version) : "");
     renderUpdate(st.data.update);
     renderPlayers(players);
@@ -6293,6 +6315,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   el("auth-form").addEventListener("submit", function (ev) {
     ev.preventDefault();
     token = el("token-input").value.trim();
+    resetImportReport();
     if (!token) {
       el("auth-err").textContent = "Paste the admin token first.";
       el("auth-err").classList.remove("hidden");

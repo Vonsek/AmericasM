@@ -3,14 +3,14 @@
   const byId = id => document.getElementById(id);
   if (!byId("compat-report-file")) return;
 
+  const maxReportBytes = 5 * 1024 * 1024;
   const compatReportStatuses = {
     works: { label: "Statically mapped (works)", badge: "badge-ok" },
     partly: { label: "Partly mapped", badge: "badge-warn" },
     missing: { label: "Missing", badge: "badge-danger" },
   };
 
-  function parseCompatibilityReport(text) {
-    const report = JSON.parse(text);
+  function validateCompatibilityReport(report) {
     if (!report || report.version !== 1 || !Array.isArray(report.resources)) {
       throw new Error("Expected a version 1 compatibility report with a resources array.");
     }
@@ -47,6 +47,30 @@
   }
 
   let compatReportSelection = 0;
+  window.addEventListener("americasm:import-report", event => {
+    // Any local selection (including a cleared picker) takes priority for this page lifetime.
+    if (compatReportSelection !== 0) return;
+    const result = event.detail;
+    byId("compat-report-body").replaceChildren();
+    byId("compat-report-results").classList.add("hidden");
+    byId("compat-report-error").classList.add("hidden");
+    if (result.reset || (result.ok && result.data.available === false)) {
+      byId("compat-report-status").textContent = "No report loaded.";
+      return;
+    }
+    try {
+      if (!result.ok) throw new Error("Could not load the server report.");
+      if (new TextEncoder().encode(JSON.stringify(result.data)).byteLength > maxReportBytes) {
+        throw new Error("Report exceeds the 5 MB limit.");
+      }
+      renderCompatibilityReport(validateCompatibilityReport(result.data));
+      byId("compat-report-status").textContent += " Loaded from this server.";
+    } catch (error) {
+      byId("compat-report-status").textContent = "Choose a local report file.";
+      byId("compat-report-error").textContent = error.message;
+      byId("compat-report-error").classList.remove("hidden");
+    }
+  });
   byId("compat-report-file").addEventListener("change", async function () {
     const generation = ++compatReportSelection;
     const file = this.files[0];
@@ -57,8 +81,8 @@
     if (!file) return;
     try {
       // A local file may be untrusted. Bound parsing and never send its contents to the panel API.
-      if (file.size > 5 * 1024 * 1024) throw new Error("Report exceeds the 5 MB limit.");
-      const resources = parseCompatibilityReport(await file.text());
+      if (file.size > maxReportBytes) throw new Error("Report exceeds the 5 MB limit.");
+      const resources = validateCompatibilityReport(JSON.parse(await file.text()));
       if (generation === compatReportSelection) renderCompatibilityReport(resources);
     } catch (error) {
       if (generation !== compatReportSelection) return;

@@ -20,7 +20,7 @@ test("both panel HTML entry points and static routes expose the same local repor
   }
 });
 
-test("built-in resource card reads local reports and clears invalid results", async t => {
+async function builtinPanel(t, reportResponse = async route => route.fulfill({ json: {available:false} }), signedIn = true) {
   const { chromium } = require("playwright");
   const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL });
   t.after(() => browser.close());
@@ -38,13 +38,19 @@ test("built-in resource card reads local reports and clears invalid results", as
         headers: { "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'" } });
     }
     if (url.pathname === "/compat_report.js") return route.fulfill({ path: path.join(apps, "americasm-webpanel/web/compat_report.js") });
+    if (url.pathname === "/v1/import-report") return reportResponse(route);
     if (route.request().method() !== "GET") requests.push(url.pathname);
     return route.fulfill({ json: {} });
   });
-  await page.addInitScript(() => sessionStorage.setItem("americasm_builtin_token", "fixture"));
+  if (signedIn) await page.addInitScript(() => sessionStorage.setItem("americasm_builtin_token", "fixture"));
   await page.goto("http://panel.test/");
   const picker = page.locator("#compat-report-file");
-  await picker.waitFor();
+  if (signedIn) await picker.waitFor();
+  return { page, picker, errors, requests };
+}
+
+test("built-in resource card reads local reports and clears invalid results", async t => {
+  const { page, picker, errors, requests } = await builtinPanel(t);
   const literal = "<img src=x onerror=alert(1)>";
   async function load(text) {
     await picker.setInputFiles({ name: "compat.json", mimeType: "application/json", buffer: Buffer.from(text) });
@@ -63,5 +69,61 @@ test("built-in resource card reads local reports and clears invalid results", as
   assert.equal(await rows.count(), 0);
   assert.equal(await page.locator("#compat-report-results").isVisible(), false);
   assert.deepEqual(requests, []);
+  assert.deepEqual(errors, []);
+});
+
+const report = name => ({ version: 1, resources: [{name, status: "works", missing: [], notes: []}] });
+
+test("authenticated built-in panel loads the imported server report once", async t => {
+  let calls = 0;
+  const {page, errors} = await builtinPanel(t, route => {
+    calls++;
+    assert.equal(route.request().headers().authorization, "Bearer fixture");
+    return route.fulfill({json:report("server-resource")});
+  });
+  await page.locator("#compat-report-body tr").first().waitFor({timeout:4000});
+  assert.match(await page.locator("#compat-report-body").innerText(), /server-resource/);
+  await page.locator("#btn-refresh").click();
+  await page.waitForTimeout(2800);
+  assert.equal(calls, 1);
+  assert.deepEqual(errors, []);
+});
+
+test("manual selection wins over a pending server report", async t => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let calls = 0;
+  const {page, picker, errors} = await builtinPanel(t, async route => {
+    calls++;
+    await gate;
+    return route.fulfill({json:report("stale-server")});
+  });
+  t.after(release);
+  await picker.setInputFiles({name:"manual.json", mimeType:"application/json", buffer:Buffer.from(JSON.stringify(report("manual-resource")))});
+  await page.locator("#compat-report-body tr").first().waitFor();
+  release();
+  await page.waitForTimeout(300);
+  assert.equal(calls, 1);
+  assert.match(await page.locator("#compat-report-body").innerText(), /manual-resource/);
+  assert.deepEqual(errors, []);
+});
+
+test("server import report is requested only after sign-in and bounded before rendering", async t => {
+  let calls = 0;
+  const {page, picker, errors} = await builtinPanel(t, route => {
+    calls++;
+    return route.fulfill({json:report("x".repeat(5 * 1024 * 1024))});
+  }, false);
+  assert.equal(calls, 0);
+  assert.equal(await picker.isVisible(), false);
+  await page.locator("#token-input").fill("fixture");
+  await page.locator("#auth-btn").click();
+  await page.locator("#compat-report-error").waitFor();
+  assert.match(await page.locator("#compat-report-error").innerText(), /5 MB/);
+  assert.equal(calls, 1);
+  assert.equal(await page.locator("#compat-report-body tr").count(), 0);
+  await picker.setInputFiles({name:"manual.json", mimeType:"application/json", buffer:Buffer.from(JSON.stringify(report("fallback")))});
+  await page.locator("#compat-report-body tr").first().waitFor();
+  assert.match(await page.locator("#compat-report-body").innerText(), /fallback/);
   assert.deepEqual(errors, []);
 });
