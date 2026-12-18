@@ -847,6 +847,11 @@ impl WebPanelServer {
                     ),
                 );
             }
+            // Parsers disagree on which duplicate key wins; the panel and server must never
+            // see different `action` values in one body.
+            if method == "POST" && http::has_duplicate_json_field(body_str, "action") {
+                return build_json_response(400, r#"{"error":"duplicate action field"}"#);
+            }
             // SEC-HIGH-05: Superadmin-tier F18 actions (`console_command`, `modify_admin_account`,
             // `modify_approval_policy`, `modify_permissions`) MUST require PERMANENT `Superadmin` rank!
             if method == "POST"

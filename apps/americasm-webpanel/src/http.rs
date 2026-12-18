@@ -401,12 +401,67 @@ pub fn escape_json_str(s: &str) -> String {
     out
 }
 
-/// Locates the value slice immediately following `:` for a top-level JSON object property `key`.
+/// Decodes the escapes of a JSON string body (the text between the quotes) the way a conforming
+/// parser does: `\\uXXXX` (including surrogate pairs) and the single-character escapes.
+/// Returns `None` for malformed escapes.
+fn decode_json_string_body(raw: &str) -> Option<String> {
+    if !raw.contains('\\') {
+        return Some(raw.to_owned());
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next()? {
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            '/' => out.push('/'),
+            'b' => out.push('\u{8}'),
+            'f' => out.push('\u{c}'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'u' => {
+                let read_hex = |chars: &mut std::str::Chars<'_>| -> Option<u32> {
+                    let mut v = 0u32;
+                    for _ in 0..4 {
+                        v = v * 16 + chars.next()?.to_digit(16)?;
+                    }
+                    Some(v)
+                };
+                let first = read_hex(&mut chars)?;
+                let cp = if (0xD800..0xDC00).contains(&first) {
+                    if chars.next()? != '\\' || chars.next()? != 'u' {
+                        return None;
+                    }
+                    let low = read_hex(&mut chars)?;
+                    if !(0xDC00..0xE000).contains(&low) {
+                        return None;
+                    }
+                    0x10000 + ((first - 0xD800) << 10) + (low - 0xDC00)
+                } else {
+                    first
+                };
+                out.push(char::from_u32(cp)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Returns the value slices (each immediately following `:`) of every top-level JSON object
+/// property whose decoded name equals `key`, in document order.
 ///
 /// Tracks string literals, backslash escapes, and `{}`/`[]` nesting depth so string values equal
-/// to `key` or embedded `\"key\":...` text inside earlier strings can never spoof a field.
-fn find_json_field_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+/// to `key` or embedded `\"key\":...` text inside earlier strings can never spoof a field. Keys are
+/// compared after decoding escapes, so `"act\u0069on"` is the key `action`.
+fn find_json_field_values<'a>(json: &'a str, key: &str) -> Vec<&'a str> {
     let bytes = json.as_bytes();
+    let mut found = Vec::new();
     let mut i = 0usize;
     let mut depth = 0i32;
 
@@ -437,18 +492,31 @@ fn find_json_field_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
                     }
                     i += 1;
                 }
-                let end_idx = end?;
-                if depth == 1 && &json[start..end_idx] == key {
+                let Some(end_idx) = end else { break };
+                if depth == 1 {
                     let rest = json[i..].trim_start();
-                    if let Some(after_colon) = rest.strip_prefix(':') {
-                        return Some(after_colon.trim_start());
+                    if let Some(after_colon) = rest.strip_prefix(':')
+                        && decode_json_string_body(&json[start..end_idx]).as_deref() == Some(key)
+                    {
+                        found.push(after_colon.trim_start());
                     }
                 }
             }
             _ => i += 1,
         }
     }
-    None
+    found
+}
+
+/// Locates the value slice of the first top-level JSON object property `key`.
+fn find_json_field_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    find_json_field_values(json, key).into_iter().next()
+}
+
+/// Returns whether the top-level JSON object defines `key` more than once (after decoding
+/// escapes in key names). Parsers disagree on which duplicate wins, so callers should reject it.
+pub(crate) fn has_duplicate_json_field(json: &str, key: &str) -> bool {
+    find_json_field_values(json, key).len() > 1
 }
 
 /// Returns whether a top-level JSON object property `key` is present (regardless of value type).
@@ -460,22 +528,18 @@ pub(crate) fn has_json_field(json: &str, key: &str) -> bool {
 pub fn parse_json_str(json: &str, key: &str) -> Option<String> {
     let val = find_json_field_value(json, key)?;
     let after_quote = val.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = after_quote.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' => match chars.next() {
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some(other) => out.push(other),
-                None => break,
-            },
-            '"' => return Some(out),
-            c => out.push(c),
+    let bytes = after_quote.as_bytes();
+    let mut i = 0usize;
+    let mut escaped = false;
+    while i < bytes.len() {
+        if escaped {
+            escaped = false;
+        } else if bytes[i] == b'\\' {
+            escaped = true;
+        } else if bytes[i] == b'"' {
+            return decode_json_string_body(&after_quote[..i]);
         }
+        i += 1;
     }
     None
 }
@@ -620,6 +684,41 @@ pub fn raw_http_request(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn escaped_keys_match_and_unicode_escapes_decode_in_values() {
+        let body = r#"{"act\u0069on":"kick","name":"caf\u00e9 \ud83d\ude00 \/ \b"}"#;
+        assert_eq!(parse_json_str(body, "action").as_deref(), Some("kick"));
+        assert_eq!(
+            parse_json_str(body, "name").as_deref(),
+            Some("caf\u{e9} \u{1F600} / \u{8}")
+        );
+        assert!(has_json_field(body, "action"));
+        // Malformed escapes and lone surrogates are rejected, not passed through as text.
+        assert_eq!(parse_json_str(r#"{"a":"\u12"}"#, "a"), None);
+        assert_eq!(parse_json_str(r#"{"a":"\ud83d"}"#, "a"), None);
+        assert_eq!(parse_json_str(r#"{"a":"\q"}"#, "a"), None);
+    }
+
+    #[test]
+    fn duplicate_action_keys_are_detected_including_escaped_spellings() {
+        assert!(has_duplicate_json_field(
+            r#"{"action":"a","action":"b"}"#,
+            "action"
+        ));
+        assert!(has_duplicate_json_field(
+            r#"{"action":"a","act\u0069on":"b"}"#,
+            "action"
+        ));
+        assert!(!has_duplicate_json_field(
+            r#"{"action":"a","x":{"action":"b"}}"#,
+            "action"
+        ));
+        assert!(!has_duplicate_json_field(
+            r#"{"x":"action","action":"b"}"#,
+            "action"
+        ));
+    }
+
     use super::*;
 
     #[test]
