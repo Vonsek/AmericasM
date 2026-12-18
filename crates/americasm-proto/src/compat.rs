@@ -39,6 +39,10 @@ pub const WIRE_SCHEMA_REV_TOLERANT: u32 = 1;
 /// Identifier of this distribution. A fork changes it so mixed sessions show up in logs.
 pub const FORK_ID: &str = "americasm";
 
+/// GitHub repository (`owner/name`) whose latest stable release servers compare themselves
+/// against (#290). A fork points it at its own releases, next to [`FORK_ID`].
+pub const RELEASE_REPO: &str = "Vonsek/AmericasM";
+
 /// Magic prefix of an encoded [`BuildInfo`] (`"BI"`).
 pub const BUILD_INFO_MAGIC: [u8; 2] = *b"BI";
 
