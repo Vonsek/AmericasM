@@ -4376,6 +4376,52 @@ fn settings(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         "Re-open the 3-step setup checklist on the Home screen.",
         rr.right() - bl + 10.0,
     );
+    y += rr.h + 10.0;
+    // Report a bug: one line, sent with the game's logs (anonymised). The game's pause menu
+    // and `bug <text>` in F8 do the same with a screenshot.
+    let rr = R::new(x, y, w, 140.0);
+    row_card(g, rr);
+    let sending = st.bug_note_sending();
+    let bl = button_rtl(
+        st,
+        g,
+        Id::BugNoteSend,
+        rr.right() - 20.0,
+        rr.y + 22.0,
+        40.0,
+        if sending { "Sending…" } else { "Send" },
+        Some(Icon::Bell),
+        BtnKind::Primary,
+    );
+    row_text(
+        g,
+        R::new(rr.x, rr.y, rr.w, 84.0),
+        "Report a bug",
+        "Say what went wrong in one line. Your game logs go with it, without your name, IP or player ID.",
+        rr.right() - bl + 10.0,
+    );
+    let tr = R::new(rr.x + 22.0, rr.y + 80.0, rr.w - 44.0, 40.0);
+    hit_cursor(st, Id::BugNoteInput, tr, Cursor::Text);
+    let hv = hover(st, &Id::BugNoteInput);
+    let is_focus = st.focus == Some(Id::BugNoteInput);
+    let fa = st
+        .anim
+        .to(&Id::BugNoteInput, 2, if is_focus { 1.0 } else { 0.0 }, 14.0);
+    let caret = st.caret_on;
+    let mut tb = std::mem::take(&mut st.bug_note);
+    ui::paint_textbox(
+        g,
+        tr,
+        &mut tb,
+        input_style(false),
+        "e.g. My car fell through the road near the airport",
+        is_focus,
+        hv,
+        fa,
+        caret,
+        None,
+    );
+    st.bug_note = tb;
     y += rr.h + 28.0;
     g.text(
         "Singleplayer saves are never touched by AmericasM. Multiplayer data lives in its own folder.",

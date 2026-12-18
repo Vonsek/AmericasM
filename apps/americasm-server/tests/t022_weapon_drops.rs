@@ -1148,10 +1148,14 @@ fn t022_fix5_drop_and_pickup_requests_are_rate_limited_per_player() {
     // 2. Spawn enough drops via Alice + Bob (with cooldown spacing) so Carol can blast 10 pickups.
     let mut drop_ids: Vec<u32> = alice_spawns.iter().map(|d| d.id).collect();
     while drop_ids.len() < 10 {
+        // Bob's game shows the dropped gun gone before he holds the next one. Without that the
+        // server waits the full unconfirmed re-drop guard (10 s) per drop, see
+        // `WEAPON_REDROP_UNCONFIRMED_GUARD`.
+        place_player(&mut bob, bob_id, [10.2, 20.0, 5.0], 0);
         let _ = step_and_drain(
             &mut server,
             &mut [&mut alice, &mut bob, &mut carol],
-            Duration::from_millis(600),
+            Duration::from_millis(1000),
             None,
         );
         place_player(&mut bob, bob_id, [10.2, 20.0, 5.0], DEFAULT_PISTOL_ITEM);

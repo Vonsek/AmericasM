@@ -99,6 +99,15 @@ impl StandaloneOverlayUi {
     }
 
     /// Takes the runtime's numbers; applies server variable changes (developer mode included).
+    /// Opens the console on a `bug ` line ("Report a bug" on the pause menu).
+    pub fn open_bug_prompt(&mut self) {
+        self.console_open = true;
+        self.console_input = "bug ".to_owned();
+        self.push_console_log(
+            "Say what went wrong after \"bug \" and press Enter. A screenshot and your game logs go with it.",
+        );
+    }
+
     pub fn apply_dev_stats(&mut self, stats: dc::DevStats) {
         let was_dev = self.dev.dev_mode();
         if self.dev.apply_stats(stats) {
@@ -553,6 +562,22 @@ impl StandaloneOverlayUi {
                 Some(OverlayCommand::StoryMode)
             }
             "openlog" => Some(OverlayCommand::OpenLog),
+            "bug" | "reportbug" => {
+                if rest.chars().count() < 4 {
+                    self.push_console_log(
+                        "USAGE: bug <what happened>   e.g. bug my car fell through the road at the airport",
+                    );
+                    None
+                } else {
+                    // Closed first, so the screenshot shows the game and not the console.
+                    self.console_open = false;
+                    self.push_console_log("Sending your bug report...");
+                    Some(OverlayCommand::ReportBug {
+                        note: rest.to_owned(),
+                        server: self.loading_server_name.clone(),
+                    })
+                }
+            }
             "strmem" => Some(OverlayCommand::StreamingReport {
                 by_size: true,
                 filter: rest.to_owned(),

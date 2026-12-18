@@ -6372,6 +6372,14 @@ fn drain_overlay_commands(in_script_tick: bool) {
             OverlayCommand::ExportDiagnostics => {
                 export_diagnostics_from_runtime();
             }
+            OverlayCommand::ReportBug { note, server } => {
+                let data_mp = runtime_lock().try_lock().ok().map(|rt| rt.data_mp_dir());
+                match data_mp {
+                    Some(d) => crate::player_report::submit(note, server, d),
+                    // Retry on the next drain instead of losing the report.
+                    None => requeue_overlay_command(OverlayCommand::ReportBug { note, server }),
+                }
+            }
             OverlayCommand::OpenLog => {
                 let line = match crate::diag_log::open_in_editor() {
                     Ok(path) => format!("OPENED {}", path.display()),

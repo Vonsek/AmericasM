@@ -99,10 +99,17 @@ all of them agree.
 
 ## Parallel tests
 
-On 2026-12-17 the Linux test set passed with the default parallel test threads on a 4-core
-machine in 4.6 minutes, against 13 minutes one test at a time. CI keeps `--test-threads=1` until
-the merge tier has been green 20 times in a row; then the PR tier tries parallel threads on
-Linux first.
+CI runs the tests with [cargo-nextest](https://nexte.st) (`.config/nextest.toml`, profile `ci`):
+every test in its own process, several at once, and each system's tests split in parts that run
+as separate jobs at the same time (two parts per system). Clippy, the idle performance gate
+and the generated-docs check are their own jobs too. The jobs named like the required checks only
+wait for their parts, so branch protection did not change.
+
+Locally: `cargo install cargo-nextest --locked`, then `cargo nextest run --profile ci -p <crate>`.
+`cargo test` still works the same way.
+
+A test that fails only in parallel is a broken test (it shares a port, a file or a global, or
+depends on the machine being idle): fix it, don't put CI back to one test at a time.
 
 ## Timing tests
 

@@ -466,6 +466,8 @@ struct MouseState {
     /// The current click's A is not pressed (see [`Event::Waypoint`] handling).
     suppress_a: bool,
     last_owner: PadInputOwner,
+    /// Left button at the last pause-menu reading (for clicks on "Report a bug").
+    bug_prev_left: bool,
 }
 
 static MOUSE: Mutex<Option<MouseState>> = Mutex::new(None);
@@ -756,9 +758,25 @@ fn step_reading_with_mouse(
         wall,
     );
 
-    let pointer = (owner == PadInputOwner::PauseMenu)
+    let mut pointer = (owner == PadInputOwner::PauseMenu)
         .then(|| mouse.map(|s| s.pointer))
         .flatten();
+    // "Report a bug" (drawn by the overlay under the entries): B closes the menu, then the F8
+    // console opens on a `bug ` line. The click never reaches the menu.
+    if let Some(p) = pointer.filter(|_| first)
+        && crate::pause_mouse::on_bug_button(&p)
+    {
+        let click = p.left && !m.bug_prev_left;
+        m.bug_prev_left = p.left;
+        if click && taps.is_idle() {
+            note("click on Report a bug: closing the menu".to_owned());
+            taps.push(crate::pause_mouse::BTN_B);
+            crate::overlay_d3d12::request_bug_prompt();
+        }
+        pointer = None;
+    } else {
+        m.bug_prev_left = pointer.is_some_and(|p| p.left);
+    }
     if let Some(act) = m.pause.step(
         pause_up,
         first,
@@ -956,6 +974,7 @@ fn mouse_init() -> MouseState {
         deferred_a_until: None,
         suppress_a: false,
         last_owner: PadInputOwner::None,
+        bug_prev_left: false,
     }
 }
 
