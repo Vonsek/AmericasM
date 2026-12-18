@@ -6,7 +6,8 @@
 //! - the module list (file names only, never folder paths: `MiniDumpFilterModulePaths`),
 //! - the faulting thread's registers and stack, with every stack value that is not a pointer
 //!   zeroed (`MiniDumpFilterMemory`), so text such as names or chat on the stack is not kept,
-//! - for every other thread only its registers, no stack,
+//! - no other thread (their registers alone made the dump about 1.3 MB with ~190 threads; the
+//!   `[americasm-stall]` snapshots in the crash log already show where they were),
 //! - no heap or other process memory.
 //!
 //! The launcher moves the file into its own folder and sends it only when the player presses
@@ -30,9 +31,9 @@ pub const EXIT_MARK_FILENAME: &str = "exit-clean.txt";
 /// `MiniDumpNormal | MiniDumpFilterMemory | MiniDumpFilterModulePaths`.
 pub const DUMP_TYPE: u32 = 0x0000_0008 | 0x0000_0080;
 
-/// Thread write flags removed for every thread but the faulting one: stack, backing store and
-/// the code bytes around its instruction pointer.
-pub const OTHER_THREAD_DROP_FLAGS: u32 = 0x0000_0002 | 0x0000_0008 | 0x0000_0010;
+/// Thread write flags removed for every thread but the faulting one: all of them, so the thread
+/// is left out (`ThreadWriteThread`, stack, context, backing store, instruction window, ...).
+pub const OTHER_THREAD_DROP_FLAGS: u32 = u32::MAX;
 
 /// `ThreadCallback` and `ThreadExCallback`.
 pub fn is_thread_callback(callback_type: u32) -> bool {
@@ -311,14 +312,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_faulting_thread_keeps_its_stack() {
+    fn only_the_faulting_thread_is_in_the_dump() {
         let all = 0x7f;
         assert_eq!(thread_write_flags(all, 5, 5), all);
-        let other = thread_write_flags(all, 6, 5);
-        assert_eq!(other & 0x2, 0, "stack dropped");
-        assert_eq!(other & 0x8, 0, "backing store dropped");
-        assert_eq!(other & 0x10, 0, "instruction window dropped");
-        assert_eq!(other & 0x4, 0x4, "registers kept");
+        // Every other thread is left out entirely (no ThreadWriteThread flag).
+        assert_eq!(thread_write_flags(all, 6, 5), 0);
         assert!(is_thread_callback(0) && is_thread_callback(1) && !is_thread_callback(2));
         // Filtered memory and no module paths, nothing beyond a normal dump.
         assert_eq!(DUMP_TYPE, 0x88);

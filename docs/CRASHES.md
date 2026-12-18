@@ -42,8 +42,8 @@ calling ours. The client puts its final filter back on top at world ready and ev
 report and the dump first and still hands the crash on to the game's handler.
 
 When the game dies, the client also writes a small crash dump (`crash_dump.rs`,
-`<data-mp>\last-crash.dmp`): the module list without folder paths, every thread's registers,
-and only the crashed thread's stack with every value that isn't a pointer zeroed. No heap or
+`<data-mp>\last-crash.dmp`): the module list without folder paths and only the crashed
+thread (registers and stack) with every value that isn't a pointer zeroed. No heap or
 other memory, so no names, chat or other text. The launcher moves it to
 `<app>\crash-dumps\` (newest 3 kept) and sends it **only** when the player presses
 **Send this crash**, and only when it is 300 KB or smaller. Automatic bug reports never carry a

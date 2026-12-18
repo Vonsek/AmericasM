@@ -5458,6 +5458,11 @@ pub fn leave_on_window_close() {
     if SENT.swap(true, Ordering::AcqRel) {
         return;
     }
+    // The host may end the process hard after this (no DllMain detach), so the session is
+    // marked as ended normally here, first (crash_dump::write_exit_mark).
+    if crate::crash::exit_looks_clean(crate::crash::tick_ms()) {
+        crate::crash_dump::write_exit_mark();
+    }
     crate::process_audio::shutdown_and_restore_sync(Duration::from_millis(500));
     crate::game_volume::shutdown_and_restore_sync(Duration::from_millis(500));
     for _ in 0..200 {
