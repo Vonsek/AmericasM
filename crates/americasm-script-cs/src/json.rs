@@ -260,13 +260,21 @@ impl Parser<'_> {
                         b't' => out.push('\t'),
                         b'u' => {
                             let hi = self.hex4()?;
-                            let code = if (0xD800..0xDC00).contains(&hi) && self.eat("\\u") {
+                            let code = if (0xD800..0xDC00).contains(&hi) {
+                                if !self.eat("\\u") {
+                                    return Err("unpaired high surrogate in \\u escape".into());
+                                }
                                 let lo = self.hex4()?;
-                                0x10000 + ((hi - 0xD800) << 10) + (lo.wrapping_sub(0xDC00) & 0x3FF)
+                                if !(0xDC00..0xE000).contains(&lo) {
+                                    return Err("invalid low surrogate in \\u escape".into());
+                                }
+                                0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                            } else if (0xDC00..0xE000).contains(&hi) {
+                                return Err("unpaired low surrogate in \\u escape".into());
                             } else {
                                 hi
                             };
-                            out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                            out.push(char::from_u32(code).ok_or("invalid unicode scalar")?);
                         }
                         _ => return Err(format!("bad escape at {}", self.i)),
                     }
@@ -308,5 +316,18 @@ mod tests {
         }
         let deep = "[".repeat(MAX_DEPTH + 2) + &"]".repeat(MAX_DEPTH + 2);
         assert!(J::parse(&deep).is_err());
+    }
+
+    #[test]
+    fn invalid_surrogates_are_refused() {
+        for bad in [
+            r#""\uD800\u0041""#,
+            r#""\uD800""#,
+            r#""\uDC00""#,
+            r#""\uD83D\uD83D""#,
+        ] {
+            assert!(J::parse(bad).is_err(), "expected error for {bad}");
+        }
+        assert_eq!(J::parse(r#""\uD83D\uDE00""#).unwrap(), J::Str("😀".into()));
     }
 }
