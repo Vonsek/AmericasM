@@ -1599,7 +1599,7 @@ declare function SetBlipCoords(blip: number, x: number, y: number, z: number): b
 declare function GetBlipCoords(blip: number): vector3;
 
 /**
- * [client] Starts a blip name. Pass 'STRING' and add the text with `AddTextComponentString`; other entries (GTA V labels) are kept as text.
+ * [client] Starts a blip name. Pass 'STRING' and add the text with `AddTextComponentString`; other entries (FiveM labels) are kept as text.
  * @param entry Usually 'STRING'.
  */
 declare function BeginTextCommandSetBlipName(entry: string): void;
@@ -3185,7 +3185,7 @@ declare function DrawSpritePoly(x1: number, y1: number, z1: number, x2: number, 
 declare function SetTextFont(font: number): void;
 
 /**
- * [client] Size of the next drawn text. `size` is used (as in GTA); `scale` stands in when `size` is 0. A scale of 0.35 is about 23 px tall at 1080p (approximate: the overlay's fonts are not the game's). Clamped to 0.05..5.
+ * [client] Size of the next drawn text. `size` is used (as in FiveM); `scale` stands in when `size` is 0. A scale of 0.35 is about 23 px tall at 1080p (approximate: the overlay's fonts are not the game's). Clamped to 0.05..5.
  * @param scale Used only when `size` is 0.
  * @param size Text scale.
  */

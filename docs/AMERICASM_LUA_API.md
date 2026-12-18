@@ -470,7 +470,7 @@ local c = GetBlipCoords(blip); print(c.x, c.y, c.z)
 
 ### `BeginTextCommandSetBlipName(entry: string) -> nil` (`client`)
 
-Starts a blip name. Pass 'STRING' and add the text with `AddTextComponentString`; other entries (GTA V labels) are kept as text.
+Starts a blip name. Pass 'STRING' and add the text with `AddTextComponentString`; other entries (FiveM labels) are kept as text.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -1502,7 +1502,7 @@ SetTextFont(4)
 
 ### `SetTextScale(scale: number, size: number) -> nil` (`client`)
 
-Size of the next drawn text. `size` is used (as in GTA); `scale` stands in when `size` is 0. A scale of 0.35 is about 23 px tall at 1080p (approximate: the overlay's fonts are not the game's). Clamped to 0.05..5.
+Size of the next drawn text. `size` is used (as in FiveM); `scale` stands in when `size` is 0. A scale of 0.35 is about 23 px tall at 1080p (approximate: the overlay's fonts are not the game's). Clamped to 0.05..5.
 
 | Parameter | Type | Description |
 |---|---|---|

@@ -284,12 +284,12 @@ What txAdmin does for FiveM is built into the web panel: players, kick and ban, 
 ## 11. Natives
 
 - The functions most scripts use (players, entities, vehicles, blips, controls, timers, KVP, hashes, markers) are built in. The full list with signatures is [AMERICASM_LUA_API.md](AMERICASM_LUA_API.md).
-- Converted resources also get 2,100+ named game natives on clients (`AbsolvePedFromWitnesses`, `WouldEntityBeOccluded`, ...). The game is not GTA V, so natives that only exist in GTA V are missing. Their signatures are in `sdk/americasm_named_natives.lua`.
+- Converted resources also get 2,100+ named game natives on clients (`AbsolvePedFromWitnesses`, `WouldEntityBeOccluded`, ...). This game's natives differ from FiveM's, so natives that only exist in GTA V are missing. Their signatures are in `sdk/americasm_named_natives.lua`.
 - Out parameters are not passed. `local ok, coords = WaypointRecordingGetCoord(rec, i)` instead of passing a pointer.
 - Vector parameters take three numbers or one `vector3`.
 - A player's ped is that player's server id (`PlayerPedId()`, `GetPlayerPed(id)`), and a player's ped is also its own network id.
 - Setting another entity's position, health or weapons from a client script is not available. Do it on the server.
-- `Citizen.InvokeNative` and `InvokeNative` take this game's native hashes, so GTA V hashes copied from FiveM docs do not apply. Use the named function instead.
+- `Citizen.InvokeNative` and `InvokeNative` take this game's native hashes, so FiveM hashes copied from FiveM docs do not apply. Use the named function instead.
 
 If a script calls a native that does not exist, the console shows the file and line with a hint (see [section 13](#13-reading-script-errors)).
 
@@ -316,9 +316,9 @@ Lua errors always carry the line. JavaScript syntax errors carry the line. C# er
 ## 14. Not supported
 
 - Node.js and npm packages (see [section 9](#9-languages)).
-- GTA V model formats in `stream/` until the converter ships, and `data_file` game data other than vehicle names.
+- FiveM model formats in `stream/` until the converter ships, and `data_file` game data other than vehicle names.
 - MySQL stored procedures, triggers and views.
 - Remote ped animation and clothing on other peds from client scripts.
-- GTA V-only natives and hashes.
+- FiveM-only natives and hashes.
 
 The full status list is in [FIVEM_READINESS.md](FIVEM_READINESS.md#not-yet-available).

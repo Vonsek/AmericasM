@@ -229,7 +229,7 @@ declare function GetCurrentPedWeapon(
  */
 declare function IsPedArmed(this: void, ped: number, flags?: number): boolean;
 
-/** Whether the local player owns a weapon. A GTA V name matches any weapon of the same kind. */
+/** Whether the local player owns a weapon. A FiveM name matches any weapon of the same kind. */
 declare function HasPedGotWeapon(
   this: void,
   ped: number,
