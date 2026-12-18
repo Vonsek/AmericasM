@@ -12,6 +12,7 @@ use super::{
 };
 use americasm_browser::{
     CTA_LAN_PING_PORT, LanDiscoveryEntry, LanScanner, fetch_masterlist_servers,
+    fetch_masterlist_servers_cached,
 };
 use americasm_proto::{
     DEFAULT_PUBLIC_MASTERLIST_URL, ServerListing,
@@ -389,7 +390,19 @@ pub fn fetch_masterlist_servers_and_trust(
             }
         }
     }
-    fetch_masterlist_servers(base_url, timeout)
+    // Last-good cache in the launcher's data dir, so one failed round keeps the previous rows.
+    let listings = match crate::AppDataLayout::resolve() {
+        Some(layout) => {
+            fetch_masterlist_servers_cached(
+                base_url,
+                timeout,
+                &layout.root.join("masterlist_cache.txt"),
+            )
+            .map(|r| r.servers)
+        }
+        None => fetch_masterlist_servers(base_url, timeout),
+    };
+    listings
         .ok()
         .map(|listings| (listings, HashMap::new(), HashMap::new()))
 }
