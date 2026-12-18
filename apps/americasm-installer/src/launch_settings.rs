@@ -167,7 +167,7 @@ impl DisplayMode {
 }
 
 /// The frame-rate caps the host takes through `LARP_FRAME_RATE`.
-pub const FPS_CAPS: [u32; 3] = [30, 40, 60];
+pub const FPS_CAPS: [u32; 5] = [30, 40, 60, 120, 144];
 /// Common output sizes offered next to "host default" and "match monitor".
 pub const RESOLUTIONS: [&str; 7] = [
     "1280x720",
@@ -193,8 +193,8 @@ pub struct LaunchSettings {
     /// `WxH`; `"monitor"` is the main monitor's size, filled in at launch.
     pub resolution: Option<String>,
     pub display_mode: Option<DisplayMode>,
-    /// Request HDR10 with the documented `LARP_HDR=1` override; false inherits the host.
-    pub enable_hdr: bool,
+    /// None inherits the host. An explicit setting overrides the HDR10 preference.
+    pub enable_hdr: Option<bool>,
     pub fps_cap: Option<u32>,
     pub vsync: Option<bool>,
     pub ultrawide: Option<bool>,
@@ -298,8 +298,8 @@ impl LaunchSettings {
         if let Some(mode) = self.display_mode {
             out.push(("LARP_DISPLAY_MODE", mode.key().to_owned()));
         }
-        if self.enable_hdr {
-            out.push(("LARP_HDR", "1".to_owned()));
+        if let Some(hdr) = self.enable_hdr {
+            out.push(("LARP_HDR", if hdr { "1" } else { "off" }.to_owned()));
         }
         if let Some(fps) = self.fps_cap.filter(|f| FPS_CAPS.contains(f)) {
             out.push(("LARP_FRAME_RATE", fps.to_string()));
@@ -371,7 +371,7 @@ impl LaunchSettings {
             "display_mode",
             self.display_mode.map(|mode| mode.key().to_owned()),
         );
-        put("hdr", self.enable_hdr.then(|| "on".to_owned()));
+        put("hdr", b(self.enable_hdr));
         put("fps_cap", self.fps_cap.map(|v| v.to_string()));
         put("vsync", b(self.vsync));
         put("ultrawide", b(self.ultrawide));
@@ -410,7 +410,7 @@ impl LaunchSettings {
                     out.resolution = Some(v);
                 }
                 "display_mode" => out.display_mode = DisplayMode::from_key(&v),
-                "hdr" => out.enable_hdr = flag() == Some(true),
+                "hdr" => out.enable_hdr = flag(),
                 "fps_cap" => out.fps_cap = num().filter(|f| FPS_CAPS.contains(f)),
                 "vsync" => out.vsync = flag(),
                 "ultrawide" => out.ultrawide = flag(),
@@ -594,8 +594,8 @@ impl LaunchSettings {
                 id: opt::HDR,
                 title: "HDR10",
                 sub: "On requests HDR10 when Windows HDR is enabled. Host default inherits the host setting.",
-                choices: labels(["Host default", "On"]),
-                selected: usize::from(self.enable_hdr),
+                choices: labels(["Host default", "On", "Off"]),
+                selected: tri(self.enable_hdr.map(|v| !v)),
             },
             Opt {
                 id: opt::FPS,
@@ -705,7 +705,7 @@ impl LaunchSettings {
                     .and_then(|i| DisplayMode::ALL.get(i))
                     .copied();
             }
-            opt::HDR => self.enable_hdr = choice == 1,
+            opt::HDR => self.enable_hdr = from_tri(choice).map(|v| !v),
             opt::FPS => {
                 let (choices, _) =
                     numbers(&FPS_CAPS, "", self.fps_cap.filter(|f| FPS_CAPS.contains(f)));
@@ -820,6 +820,23 @@ mod tests {
         assert_eq!(env["LARP_KEPT_MIPS_MB"], "1024");
         // No monitor size known: nothing is passed for "match monitor".
         assert!(!s.env(None).iter().any(|(k, _)| *k == "LARP_RESOLUTION"));
+    }
+
+    #[test]
+    fn host_caps_and_explicit_hdr_off_survive_launch_and_save() {
+        for (index, fps) in [(4, "120"), (5, "144")] {
+            let mut s = LaunchSettings::default();
+            s.choose(opt::FPS, index);
+            s.choose(opt::HDR, 2);
+            let env: BTreeMap<_, _> = s.env(None).into_iter().collect();
+            assert_eq!(env.get("LARP_FRAME_RATE").map(String::as_str), Some(fps));
+            assert_eq!(env["LARP_HDR"], "off");
+            assert_eq!(LaunchSettings::parse(&s.to_text()), s);
+        }
+        for unsupported in ["0", "unlimited"] {
+            let s = LaunchSettings::parse(&format!("fps_cap={unsupported}"));
+            assert!(s.env(None).is_empty());
+        }
     }
 
     #[test]
