@@ -41,6 +41,9 @@ pub const HEALTH_LOW_EFFECTS: [u32; 2] = [0x2772_8287, 0x27b8_6be7];
 pub const DEATH_LOOK_GROUP: u32 = 0xc;
 /// After a respawn or revive, what is left of the death look is stopped this long.
 pub const AFTER_DEATH_CLEAR: Duration = Duration::from_secs(3);
+/// After the story script tried to bring the player back to life, its death look is stopped
+/// this long, dead or not.
+const STORY_DEATH_CLEAR: Duration = Duration::from_secs(20);
 /// While dead, the whole list is logged this often (with `AMERICASM_SCREEN_FX_LOG`).
 const LOG_REPEAT: Duration = Duration::from_secs(2);
 
@@ -395,7 +398,11 @@ pub unsafe fn tick(addrs: ScreenEffectAddrs, dead: bool, now: Instant) {
         window: DeathLookWindow::default(),
         log: EffectLog::default(),
     });
-    let clear = st.window.step(dead, now);
+    // The story script's own death sequence on a living player (it lost its protagonist to a
+    // model swap): its red look is stopped for a while after its respawn try was dropped.
+    let story_death = crate::story_guard::ms_since_story_respawn_try()
+        .is_some_and(|ms| ms < STORY_DEATH_CLEAR.as_millis() as u64);
+    let clear = st.window.step(dead, now) || story_death;
     let logging = log_enabled();
     if !clear && !logging {
         STOPPED.store(0, Ordering::Relaxed);
