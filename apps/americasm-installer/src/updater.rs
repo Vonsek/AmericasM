@@ -196,13 +196,8 @@ pub fn save_update_channel(channel: UpdateChannel) -> Result<PathBuf, InstallerE
     Ok(path)
 }
 
-/// `true` for the version of an experimental build (`3.1.3-exp.42`).
-pub fn is_experimental_version(version: &str) -> bool {
-    let v = version.trim();
-    let v = v.split_once('+').map_or(v, |(core, _)| core);
-    v.split_once('-')
-        .is_some_and(|(_, pre)| pre.split('.').next() == Some("exp"))
-}
+/// `true` for the version of an experimental build (`3.1.3-exp.42`); shared with the client.
+pub use americasm_proto::is_experimental_version;
 
 /// Whether `release_version` should replace `installed_version` on `channel`: a newer version,
 /// or, on the stable channel, any full release when an experimental build is installed (the way

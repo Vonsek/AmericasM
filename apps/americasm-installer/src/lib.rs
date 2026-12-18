@@ -1633,62 +1633,9 @@ pub fn parse_update_manifest_json(raw: &str) -> Result<UpdateManifest, Installer
     })
 }
 
-/// Deterministic SemVer 2.0 precedence (`major.minor.patch[-prerelease][+build]`, ignoring an
-/// optional leading `v`). Build metadata is ignored; prerelease identifiers compare numerically
-/// when both are numbers (`rc.10` > `rc.2`), numbers rank below text, and a longer identifier
-/// list wins when all shared ones are equal. A missing or malformed number counts as 0.
-pub fn compare_semver(a: &str, b: &str) -> Ordering {
-    let parse = |s: &str| -> (u64, u64, u64, String) {
-        let trimmed = s.trim().strip_prefix('v').unwrap_or(s.trim());
-        let trimmed = trimmed.split_once('+').map_or(trimmed, |(v, _build)| v);
-        let (core, pre) = match trimmed.split_once('-') {
-            Some((c, p)) => (c, p.to_owned()),
-            None => (trimmed, String::new()),
-        };
-        let mut parts = core.split('.');
-        let maj = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-        let min = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-        let pat = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-        (maj, min, pat, pre)
-    };
-    let compare_pre = |a: &str, b: &str| -> Ordering {
-        fn numeric(s: &str) -> Option<&str> {
-            (!s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
-                .then(|| s.trim_start_matches('0'))
-        }
-        let mut ai = a.split('.');
-        let mut bi = b.split('.');
-        loop {
-            let ord = match (ai.next(), bi.next()) {
-                (None, None) => return Ordering::Equal,
-                (None, Some(_)) => return Ordering::Less,
-                (Some(_), None) => return Ordering::Greater,
-                (Some(x), Some(y)) => match (numeric(x), numeric(y)) {
-                    // Arbitrary-length numbers: fewer digits is smaller, then digit by digit.
-                    (Some(nx), Some(ny)) => nx.len().cmp(&ny.len()).then_with(|| nx.cmp(ny)),
-                    (Some(_), None) => Ordering::Less,
-                    (None, Some(_)) => Ordering::Greater,
-                    (None, None) => x.cmp(y),
-                },
-            };
-            if ord != Ordering::Equal {
-                return ord;
-            }
-        }
-    };
-    let (a_maj, a_min, a_pat, a_pre) = parse(a);
-    let (b_maj, b_min, b_pat, b_pre) = parse(b);
-    a_maj
-        .cmp(&b_maj)
-        .then_with(|| a_min.cmp(&b_min))
-        .then_with(|| a_pat.cmp(&b_pat))
-        .then_with(|| match (a_pre.is_empty(), b_pre.is_empty()) {
-            (true, true) => Ordering::Equal,
-            (true, false) => Ordering::Greater,
-            (false, true) => Ordering::Less,
-            (false, false) => compare_pre(&a_pre, &b_pre),
-        })
-}
+/// SemVer precedence, shared with the server and the client (see
+/// [`americasm_proto::compare_semver`]).
+pub use americasm_proto::compare_semver;
 
 /// Computes a deterministic BLAKE3 digest over every file path and byte inside `dir`.
 /// Used to verify singleplayer `data/` remains 100% untouched.
