@@ -2652,6 +2652,38 @@ declare function EndTextCommandGetWidth(font: boolean): number;
 declare function DrawRect(x: number, y: number, width: number, height: number, r: number, g: number, b: number, a: number): void;
 
 /**
+ * [client] Fades the screen to black over `ms` and keeps it black until a fade in. There is one fade for the whole client: a fade one resource starts, any other resource can end with `DoScreenFadeIn` and see with `IsScreenFadedOut`. Script drawing and pages stay on top of it.
+ * @param ms Fade time in milliseconds; 0 or nothing is instant.
+ */
+declare function DoScreenFadeOut(ms?: number): void;
+
+/**
+ * [client] Fades the screen back in from black over `ms` (the client's one fade, whichever resource started it).
+ * @param ms Fade time in milliseconds; 0 or nothing is instant.
+ */
+declare function DoScreenFadeIn(ms?: number): void;
+
+/**
+ * [client] `true` while the client's screen fade is fully black.
+ */
+declare function IsScreenFadedOut(): boolean;
+
+/**
+ * [client] `true` while the client's screen fade is fully clear.
+ */
+declare function IsScreenFadedIn(): boolean;
+
+/**
+ * [client] `true` while the client's screen fade is on its way to black.
+ */
+declare function IsScreenFadingOut(): boolean;
+
+/**
+ * [client] `true` while the client's screen fade is on its way back to clear.
+ */
+declare function IsScreenFadingIn(): boolean;
+
+/**
  * [client] Where a world point is on the screen with the live game camera (also `GetScreenCoordFromWorldCoord`): `onScreen, x, y` normalized. Behind the camera: `false, -1, -1`; in front but off screen: `false` with the coordinates. Text and boxes drawn at exactly the returned `x` (and `y`, or a little below it) follow the point smoothly between script ticks.
  * @param x World X (or a vector3).
  * @param y World Y.

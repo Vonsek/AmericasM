@@ -168,21 +168,48 @@ client = ["client/main.lua"]
 const CLIENT_LUA: &str = r#"
 exports("probe", function()
     TriggerLatentEvent("probe:latent", 50000, "x", "y")
-    local t0 = GetGameTimer()
     DoScreenFadeOut(1000)
-    local half = Compat.FadeAlphaAt(t0 + 500)
     local fadingOut = IsScreenFadingOut()
-    local doneOut = Compat.FadeAlphaAt(t0 + 5000)
+    local notYetOut = not IsScreenFadedOut()
     DoScreenFadeOut(0)
     local fadedOut = IsScreenFadedOut()
-    DoScreenFadeIn(0)
     return {
         session = NetworkIsSessionStarted(),
-        half = half, doneOut = doneOut,
+        notYetOut = notYetOut,
         fadingOut = fadingOut, fadedOut = fadedOut,
-        fadedIn = IsScreenFadedIn(), fadingIn = IsScreenFadingIn(),
+        compatFadedOut = Compat.IsScreenFadedOut(),
         nuiString = type(SendNuiMessage),
     }
+end)
+
+exports("fadeState", function()
+    return { fadedIn = IsScreenFadedIn(), fadingIn = IsScreenFadingIn(), fadedOut = IsScreenFadedOut() }
+end)
+"#;
+
+/// A second resource on the same client: it ends the fade the first one started.
+const OTHER_TOML: &str = r#"[resource]
+api_version = 2
+name = "client-probe-b"
+version = "0.1.0"
+dependencies = ["americasm-compat-fivem"]
+
+[imports]
+shared = ["@americasm-compat-fivem/shared/compat.lua"]
+client = [
+    "@americasm-compat-fivem/client/compat.lua",
+    "@americasm-compat-fivem/client/install.lua",
+]
+
+[scripts]
+client = ["client/main.lua"]
+"#;
+
+const OTHER_LUA: &str = r#"
+exports("fadeIn", function()
+    local sawOut = IsScreenFadedOut()
+    DoScreenFadeIn(0)
+    return { sawOut = sawOut }
 end)
 "#;
 
@@ -216,11 +243,30 @@ fn client_session_latent_event_nui_string_and_screen_fades() {
     let mut bundle = ResourceBundle::load_from_dir(&dir).unwrap();
     bundle.resolve_imports_from(&loaded).unwrap();
     rt.load_resource(&bundle, &host).unwrap();
-    let m = match rt.call_export("client-probe", "probe", vec![], &host).unwrap() {
+    let other_dir = dir.with_extension("b");
+    fs::create_dir_all(other_dir.join("client")).unwrap();
+    fs::write(other_dir.join("resource.toml"), OTHER_TOML).unwrap();
+    fs::write(other_dir.join("client/main.lua"), OTHER_LUA).unwrap();
+    let mut other = ResourceBundle::load_from_dir(&other_dir).unwrap();
+    other.resolve_imports_from(&loaded).unwrap();
+    rt.load_resource(&other, &host).unwrap();
+    let call = |rt: &mut LuaScriptRuntime, res: &str, name: &str| match rt
+        .call_export(res, name, vec![], &host)
+        .unwrap()
+    {
         ScriptValue::Map(m) => m,
-        other => panic!("probe: {other:?}"),
+        other => panic!("{name}: {other:?}"),
     };
+    let m = call(&mut rt, "client-probe", "probe");
+    // One fade per client: the other resource sees it, ends it, and the first sees that.
+    let b = call(&mut rt, "client-probe-b", "fadeIn");
+    let after = call(&mut rt, "client-probe", "fadeState");
     let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&other_dir);
+    assert_eq!(b.get("sawOut"), Some(&ScriptValue::Bool(true)), "{b:?}");
+    assert_eq!(after.get("fadedIn"), Some(&ScriptValue::Bool(true)), "{after:?}");
+    assert_eq!(after.get("fadingIn"), Some(&ScriptValue::Bool(false)), "{after:?}");
+    assert_eq!(after.get("fadedOut"), Some(&ScriptValue::Bool(false)), "{after:?}");
     // The latent event goes out as a normal local event, with its arguments.
     assert!(
         host.drain_outbound_events().iter().any(|e| matches!(e,
@@ -230,11 +276,9 @@ fn client_session_latent_event_nui_string_and_screen_fades() {
     );
     let get = |k: &str| m.get(k).cloned().unwrap_or(ScriptValue::Null);
     assert_eq!(get("session"), ScriptValue::Bool(true));
-    assert!((num(&m, "half") - 0.5).abs() < 0.05, "{m:?}");
-    assert_eq!(num(&m, "doneOut"), 1.0);
+    assert_eq!(get("notYetOut"), ScriptValue::Bool(true), "{m:?}");
     assert_eq!(get("fadingOut"), ScriptValue::Bool(true));
     assert_eq!(get("fadedOut"), ScriptValue::Bool(true));
-    assert_eq!(get("fadedIn"), ScriptValue::Bool(true));
-    assert_eq!(get("fadingIn"), ScriptValue::Bool(false));
+    assert_eq!(get("compatFadedOut"), ScriptValue::Bool(true));
     assert_eq!(get("nuiString"), ScriptValue::Str("function".into()));
 }

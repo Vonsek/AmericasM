@@ -1128,14 +1128,26 @@ function Compat.SendNuiMessage(message)
     return SendNUIMessage(message)
 end
 
--- Screen fades: a black box drawn over the whole screen, every frame while it shows.
+-- Screen fades. The runtime keeps one fade for the whole client (host `DoScreenFadeOut` and
+-- friends), so a fade one resource starts another resource can end and query. Only without
+-- those host natives (an older runtime) does this resource keep a fade of its own: a black box
+-- drawn over the whole screen, every frame while it shows.
+local hostFade = {}
+for _, name in ipairs({ "DoScreenFadeOut", "DoScreenFadeIn", "IsScreenFadedOut", "IsScreenFadedIn",
+    "IsScreenFadingOut", "IsScreenFadingIn" }) do
+    local fn = rawget(_G, name)
+    if type(fn) == "function" and fn ~= Compat[name] then
+        hostFade[name] = fn
+    end
+end
+
 local fade = { alpha = 0.0, from = 0.0, to = 0.0, start = 0, ms = 0, drawing = false }
 
 local function fadeNow()
     return tonumber(Compat.GetGameTimer()) or 0
 end
 
---- Fade alpha (0 clear .. 1 black) at time `now`.
+--- Fade alpha (0 clear .. 1 black) at time `now` (this resource's own fade only).
 function Compat.FadeAlphaAt(now)
     if fade.ms <= 0 then
         return fade.to
@@ -1170,27 +1182,45 @@ end
 
 --- `DoScreenFadeOut(ms)` / `DoScreenFadeIn(ms)`.
 function Compat.DoScreenFadeOut(duration)
+    if hostFade.DoScreenFadeOut then
+        return hostFade.DoScreenFadeOut(duration)
+    end
     startFade(1.0, duration)
 end
 
 function Compat.DoScreenFadeIn(duration)
+    if hostFade.DoScreenFadeIn then
+        return hostFade.DoScreenFadeIn(duration)
+    end
     startFade(0.0, duration)
 end
 
 function Compat.IsScreenFadedOut()
+    if hostFade.IsScreenFadedOut then
+        return hostFade.IsScreenFadedOut()
+    end
     return Compat.FadeAlphaAt(fadeNow()) >= 1.0
 end
 
 function Compat.IsScreenFadedIn()
+    if hostFade.IsScreenFadedIn then
+        return hostFade.IsScreenFadedIn()
+    end
     return Compat.FadeAlphaAt(fadeNow()) <= 0.0
 end
 
 function Compat.IsScreenFadingOut()
+    if hostFade.IsScreenFadingOut then
+        return hostFade.IsScreenFadingOut()
+    end
     local a = Compat.FadeAlphaAt(fadeNow())
     return fade.to >= 1.0 and a < 1.0
 end
 
 function Compat.IsScreenFadingIn()
+    if hostFade.IsScreenFadingIn then
+        return hostFade.IsScreenFadingIn()
+    end
     local a = Compat.FadeAlphaAt(fadeNow())
     return fade.to <= 0.0 and a > 0.0
 end

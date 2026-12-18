@@ -1502,6 +1502,63 @@ Draws a filled box for this frame, centred on `(x, y)` (normalized), blended ove
 DrawRect(0.5, 0.95, 0.3, 0.04, 0, 0, 0, 150)
 ```
 
+### `DoScreenFadeOut(ms?: integer) -> nil` (`client`)
+
+Fades the screen to black over `ms` and keeps it black until a fade in. There is one fade for the whole client: a fade one resource starts, any other resource can end with `DoScreenFadeIn` and see with `IsScreenFadedOut`. Script drawing and pages stay on top of it.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `ms?` | `integer` | Fade time in milliseconds; 0 or nothing is instant. |
+
+```lua
+DoScreenFadeOut(500)
+while not IsScreenFadedOut() do Wait(0) end
+```
+
+### `DoScreenFadeIn(ms?: integer) -> nil` (`client`)
+
+Fades the screen back in from black over `ms` (the client's one fade, whichever resource started it).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `ms?` | `integer` | Fade time in milliseconds; 0 or nothing is instant. |
+
+```lua
+DoScreenFadeIn(500)
+```
+
+### `IsScreenFadedOut() -> boolean` (`client`)
+
+`true` while the client's screen fade is fully black.
+
+```lua
+if IsScreenFadedOut() then DoScreenFadeIn(500) end
+```
+
+### `IsScreenFadedIn() -> boolean` (`client`)
+
+`true` while the client's screen fade is fully clear.
+
+```lua
+local clear = IsScreenFadedIn()
+```
+
+### `IsScreenFadingOut() -> boolean` (`client`)
+
+`true` while the client's screen fade is on its way to black.
+
+```lua
+local going = IsScreenFadingOut()
+```
+
+### `IsScreenFadingIn() -> boolean` (`client`)
+
+`true` while the client's screen fade is on its way back to clear.
+
+```lua
+local coming = IsScreenFadingIn()
+```
+
 ### `World3dToScreen2d(x: number, y: number, z: number) -> boolean, number, number` (`client`)
 
 Where a world point is on the screen with the live game camera (also `GetScreenCoordFromWorldCoord`): `onScreen, x, y` normalized. Behind the camera: `false, -1, -1`; in front but off screen: `false` with the coordinates. Text and boxes drawn at exactly the returned `x` (and `y`, or a little below it) follow the point smoothly between script ticks.
