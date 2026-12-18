@@ -24,7 +24,7 @@ server = [
 client = [
     { name = "getLastSpawn", params = [], returns = "table?", description = "Returns the most recent ServerRespawn directive received by the client." },
     { name = "setAutoSpawn", params = ["enabled: boolean"], returns = "nil", description = "FiveM spawnmanager compatibility. Remembered only: the server (and americasm-death-respawn) always decides when a dead player respawns." },
-    { name = "setAutoSpawnCallback", params = ["cb: function"], returns = "nil", description = "FiveM spawnmanager compatibility. Remembered only, never called: the server owns respawns." },
+    { name = "setAutoSpawnCallback", params = ["cb: function"], returns = "nil", description = "FiveM spawnmanager compatibility. Accepted and ignored: the callback is never called, the server owns respawns." },
     { name = "spawnPlayer", params = ["spawn?: integer|string|table", "cb?: function"], returns = "nil", description = "FiveM spawnmanager compatibility. A dead player is respawned by the server at a configured spawn point (a spawn id string or a table with an id picks one; coordinates from the client are never used). A living player stays where the server placed them. `cb(spawn)` runs and `playerSpawned` fires once the server answers." },
     { name = "isAutoSpawnEnabled", params = [], returns = "boolean", description = "The last value given to setAutoSpawn (true by default)." },
     { name = "forceRespawn", params = [], returns = "nil", description = "FiveM spawnmanager compatibility. Asks the server to respawn the dead local player at a configured spawn point (same rules as cta:spawn:requestRespawn)." },
