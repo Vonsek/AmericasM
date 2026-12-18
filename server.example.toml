@@ -52,6 +52,10 @@ visibility = "public"
 # Optional custom masterlist URL override (uncomment to override visibility default):
 # masterlist_url = "https://americasm.tech"
 
+# Check GitHub once a day for a newer stable AmericasM release and warn in the console and
+# the admin panel while this server is behind (it never downloads anything):
+# update_check = true
+
 # Optional explicit public ip:port advertised to the masterlist:
 # public_endpoint = "203.0.113.10:30120"
 
