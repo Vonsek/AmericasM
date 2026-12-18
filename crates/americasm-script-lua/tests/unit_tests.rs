@@ -8638,6 +8638,49 @@ end)
 }
 
 #[test]
+fn local_player_ready_follows_the_host_and_is_client_only() {
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_ready_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("lua")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"ready\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"lua/main.lua\"]\nserver = [\"lua/main.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("lua/main.lua"),
+        "exports('probe', function() if IsLocalPlayerReady == nil then return 'absent' end return tostring(IsLocalPlayerReady()) end)\n",
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let probe = |rt: &mut LuaScriptRuntime| match rt
+        .call_export("ready", "probe", vec![], &host)
+        .unwrap()
+    {
+        ScriptValue::Str(s) => s,
+        other => panic!("probe: {other:?}"),
+    };
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    client.load_resource(&bundle, &host).unwrap();
+    assert_eq!(probe(&mut client), "false", "not ready before the event");
+    client.set_local_player_ready(true);
+    assert_eq!(probe(&mut client), "true");
+    client.set_local_player_ready(false);
+    assert_eq!(probe(&mut client), "false", "a disconnect clears it");
+    let mut server = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    server.load_resource(&bundle, &host).unwrap();
+    assert_eq!(probe(&mut server), "absent", "client only");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn player_armour_reads_the_worn_pieces_and_sets_only_with_armor_worn() {
     let dir = std::env::temp_dir().join(format!(
         "cta_lua_test_armour_{}_{}",

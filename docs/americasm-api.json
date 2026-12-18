@@ -1,7 +1,7 @@
 {
   "counts": {
     "events": 29,
-    "functions": 341,
+    "functions": 342,
     "natives": 2124,
     "nodeGlobals": 10,
     "pageGlobals": 1,
@@ -1155,6 +1155,29 @@
       ],
       "side": "client",
       "summary": "Returns the z of the topmost ground surface at (x, y), or nil where the world is not loaded. Indoors this is the roof, so a value well above a position means it is under cover."
+    },
+    {
+      "aliases": [],
+      "category": "Players",
+      "example": "if IsLocalPlayerReady() then init() else AddEventHandler('americasm:playerReady', init) end",
+      "name": "IsLocalPlayerReady",
+      "overloads": [],
+      "params": [],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
+      "side": "client",
+      "summary": "`true` once `americasm:playerReady` went out for this connection: the player is in the world, on the server's spawn, as their saved character with no swap left. `false` again after a disconnect. Use it in a resource that starts later than the event (a restart) instead of waiting for an event that already fired."
     },
     {
       "aliases": [],

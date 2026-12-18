@@ -457,6 +457,8 @@ struct BridgeState {
     ground_probe: Option<GroundProbe>,
     /// The player's normalized language tag for client `GetPlayerLanguage()`, once the host read it.
     player_language: Option<String>,
+    /// `americasm:playerReady` went out for this connection (client `IsLocalPlayerReady()`).
+    local_player_ready: bool,
     screen_effects: Option<Arc<dyn ScreenEffectHost>>,
     gearbox: Option<Arc<dyn VehicleGearboxHost>>,
     cfx_host: Option<Arc<dyn CfxHost>>,
@@ -569,6 +571,7 @@ impl Default for BridgeState {
             kvp_bridge: Arc::new(InMemoryKvpStore::default()),
             ground_probe: None,
             player_language: None,
+            local_player_ready: false,
             screen_effects: None,
             gearbox: None,
             cfx_host: None,
@@ -1998,6 +2001,12 @@ impl LuaScriptRuntime {
     pub fn set_player_language(&self, raw: Option<&str>) {
         self.bridge.lock_recover().player_language =
             raw.and_then(language_tag::normalize_language_tag);
+    }
+
+    /// Sets what client `IsLocalPlayerReady()` returns: `true` once `americasm:playerReady` went
+    /// out for this connection, `false` before it and after a disconnect.
+    pub fn set_local_player_ready(&self, ready: bool) {
+        self.bridge.lock_recover().local_player_ready = ready;
     }
 
     /// Attaches (or clears) the host's screen effects behind client `GetScreenEffects`,
@@ -5660,6 +5669,13 @@ impl LuaScriptRuntime {
                         .clone()
                         .unwrap_or_else(|| language_tag::DEFAULT_PLAYER_LANGUAGE.to_owned()))
                 })?,
+            )?;
+            // `IsLocalPlayerReady()` -> whether `americasm:playerReady` went out for this
+            // connection (a resource started after it can check instead of waiting).
+            let bridge = self.bridge.clone();
+            globals.set(
+                "IsLocalPlayerReady",
+                lua.create_function(move |_, ()| Ok(bridge.lock_recover().local_player_ready))?,
             )?;
         }
         {

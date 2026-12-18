@@ -1216,6 +1216,11 @@ impl ClientResourceManager {
         self.runtime.set_entity_handles(handles);
     }
 
+    /// What client `IsLocalPlayerReady()` returns (see `americasm:playerReady`).
+    pub fn set_local_player_ready(&self, ready: bool) {
+        self.runtime.set_local_player_ready(ready);
+    }
+
     /// Attaches the game's screen effects behind client `GetScreenEffects`, `StopScreenEffect`
     /// and `SetGameDeathScreenEnabled` once per set of addresses.
     pub fn ensure_screen_effects(&mut self, addrs: crate::screen_effects::ScreenEffectAddrs) {
