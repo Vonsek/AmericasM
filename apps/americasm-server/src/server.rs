@@ -24490,6 +24490,64 @@ mod tests {
     }
 
     #[test]
+    fn leaving_while_downed_downs_the_player_again_after_the_next_join() {
+        use americasm_proto::identity::PlayerIdentity;
+        let mut server = life_cycle_server(&[("amdeath_persist_downed", "on")]);
+        let identity = PlayerIdentity::generate().unwrap();
+        let connect = |server: &mut Server| {
+            let mut client = americasm_proto::ClientTransport::new();
+            client.set_identity(identity.clone());
+            client
+                .connect(&server.local_addr().to_string(), "Tester", 1)
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while client.local_player_id().is_none() && Instant::now() < deadline {
+                server.step(Instant::now());
+                client.poll();
+                thread::sleep(Duration::from_millis(2));
+            }
+            (client.local_player_id().unwrap(), client)
+        };
+        let ready = |server: &mut Server, pid: PlayerId| {
+            server.sync_script_snapshot();
+            server
+                .resource_mgr
+                .dispatch_server_hook(
+                    americasm_proto::spawn_control::PLAYER_READY_EVENT,
+                    None,
+                    vec![ScriptValue::Int(i64::from(pid.raw()))],
+                )
+                .unwrap();
+            server.flush_script_outputs(Instant::now());
+        };
+        let (pid, client) = connect(&mut server);
+        life_cycle_kill(&mut server, pid);
+        assert_eq!(life_flag(&server, pid, "player:downed"), Some(BagValue::Bool(true)));
+        drop(client);
+        server.remove_client(pid, "quit", Instant::now());
+        server.flush_script_outputs(Instant::now());
+
+        let (again, _client) = connect(&mut server);
+        server.lag_comp.reset_player_health(again, 100.0);
+        ready(&mut server, again);
+        assert_eq!(life_flag(&server, again, "player:downed"), Some(BagValue::Bool(true)));
+        assert_eq!(life_flag(&server, again, "spawn:alive"), Some(BagValue::Bool(false)));
+        assert!(server.lag_comp.is_dead(again), "the escape left the player alive");
+
+        // Used once: a restart brings the player back, and readiness does not down them again.
+        server
+            .restart_resource("americasm-death-respawn")
+            .unwrap();
+        server.flush_script_outputs(Instant::now());
+        assert!(!server.lag_comp.is_dead(again));
+        ready(&mut server, again);
+        assert_eq!(
+            life_flag(&server, again, "player:downed"),
+            Some(BagValue::Bool(false))
+        );
+    }
+
+    #[test]
     fn vehicle_fire_is_driver_authorized_and_the_server_finishes_the_countdown() {
         let mut server = review_server();
         let (driver, _driver) = review_connect(&mut server);
