@@ -1169,19 +1169,8 @@ AddEventHandler("playerDropped", function(playerId)
         if storage == "sqlite" and type(ctaId) == "string" and ctaId ~= "" then
             playerInventories[ctaId] = nil
         end
-        -- Their world drops go back to them (the escrow is released), so a disconnect never leaves
-        -- props lying around that count against the world cap.
-        if type(ctaId) == "string" then
-            local mine = {}
-            for id, owner in pairs(dropOwners) do
-                if owner == ctaId then
-                    mine[#mine + 1] = id
-                end
-            end
-            for i = 1, #mine do
-                releaseWorldDrop(mine[i])
-            end
-        end
+        -- Their world drops stay lootable until they expire (dropLifetimeSeconds); the owner's row
+        -- keeps counting them, so nothing is lost if the read for an offline owner fails.
         activeCtaByPid[pid] = nil
     end
 end)

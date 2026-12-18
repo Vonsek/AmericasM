@@ -3284,7 +3284,7 @@ fn inv02_world_drops_stay_escrowed_and_are_capped_per_player() {
         assert_eq!(row(a), Some(18));
         assert_eq!(row(b), Some(2));
 
-        // 2. The per-player cap refuses the drop (no eviction) and the item stays with the player.
+        // 2. At the per-player cap the owner's own oldest drop goes back to them to make room.
         for i in 0..16 {
             let d = rt
                 .call_export(inv, "DropItem", vec![ScriptValue::Int(1), s("water_bottle"), ScriptValue::Int(1)], &host)
@@ -3294,7 +3294,7 @@ fn inv02_world_drops_stay_escrowed_and_are_capped_per_player() {
         let over = rt
             .call_export(inv, "DropItem", vec![ScriptValue::Int(1), s("water_bottle"), ScriptValue::Int(1)], &host)
             .unwrap();
-        assert!(format!("{over:?}").contains("\"ok\": Bool(false)"), "{over:?}");
+        assert!(format!("{over:?}").contains("\"ok\": Bool(true)"), "{over:?}");
         assert_eq!(
             rt.call_export(inv, "HasItem", vec![ScriptValue::Int(1), s("water_bottle"), ScriptValue::Int(2)], &host)
                 .unwrap(),
