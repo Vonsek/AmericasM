@@ -2838,6 +2838,10 @@ pub struct AsiRuntime {
     /// True once a one-shot post-connect protagonist model re-swap has been queued for a returning
     /// MP-base player whose boot ped ran before Story Lucia/Jason `+0x1C0/+0x1D8` pointers were ready.
     boot_protagonist_reswap_done: bool,
+    /// Saved character models the game does not know as a ped (a bad name a server script
+    /// saved), with when that was found: not swapped to again until [`MISSING_MODEL_RETRY`]
+    /// passes, and `americasm:playerReady` does not wait for them.
+    missing_local_models: HashMap<u64, Instant>,
     state_send: state_send::StateSendPacer,
     last_voice_mix: Instant,
     last_blip_sweep: Instant,
@@ -3685,6 +3689,7 @@ impl AsiRuntime {
         self.move_keeper.reset();
         self.seat_keeper.reset();
         self.boot_protagonist_reswap_done = false;
+        self.missing_local_models.clear();
         self.player_ready_sent = false;
         self.spawn_hold_ped = 0;
         self.world_env_at = None;
@@ -3918,6 +3923,7 @@ impl AsiRuntime {
             native_invoker: None,
             boot_machine: None,
             boot_protagonist_reswap_done: false,
+            missing_local_models: HashMap::new(),
             state_send: state_send::StateSendPacer::new(now),
             last_voice_mix: now,
             last_blip_sweep: now,
@@ -10581,6 +10587,7 @@ fn run_script_tick_inner(paused: bool) {
                         rt.boot_protagonist_reswap_done,
                         rt.first_local_swap_done,
                     )
+                    && local_model_swap_allowed(&mut rt, &title, saved_model, now)
                 {
                     if lp.ped_model == saved_model {
                         rt.boot_protagonist_reswap_done = true;
@@ -10689,11 +10696,13 @@ fn run_script_tick_inner(paused: bool) {
             }
 
             if !rt.player_ready_sent {
+                // A saved model the game does not have never arrives: the player goes in as
+                // the ped they have.
                 let wanted_model = if rt.character_locked {
                     rt.transport
                         .character()
                         .map(|c| c.ped_model)
-                        .filter(|&m| m != 0)
+                        .filter(|&m| m != 0 && !rt.missing_local_models.contains_key(&m))
                 } else {
                     None
                 };
@@ -14113,6 +14122,48 @@ fn send_player_ready(rt: &mut AsiRuntime, pos: [f32; 3], heading: f32, model: u6
     }
 }
 
+/// How long a saved model the game did not know waits before it is tried again (a server can
+/// stream models in later).
+const MISSING_MODEL_RETRY: Duration = Duration::from_secs(30);
+
+/// Whether the per-tick swap to the saved character may queue `model`: `false` for a model the
+/// game does not have as a ped (it would fail and be queued again every tick, and
+/// `americasm:playerReady` would wait for it forever). Such a model is remembered, logged once
+/// and tried again after [`MISSING_MODEL_RETRY`].
+fn local_model_swap_allowed(
+    rt: &mut AsiRuntime,
+    title: &DiscoveredTitle,
+    model: u64,
+    now: Instant,
+) -> bool {
+    if let Some(&at) = rt.missing_local_models.get(&model) {
+        if now.saturating_duration_since(at) < MISSING_MODEL_RETRY {
+            return false;
+        }
+        rt.missing_local_models.remove(&model);
+    }
+    let Some(ws) = title.world_sync.as_ref() else {
+        return true;
+    };
+    // SAFETY: main script tick thread, addresses resolved from this title; the same lookup the
+    // swap itself makes first.
+    let found = unsafe { crate::world_sync::engine_get_model_info_from_hash(title.base, ws, model) };
+    let known = local_model_is_ped(found.map(|(_, _, kind)| kind));
+    if !known {
+        rt.missing_local_models.insert(model, now);
+        crate::diag_log::log(
+            "local_swap_missing_model",
+            &format!("model=0x{model:016x} not a ped model of this game; keeping the current ped"),
+        );
+    }
+    known
+}
+
+/// The model lookup found a ped model (`kind` is the model type, `None` when not found).
+fn local_model_is_ped(kind: Option<u8>) -> bool {
+    kind == Some(crate::world_sync::MODEL_TYPE_PED)
+}
+
 /// Returns `true` when a returning `character_locked` player needs a local model swap:
 /// either their current ped model differs from `saved_model`, OR Save-Free Boot created the
 /// initial ped before live Story Lucia/Jason `+0x1C0/+0x1D8` protagonist metadata pointers were
@@ -14147,6 +14198,13 @@ mod tests {
             americasm_proto::AppearanceSetting::list_to_text(&parsed.settings),
             "4:700,5:-200,6:-200"
         );
+    }
+
+    #[test]
+    fn only_a_found_ped_model_is_swapped_to() {
+        assert!(local_model_is_ped(Some(crate::world_sync::MODEL_TYPE_PED)));
+        assert!(!local_model_is_ped(None), "not found");
+        assert!(!local_model_is_ped(Some(crate::world_sync::MODEL_TYPE_PED + 1)), "not a ped");
     }
 
     #[test]
