@@ -8,6 +8,8 @@ InventoryConfig = {
     maxQty = 100000,
     -- Full health for /use (the server's health scale: 100 = full, 0 = down).
     maxHealth = 100,
+    -- A dropped item vanishes from the world after this many seconds and goes back to its owner.
+    dropLifetimeSeconds = 600,
     items = {
         -- `heal` items can be used with /use <item_id>: one is consumed and health goes up by
         -- `heal` (never above `maxHealth`).
