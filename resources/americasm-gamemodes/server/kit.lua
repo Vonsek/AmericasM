@@ -861,6 +861,8 @@ function Kit.leave(pid, dropped)
         hook(mode, "onEnd", lobby)
         for p in pairs(lobby.players) do
             leaveRoundWorld(lobby, p, true)
+            -- Back where they were: the next countdown remembers the spot they are at then.
+            lobby.returnTo[p] = nil
         end
         setState(lobby, "waiting", nil)
         return true
