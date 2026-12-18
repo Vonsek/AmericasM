@@ -670,9 +670,42 @@ local function smallerTeam(lobby)
     return red <= blue and "red" or "blue"
 end
 
+-- A player who opened a Studio scene meanwhile is in their own draft world: they leave the
+-- lobby instead of being pulled into the round. True when the lobby still has enough players.
+local function dropBuilders(lobby, mode)
+    for _, pid in ipairs(sortedPlayers(lobby)) do
+        local editing = GetStateBag(bag(pid), "studio:editing")
+        if editing ~= nil and editing ~= false then
+            -- Already in Studio's world: no teleport, just out of the round.
+            leaveRoundWorld(lobby, pid, false)
+            lobby.players[pid] = nil
+            lobby.returnTo[pid] = nil
+            lobby.votes[pid] = nil
+            playerLobby[pid] = nil
+            TriggerClientEvent("gamemodes:hud", pid, false)
+            tell(pid, "You left the game: close your Studio scene to play.")
+            fire("gamemodes:playerLeft", lobby.id, pid)
+        end
+    end
+    return count(lobby.players) >= mode.minPlayers
+end
+
 -- Countdown: players move into the round world and onto their start spots.
 local function startCountdown(lobby)
     local mode = modes[lobby.modeId]
+    if not dropBuilders(lobby, mode) then
+        if count(lobby.players) == 0 then
+            lobbies[lobby.id] = nil
+        else
+            -- After a vote the others are still in the round world: send them back to wait.
+            for p in pairs(lobby.players) do
+                leaveRoundWorld(lobby, p, true)
+                lobby.returnTo[p] = nil
+            end
+            setState(lobby, "waiting", nil)
+        end
+        return
+    end
     resetRound(lobby)
     lobby.round = lobby.round + 1
     if mode.teams then

@@ -419,7 +419,15 @@ local function canEnter(pid)
     if type(GetStateBag) == "function" then
         ok, round = pcall(GetStateBag, "player:" .. tostring(pid), "gamemode:round")
     end
-    if ok and round ~= nil and round ~= false then
+    -- Also a lobby still waiting or voting (no round world yet): ask game modes itself.
+    local inLobby = false
+    if not (ok and round ~= nil and round ~= false) and exports["americasm-gamemodes"] ~= nil then
+        local okLobby, lobby = pcall(function()
+            return exports["americasm-gamemodes"]:GetPlayerLobby(pid)
+        end)
+        inLobby = okLobby and lobby ~= nil and lobby ~= false
+    end
+    if (ok and round ~= nil and round ~= false) or inLobby then
         tell(pid, "Leave your game mode round first (Page Up or /leavegame).", "error")
         return false
     end
