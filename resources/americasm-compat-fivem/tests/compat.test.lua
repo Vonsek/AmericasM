@@ -281,3 +281,12 @@ Test.assertEq(Test.callServerExport("americasm-compat-fivem", "GiveWeaponToPed",
     "GiveWeaponToPed: unknown player")
 Test.assertEq(Test.callServerExport("americasm-compat-fivem", "RemoveWeaponFromPed", 3, 0x1b06d571), true,
     "RemoveWeaponFromPed takes it away")
+
+-- RestorePlayerStamina / GetPlayerSprintStaminaRemaining as fractions of the ped's maximum.
+do
+    local r = Test.callClientExport("americasm-compat-fivem", "CallCompat", "PlayerStaminaProbe")
+    Test.assertEq(r.before, 25.0, "30 of 120 is 25 percent")
+    Test.assertEq(r.after, 75.0, "restoring 0.5 adds half the maximum")
+    Test.assertEq(r.full, 100.0, "a fraction above 1 fills it")
+    Test.assertEq(r.none, 0.0, "a ped with no stamina reads 0")
+end

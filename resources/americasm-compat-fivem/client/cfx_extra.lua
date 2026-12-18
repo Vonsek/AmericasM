@@ -777,6 +777,68 @@ Compat._registerSideInstaller(function(installIfMissing)
     return added
 end)
 
+-- Player stamina from the game's ped stamina. The game adds stamina (ChangePedStamina adds,
+-- clamped to the ped's maximum), so FiveM's fractions are fractions of that maximum.
+-- `n` holds pedOf(player), stamina(ped), max(ped), add(ped, amount).
+function Compat.MakePlayerStamina(n)
+    local s = {}
+    s.RestorePlayerStamina = function(player, fraction)
+        local ped = n.pedOf(player)
+        local max = tonumber(n.max(ped)) or 0.0
+        local f = math.max(0.0, math.min(tonumber(fraction) or 0.0, 1.0))
+        if max > 0.0 and f > 0.0 then
+            n.add(ped, max * f)
+        end
+    end
+    s.GetPlayerSprintStaminaRemaining = function(player)
+        local ped = n.pedOf(player)
+        local max = tonumber(n.max(ped)) or 0.0
+        if max <= 0.0 then
+            return 0.0
+        end
+        return math.max(0.0, math.min(100.0, 100.0 * (tonumber(n.stamina(ped)) or 0.0) / max))
+    end
+    return s
+end
+
+Compat._registerSideInstaller(function(installIfMissing)
+    if type(Compat.MakeNamedNative) ~= "function" or type(InvokeNative) ~= "function" then
+        return {}
+    end
+    local s = Compat.MakePlayerStamina({
+        pedOf = function(player)
+            return type(GetPlayerPed) == "function" and GetPlayerPed(player) or player
+        end,
+        stamina = Compat.MakeNamedNative(0x76C5574A88A5E358, "f", "e"),
+        max = Compat.MakeNamedNative(0x49EC11AA34BD501D, "f", "e"),
+        add = Compat.MakeNamedNative(0x3F1794613C2B48AB, "b", "ef"),
+    })
+    local added = {}
+    for _, name in ipairs({ "RestorePlayerStamina", "GetPlayerSprintStaminaRemaining" }) do
+        if installIfMissing(name, s[name]) then
+            added[#added + 1] = name
+        end
+    end
+    return added
+end)
+
+--- Test hook: stamina 30 of 120, then restore half of the maximum.
+function Compat.PlayerStaminaProbe()
+    local st = { [5] = 30.0 }
+    local s = Compat.MakePlayerStamina({
+        pedOf = function(p) return p + 4 end,
+        stamina = function(ped) return st[ped] or 0.0 end,
+        max = function(ped) return st[ped] and 120.0 or 0.0 end,
+        add = function(ped, a) st[ped] = math.min(120.0, st[ped] + a) end,
+    })
+    local before = s.GetPlayerSprintStaminaRemaining(1)
+    s.RestorePlayerStamina(1, 0.5)
+    local after = s.GetPlayerSprintStaminaRemaining(1)
+    s.RestorePlayerStamina(1, 5.0)
+    return { before = before, after = after, full = s.GetPlayerSprintStaminaRemaining(1),
+        none = s.GetPlayerSprintStaminaRemaining(9) }
+end
+
 --- `SetPedCoordsKeepVehicle(ped, x, y, z)`: a character in a vehicle moves with the vehicle;
 --- one on foot moves alone. `n` holds vehicleOf(ped) and setCoords(entity, x, y, z).
 function Compat.MakeSetPedCoordsKeepVehicle(n)
