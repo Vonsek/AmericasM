@@ -14,7 +14,7 @@ use americasm_proto::{
     decode_ed25519_pubkey_hex, sign_asi_bytes, verify_asi_bytes,
 };
 use americasm_resources::{
-    ManifestDiff, ResourceBundle, ResourceCatalog, ResourceError, Semver, parse_resource_toml,
+    ManifestDiff, ResourceBundle, ResourceCatalog, ResourceError, Semver,
 };
 use americasm_script_js::{JsSandboxConfig, JsScriptRuntime};
 use americasm_script_lua::LuaScriptRuntime;
@@ -697,12 +697,15 @@ impl ResourceManager {
         // the ones just verified, not the copy parsed at refresh time.
         let manifest_bytes = std::fs::read(root_dir.join("resource.toml"))
             .map_err(|e| fail(format!("failed to read resource.toml: {e}")))?;
-        let manifest_in_tree =
-            entries.get("resource.toml") == Some(blake3::hash(&manifest_bytes).as_bytes());
-        let signed_manifest = std::str::from_utf8(&manifest_bytes)
-            .ok()
-            .and_then(|text| parse_resource_toml(text).ok());
-        if !manifest_in_tree || signed_manifest.as_ref() != Some(&bundle.manifest) {
+        let manifest_hash = blake3::hash(&manifest_bytes);
+        let manifest_in_tree = entries.get("resource.toml") == Some(manifest_hash.as_bytes());
+        // Compare the bytes the bundle was loaded from, not a re-parse: the loaded manifest has
+        // its globs and `[stream].dirs` expanded, so a structural compare always failed for them.
+        let indexed_matches = bundle
+            .files
+            .get("resource.toml")
+            .is_some_and(|f| f.blake3_hex == manifest_hash.to_hex().as_str());
+        if !manifest_in_tree || !indexed_matches {
             return Err(fail(
                 "resource.toml changed after it was loaded and no longer matches the signed bundle; run refresh and start it again"
                     .to_owned(),
@@ -2341,6 +2344,29 @@ end)
         assert!(mgr.restart("evil").is_err());
         assert!(!mgr.catalog().is_running("evil"));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn signed_bundle_with_script_globs_and_stream_dirs_starts() {
+        let root = make_temp_bundle_root("globs");
+        let res_dir = root.join("signed_demo");
+        std::fs::create_dir_all(res_dir.join("stream")).unwrap();
+        std::fs::write(res_dir.join("server/extra.lua"), "print('extra')\n").unwrap();
+        std::fs::write(res_dir.join("stream/car.ytd"), b"not a real texture").unwrap();
+        std::fs::write(
+            res_dir.join("resource.toml"),
+            "[resource]\nname = \"signed_demo\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server/**/*.lua\"]\n[stream]\ndirs = [\"stream\"]\n",
+        )
+        .unwrap();
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+        sign_resource_bundle(&res_dir, "1.0.0", &signer).unwrap();
+        let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        mgr.set_signed_resource_policy(true, std::slice::from_ref(&pubkey_hex));
+        let _ = mgr.refresh();
+        mgr.start("signed_demo")
+            .expect("a signed bundle using globs and stream dirs must start");
         let _ = std::fs::remove_dir_all(&root);
     }
 
