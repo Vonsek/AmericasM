@@ -1,5 +1,7 @@
 # Modding and scripting with AmericasM
 
+Every `resource.toml` section and key: [RESOURCE_TOML.md](./RESOURCE_TOML.md).
+
 A resource is a folder under `resources/`. Each one has its own manifest and Lua environment. You can change a script and restart that resource while players stay connected.
 
 - Look up function signatures and examples in the [Lua 5.4 reference](./AMERICASM_LUA_API.md).
