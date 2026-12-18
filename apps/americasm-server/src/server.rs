@@ -19575,6 +19575,7 @@ impl Server {
         if !self.discover_global_bucket.allow(1.0, now) {
             return false;
         }
+        let ip = crate::security::ip_limit_key(ip);
         if self.discover_ip_buckets.len() >= 1024 && !self.discover_ip_buckets.contains_key(&ip) {
             self.discover_ip_buckets.retain(|_, (_, last)| {
                 now.saturating_duration_since(*last) < Duration::from_secs(60)
