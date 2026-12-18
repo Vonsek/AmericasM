@@ -719,8 +719,13 @@ RegisterNetEvent("studio:act", function(action, a, b, c, d, e, f)
     if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("studio:act", pid, 60, 30) then
         return
     end
-    if not allowed(pid) then
+    -- Closing always works, so a builder whose permission was taken away is not stuck inside.
+    if not allowed(pid) and action ~= "close" and action ~= "exit" then
         return tell(pid, "You need the " .. cfg.ace .. " permission to build.", "error")
+    end
+    if not allowed(pid) and action == "close" then
+        leave(pid, false)
+        return TriggerClientEvent("studio:closed", pid)
     end
     actions[action](pid, a, b, c, d, e, f)
 end)
