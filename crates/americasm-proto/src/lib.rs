@@ -89,7 +89,8 @@ pub use codec::{
 };
 pub use codec::{append_vehicle_inputs_ext, vehicle_inputs_ext_len};
 pub use compat::{
-    BUILD_INFO_MAGIC, BuildInfo, version_mismatch_warning, CompatReport, EVENT_COMPAT_BUILD, FORK_ID, HOST_ENV,
+    BUILD_INFO_MAGIC, BuildInfo, compare_semver, is_experimental_version, is_prerelease_version,
+    prerelease_warning, version_mismatch_warning, CompatReport, EVENT_COMPAT_BUILD, FORK_ID, HOST_ENV,
     MAX_BUILD_INFO_LEN, MAX_BUILD_INFO_STR_LEN, WIRE_SCHEMA_REV, WIRE_SCHEMA_REV_TOLERANT,
     host_runtime_name, local_host_runtime,
 };
