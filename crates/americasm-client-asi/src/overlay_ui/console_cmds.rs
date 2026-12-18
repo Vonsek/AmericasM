@@ -553,6 +553,22 @@ impl StandaloneOverlayUi {
                 Some(OverlayCommand::StoryMode)
             }
             "openlog" => Some(OverlayCommand::OpenLog),
+            "bug" | "reportbug" => {
+                if rest.chars().count() < 4 {
+                    self.push_console_log(
+                        "USAGE: bug <what happened>   e.g. bug my car fell through the road at the airport",
+                    );
+                    None
+                } else {
+                    // Closed first, so the screenshot shows the game and not the console.
+                    self.console_open = false;
+                    self.push_console_log("Sending your bug report...");
+                    Some(OverlayCommand::ReportBug {
+                        note: rest.to_owned(),
+                        server: self.loading_server_name.clone(),
+                    })
+                }
+            }
             "strmem" => Some(OverlayCommand::StreamingReport {
                 by_size: true,
                 filter: rest.to_owned(),

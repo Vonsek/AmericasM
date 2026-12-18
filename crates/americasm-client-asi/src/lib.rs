@@ -67,6 +67,7 @@ pub mod ped_action_bits;
 pub mod pending_commands;
 pub mod perf_stats;
 pub mod photo_mode;
+pub mod player_report;
 pub mod player_blocks;
 pub mod player_identity;
 pub mod open_interiors;
