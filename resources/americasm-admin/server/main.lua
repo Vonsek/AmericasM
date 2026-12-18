@@ -275,19 +275,27 @@ RegisterCommand("givecash", function(src, args)
     local adjusted = false
     local errMsg = nil
     local econ = nil
-    if type(exports) == "table" then
+    if type(exports) == "table" and type(GetResourceState) == "function"
+        and GetResourceState("americasm-economy") == "started" then
         econ = exports["americasm-economy"]
     end
+    local viaEconomy = false
     if econ ~= nil then
-        -- The economy resource owns balances, state bags and client sync: always go through it.
+        -- The economy resource owns balances, state bags and client sync: go through it first.
         local fn = amt > 0 and econ.AddMoney or econ.RemoveMoney
         if type(fn) == "function" then
             local ok, res = pcall(fn, econ, tid, "cash", math.abs(amt))
-            adjusted = ok and (res == true or (type(res) == "table" and res.ok == true))
-            if not adjusted then
-                errMsg = type(res) == "table" and res.error and tostring(res.error) or nil
+            if ok then
+                viaEconomy = true
+                adjusted = res == true or (type(res) == "table" and res.ok == true)
+                if not adjusted then
+                    errMsg = type(res) == "table" and res.error and tostring(res.error) or nil
+                end
             end
         end
+    end
+    if viaEconomy then
+        -- done
     elseif amt > 0 and type(AddPlayerMoney) == "function" then
         local ok, res = pcall(AddPlayerMoney, tid, "cash", amt)
         adjusted = ok and res == true
