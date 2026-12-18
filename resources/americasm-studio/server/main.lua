@@ -389,12 +389,16 @@ local function unpublish(id)
     scene.published = false
     Storage.save(scene)
     unpublishLive(id)
+    local note = nil
     if scene.kind == "race" and gamemodes() ~= nil then
-        pcall(function()
-            gamemodes():RemoveMode("race_" .. id)
+        local ok, removed, how = pcall(function()
+            return gamemodes():RemoveMode("race_" .. id)
         end)
+        if ok and removed == true and how == "queued" then
+            note = "The race on it now finishes first, then it leaves game modes."
+        end
     end
-    return true
+    return true, note
 end
 
 ------------------------------------------------------------------------------------------------
@@ -755,8 +759,9 @@ end
 
 function actions.unpublish(pid, id)
     id = tostring(id)
-    if unpublish(id) then
-        tell(pid, "Taken down. Only you see it while building.")
+    local ok, note = unpublish(id)
+    if ok then
+        tell(pid, "Taken down. Only you see it while building." .. (note and (" " .. note) or ""))
     end
     local s = sessions[pid]
     if s and s.scene.id == id then

@@ -41,7 +41,7 @@ server = [
     { name = "LeaveLobby", params = ["playerId: integer"], returns = "boolean", description = "Takes a player out of their lobby and back to where they were." },
     { name = "ListModes", params = [], returns = "table[]", description = "The registered modes: { id, label, description, minPlayers, maxPlayers }." },
     { name = "RegisterRaceTrack", params = ["id: string", "label: string", "track: table"], returns = "boolean, string?", description = "Adds a race track as its own mode `race_<id>` in the menu and the vote: { radius?, grid = { {x, y, z, heading} }, checkpoints = { {x, y, z, label?} }, scene? } where `scene` is a published Studio scene whose objects stand in each round's world. Studio calls this on Publish." },
-    { name = "RemoveMode", params = ["modeId: string"], returns = "boolean, string?", description = "Takes a mode out of the menu and the vote (refused while a round of it runs)." },
+    { name = "RemoveMode", params = ["modeId: string"], returns = "boolean, string?", description = "Takes a mode out of the menu and the vote now and closes lobbies waiting for it. A round of it that is on finishes first; then it returns true, \"queued\"." },
 ]
 client = [
     { name = "OpenMenu", params = [], returns = "boolean", description = "Opens the game modes menu." },

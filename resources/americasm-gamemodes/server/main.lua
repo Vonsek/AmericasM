@@ -240,8 +240,16 @@ exports("RegisterRaceTrack", function(id, label, track)
         scene = scene,
     }
     local modeId = "race_" .. id
-    local ok, err = Kit.registerMode(Modes.makeRace(modeId, tostring(label or id):sub(1, 40), trackId,
-        "A race built in Studio: " .. #cps .. " checkpoints."))
+    local thisTrack = GameModesConfig.tracks[trackId]
+    local race = Modes.makeRace(modeId, tostring(label or id):sub(1, 40), trackId,
+        "A race built in Studio: " .. #cps .. " checkpoints.")
+    -- When the mode goes, its track goes too (unless the race was published again meanwhile).
+    function race.onRemoved()
+        if GameModesConfig.tracks[trackId] == thisTrack then
+            GameModesConfig.tracks[trackId] = nil
+        end
+    end
+    local ok, err = Kit.registerMode(race)
     if ok and type(GameModesConfig.playlist) == "table" and #GameModesConfig.playlist > 0 then
         local listed = false
         for _, v in ipairs(GameModesConfig.playlist) do
@@ -258,14 +266,5 @@ exports("RemoveMode", function(modeId)
     if type(modeId) ~= "string" then
         return false
     end
-    local ok, err = Kit.removeMode(modeId)
-    if ok and type(GameModesConfig.playlist) == "table" then
-        for i, v in ipairs(GameModesConfig.playlist) do
-            if v == modeId then
-                table.remove(GameModesConfig.playlist, i)
-                break
-            end
-        end
-    end
-    return ok, err
+    return Kit.removeMode(modeId)
 end)

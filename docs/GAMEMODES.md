@@ -98,7 +98,12 @@ Add `"hill"` to `playlist` in the config to put it in the vote.
 ### Exports
 
 Server: `RegisterMode`, `AddScore`, `EndRound`, `GetLobby`, `GetPlayerLobby`, `JoinMode`,
-`LeaveLobby`, `ListModes`. Client: `OpenMenu`, `IsInRound`. See `resource.toml` for arguments.
+`LeaveLobby`, `ListModes`, `RegisterRaceTrack`, `RemoveMode`. Client: `OpenMenu`, `IsInRound`. See
+`resource.toml` for arguments.
+
+`RemoveMode` takes a mode out of the menu and the vote at once and sends players waiting for it
+back to the open world. A round of it that is on plays to the end; the mode (and a Studio race's
+track) goes when that round is over, and the call returns `true, "queued"`.
 
 Each player's state bag `gamemode:round` holds their lobby id while they are in a round world
 (`false` otherwise). `americasm-death-respawn` skips its hospital respawn for these players.

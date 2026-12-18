@@ -10,6 +10,7 @@ local cfg = GameModesConfig
 local modes = {} -- [id] = mode table
 local modeOrder = {} -- ids in the order they were added
 local lobbies = {} -- [lobbyId] = lobby
+local removing = {} -- [modeId] = true: out of the menu and the vote, gone when its last round ends
 local playerLobby = {} -- [playerId] = lobbyId
 local nowMs = 0 -- tick clock: the harness and the server both drive it through OnTick
 
@@ -129,34 +130,73 @@ function Kit.registerMode(def)
     mode.maxPlayers = maxP
     mode.durationSecs = math.max(30, math.min(3600, math.floor(tonumber(def.durationSecs) or 300)))
     mode.teams = def.teams == true
-    if modes[id] == nil then
+    if modes[id] == nil or removing[id] then
         modeOrder[#modeOrder + 1] = id
     end
+    removing[id] = nil
     modes[id] = mode
     return true
 end
 
--- Takes a mode out of the menu and the vote. A lobby playing it finishes its round first.
-function Kit.removeMode(id)
-    if modes[id] == nil then
-        return false
-    end
+local function roundOf(id)
     for _, l in pairs(lobbies) do
         if l.modeId == id and (l.state == "running" or l.state == "countdown") then
-            return false, "a round of this mode is running"
+            return l
         end
     end
+    return nil
+end
+
+local function finishRemoval(id)
+    local mode = modes[id]
+    removing[id] = nil
     modes[id] = nil
+    hook(mode, "onRemoved")
+end
+
+-- Takes a mode out of the menu and the vote now. Lobbies waiting for it close; a round of it
+-- that is on finishes first and the mode goes when it ends. Returns true, plus "queued" then.
+function Kit.removeMode(id)
+    if modes[id] == nil or removing[id] then
+        return modes[id] ~= nil, removing[id] and "queued" or nil
+    end
     for i, v in ipairs(modeOrder) do
         if v == id then
             table.remove(modeOrder, i)
             break
         end
     end
+    if type(cfg.playlist) == "table" then
+        for i = #cfg.playlist, 1, -1 do
+            if cfg.playlist[i] == id then
+                table.remove(cfg.playlist, i)
+            end
+        end
+    end
+    local waiting = {}
+    for _, l in pairs(lobbies) do
+        if l.modeId == id and l.state == "waiting" then
+            waiting[#waiting + 1] = l
+        end
+    end
+    for _, l in ipairs(waiting) do
+        for pid in pairs(l.players) do
+            tell(pid, (modes[id].label or id) .. " was taken away. Back to the open world.")
+        end
+        Kit.closeLobby(l)
+    end
+    if roundOf(id) then
+        removing[id] = true
+        return true, "queued"
+    end
+    finishRemoval(id)
     return true
 end
 
 function Kit.getMode(id)
+    if removing[id] then
+        return nil
+    end
     return modes[id]
 end
 
@@ -721,6 +761,7 @@ local function closeLobby(lobby)
     end
     lobbies[lobby.id] = nil
 end
+Kit.closeLobby = closeLobby
 
 -- Three modes from the whole playlist, picked at random each vote so every mode (and every
 -- published race) gets its turn. They are shown in playlist order, which also breaks ties.
@@ -779,7 +820,7 @@ local function finishVote(lobby)
             winner, best = id, tally[id] or 0
         end
     end
-    if modes[winner] == nil then
+    if modes[winner] == nil or removing[winner] then
         winner = playlist()[1]
     end
     lobby.modeId = winner
@@ -799,7 +840,7 @@ end
 ------------------------------------------------------------------------------------------------
 
 function Kit.join(pid, modeId)
-    local mode = modes[modeId]
+    local mode = Kit.getMode(modeId)
     if mode == nil then
         return false, "No such game mode."
     end
@@ -1025,9 +1066,9 @@ local function respawn(lobby, pid)
     lobby.dead[pid] = nil
     local mode = modes[lobby.modeId]
     local spot = hook(mode, "spawnFor", lobby, pid)
-    Kit.place(pid, spot or Kit.freeSpawn(lobby, pid, mode.spawns))
+    Kit.place(pid, spot or Kit.freeSpawn(lobby, pid, mode and mode.spawns))
     revive(pid)
-    if lobby.state == "running" then
+    if lobby.state == "running" and mode then
         if mode.usesWeapons then
             Kit.giveLoadout(pid, mode.loadout)
         end
@@ -1068,6 +1109,12 @@ function Kit.tick(dtMs)
             elseif lobby.state == "voting" then
                 finishVote(lobby)
             end
+        end
+    end
+    -- Modes taken away while a round of them was on go once that round is over.
+    for id in pairs(removing) do
+        if roundOf(id) == nil then
+            finishRemoval(id)
         end
     end
 end
