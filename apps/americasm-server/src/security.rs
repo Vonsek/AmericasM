@@ -189,8 +189,9 @@ impl IpGuard {
 
     fn get_or_insert(&mut self, ip: IpAddr, now: Instant) -> &mut IpEntry {
         // Canonicalize IPv4-mapped IPv6 (`::ffff:a.b.c.d` -> `a.b.c.d`) so dual-stack sockets
-        // cannot split per-IP rate limits or strike escalation across two entries.
-        let ip = canonical_ip(ip);
+        // cannot split per-IP rate limits or strike escalation across two entries, and key IPv6
+        // per /64 so address rotation inside one prefix cannot either.
+        let ip = ip_limit_key(ip);
         // Full table: evict the oldest-tracked IP in O(1). Stale entries are pruned on the
         // housekeeping timer, never per packet (a spoofed-source flood must not scan the table).
         if !self.entries.contains_key(&ip) {
@@ -801,6 +802,17 @@ pub fn canonical_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Rate-limit and strike key for `ip`: IPv4 as-is, IPv6 reduced to its /64 prefix. One host
+/// usually holds a whole /64 and can pick a fresh address from it per packet, so keying per
+/// /128 would let it dodge every per-address budget.
+#[inline]
+pub fn ip_limit_key(ip: IpAddr) -> IpAddr {
+    match canonical_ip(ip) {
+        IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from((u128::from(v6) >> 64) << 64)),
+        v4 => v4,
+    }
+}
+
 /// Validation error for an incoming client `NetEvent` name/payload envelope.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PayloadViolation {
@@ -1186,6 +1198,28 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(500),
             "20k new-source packets on a full table took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn ipv6_handshake_budget_is_shared_per_64() {
+        let t0 = Instant::now();
+        let policy = RateLimitPolicy::default();
+        let mut guard = IpGuard::new(policy);
+        // A fresh address from the same /64 for every attempt still spends one budget.
+        let addr = |n: u16| IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 7, 7, n, 0, 0, 1));
+        let burst = policy.handshake_burst as u16;
+        for n in 0..burst {
+            assert!(guard.allow_handshake(addr(n), t0));
+        }
+        assert!(!guard.allow_handshake(addr(burst), t0));
+        assert_eq!(guard.entries.len(), 1);
+        // Another /64 keeps its own budget.
+        let other = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 7, 8, 0, 0, 0, 1));
+        assert!(guard.allow_handshake(other, t0));
+        assert_eq!(
+            ip_limit_key("::ffff:203.0.113.5".parse().unwrap()),
+            "203.0.113.5".parse::<IpAddr>().unwrap()
         );
     }
 }

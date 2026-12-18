@@ -43,15 +43,26 @@ impl BanEntry {
     /// where the player connected from; it does not ban everyone else behind that address (one
     /// NAT can hide a whole household). Only an explicit address ban ([`Self::is_address_ban`])
     /// matches by address.
+    ///
+    /// An IPv6 address ban covers the address's whole /64. A host normally owns a full /64 and
+    /// can switch to any address in it at will, so an exact /128 match would be dodged by one
+    /// address change. The /64 is the IPv6 counterpart of one IPv4 address behind a NAT: it may
+    /// hold a whole household, the same trade-off an IPv4 address ban already makes. The stored
+    /// entry keeps the exact address, so the ban list still shows what was banned.
     pub fn matches(&self, identity_id: Option<&str>, ip: IpAddr) -> bool {
         match &self.identity_id {
             Some(banned) => identity_id.is_some_and(|c| banned.eq_ignore_ascii_case(c)),
-            None => {
-                let canon_ip = canonicalize_ip(ip);
-                self.ip
-                    .is_some_and(|banned_ip| canonicalize_ip(banned_ip) == canon_ip)
-            }
+            None => self.ip.is_some_and(|banned_ip| same_ban_net(banned_ip, ip)),
         }
+    }
+}
+
+/// Whether `ip` falls under an address ban on `banned`: the same IPv4 address, or the same IPv6
+/// /64 (see [`BanEntry::matches`]).
+fn same_ban_net(banned: IpAddr, ip: IpAddr) -> bool {
+    match (canonicalize_ip(banned), canonicalize_ip(ip)) {
+        (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a) >> 64) == (u128::from(b) >> 64),
+        (a, b) => a == b,
     }
 }
 
@@ -532,6 +543,28 @@ mod tests {
         fs::write(&path, "{corrupt json").unwrap();
         assert!(BanList::load(&path).is_err());
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ipv6_address_ban_covers_its_64_only() {
+        let banned: IpAddr = "2001:db8:1:2::abcd".parse().unwrap();
+        let same_64: IpAddr = "2001:db8:1:2:ffff:1:2:3".parse().unwrap();
+        let other_64: IpAddr = "2001:db8:1:3::abcd".parse().unwrap();
+        let mut list = BanList::new();
+        list.add_ban(BanEntry {
+            identity_id: None,
+            ip: Some(banned),
+            reason: "griefing".to_owned(),
+            created_unix_secs: 100,
+            expires_unix_secs: None,
+        });
+        assert!(list.is_banned(None, banned, 200).is_some());
+        assert!(list.is_banned(Some("cta:anyone"), same_64, 200).is_some());
+        assert!(list.is_banned(None, other_64, 200).is_none());
+        assert_eq!(list.entries()[0].ip, Some(banned));
+        // An IPv4 ban never matches an IPv6 peer and the other way round.
+        let v4: IpAddr = "203.0.113.55".parse().unwrap();
+        assert!(list.is_banned(None, v4, 200).is_none());
     }
 
     #[test]
