@@ -1,10 +1,9 @@
 # AmericasM Sweep Report
 
-- **Branch:** `team/gemini-sweep`
 - **Base SHA:** `f29dfa81f83ad43d0aca26cb42a42b7cb2445b60` (`dev`)
 - **Author:** `Vonsek <45567075+Vonsek@users.noreply.github.com>`
-- **Commits:** 34 code/docs commits + this report commit (linear history, zero sync files touched)
-- **Status:** Full Windows workspace gate **PASS** (not pushed)
+- **Commits:** 45 code/docs/test commits + report commits (47 total on base, linear history, zero sync files touched)
+- **Status:** Post-review fixes verified across all 11 modified crates (not pushed)
 
 ## Scope & Off-Limits Compliance
 
@@ -69,6 +68,21 @@
 | `docs: remove stale orphaned CTA_LUA_API.md` | Low | Removes unreferenced 163 KB legacy doc superseded by `docs/AMERICASM_LUA_API.md`. |
 | `docs(api): document 35 missing Lua globals and regenerate API reference` | Low | Adds all 35 registered Lua globals (incl. 6 previously undocumented anywhere) to `BUILTIN_API_DOCS`; bindings **335 -> 370** across `docs/`, `sdk/`, and `dotnet/AmericasM.Runtime/API.g.cs`. |
 
+### Review Follow-up Fixes (11 commits)
+| Commit | Subject | Risk | Details |
+|---|---|---|---|
+| `b0126483` | `fix(nui): defer re-entrant WM_APP_NUI_CMD drain instead of reposting` | Low | Uses thread-local `CMD_DRAIN_DEFERRED` flag instead of busy-spin `PostMessageW`; drains once when outer borrow finishes or on `FOLLOW_TIMER_ID`. |
+| `7b4a93b7` | `fix(client-asi): separate KVP hash suffix with dot to block forged-name collisions` | Medium | Uses `.` separator outside `[A-Za-z0-9_-]` so plain names can never collide with hashed non-plain, device, or >64-char KVP filenames; adds forged-name tests. |
+| `e455a5dd` | `fix(client-asi): avoid loader-lock allocation in DllMain and double GetRawInputData call` | Low | Raw `catch_unwind` in `DllMain` (zero allocation/I/O under loader lock); single `GetRawInputData` call outside `ffi_guard`. |
+| `419e0670` | `fix(script-lua): validate table key before converting value in single-pass conversion` | Low | Validates table keys before recursing on values to avoid errors/`FuncRef` leaks on skipped keys while preserving `MAX_LUA_CONVERT_NODES`; adds 4 unit tests. |
+| `081a3a81` | `fix(json): reject signed and non-hex \uXXXX escapes in scripting and script-cs parsers` | Low | Enforces `is_ascii_hexdigit` in `parse_hex4` and `hex4`; adds tests rejecting `\u+041`, `\u-041`, and `\u 041` in both crates. |
+| `395a849c` | `fix(script-node): handle exact-cap CRLF lines and close bridge on truncated stdout frames` | Low | Tracks trailing CR across buffer boundaries so exact-cap CRLF lines succeed; logs diagnostic to `stderr` and closes reader on oversized stdout frames; adds CRLF and `__proto__` tests. |
+| `af0efc21` | `docs(api): fix RegisterTypedNetEvent callback argument order and regenerate outputs` | Low | Updates `RegisterTypedNetEvent` example to `function(payload, src)` and clarifies server/client callback args; regenerates `docs/`, `sdk/`, and `dotnet/AmericasM.Runtime/API.g.cs`. |
+| `5410f3b8` | `test(webpanel): assert InvalidInput error kind in CRLF rejection test` | Low | Asserts `io::ErrorKind::InvalidInput` for CRLF, space, DEL, and NUL inputs instead of `.is_err()`. |
+| `3629ef31` | `fix(resources): surface parallel refresh panics and confine intermediate stream dir links` | Low | Records `ResourceError::Io` on parallel worker panic; canonicalizes `root_dir` and `start` in `expand_stream_dirs` and checks containment; adds 3 unit tests. |
+| `024c3f49` | `fix(script-js): clear event_canceled after dispatch and tighten fast-exit and target lookup` | Low | Clears `vm.event_canceled` after VM dispatch, simplifies `!any_handler` guard, and uses direct `self.vms.get_mut(only)` lookup; adds regression test. |
+| `2d67c0dd` | `test: add regression tests for func_ref, metadata, typescript, script-cs, and upload paths` | Low | Adds tests for func-ref owner mismatch, non-leaking Lua load metadata, streaming TS cache-key equivalence + link skipping, `load_in_root` outside-root rejection (checked before runtime init), and empty-after-trim upload path segments. |
+
 ## Measured Before / After Gains (`--release`)
 
 | Area | Metric | Before | After | Speedup / Delta |
@@ -87,7 +101,7 @@
 
 Reverted experiment: `world_facets` `HashSet<u32>` (`4.3 -> 5.0 us`, 0.9x) was reverted because SipHash overhead exceeded linear scan on early hits.
 
-End-to-end 1024p compact fanout (`bench_1024p_compact_fanout`, includes AEAD + loopback UDP): `total_fanout_p50 = 11416.7 us` (initial), `12138.1 us` (rerun), `sent_pkts = 41048`.
+End-to-end 1024p compact fanout (`bench_1024p_compact_fanout`, includes AEAD + loopback UDP): `total_fanout_p50 = 11416.7 us` (initial), `12138.1 us` (rerun), `sent_pkts = 41048`. Caveat: `bench_1024p_compact_fanout` reuses a single `ClientSlot` across all 1,024 iterations (sharing `seen_peers`/`peer_priority`/`seen_vehicles`/`vehicle_priority` and staying hot in L1 cache rather than exercising 1,024 distinct ~4 KB slots); `bench_1024p_before_vs_after_hot_paths` accurately isolates the gather/reserve/split improvements.
 
 ## Binary Sizes (`--release`, `debug = "line-tables-only"`, `lto = "thin"`, `codegen-units = 1`)
 
@@ -99,7 +113,25 @@ End-to-end 1024p compact fanout (`bench_1024p_compact_fanout`, includes AEAD + l
 | `americasm-pcap.exe` | 783,360 | 0.75 | 3.29 |
 | `americasm-cli.exe` | 15,630,848 | 14.91 | 39.14 |
 
-## Final Windows Workspace Gate Results
+## Post-Review Verification Results
+
+- `cargo clippy --locked -p americasm-nui -p americasm-client-asi -p americasm-script-lua -p americasm-scripting -p americasm-script-cs -p americasm-script-node -p americasm-script-js -p americasm-resources -p americasm-typescript -p americasm-webpanel -p americasm-server --all-targets -- -D warnings`: **PASS** (exit 0)
+- `cargo test --locked -p <all 11 modified crates> --lib -- --test-threads=1`: **2,137 passed, 0 failed, 12 ignored** (exit 0)
+  - `americasm-client-asi`: 1,270 passed, 0 failed, 7 ignored
+  - `americasm-nui`: 30 passed, 0 failed
+  - `americasm-resources`: 61 passed, 0 failed
+  - `americasm-script-cs`: 6 passed, 0 failed
+  - `americasm-script-js`: 18 passed, 0 failed
+  - `americasm-script-lua`: 91 passed, 0 failed
+  - `americasm-script-node`: 3 passed, 0 failed
+  - `americasm-scripting`: 85 passed, 0 failed
+  - `americasm-server`: 532 passed, 0 failed, 5 ignored
+  - `americasm-typescript`: 3 passed, 0 failed
+  - `americasm-webpanel`: 38 passed, 0 failed
+- `tools/gen-api.sh --check`: **PASS** (`Generated API files are up to date.`, exit 0)
+- `tools/ci/check-traces.sh f29dfa81..HEAD`: **PASS** (exit 0, zero AI attributions or forbidden names)
+
+## Prior Full Windows Workspace Gate Results (pre-follow-up baseline `b3576d74`)
 
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: **PASS** (exit 0)
 - `cargo test --locked --no-fail-fast --workspace -- --test-threads=1` (skipping the 3 CI-skipped WAN soak tests): **4,151 passed, 0 failed, 28 ignored** across **236 suites** (exit 0)
@@ -115,4 +147,4 @@ End-to-end 1024p compact fanout (`bench_1024p_compact_fanout`, includes AEAD + l
 - Live client FPS measurement toward 200 FPS (no live game frame-time harness used in this sweep).
 - Full multi-process 1024-client live UDP soak and the 3 CI-skipped WAN soak tests (`v3_128_bot_wan_impaired_soak_exit_gates`, `v3_256_bot_wan_impaired_soak_exit_gates`, `soak_32_clients_wan_3pct_loss_100ms_rtt_jitter_reordering_and_nat_rebind`).
 - Interactive browser inspection of `--html-site` output and external `https://` URL reachability.
-- Existing resources whose names contain characters outside `[A-Za-z0-9_-]` (or >64 chars / Windows device names) will start a new suffixed KVP file (old file remains on disk; all bundled resources use plain names).
+- Existing resources whose names contain characters outside `[A-Za-z0-9_-]` (or >64 chars / Windows device names) will start a new `.`-suffixed hashed KVP file (old file remains on disk; all bundled resources use plain names).
