@@ -144,6 +144,28 @@ impl GpuPreference {
     }
 }
 
+/// Window modes documented by VODKA (`LARP_DISPLAY_MODE`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DisplayMode {
+    Borderless,
+    Windowed,
+}
+
+impl DisplayMode {
+    pub const ALL: [Self; 2] = [Self::Borderless, Self::Windowed];
+
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Borderless => "borderless",
+            Self::Windowed => "windowed",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.key() == key)
+    }
+}
+
 /// The frame-rate caps the host takes through `LARP_FRAME_RATE`.
 pub const FPS_CAPS: [u32; 3] = [30, 40, 60];
 /// Common output sizes offered next to "host default" and "match monitor".
@@ -170,6 +192,9 @@ pub struct LaunchSettings {
     pub gpu: GpuPreference,
     /// `WxH`; `"monitor"` is the main monitor's size, filled in at launch.
     pub resolution: Option<String>,
+    pub display_mode: Option<DisplayMode>,
+    /// Request HDR10 with the documented `LARP_HDR=1` override; false inherits the host.
+    pub enable_hdr: bool,
     pub fps_cap: Option<u32>,
     pub vsync: Option<bool>,
     pub ultrawide: Option<bool>,
@@ -193,6 +218,8 @@ impl LaunchSettings {
             preset,
             gpu: self.gpu,
             resolution: self.resolution.clone(),
+            display_mode: self.display_mode,
+            enable_hdr: self.enable_hdr,
             ultrawide: self.ultrawide,
             ..Self::default()
         };
@@ -268,6 +295,12 @@ impl LaunchSettings {
                 out.push(("LARP_RESOLUTION", res.clone()));
             }
         }
+        if let Some(mode) = self.display_mode {
+            out.push(("LARP_DISPLAY_MODE", mode.key().to_owned()));
+        }
+        if self.enable_hdr {
+            out.push(("LARP_HDR", "1".to_owned()));
+        }
         if let Some(fps) = self.fps_cap.filter(|f| FPS_CAPS.contains(f)) {
             out.push(("LARP_FRAME_RATE", fps.to_string()));
         }
@@ -334,6 +367,11 @@ impl LaunchSettings {
         put("preset", Some(self.preset.key().to_owned()));
         put("gpu", Some(self.gpu.key().to_owned()));
         put("resolution", self.resolution.clone());
+        put(
+            "display_mode",
+            self.display_mode.map(|mode| mode.key().to_owned()),
+        );
+        put("hdr", self.enable_hdr.then(|| "on".to_owned()));
         put("fps_cap", self.fps_cap.map(|v| v.to_string()));
         put("vsync", b(self.vsync));
         put("ultrawide", b(self.ultrawide));
@@ -371,6 +409,8 @@ impl LaunchSettings {
                 "resolution" if v == MATCH_MONITOR || valid_resolution(&v) => {
                     out.resolution = Some(v);
                 }
+                "display_mode" => out.display_mode = DisplayMode::from_key(&v),
+                "hdr" => out.enable_hdr = flag() == Some(true),
                 "fps_cap" => out.fps_cap = num().filter(|f| FPS_CAPS.contains(f)),
                 "vsync" => out.vsync = flag(),
                 "ultrawide" => out.ultrawide = flag(),
@@ -445,6 +485,8 @@ pub mod opt {
     pub const OVERLAY: u8 = 9;
     pub const WORKERS: u8 = 10;
     pub const TEXTURE_MEMORY: u8 = 11;
+    pub const DISPLAY_MODE: u8 = 12;
+    pub const HDR: u8 = 13;
 }
 
 fn labels<const N: usize>(items: [&str; N]) -> Vec<String> {
@@ -537,6 +579,23 @@ impl LaunchSettings {
                 sub: "Size the game renders at. Match monitor uses your main monitor's size.",
                 choices: res,
                 selected: res_sel,
+            },
+            Opt {
+                id: opt::DISPLAY_MODE,
+                title: "Window mode",
+                sub: "Borderless fills the monitor. Windowed uses a movable window.",
+                choices: labels(["Host default", "Borderless fullscreen", "Windowed"]),
+                selected: self
+                    .display_mode
+                    .and_then(|mode| DisplayMode::ALL.iter().position(|v| *v == mode))
+                    .map_or(0, |i| i + 1),
+            },
+            Opt {
+                id: opt::HDR,
+                title: "HDR10",
+                sub: "On requests HDR10 when Windows HDR is enabled. Host default inherits the host setting.",
+                choices: labels(["Host default", "On"]),
+                selected: usize::from(self.enable_hdr),
             },
             Opt {
                 id: opt::FPS,
@@ -640,6 +699,13 @@ impl LaunchSettings {
                     (_, Some(l)) => Some(l.replace(" x ", "x")),
                 };
             }
+            opt::DISPLAY_MODE => {
+                self.display_mode = choice
+                    .checked_sub(1)
+                    .and_then(|i| DisplayMode::ALL.get(i))
+                    .copied();
+            }
+            opt::HDR => self.enable_hdr = choice == 1,
             opt::FPS => {
                 let (choices, _) =
                     numbers(&FPS_CAPS, "", self.fps_cap.filter(|f| FPS_CAPS.contains(f)));
@@ -754,6 +820,30 @@ mod tests {
         assert_eq!(env["LARP_KEPT_MIPS_MB"], "1024");
         // No monitor size known: nothing is passed for "match monitor".
         assert!(!s.env(None).iter().any(|(k, _)| *k == "LARP_RESOLUTION"));
+    }
+
+    #[test]
+    fn display_mode_and_hdr_use_documented_host_overrides() {
+        let mut s = LaunchSettings::default();
+        s.choose(opt::DISPLAY_MODE, 2);
+        s.choose(opt::HDR, 1);
+        let env: BTreeMap<_, _> = s.env(None).into_iter().collect();
+        assert_eq!(env["LARP_DISPLAY_MODE"], "windowed");
+        assert_eq!(env["LARP_HDR"], "1");
+        assert_eq!(LaunchSettings::parse(&s.to_text()), s);
+        let quality = s.with_preset(Preset::Quality);
+        assert_eq!(quality.display_mode, s.display_mode);
+        assert_eq!(quality.enable_hdr, s.enable_hdr);
+        s.choose(opt::DISPLAY_MODE, 1);
+        let env: BTreeMap<_, _> = s.env(None).into_iter().collect();
+        assert_eq!(env["LARP_DISPLAY_MODE"], "borderless");
+        s.choose(opt::DISPLAY_MODE, 0);
+        s.choose(opt::HDR, 0);
+        assert!(s.env(None).is_empty());
+        assert_eq!(
+            LaunchSettings::parse("display_mode=exclusive\nhdr=invalid\n"),
+            LaunchSettings::default()
+        );
     }
 
     #[test]
