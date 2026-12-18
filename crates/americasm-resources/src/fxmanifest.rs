@@ -1147,7 +1147,7 @@ pub fn convert_fxmanifest(
     } else {
         if js_count > 0 {
             notes.push(format!(
-                "{js_count} JavaScript script(s) next to Lua scripts: server JS runs with Node.js once the server owner lists '{resource_name}' in allow_node_resources; client scripts must be Lua"
+                "{js_count} JavaScript script(s) next to Lua scripts: server JS runs with Node.js once the server owner lists '{resource_name}' in allow_node_resources; client JS runs in the game's built-in JavaScript engine"
             ));
         }
         None
@@ -1194,6 +1194,7 @@ pub fn convert_fxmanifest(
         // FiveM-style globals first, so converted scripts find `Citizen`, `json`, `vector3`...
         push_dep(COMPAT_RESOURCE.to_owned(), &mut notes, &mut deps);
         imports_shared.push(format!("@{COMPAT_RESOURCE}/shared/compat.lua"));
+        imports_shared.push(format!("@{COMPAT_RESOURCE}/shared/cfxlua.lua"));
         imports_server.push(format!("@{COMPAT_RESOURCE}/server/compat.lua"));
         imports_server.push(format!("@{COMPAT_RESOURCE}/server/install.lua"));
         imports_client.push(format!("@{COMPAT_RESOURCE}/client/compat.lua"));
@@ -1326,6 +1327,10 @@ pub fn convert_fxmanifest(
     }
     manifest.nui.loadscreen_manual_shutdown = fx
         .last_value(&["loadscreen_manual_shutdown"])
+        .is_some_and(|v| v.eq_ignore_ascii_case("yes") || v == "true");
+    // Opt-in: other resources may read this resource's KVP (read-only).
+    manifest.capabilities.kvp_shared = fx
+        .last_value(&["kvp_shared"])
         .is_some_and(|v| v.eq_ignore_ascii_case("yes") || v == "true");
     if let Some(v) = fx.last_value(&["nui_callback_strict_mode"]) {
         let v = v.trim();
@@ -1497,6 +1502,7 @@ pub fn convert_fxmanifest(
         "ui_page",
         "loadscreen",
         "loadscreen_manual_shutdown",
+        "kvp_shared",
         "loadscreen_cursor",
         "nui_callback_strict_mode",
         "data_file",
@@ -1637,6 +1643,7 @@ pub fn render_resource_toml(
         ("ace_mutate", c.ace_mutate),
         ("audio", c.audio),
         ("ped_damage", c.ped_damage),
+        ("kvp_shared", c.kvp_shared),
     ] {
         out.push_str(&format!("{key} = {on}\n"));
     }

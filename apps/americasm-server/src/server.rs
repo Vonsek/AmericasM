@@ -509,6 +509,8 @@ pub enum ServerCommand {
     },
     GetConvar(String),
     ListConvars,
+    /// `profiler record [seconds] | stop | status | view | save`: FiveM-style script profiler.
+    Profiler(Vec<String>),
     Help,
     Quit,
 }
@@ -1000,6 +1002,7 @@ impl ServerCommand {
                 Ok(Some(Self::GetConvar(key.to_owned())))
             }
             "convars" => Ok(Some(Self::ListConvars)),
+            "profiler" => Ok(Some(Self::Profiler(parts.map(str::to_owned).collect()))),
             "quit" | "exit" => Ok(Some(Self::Quit)),
             other => Err(format!("unknown command '{other}' (type 'help')")),
         }
@@ -2629,6 +2632,8 @@ struct ClientSlot {
     last_voice_active: Option<Instant>,
     /// Last timestamp this player fired or took a validated combat hit (5 s priority signal).
     last_combat_active: Option<Instant>,
+    /// The client sent `americasm:playerReady` on this connection (resources got it once).
+    player_ready: bool,
     /// Sorted `(raw_player_id, LodTier)` currently inside this client's `SpatialHashGrid` scope.
     scoped_actors: Vec<(u32, LodTier)>,
     /// Sorted `(raw_vehicle_net_id, LodTier)` currently inside this client's `SpatialHashGrid` scope.
@@ -4846,6 +4851,12 @@ impl Server {
 
     pub fn sp_switches(&self) -> &SpDisableSwitches {
         &self.sp_switches
+    }
+
+    /// What a server script asked for this player with `SetPlayerSpawnHold` and
+    /// `SetPlayerInvincible` (their player state bags).
+    pub fn spawn_guard(&self, player_id: PlayerId) -> americasm_proto::spawn_control::SpawnGuard {
+        americasm_proto::spawn_control::SpawnGuard::from_bags(&self.state_bags, player_id)
     }
 
     /// Returns a player's (or bot's) current resource-based routing bucket (dimension ID).
@@ -10406,8 +10417,32 @@ impl Server {
                     )
                 }
             }
+            ServerCommand::Profiler(args) => {
+                let base = self
+                    .config
+                    .config_path
+                    .as_deref()
+                    .and_then(std::path::Path::parent)
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                let save = |json: &str| -> Result<String, String> {
+                    let dir = base.join("profiles");
+                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let path = dir.join(format!("server-profile-{stamp}.json"));
+                    std::fs::write(&path, json).map_err(|e| e.to_string())?;
+                    Ok(path.display().to_string())
+                };
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                (
+                    americasm_scripting::profiler::console_command(&args, "server scripts", &save),
+                    false,
+                )
+            }
             ServerCommand::Help => (
-                "Commands: status | players | say <msg> | announce <msg> | kick <id> | ban <id> [reason] | tempban <id> <minutes> [reason] | unban <cta_id|ip> | bans | whitelist <on|off|add|remove|list> | sv_whitelist [true|false] | add_ace/remove_ace/add_principal/remove_principal | set/setr/sets <k> <v> | get <k> | convars | mute/unmute <id> | bucket <id> <bucket> | tp <id> <x> <y> <z> | bring <id> [dest] | freeze <id> <on|off> | spectate <admin_id> <target|off> | givecash <id> <amt> | giveweapon <id> <hash> | start/stop/restart/ensure <res|[folder]> | exec <file.cfg> | refresh | resources | pcap <start [player_id]|stop> | backup | bot add/stress/clear | quit"
+                "Commands: status | players | say <msg> | announce <msg> | kick <id> | ban <id> [reason] | tempban <id> <minutes> [reason] | unban <cta_id|ip> | bans | whitelist <on|off|add|remove|list> | sv_whitelist [true|false] | add_ace/remove_ace/add_principal/remove_principal | set/setr/sets <k> <v> | get <k> | convars | mute/unmute <id> | bucket <id> <bucket> | tp <id> <x> <y> <z> | bring <id> [dest] | freeze <id> <on|off> | spectate <admin_id> <target|off> | givecash <id> <amt> | giveweapon <id> <hash> | start/stop/restart/ensure <res|[folder]> | exec <file.cfg> | refresh | resources | pcap <start [player_id]|stop> | backup | profiler record [s]|view|save | bot add/stress/clear | quit"
                     .to_owned(),
                 false,
             ),
@@ -12351,6 +12386,7 @@ impl Server {
                 legacy_remote_bags_release_at,
                 last_voice_active: None,
                 last_combat_active: None,
+                player_ready: false,
                 scoped_actors: Vec::new(),
                 scoped_vehicles: Vec::new(),
                 scoped_entities_all: Vec::new(),
@@ -14555,7 +14591,11 @@ impl Server {
                     let pvp_blocked =
                         !self.pvp_friendly_fire && self.clients.contains_key(&victim_id);
                     let bucket_mismatch = victim_bucket.is_some_and(|vb| shooter_bucket != vb);
-                    if pvp_blocked || bucket_mismatch {
+                    // `SetPlayerSpawnHold` / `SetPlayerInvincible`: a held player neither takes
+                    // nor deals damage, an invincible one takes none.
+                    let spawn_guard = self.spawn_guard(victim_id).takes_no_damage()
+                        || self.spawn_guard(client_id).held;
+                    if pvp_blocked || bucket_mismatch || spawn_guard {
                         pvp_reject = Some(DamageAck {
                             shot_seq: ev.shot_seq,
                             shooter_id: client_id,
@@ -14772,6 +14812,9 @@ impl Server {
                         } else {
                             false
                         };
+                        let canceled = canceled
+                            || self.spawn_guard(hit.victim_id).takes_no_damage()
+                            || self.spawn_guard(hit.shooter_id).held;
                         if canceled {
                             DamageAck {
                                 shot_seq: hit.shot_seq,
@@ -16492,6 +16535,30 @@ impl Server {
                 }
                 return;
             }
+        }
+
+        // The client is fully in (`americasm:playerReady`): resources hear it once per
+        // connection, with `source`.
+        if name == americasm_proto::spawn_control::PLAYER_READY_EVENT
+            && target == EventTarget::Server
+        {
+            let first = self
+                .clients
+                .get_mut(&sender_id)
+                .is_some_and(|c| !std::mem::replace(&mut c.player_ready, true));
+            if first {
+                tracing::info!(%sender_id, "player ready");
+                self.sync_script_snapshot();
+                // A local hook (like `playerJoining`): the player id is its first argument and
+                // `source`, so no resource has to register it as a net event.
+                let _ = self.resource_mgr.dispatch_server_hook(
+                    americasm_proto::spawn_control::PLAYER_READY_EVENT,
+                    None,
+                    vec![ScriptValue::Int(i64::from(sender_id.raw()))],
+                );
+                self.flush_script_outputs(now);
+            }
+            return;
         }
 
         // Built-in admin / stress-test events (shared contract with F10 -> Multiplayer UI).
