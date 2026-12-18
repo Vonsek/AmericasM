@@ -1,0 +1,39 @@
+$ErrorActionPreference = 'Stop'
+$scriptPath = Join-Path $PSScriptRoot 'import-fivem.ps1'
+$fixture = Join-Path $PSScriptRoot ('.picker-test-' + [Guid]::NewGuid().ToString('N'))
+try {
+    $source = Join-Path $fixture 'FiveM server'
+    $trusted = Join-Path $fixture 'AmericasM install'
+    $dest = Join-Path $fixture 'New server'
+    New-Item -ItemType Directory -Path $source, (Join-Path $trusted 'resources') -Force | Out-Null
+    foreach ($name in @('americasm-cli.exe', 'americasm-server.exe')) {
+        New-Item -ItemType File -Path (Join-Path $trusted $name) | Out-Null
+    }
+    $dump = Join-Path $source 'explicit dump.sql'
+    New-Item -ItemType File -Path $dump | Out-Null
+    $plan = & $scriptPath -Source $source -Output $dest -AmericasMRoot $trusted -Sql $dump -NonInteractive -DryRun
+    $expected = @('import-server', $source, '--output', $dest, '--adapters', (Join-Path $trusted 'resources'), '--sql', $dump, '--start', (Join-Path $trusted 'americasm-server.exe'))
+    if (($plan.Arguments | ConvertTo-Json -Compress) -ne ($expected | ConvertTo-Json -Compress)) { throw 'Incorrect argument array' }
+    if ($plan.Executable -ne (Join-Path $trusted 'americasm-cli.exe')) { throw 'Wrong CLI' }
+    if ($plan.Report -ne (Join-Path $dest 'compat-report.json')) { throw 'Wrong report path' }
+    if (Test-Path -LiteralPath $dest) { throw 'Dry run created destination' }
+    $defaultPlan = & $scriptPath -Source $source -AmericasMRoot $trusted -NonInteractive -DryRun
+    if ($defaultPlan.Arguments -contains '--sql') { throw 'SQL must be explicitly selected' }
+    if ($defaultPlan.Arguments[3] -ne (Join-Path $fixture 'FiveM server-americasm')) { throw 'Expected a new sibling destination' }
+    New-Item -ItemType Directory -Path $dest | Out-Null
+    function Assert-Rejected([scriptblock]$action, [string]$message) {
+        try { & $action; throw 'Unexpected success' }
+        catch { if ($_.Exception.Message -notlike "*$message*") { throw } }
+    }
+    Assert-Rejected { & $scriptPath -Source $source -Output $dest -AmericasMRoot $trusted -NonInteractive -DryRun } 'already exists'
+    Assert-Rejected { & $scriptPath -Source $source -Output (Join-Path $source 'nested') -AmericasMRoot $trusted -NonInteractive -DryRun } 'outside the source'
+    Assert-Rejected { & $scriptPath -Source $source -AmericasMRoot $source -NonInteractive -DryRun } 'outside the source'
+    Assert-Rejected { & $scriptPath -Source $source -AmericasMRoot $trusted -NonInteractive } 'TrustScripts'
+    Write-Output 'Picker argument and validation tests passed.'
+} finally {
+    if (Test-Path -LiteralPath $fixture) {
+        $resolvedFixture = (Resolve-Path -LiteralPath $fixture).Path
+        if (-not $resolvedFixture.StartsWith($PSScriptRoot + '\.picker-test-', [StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected fixture path' }
+        Remove-Item -LiteralPath $resolvedFixture -Recurse -Force
+    }
+}
