@@ -18,21 +18,22 @@ source = 0
 
 ---@class AmericasmLibCallback
 ---@field register fun(name: string, handler: fun(source: integer, ...: any): ...)
----@field await fun(name: string, timeoutMs?: integer, ...: any): ...
+---@field await fun(name: string, ...: any): any, boolean|string
+---@field awaitWithTimeout fun(name: string, timeoutMs: integer|nil, ...: any): any, boolean|string
 ---@field trigger fun(name: string, callback: fun(...: any), ...: any)
 
 ---@class AmericasmZoneHandle
 ---@field id integer
 ---@field kind "sphere"|"box"|"poly"
 ---@field contains fun(self: AmericasmZoneHandle, x: number, y: number, z: number): boolean
----@field remove fun(self: AmericasmZoneHandle)
+---@field remove fun(self: AmericasmZoneHandle): boolean
 
 ---@class AmericasmLibZones
 ---@field sphere fun(opts: table): AmericasmZoneHandle
 ---@field box fun(opts: table): AmericasmZoneHandle
 ---@field poly fun(opts: table): AmericasmZoneHandle
----@field remove fun(idOrZone: integer|AmericasmZoneHandle)
----@field tick fun(x?: number, y?: number, z?: number): integer
+---@field step fun(x?: number, y?: number, z?: number): AmericasmZoneHandle[]
+---@field tick fun(x?: number, y?: number, z?: number): AmericasmZoneHandle[]
 ---@field count fun(): integer
 
 ---@class AmericasmLibTarget

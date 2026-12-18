@@ -22,8 +22,8 @@
   "Await Server Callback": {
     "prefix": "am-await-cb",
     "body": [
-      "local ok, result = lib.callback.await(\"${1:resource}:${2:action}\", ${3:5000}, ${4:payload})",
-      "if ok then",
+      "local result, status = lib.callback.awaitWithTimeout(\"${1:resource}:${2:action}\", ${3:5000}, ${4:payload})",
+      "if status == true then",
       "  $0",
       "end"
     ],

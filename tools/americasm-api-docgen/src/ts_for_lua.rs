@@ -227,4 +227,50 @@ mod tests {
             assert!(found.iter().any(|f| text.contains(f)), "{}", e.name);
         }
     }
+
+    /// Issue #313: `lib.callback` and `lib.zones` in `lib.d.ts` are the functions `init.lua`
+    /// defines, no more and no less, and the ones with two results say so.
+    #[test]
+    fn lib_d_ts_follows_init_lua() {
+        let lua = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../resources/americasm-lib/init.lua"),
+        )
+        .unwrap();
+        let members = |interface: &str| -> BTreeSet<String> {
+            let start = LIB.find(&format!("interface {interface} {{")).unwrap();
+            let body = &LIB[start..start + LIB[start..].find("\n}").unwrap()];
+            body.lines()
+                .filter(|l| l.starts_with("  ") && !l.starts_with("   "))
+                .filter_map(|l| {
+                    let name: String = l
+                        .trim_start()
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    (!name.is_empty() && !l.trim_start().starts_with("readonly")).then_some(name)
+                })
+                .collect()
+        };
+        let defined = |prefix: &str| -> BTreeSet<String> {
+            lua.lines()
+                .filter_map(|l| l.strip_prefix(&format!("function {prefix}.")))
+                .map(|r| r.split('(').next().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(members("AmericasmLibCallback"), defined("lib.callback"));
+        // The d.ts leaves out zone helpers that are not part of the public surface; every one
+        // it lists must exist.
+        for name in members("AmericasmLibZones") {
+            assert!(
+                defined("lib.zones").contains(&name),
+                "lib.zones.{name} is not in init.lua"
+            );
+        }
+        assert!(!defined("lib.zones").contains("remove"));
+        assert!(LIB.contains("await(this: void, name: string, ...args: any[]): LuaMultiReturn"));
+        assert!(LIB.contains("awaitWithTimeout("));
+        assert!(LIB.contains("remove(): boolean;"));
+        assert!(lua.contains("function zone:remove()"));
+    }
 }

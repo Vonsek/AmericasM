@@ -31,6 +31,7 @@ pub mod shapes;
 pub mod named_natives;
 pub mod node_api;
 pub mod page_api;
+pub mod script_api;
 pub mod ts_for_lua;
 
 /// Typed `[exports]` metadata extracted from a single `resource.toml` manifest.
@@ -304,19 +305,20 @@ pub fn render_luals_meta_with_exports(
          ---@field z number\n\n\
          ---@class AmericasmLibCallback\n\
          ---@field register fun(name: string, handler: fun(source: integer, ...: any): ...)\n\
-         ---@field await fun(name: string, timeoutMs?: integer, ...: any): ...\n\
+         ---@field await fun(name: string, ...: any): any, boolean|string\n\
+         ---@field awaitWithTimeout fun(name: string, timeoutMs: integer|nil, ...: any): any, boolean|string\n\
          ---@field trigger fun(name: string, callback: fun(...: any), ...: any)\n\n\
          ---@class AmericasmZoneHandle\n\
          ---@field id integer\n\
          ---@field kind \"sphere\"|\"box\"|\"poly\"\n\
          ---@field contains fun(self: AmericasmZoneHandle, x: number, y: number, z: number): boolean\n\
-         ---@field remove fun(self: AmericasmZoneHandle)\n\n\
+         ---@field remove fun(self: AmericasmZoneHandle): boolean\n\n\
          ---@class AmericasmLibZones\n\
          ---@field sphere fun(opts: table): AmericasmZoneHandle\n\
          ---@field box fun(opts: table): AmericasmZoneHandle\n\
          ---@field poly fun(opts: table): AmericasmZoneHandle\n\
-         ---@field remove fun(idOrZone: integer|AmericasmZoneHandle)\n\
-         ---@field tick fun(x?: number, y?: number, z?: number): integer\n\
+         ---@field step fun(x?: number, y?: number, z?: number): AmericasmZoneHandle[]\n\
+         ---@field tick fun(x?: number, y?: number, z?: number): AmericasmZoneHandle[]\n\
          ---@field count fun(): integer\n\n\
          ---@class AmericasmLibTarget\n\
          ---@field addSphereZone fun(opts: table): integer\n\
@@ -495,21 +497,22 @@ pub fn render_typescript_dts_with_exports(
          declare function print(...args: any[]): void;\n\n\
          interface AmericasmLibCallback {\n\
            register(name: string, handler: (source: number, ...args: any[]) => any): void;\n\
-           await(name: string, timeoutMs?: number, ...args: any[]): any;\n\
+           await(name: string, ...args: any[]): [any, true] | [undefined, string];\n\
+           awaitWithTimeout(name: string, timeoutMs: number | undefined, ...args: any[]): [any, true] | [undefined, string];\n\
            trigger(name: string, callback: (...args: any[]) => void, ...args: any[]): void;\n\
          }\n\n\
          interface AmericasmZoneHandle {\n\
            id: number;\n\
            kind: \"sphere\" | \"box\" | \"poly\";\n\
            contains(x: number, y: number, z: number): boolean;\n\
-           remove(): void;\n\
+           remove(): boolean;\n\
          }\n\n\
          interface AmericasmLibZones {\n\
            sphere(opts: Record<string, any>): AmericasmZoneHandle;\n\
            box(opts: Record<string, any>): AmericasmZoneHandle;\n\
            poly(opts: Record<string, any>): AmericasmZoneHandle;\n\
-           remove(idOrZone: number | AmericasmZoneHandle): void;\n\
-           tick(x?: number, y?: number, z?: number): number;\n\
+           step(x?: number, y?: number, z?: number): AmericasmZoneHandle[];\n\
+           tick(x?: number, y?: number, z?: number): AmericasmZoneHandle[];\n\
            count(): number;\n\
          }\n\n\
          interface AmericasmLibTarget {\n\

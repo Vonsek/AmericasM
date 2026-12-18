@@ -4480,6 +4480,63 @@ exports("startBoom", function() return exports["inv-b"]:tryBoom() end)
     }
 }
 
+/// Issues #308 and #309: another Lua resource gets every value an export returns (the host's
+/// `call_export` keeps the first), and a missing export or resource raises an error.
+#[test]
+fn lua_callers_get_every_export_result_and_missing_exports_raise_errors() {
+    let (dir_b, bundle_b) = make_resource(
+        "multi_b",
+        "multi-b",
+        r#"
+exports("pair", function(a) return true, a * 2 end)
+exports("none", function() end)
+"#,
+    );
+    let (dir_a, bundle_a) = make_resource(
+        "multi_a",
+        "multi-a",
+        r#"
+exports("count", function() return select('#', exports["multi-b"]:pair(21)) end)
+exports("second", function() local ok, v = exports["multi-b"].pair(21) return v end)
+exports("zero", function() return select('#', exports["multi-b"]:none()) end)
+exports("missingExport", function() local ok, e = pcall(function() return exports["multi-b"]:nope() end) return tostring(e) end)
+exports("missingResource", function() local ok, e = pcall(function() return exports["ghost"]:fn() end) return tostring(e) end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    for b in [&bundle_b, &bundle_a] {
+        rt.load_resource(b, &host).unwrap();
+    }
+    assert_eq!(
+        rt.call_export("multi-a", "count", vec![], &host).unwrap(),
+        ScriptValue::Int(2)
+    );
+    assert_eq!(
+        rt.call_export("multi-a", "second", vec![], &host).unwrap(),
+        ScriptValue::Int(42)
+    );
+    assert_eq!(
+        rt.call_export("multi-a", "zero", vec![], &host).unwrap(),
+        ScriptValue::Int(0)
+    );
+    // The host (not a script) gets the first value only.
+    assert_eq!(
+        rt.call_export("multi-b", "pair", vec![ScriptValue::Int(1)], &host)
+            .unwrap(),
+        ScriptValue::Bool(true)
+    );
+    let mut text = |name: &str| match rt.call_export("multi-a", name, vec![], &host).unwrap() {
+        ScriptValue::Str(s) => s,
+        other => panic!("{other:?}"),
+    };
+    assert!(text("missingExport").contains("export 'multi-b:nope' not found"));
+    assert!(text("missingResource").contains("export target resource 'ghost' is not loaded"));
+    for d in [dir_a, dir_b] {
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
 #[test]
 fn permissions_mutating_exports_refuse_untrusted_resource_and_admin_menu_console_bypass_blocked() {
     let repo_resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

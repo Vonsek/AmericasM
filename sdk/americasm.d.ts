@@ -25,7 +25,8 @@ declare function print(...args: any[]): void;
 
 interface AmericasmLibCallback {
 register(name: string, handler: (source: number, ...args: any[]) => any): void;
-await(name: string, timeoutMs?: number, ...args: any[]): any;
+await(name: string, ...args: any[]): [any, true] | [undefined, string];
+awaitWithTimeout(name: string, timeoutMs: number | undefined, ...args: any[]): [any, true] | [undefined, string];
 trigger(name: string, callback: (...args: any[]) => void, ...args: any[]): void;
 }
 
@@ -33,15 +34,15 @@ interface AmericasmZoneHandle {
 id: number;
 kind: "sphere" | "box" | "poly";
 contains(x: number, y: number, z: number): boolean;
-remove(): void;
+remove(): boolean;
 }
 
 interface AmericasmLibZones {
 sphere(opts: Record<string, any>): AmericasmZoneHandle;
 box(opts: Record<string, any>): AmericasmZoneHandle;
 poly(opts: Record<string, any>): AmericasmZoneHandle;
-remove(idOrZone: number | AmericasmZoneHandle): void;
-tick(x?: number, y?: number, z?: number): number;
+step(x?: number, y?: number, z?: number): AmericasmZoneHandle[];
+tick(x?: number, y?: number, z?: number): AmericasmZoneHandle[];
 count(): number;
 }
 

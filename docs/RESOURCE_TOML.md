@@ -193,6 +193,14 @@ registers: each side runs its own copy of a shared script, so the export can be 
 server and on the client alike (each side calls its own copy). Editors and TypeScript list it on
 both sides; `americasm-api.json` keeps it under `shared`.
 
+Only an export that one shared script registers is `shared`: it has one signature, which holds on
+both sides. If the server and the client register an export with the same name in their own
+scripts, list it under `server` and under `client`, each with its own signature (for example
+`Notify` takes `text` on the client and `target, message` on the server). In `americasm-api.json`
+(`sdk.json`) each export has a `scope` (`server`, `client` or `shared`); a server or client export
+whose name the other side also has carries that side's signature as `otherSide`, with
+`sameSignature` telling whether the two are equal.
+
 ## `[typescript]`
 
 All keys optional.
