@@ -435,12 +435,11 @@ fn decode_media(
     feed: &StreamFeed,
     on_event: &(dyn Fn(StreamEvent) + Send + Sync),
 ) -> Result<(), String> {
-    use symphonia::core::audio::SampleBuffer;
-    use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
+    use symphonia::core::codecs::audio::AudioDecoderOptions;
     use symphonia::core::errors::Error;
-    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::formats::probe::Hint;
+    use symphonia::core::formats::{FormatOptions, TrackType};
     use symphonia::core::meta::MetadataOptions;
-    use symphonia::core::probe::Hint;
 
     let mut hint = Hint::new();
     let mime = content_type
@@ -455,27 +454,29 @@ fn decode_media(
         "audio/mp4" | "audio/x-m4a" | "video/mp4" => hint.with_extension("m4a"),
         _ => &mut hint,
     };
-    let probed = symphonia::default::get_probe()
-        .format(
+    let mut format = symphonia::default::get_probe()
+        .probe(
             &hint,
             stream,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
+            FormatOptions::default(),
+            MetadataOptions::default(),
         )
         .map_err(|e| format!("unsupported or broken audio ({mime}): {e}"))?;
-    let mut format = probed.format;
     let track = format
-        .tracks()
-        .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .default_track(TrackType::Audio)
         .ok_or("the source has no audio track")?;
     let track_id = track.id;
+    let params = track
+        .codec_params
+        .as_ref()
+        .and_then(|p| p.audio())
+        .ok_or("the source has no audio track")?;
     let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
+        .make_audio_decoder(params, &AudioDecoderOptions::default())
         .map_err(|e| format!("unsupported audio codec: {e}"))?;
     let mut announce = Announce(false);
     let mut resampler: Option<(u32, usize, BlockResampler)> = None;
-    let mut samples: Option<SampleBuffer<i16>> = None;
+    let mut samples: Vec<i16> = Vec::new();
     let mut out = Vec::new();
     let mut any = false;
     let mut bad = 0u32;
@@ -484,12 +485,13 @@ fn decode_media(
             return Ok(());
         }
         let packet = match format.next_packet() {
-            Ok(p) => p,
+            Ok(Some(p)) => p,
+            Ok(None) => break,
             Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
             Err(e) if !any => return Err(format!("cannot read the audio: {e}")),
             Err(e) => return Err(format!("the stream broke off: {e}")),
         };
-        if packet.track_id() != track_id {
+        if packet.track_id != track_id {
             continue;
         }
         let decoded = match decoder.decode(&packet) {
@@ -501,26 +503,21 @@ fn decode_media(
             }
             Err(e) => return Err(format!("cannot decode the audio: {e}")),
         };
-        let spec = *decoded.spec();
-        let channels = spec.channels.count();
-        if channels == 0 || !(8_000..=192_000).contains(&spec.rate) {
+        let (rate, channels) = (decoded.spec().rate(), decoded.spec().channels().count());
+        if channels == 0 || !(8_000..=192_000).contains(&rate) {
             return Err("unsupported channel count or rate".to_owned());
         }
-        let buf = match &mut samples {
-            Some(b) if b.capacity() >= decoded.capacity() * channels => b,
-            _ => samples.insert(SampleBuffer::new(decoded.capacity() as u64, spec)),
-        };
-        buf.copy_interleaved_ref(decoded);
+        decoded.copy_to_vec_interleaved(&mut samples);
         let r = match &mut resampler {
-            Some((rate, ch, r)) if *rate == spec.rate && *ch == channels => r,
+            Some((cur, ch, r)) if *cur == rate && *ch == channels => r,
             _ => {
                 &mut resampler
-                    .insert((spec.rate, channels, BlockResampler::new(spec.rate, channels)))
+                    .insert((rate, channels, BlockResampler::new(rate, channels)))
                     .2
             }
         };
         out.clear();
-        r.process(buf.samples(), &mut out);
+        r.process(&samples, &mut out);
         any |= !out.is_empty();
         if !feed.push(&out) {
             return Ok(());

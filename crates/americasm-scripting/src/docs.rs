@@ -315,7 +315,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "SetPlayerSpawnHold",
         category: "Players",
         side: "server",
-        summary: "Holds a player at the spawn until you release them: their character stays frozen, takes and deals no damage (also after a character model swap), and the server's loading page stays up. Use it from `playerJoining` to keep a player out of the world while your scripts load their character, then release them after `americasm:playerReady`. Writes the server-only player State Bag `player:spawnHold`; a reconnect starts unheld.",
+        summary: "Holds a player at the spawn until you release them: their character stays frozen, takes and deals no damage (also after a character model swap), and the server's loading page stays up. Use it from `playerJoining` to keep a player out of the world while your scripts load their character, then release them after `americasm:playerReady`. Writes the server-only player State Bag `player:spawnHold`; a reconnect starts unheld, and the hold is released when the resource that set it stops or crashes.",
         params: &[
             ApiParamDoc {
                 name: "playerId",
@@ -335,7 +335,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "SetPlayerInvincible",
         category: "Players",
         side: "server",
-        summary: "Makes a player take no damage (from other players and from the game), or take damage again. It stays on the player's character after a model swap. Writes the server-only player State Bag `player:invincible`; a reconnect starts with it off.",
+        summary: "Makes a player take no damage (from other players and from the game), or take damage again. It stays on the player's character after a model swap. Writes the server-only player State Bag `player:invincible`; a reconnect starts with it off, and it is switched off when the resource that set it stops or crashes.",
         params: &[
             ApiParamDoc {
                 name: "playerId",
@@ -350,6 +350,19 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         ],
         returns: "nil",
         example: "SetPlayerInvincible(source, true)",
+    },
+    ApiDocEntry {
+        name: "IsPlayerReady",
+        category: "Players",
+        side: "server",
+        summary: "Returns true once the player is fully in the world on this connection (they sent `americasm:playerReady`). The `americasm:playerReady` event fires only once; use this to ask later, for example after a resource restart. False for an unknown id; a reconnect starts false.",
+        params: &[ApiParamDoc {
+            name: "playerId",
+            lua_type: "integer",
+            description: "The player's server id.",
+        }],
+        returns: "boolean",
+        example: "for _, id in ipairs(GetPlayers()) do if IsPlayerReady(id) then LoadCharacter(id) end end",
     },
     ApiDocEntry {
         name: "IsPlayerSpawnHeld",
@@ -423,6 +436,15 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         ],
         returns: "number?",
         example: "local gz = GetGroundZAt(x, y)",
+    },
+    ApiDocEntry {
+        name: "IsLocalPlayerReady",
+        category: "Players",
+        side: "client",
+        summary: "`true` once `americasm:playerReady` went out for this connection: the player is in the world, on the server's spawn, as their saved character with no swap left. `false` again after a disconnect. Use it in a resource that starts later than the event (a restart) instead of waiting for an event that already fired.",
+        params: &[],
+        returns: "boolean",
+        example: "if IsLocalPlayerReady() then init() else AddEventHandler('americasm:playerReady', init) end",
     },
     ApiDocEntry {
         name: "GetPlayerLanguage",
@@ -2167,7 +2189,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "SetPlayerAppearance",
         category: "Players",
         side: "server",
-        summary: "Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item).",
+        summary: "Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item). Returns false, and changes nothing, for a model that is not one of the playable characters (a misspelt name).",
         params: &[
             ApiParamDoc {
                 name: "src",
@@ -5554,6 +5576,72 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         ],
         returns: "nil",
         example: "DrawRect(0.5, 0.95, 0.3, 0.04, 0, 0, 0, 150)",
+    },
+    ApiDocEntry {
+        name: "DoScreenFadeOut",
+        category: "Drawing",
+        side: "client",
+        summary: "Fades the screen to black over `ms` and keeps it black until a fade in. There is one fade for the whole client: a fade one resource starts, any other resource can end with `DoScreenFadeIn` and see with `IsScreenFadedOut`. Script drawing and pages stay on top of it.",
+        params: &[
+            ApiParamDoc {
+                name: "ms?",
+                lua_type: "integer",
+                description: "Fade time in milliseconds; 0 or nothing is instant.",
+            },
+        ],
+        returns: "nil",
+        example: "DoScreenFadeOut(500)\nwhile not IsScreenFadedOut() do Wait(0) end",
+    },
+    ApiDocEntry {
+        name: "DoScreenFadeIn",
+        category: "Drawing",
+        side: "client",
+        summary: "Fades the screen back in from black over `ms` (the client's one fade, whichever resource started it).",
+        params: &[
+            ApiParamDoc {
+                name: "ms?",
+                lua_type: "integer",
+                description: "Fade time in milliseconds; 0 or nothing is instant.",
+            },
+        ],
+        returns: "nil",
+        example: "DoScreenFadeIn(500)",
+    },
+    ApiDocEntry {
+        name: "IsScreenFadedOut",
+        category: "Drawing",
+        side: "client",
+        summary: "`true` while the client's screen fade is fully black.",
+        params: &[],
+        returns: "boolean",
+        example: "if IsScreenFadedOut() then DoScreenFadeIn(500) end",
+    },
+    ApiDocEntry {
+        name: "IsScreenFadedIn",
+        category: "Drawing",
+        side: "client",
+        summary: "`true` while the client's screen fade is fully clear.",
+        params: &[],
+        returns: "boolean",
+        example: "local clear = IsScreenFadedIn()",
+    },
+    ApiDocEntry {
+        name: "IsScreenFadingOut",
+        category: "Drawing",
+        side: "client",
+        summary: "`true` while the client's screen fade is on its way to black.",
+        params: &[],
+        returns: "boolean",
+        example: "local going = IsScreenFadingOut()",
+    },
+    ApiDocEntry {
+        name: "IsScreenFadingIn",
+        category: "Drawing",
+        side: "client",
+        summary: "`true` while the client's screen fade is on its way back to clear.",
+        params: &[],
+        returns: "boolean",
+        example: "local coming = IsScreenFadingIn()",
     },
     ApiDocEntry {
         name: "World3dToScreen2d",

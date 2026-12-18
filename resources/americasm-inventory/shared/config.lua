@@ -12,6 +12,8 @@ InventoryConfig = {
     -- (also while its owner is offline). Bad food is taken out of the inventory. false = never.
     spoilage = true,
     spoilCheckSeconds = 30,
+    -- A dropped item vanishes from the world after this many seconds and goes back to its owner.
+    dropLifetimeSeconds = 600,
     items = {
         -- `heal` items can be used with /use <item_id>: one is consumed and health goes up by
         -- `heal` (never above `maxHealth`).

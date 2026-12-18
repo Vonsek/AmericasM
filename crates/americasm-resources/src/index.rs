@@ -11,6 +11,42 @@ use crate::file_hash_cache::FileHashCache;
 use crate::graph::resolve_start_order;
 use crate::manifest::{ResourceManifest, parse_import_spec, resolve_confined_path};
 
+/// Most files of one resource a client accepts (its manifest table keeps no more, so any file past
+/// it would silently be missing in game).
+pub const CLIENT_MAX_FILES_PER_RESOURCE: usize = 1024;
+/// Largest single file a client downloads.
+pub const CLIENT_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Refuses a resource that every client would load broken: more client files than
+/// [`CLIENT_MAX_FILES_PER_RESOURCE`] or a client file over [`CLIENT_MAX_FILE_BYTES`].
+fn check_client_limits(
+    name: &str,
+    files: &BTreeMap<String, IndexedFile>,
+) -> Result<(), ResourceError> {
+    let client_files: Vec<&IndexedFile> = files
+        .values()
+        .filter(|f| f.kind != FileKind::ServerScript)
+        .collect();
+    if client_files.len() > CLIENT_MAX_FILES_PER_RESOURCE {
+        return Err(ResourceError::InvalidManifest(format!(
+            "resource '{name}' sends {} files to players, more than the {CLIENT_MAX_FILES_PER_RESOURCE} a client accepts; split it into several resources",
+            client_files.len()
+        )));
+    }
+    if let Some(big) = client_files
+        .iter()
+        .find(|f| f.size_bytes > CLIENT_MAX_FILE_BYTES)
+    {
+        return Err(ResourceError::InvalidManifest(format!(
+            "resource '{name}': {} is {} MB, more than the {} MB a client downloads per file",
+            big.rel_path,
+            big.size_bytes / (1024 * 1024),
+            CLIENT_MAX_FILE_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
 /// Classification of a file declared in `resource.toml`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum FileKind {
@@ -172,6 +208,7 @@ impl ResourceBundle {
         index_group(&manifest.nui.files, FileKind::NuiFile)?;
         index_group(&manifest.stream.assets, FileKind::StreamAsset)?;
         index_group(&["resource.toml".to_owned()], FileKind::Manifest)?;
+        check_client_limits(&manifest.resource.name, &files)?;
 
         Ok(Self {
             root_dir: root_dir.to_path_buf(),
@@ -715,7 +752,23 @@ fn expand_script_globs(
     expand(&mut manifest.scripts.server, &ignore)?;
     expand(&mut manifest.scripts.client, &ignore)?;
     expand(&mut manifest.nui.files, &[])?;
+    let plain_stream: Vec<String> = manifest
+        .stream
+        .assets
+        .iter()
+        .filter(|e| !crate::glob::is_glob(e))
+        .cloned()
+        .collect();
     expand(&mut manifest.stream.assets, &[])?;
+    // A stream glob such as `stream/**` must not pick up a stray `Thumbs.db`, script or readme
+    // that every client would then reject, failing the whole resource (same skip list as dirs).
+    manifest.stream.assets.retain(|p| {
+        let ext = p
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        plain_stream.contains(p) || !STREAM_DIR_SKIPPED_EXTENSIONS.contains(&ext.as_str())
+    });
     for note in notes {
         eprintln!("warning: resource '{}': {note}", manifest.resource.name);
     }
@@ -943,6 +996,14 @@ impl ResourceCatalog {
                 }
                 Err(_) => false,
             };
+            if has_toml
+                && self.import_fxmanifest
+                && crate::fxmanifest::has_fxmanifest(&path)
+                && let Err(err) = crate::fxmanifest::refresh_generated_toml(&path, &dir_name)
+            {
+                // Keep serving the last good conversion; the owner sees why it did not update.
+                eprintln!("warning: resource '{dir_name}': fxmanifest.lua not re-imported: {err}");
+            }
             if !has_toml {
                 if !self.import_fxmanifest || !crate::fxmanifest::has_fxmanifest(&path) {
                     continue;

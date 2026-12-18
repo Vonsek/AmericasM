@@ -1,7 +1,7 @@
 -- Installs FiveM-style globals into the importing resource's client VM.
 -- Resources converted from fxmanifest.lua import this after the shared and client compat files,
 -- so `PlayerPedId`, `GetEntityCoords`, `json`, `vector3`... exist before their own scripts run.
--- Native AmericasM globals are never replaced (see Compat.InstallGlobals).
+-- Native AmericasM globals are not replaced, except a few that are wrapped so FiveM scripts see the same data (state bag change handlers, and on the server the player identifier list); see Compat.InstallGlobals.
 
 if type(Compat) == "table" and type(Compat.InstallGlobals) == "function" then
     Compat.InstallGlobals()

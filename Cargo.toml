@@ -31,7 +31,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.6.0"
+version = "3.7.0"
 edition = "2024"
 rust-version = "1.89"
 license = "AGPL-3.0-or-later"
@@ -74,9 +74,9 @@ rquickjs = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Audio stream decoding (MP3, AAC): pure Rust, the same in the game under Windows, Wine and Proton.
-symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "aac", "isomp4"] }
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "aac", "isomp4"] }
 # Radio wheel icons from resources (PNG): pure Rust, the same under Windows, Wine and Proton.
-png = "0.17"
+png = "0.18"
 jpeg-encoder = "0.6"
 thiserror = "2.0.21"
 tracing = "0.1.44"

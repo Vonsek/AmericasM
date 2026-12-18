@@ -1016,6 +1016,8 @@ pub fn validate_resource_name(name: &str) -> Result<(), ResourceError> {
         || !trimmed
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        // The name becomes a folder and file name; `con` or `lpt1` cannot be one on Windows.
+        || is_windows_reserved_device_name(trimmed)
     {
         return Err(ResourceError::InvalidResourceName(name.to_owned()));
     }

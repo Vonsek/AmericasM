@@ -3,8 +3,20 @@
 interface AmericasmLibCallback {
   /** Server: answers a callback that clients send. */
   register(this: void, name: string, handler: (this: void, source: number, ...args: any[]) => any): void;
-  /** Client: asks the server and waits for the answer. Call it inside a thread. */
-  await(this: void, name: string, timeoutMs?: number, ...args: any[]): any;
+  /**
+   * Client: asks the server and waits up to 10 seconds for the answer. Call it inside a thread.
+   * Returns `result, true`, or `nil, error` (the error text, or "server busy"). To choose the
+   * timeout use `awaitWithTimeout`: an extra number here is sent to the server as the first
+   * callback argument.
+   */
+  await(this: void, name: string, ...args: any[]): LuaMultiReturn<[any, true] | [undefined, string]>;
+  /** Client: like `await`, with the wait in milliseconds (`nil` means 10000). Same results. */
+  awaitWithTimeout(
+    this: void,
+    name: string,
+    timeoutMs: number | undefined,
+    ...args: any[]
+  ): LuaMultiReturn<[any, true] | [undefined, string]>;
   /** Client: asks the server and passes the answer to `callback`. */
   trigger(this: void, name: string, callback: (this: void, ...args: any[]) => void, ...args: any[]): void;
 }
@@ -13,16 +25,26 @@ interface AmericasmZoneHandle {
   readonly id: number;
   readonly kind: 'sphere' | 'box' | 'poly';
   contains(x: number, y: number, z: number): boolean;
-  remove(): void;
+  /** Removes the zone and runs `onExit` if the player was inside. `false` if it was already removed. */
+  remove(): boolean;
 }
 
 interface AmericasmLibZones {
   sphere(this: void, opts: Record<string, any>): AmericasmZoneHandle;
   box(this: void, opts: Record<string, any>): AmericasmZoneHandle;
   poly(this: void, opts: Record<string, any>): AmericasmZoneHandle;
-  remove(this: void, idOrZone: number | AmericasmZoneHandle): void;
-  tick(this: void, x?: number, y?: number, z?: number): number;
+  /** The zones that contain the point (the player's position without arguments), after running enter, inside and exit handlers. */
+  step(this: void, x?: number, y?: number, z?: number): AmericasmZoneHandle[];
+  /** Same as `step`. */
+  tick(this: void, x?: number, y?: number, z?: number): AmericasmZoneHandle[];
+  /** The zones that contain the point, without running any handler. */
+  queryPoint(this: void, x: number, y: number, z: number): AmericasmZoneHandle[];
+  /** The number of zones that exist. */
   count(this: void): number;
+  /** The zones that exist, by id. */
+  getActive(this: void): LuaTable<number, AmericasmZoneHandle>;
+  /** Removes every zone. */
+  clear(this: void): void;
 }
 
 interface AmericasmLibTarget {

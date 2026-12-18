@@ -339,6 +339,11 @@ declare function GetLocalPlayerServerId(this: void): number | undefined;
 declare function GetGroundZAt(this: void, x: number, y: number): number | undefined;
 
 /**
+ * `true` once `americasm:playerReady` went out for this connection: the player is in the world, on the server's spawn, as their saved character with no swap left. `false` again after a disconnect. Use it in a resource that starts later than the event (a restart) instead of waiting for an event that already fired.
+ */
+declare function IsLocalPlayerReady(this: void): boolean;
+
+/**
  * Returns the player's language as a BCP 47 tag from their Windows settings, such as `pl-PL` or `pt-BR`, or `en-US` (English) when it cannot be read. Use it to pick a translation; it is the player's own setting, not the server's.
  */
 declare function GetPlayerLanguage(this: void): string;
@@ -1420,6 +1425,38 @@ declare function EndTextCommandGetWidth(this: void, font: boolean): number;
  * @param a - Alpha 0-255.
  */
 declare function DrawRect(this: void, x: number, y: number, width: number, height: number, r: number, g: number, b: number, a: number): void;
+
+/**
+ * Fades the screen to black over `ms` and keeps it black until a fade in. There is one fade for the whole client: a fade one resource starts, any other resource can end with `DoScreenFadeIn` and see with `IsScreenFadedOut`. Script drawing and pages stay on top of it.
+ * @param ms - Fade time in milliseconds; 0 or nothing is instant.
+ */
+declare function DoScreenFadeOut(this: void, ms?: number): void;
+
+/**
+ * Fades the screen back in from black over `ms` (the client's one fade, whichever resource started it).
+ * @param ms - Fade time in milliseconds; 0 or nothing is instant.
+ */
+declare function DoScreenFadeIn(this: void, ms?: number): void;
+
+/**
+ * `true` while the client's screen fade is fully black.
+ */
+declare function IsScreenFadedOut(this: void): boolean;
+
+/**
+ * `true` while the client's screen fade is fully clear.
+ */
+declare function IsScreenFadedIn(this: void): boolean;
+
+/**
+ * `true` while the client's screen fade is on its way to black.
+ */
+declare function IsScreenFadingOut(this: void): boolean;
+
+/**
+ * `true` while the client's screen fade is on its way back to clear.
+ */
+declare function IsScreenFadingIn(this: void): boolean;
 
 /**
  * Ends `SetDrawOrigin`: later items use screen coordinates again.

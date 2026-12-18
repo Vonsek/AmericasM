@@ -414,7 +414,8 @@ pub fn decode_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
     if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
         return Err(format!("the picture is {w} x {h}; at most {MAX_SIDE} on a side"));
     }
-    let mut raw = vec![0u8; reader.output_buffer_size()];
+    let size = reader.output_buffer_size().ok_or("the PNG is too large")?;
+    let mut raw = vec![0u8; size];
     let frame = reader.next_frame(&mut raw).map_err(|e| format!("the PNG is damaged: {e}"))?;
     let ch = match frame.color_type {
         png::ColorType::Grayscale => 1,

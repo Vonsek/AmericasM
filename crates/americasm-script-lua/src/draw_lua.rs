@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use americasm_scripting::draw::{
     DEFAULT_SCREEN, DrawAnchor, DrawCollector, DrawFrame, DrawHost, DrawItem, ProjectionMemo,
@@ -30,6 +31,79 @@ pub(crate) struct DrawShared {
     collector: DrawCollector,
     host: Option<Arc<dyn DrawHost>>,
     resources: HashMap<Arc<str>, ResDraw>,
+    /// The screen fade: one for the whole client, whichever resource started it.
+    fade: ScreenFade,
+}
+
+/// The screen fade (`DoScreenFadeOut` / `DoScreenFadeIn`): a black box over the whole screen
+/// whose alpha runs from `from` to `to` over `ms`. Every resource of the client shares it, so a
+/// fade one resource starts (character selection) another can end and query (spawn selector).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScreenFade {
+    from: f32,
+    to: f32,
+    start: Instant,
+    ms: u64,
+}
+
+impl Default for ScreenFade {
+    fn default() -> Self {
+        Self {
+            from: 0.0,
+            to: 0.0,
+            start: Instant::now(),
+            ms: 0,
+        }
+    }
+}
+
+impl ScreenFade {
+    /// Alpha at `now`: 0 clear .. 1 black.
+    pub(crate) fn alpha_at(&self, now: Instant) -> f32 {
+        if self.ms == 0 {
+            return self.to;
+        }
+        let t = now.saturating_duration_since(self.start).as_secs_f32()
+            / Duration::from_millis(self.ms).as_secs_f32();
+        self.from + (self.to - self.from) * t.clamp(0.0, 1.0)
+    }
+
+    /// Starts a fade to `to` (0 or 1) over `ms`, from wherever the fade is now.
+    pub(crate) fn begin(&mut self, to: f32, ms: u64, now: Instant) {
+        self.from = self.alpha_at(now);
+        self.to = to;
+        self.start = now;
+        self.ms = ms;
+    }
+
+    pub(crate) fn faded_out(&self, now: Instant) -> bool {
+        self.alpha_at(now) >= 1.0
+    }
+
+    pub(crate) fn faded_in(&self, now: Instant) -> bool {
+        self.alpha_at(now) <= 0.0
+    }
+
+    pub(crate) fn fading_out(&self, now: Instant) -> bool {
+        self.to >= 1.0 && self.alpha_at(now) < 1.0
+    }
+
+    pub(crate) fn fading_in(&self, now: Instant) -> bool {
+        self.to <= 0.0 && self.alpha_at(now) > 0.0
+    }
+
+    /// The black box for a frame at `now`, `None` while the screen is clear.
+    fn rect(&self, now: Instant) -> Option<DrawItem> {
+        let a = (self.alpha_at(now) * 255.0).round().clamp(0.0, 255.0) as u8;
+        (a > 0).then_some(DrawItem::Rect {
+            x: 0.5,
+            y: 0.5,
+            w: 1.0,
+            h: 1.0,
+            colour: [0, 0, 0, a],
+            anchor: None,
+        })
+    }
 }
 
 impl DrawShared {
@@ -75,6 +149,13 @@ impl LuaScriptRuntime {
         self.draw.lock_recover().host = host;
     }
 
+    /// Clears the screen fade (`DoScreenFadeOut` left black): the session ended, so the next
+    /// server's join must not start on a black screen. While connected a fade outlives the
+    /// resource that started it, as on FiveM.
+    pub fn reset_screen_fade(&self) {
+        self.draw.lock_recover().fade = ScreenFade::default();
+    }
+
     /// What client scripts drew since the last call (one frame), within the caps. Call once after
     /// each tick: the next tick starts an empty list and forgets draw origins and projections.
     pub fn take_draw_frame(&self) -> DrawFrame {
@@ -83,7 +164,17 @@ impl LuaScriptRuntime {
             r.origin = None;
             r.memo.clear();
         }
-        d.collector.take_frame()
+        let frame = d.collector.take_frame();
+        // The fade lies under what scripts draw this frame (loading text over a black screen).
+        match d.fade.rect(Instant::now()) {
+            Some(rect) => {
+                let mut items = Vec::with_capacity(frame.items.len() + 1);
+                items.push(rect);
+                items.extend(frame.items);
+                DrawFrame::new(items)
+            }
+            None => frame,
+        }
     }
 }
 
@@ -486,6 +577,30 @@ pub(crate) fn install(
     )?;
 
     // ---- Boxes ----
+    // ---- Screen fade (one per client, see `ScreenFade`) ----
+    set_fn(globals, lua, &["DoScreenFadeOut"], res, draw, |_, _, d, a| {
+        let ms = arg(&a, 0).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+        d.lock_recover().fade.begin(1.0, ms.min(600_000.0) as u64, Instant::now());
+        Ok(())
+    })?;
+    set_fn(globals, lua, &["DoScreenFadeIn"], res, draw, |_, _, d, a| {
+        let ms = arg(&a, 0).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+        d.lock_recover().fade.begin(0.0, ms.min(600_000.0) as u64, Instant::now());
+        Ok(())
+    })?;
+    set_fn(globals, lua, &["IsScreenFadedOut"], res, draw, |_, _, d, _| {
+        Ok(d.lock_recover().fade.faded_out(Instant::now()))
+    })?;
+    set_fn(globals, lua, &["IsScreenFadedIn"], res, draw, |_, _, d, _| {
+        Ok(d.lock_recover().fade.faded_in(Instant::now()))
+    })?;
+    set_fn(globals, lua, &["IsScreenFadingOut"], res, draw, |_, _, d, _| {
+        Ok(d.lock_recover().fade.fading_out(Instant::now()))
+    })?;
+    set_fn(globals, lua, &["IsScreenFadingIn"], res, draw, |_, _, d, _| {
+        Ok(d.lock_recover().fade.fading_in(Instant::now()))
+    })?;
+
     set_fn(globals, lua, &["DrawRect"], res, draw, |_, res, d, a| {
         let (Some(x), Some(y), Some(w), Some(h)) = (arg(&a, 0), arg(&a, 1), arg(&a, 2), arg(&a, 3))
         else {
@@ -625,6 +740,72 @@ mod tests {
             r.memo.clear();
         }
         d.collector.take_frame()
+    }
+
+    #[test]
+    fn screen_fade_is_one_per_client_across_resources() {
+        // Two resource VMs on one client share the draw state, as on a game client.
+        let draw: Shared = Arc::default();
+        let a = Lua::new();
+        let b = Lua::new();
+        install(&a.globals(), &a, &Arc::from("multichar"), &draw).expect("install a");
+        install(&b.globals(), &b, &Arc::from("spawnselect"), &draw).expect("install b");
+        let out_b: bool = b.load("return IsScreenFadedOut()").eval().expect("b");
+        assert!(!out_b, "clear at start");
+        a.load("DoScreenFadeOut(0)").exec().expect("a out");
+        let (out, fading): (bool, bool) = b
+            .load("return IsScreenFadedOut(), IsScreenFadingOut()")
+            .eval()
+            .expect("b reads");
+        assert!(out && !fading, "a fade out in one resource is seen by another");
+        let rect = draw.lock_recover().fade.rect(Instant::now());
+        assert!(
+            matches!(rect, Some(DrawItem::Rect { colour: [0, 0, 0, 255], .. })),
+            "one full black box: {rect:?}"
+        );
+        b.load("DoScreenFadeIn(0)").exec().expect("b in");
+        let (out_a, in_a): (bool, bool) = a
+            .load("return IsScreenFadedOut(), IsScreenFadedIn()")
+            .eval()
+            .expect("a reads");
+        assert!(!out_a && in_a, "the other resource's fade in clears it for everyone");
+        assert!(draw.lock_recover().fade.rect(Instant::now()).is_none());
+        // Bad durations act as instant fades.
+        a.load("DoScreenFadeOut(-5) DoScreenFadeIn('x') DoScreenFadeOut(0/0)")
+            .exec()
+            .expect("bad args");
+        assert!(draw.lock_recover().fade.faded_out(Instant::now()));
+    }
+
+    #[test]
+    fn a_reset_screen_fade_draws_nothing_and_reads_clear() {
+        let (lua, draw) = setup();
+        lua.load("DoScreenFadeOut(0)").exec().expect("out");
+        assert!(draw.lock_recover().fade.rect(Instant::now()).is_some());
+        draw.lock_recover().fade = ScreenFade::default();
+        assert!(draw.lock_recover().fade.rect(Instant::now()).is_none());
+        let (out, clear): (bool, bool) = lua
+            .load("return IsScreenFadedOut(), IsScreenFadedIn()")
+            .eval()
+            .expect("reads");
+        assert!(!out && clear);
+    }
+
+    #[test]
+    fn screen_fade_runs_over_its_duration_from_where_it_is() {
+        let t0 = Instant::now();
+        let mut f = ScreenFade::default();
+        f.begin(1.0, 1000, t0);
+        let mid = t0 + Duration::from_millis(500);
+        assert!((f.alpha_at(mid) - 0.5).abs() < 0.01);
+        assert!(f.fading_out(mid) && !f.faded_out(mid));
+        assert!(f.faded_out(t0 + Duration::from_millis(1000)));
+        // Fading in half way through starts from the current darkness, not from black.
+        f.begin(0.0, 1000, mid);
+        assert!((f.alpha_at(mid) - 0.5).abs() < 0.01);
+        assert!(f.fading_in(mid + Duration::from_millis(500)));
+        assert!(f.faded_in(mid + Duration::from_millis(1000)));
+        assert!(f.rect(mid + Duration::from_millis(1000)).is_none());
     }
 
     #[test]

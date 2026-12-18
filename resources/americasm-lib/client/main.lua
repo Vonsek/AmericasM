@@ -177,7 +177,7 @@ local function triggerCallback(name, ...)
     end
     local reqId = nextReqId
     nextReqId = nextReqId + 1
-    local args = { ... }
+    local args = table.pack(...)
     pendingCallbacks[reqId] = {
         name = key,
         createdAtMs = clockMs,

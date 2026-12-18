@@ -102,6 +102,7 @@ const WM_APP_PREFETCH: u32 = WM_APP + 45;
 const WM_APP_CACHE_SCAN: u32 = WM_APP + 46;
 const WM_APP_SERVER_INFO: u32 = WM_APP + 47;
 const WM_APP_BUG_REPORTS: u32 = WM_APP + 48;
+const WM_APP_DIRECT_INFO: u32 = WM_APP + 49;
 
 const TIMER_CARET: usize = 3102;
 const TIMER_TOAST: usize = 3103;
@@ -487,6 +488,10 @@ pub struct State {
     pub server_info: Option<ServerInfoLoad>,
     server_info_tx: Sender<(String, Option<ServerDetail>)>,
     server_info_rx: Receiver<(String, Option<ServerDetail>)>,
+    /// Showcase read straight from servers reached by address (Direct Connect, saved, recent).
+    direct_tx: Sender<(String, Option<americasm_proto::ServerMetadata>)>,
+    direct_rx: Receiver<(String, Option<americasm_proto::ServerMetadata>)>,
+    direct_probed: std::collections::HashSet<String>,
     /// The server page shows every resource instead of the first few rows.
     pub resources_expanded: bool,
     #[cfg(test)]
@@ -619,6 +624,7 @@ impl State {
         let (media_tx, media_rx) = mpsc::channel();
         let (whitelist_tx, whitelist_rx) = mpsc::channel();
         let (server_info_tx, server_info_rx) = mpsc::channel();
+        let (direct_tx, direct_rx) = mpsc::channel();
         let (prefetch_tx, prefetch_rx) = mpsc::channel();
         let (cache_scan_tx, cache_scan_rx) = mpsc::channel();
         let resource_cache_dir =
@@ -701,6 +707,9 @@ impl State {
             server_info: None,
             server_info_tx,
             server_info_rx,
+            direct_tx,
+            direct_rx,
+            direct_probed: std::collections::HashSet::new(),
             resources_expanded: false,
             #[cfg(test)]
             whitelist_base_override: None,
@@ -1191,6 +1200,18 @@ impl State {
             }
             update.apply(&mut self.entries);
             changed = true;
+        }
+        if changed {
+            let wanted: Vec<String> = self
+                .entries
+                .iter()
+                .filter(|e| !e.listed && (e.saved || e.favorite || e.last_connected_unix != 0))
+                .take(16)
+                .map(|e| e.endpoint.clone())
+                .collect();
+            for ep in wanted {
+                self.probe_direct_showcase(&ep);
+            }
         }
         if fired_any {
             self.persist_alerts();
@@ -1798,6 +1819,7 @@ impl State {
         self.resources_expanded = false;
         self.start_local_resource_cache_scan();
         self.start_server_info_load(endpoint);
+        self.probe_direct_showcase(endpoint);
         self.go(Page::Detail);
         if self
             .entry(endpoint)
@@ -1845,6 +1867,52 @@ impl State {
                     }
                 }
             });
+    }
+
+    /// Asks a server reached by address for its own icon and banner (`/info.json`), once per
+    /// session. The directory's data wins when it has any.
+    pub fn probe_direct_showcase(&mut self, endpoint: &str) {
+        let key = canonical_endpoint_key(endpoint);
+        if self.hwnd.is_null()
+            || self
+                .showcase
+                .get(&key)
+                .is_some_and(|s| s.icon_url.is_some() || s.banner_url.is_some())
+            || !self.direct_probed.insert(key.clone())
+        {
+            return;
+        }
+        let tx = self.direct_tx.clone();
+        let w = self.hwnd as usize;
+        let ep = endpoint.to_owned();
+        let _ = std::thread::Builder::new()
+            .name("launcher-direct-info".to_owned())
+            .spawn(move || {
+                let meta = americasm_installer::hub::direct_info::fetch_direct_showcase(
+                    &ep,
+                    Duration::from_secs(3),
+                );
+                if tx.send((key, meta)).is_ok() && w != 0 {
+                    unsafe {
+                        PostMessageW(w as HWND, WM_APP_DIRECT_INFO, 0, 0);
+                    }
+                }
+            });
+    }
+
+    pub fn apply_direct_showcase(&mut self) {
+        while let Ok((key, meta)) = self.direct_rx.try_recv() {
+            let Some(m) = meta else { continue };
+            let sc = self.showcase.entry(key).or_default();
+            if sc.icon_url.is_none() && sc.banner_url.is_none() {
+                sc.icon_url = m.icon_url;
+                sc.banner_url = m.banner_url;
+                sc.description = sc.description.take().or(m.description);
+                sc.website = sc.website.take().or(m.website);
+                sc.discord = sc.discord.take().or(m.discord);
+                self.invalidate();
+            }
+        }
     }
 
     /// Takes finished server-page loads; answers for a page that was left are dropped.
@@ -3614,6 +3682,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             WM_APP_WHITELIST => {
                 st.apply_whitelist();
+                0
+            }
+            WM_APP_DIRECT_INFO => {
+                st.apply_direct_showcase();
                 0
             }
             WM_APP_SERVER_INFO => {

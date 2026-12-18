@@ -115,8 +115,12 @@ AddEventHandler("americasm:shotFired", function(src, data)
     shots = shots + 1
     GlobalState.shots = shots
     GlobalState.last_hit = data.hit
+    GlobalState.shooter_ready = IsPlayerReady(src)
 end)
 AddEventHandler("americasm:playerReady", function()
+    GlobalState.ready_flag = IsPlayerReady(tostring(source))
+    GlobalState.ready_flag_float = IsPlayerReady(tostring(source) .. ".0")
+    GlobalState.ready_flag_junk = IsPlayerReady("x" .. tostring(source))
     ready = ready + 1
     GlobalState.ready = ready
     GlobalState.ready_src = source
@@ -191,6 +195,10 @@ end)
         Some(i64::from(bob_id.raw()))
     );
     assert_eq!(global_bool(&server, "held_at_ready"), Some(true));
+    // Readable after the one-time event, also with a string id.
+    assert_eq!(global_bool(&server, "ready_flag"), Some(true));
+    assert_eq!(global_bool(&server, "ready_flag_float"), Some(true));
+    assert_eq!(global_bool(&server, "ready_flag_junk"), Some(false));
 
     // Alice is still held, so she deals no damage; once she is ready too, the hit lands.
     thread::sleep(Duration::from_millis(160));
@@ -199,6 +207,7 @@ end)
         s, "shots"
     ) == Some(2)));
     assert_eq!(global_bool(&server, "last_hit"), Some(false));
+    assert_eq!(global_bool(&server, "shooter_ready"), Some(false));
     both[0]
         .send_script_event(PLAYER_READY_EVENT, &payload)
         .unwrap();
@@ -211,6 +220,7 @@ end)
         s, "shots"
     ) == Some(3)));
     assert_eq!(global_bool(&server, "last_hit"), Some(true));
+    assert_eq!(global_bool(&server, "shooter_ready"), Some(true));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

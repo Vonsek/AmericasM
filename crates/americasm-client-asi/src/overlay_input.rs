@@ -28,6 +28,9 @@ pub const WM_SIZE: u32 = 0x0005;
 pub const WM_KILLFOCUS: u32 = 0x0008;
 pub const WM_SETTEXT: u32 = 0x000C;
 pub const WM_ENDSESSION: u32 = 0x0016;
+pub const WM_CLOSE: u32 = 0x0010;
+pub const WM_SYSCOMMAND: u32 = 0x0112;
+const SC_CLOSE: usize = 0xF060;
 pub const WM_SETCURSOR: u32 = 0x0020;
 pub const WM_INPUT: u32 = 0x00FF;
 pub const WM_KEYDOWN: u32 = 0x0100;
@@ -1442,9 +1445,14 @@ unsafe fn synthesize_wm_char_if_untranslated(
     }
 }
 
-/// The game window is going away (closed, or Windows is logging off or shutting down).
+/// The game window is going away (closed, or Windows is logging off or shutting down). The
+/// host turns a close request (`WM_CLOSE`, the X button's `SC_CLOSE`) into ending the process
+/// without destroying the window, so those count too.
 pub fn is_game_closing(msg: u32, wparam: usize) -> bool {
-    msg == WM_DESTROY || (msg == WM_ENDSESSION && wparam != 0)
+    msg == WM_DESTROY
+        || msg == WM_CLOSE
+        || (msg == WM_SYSCOMMAND && wparam & 0xFFF0 == SC_CLOSE)
+        || (msg == WM_ENDSESSION && wparam != 0)
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -1597,6 +1605,10 @@ mod qa_fix_tests {
     fn the_server_is_told_only_when_the_window_really_goes_away() {
         assert!(is_game_closing(WM_DESTROY, 0));
         assert!(is_game_closing(WM_ENDSESSION, 1));
+        assert!(is_game_closing(WM_CLOSE, 0));
+        assert!(is_game_closing(WM_SYSCOMMAND, 0xF060));
+        assert!(is_game_closing(WM_SYSCOMMAND, 0xF061));
+        assert!(!is_game_closing(WM_SYSCOMMAND, 0xF020)); // minimise
         // Logoff cancelled, or a window that is only losing focus or moving: stay connected.
         assert!(!is_game_closing(WM_ENDSESSION, 0));
         assert!(!is_game_closing(WM_KILLFOCUS, 0));

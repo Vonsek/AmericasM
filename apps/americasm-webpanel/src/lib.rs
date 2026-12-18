@@ -796,7 +796,7 @@ impl WebPanelServer {
             // 12-hour `cta_session` cookie. Queries authoritative `americasm-server`
             // `/v1/temp-permissions/check` first (eliminating WebPanel/server split-brain!) and
             // falls back to local `AuthzFeaturesState` only if upstream returns 404/unreachable.
-            let (effective_role, upstream_perm_allowed, explicitly_denied) = self
+            let (effective_role, upstream_perm_allowed, explicitly_denied, upstream_down) = self
                 .query_authoritative_temp_shift(
                     &identity,
                     required,
@@ -811,6 +811,15 @@ impl WebPanelServer {
             } else {
                 effective_role.allows(required) || upstream_perm_allowed
             };
+            // Fail closed: the server holds explicit ACE denies the local state cannot see, so a
+            // mutating request the local state would allow must not proceed without the
+            // authoritative answer. Local denials stay 403 below.
+            if allowed && upstream_down && !matches!(method, "GET" | "HEAD") {
+                return build_json_response(
+                    503,
+                    r#"{"error":"authorization service unavailable, try again"}"#,
+                );
+            }
             if !allowed {
                 let reported_role = if is_perm_only {
                     identity.role
@@ -837,6 +846,11 @@ impl WebPanelServer {
                         reported_role.as_str()
                     ),
                 );
+            }
+            // Parsers disagree on which duplicate key wins; the panel and server must never
+            // see different `action` values in one body.
+            if method == "POST" && http::has_duplicate_json_field(body_str, "action") {
+                return build_json_response(400, r#"{"error":"duplicate action field"}"#);
             }
             // SEC-HIGH-05: Superadmin-tier F18 actions (`console_command`, `modify_admin_account`,
             // `modify_approval_policy`, `modify_permissions`) MUST require PERMANENT `Superadmin` rank!
@@ -2330,9 +2344,9 @@ impl WebPanelServer {
         required: AdminRole,
         required_perm: Option<&str>,
         now_unix: u64,
-    ) -> (AdminRole, bool, bool) {
+    ) -> (AdminRole, bool, bool, bool) {
         if identity.role == AdminRole::Superadmin && required_perm.is_none() {
-            return (AdminRole::Superadmin, true, false);
+            return (AdminRole::Superadmin, true, false, false);
         }
         let perm_field = required_perm
             .map(|p| format!(r#","permission":"{}""#, escape_json_str(p)))
@@ -2343,7 +2357,7 @@ impl WebPanelServer {
             identity.role.as_str(),
             required.as_str(),
         );
-        if let Ok((200, body)) = upstream_http_request_with_headers_and_timeout(
+        let reply = upstream_http_request_with_headers_and_timeout(
             &self.config.api_url,
             DEFAULT_API_PORT,
             "POST",
@@ -2352,23 +2366,37 @@ impl WebPanelServer {
             &[],
             Some(&payload),
             Duration::from_millis(300),
-        ) && let Some(role_name) = parse_json_str(&body, "effective_role_name")
+        );
+        // Transport errors, timeouts and 5xx/auth failures mean the server's answer (including
+        // explicit ACE denies) is unknown. An older upstream without the endpoint (404) or any
+        // other well-formed reply is a legitimate reason to use local authz.
+        let upstream_down = match &reply {
+            Err(_) => true,
+            Ok((status, _)) => *status >= 500 || matches!(*status, 401 | 403),
+        };
+        if let Ok((200, body)) = reply
+            && let Some(role_name) = parse_json_str(&body, "effective_role_name")
             && let Some(eff_role) = AdminRole::parse_role(&role_name)
         {
             let explicitly_denied = parse_json_bool(&body, "explicitly_denied").unwrap_or(false);
             let perm_ok = !explicitly_denied
                 && parse_json_bool(&body, "permission_allowed").unwrap_or(false);
-            return (eff_role.max(identity.role), perm_ok, explicitly_denied);
+            return (
+                eff_role.max(identity.role),
+                perm_ok,
+                explicitly_denied,
+                false,
+            );
         }
 
         if identity.role == AdminRole::Superadmin {
-            return (AdminRole::Superadmin, true, false);
+            return (AdminRole::Superadmin, true, false, upstream_down);
         }
         let eff = self.authz_features.effective_role_for(identity, now_unix);
         let perm_ok = self
             .authz_features
             .is_route_allowed_at(identity, required, required_perm, now_unix);
-        (eff, perm_ok, false)
+        (eff, perm_ok, false, upstream_down)
     }
 
     /// Proxies `/api/approvals*` and `/api/temp-permissions*` directly to `americasm-server`'s

@@ -6,7 +6,8 @@
 //! - the module list (file names only, never folder paths: `MiniDumpFilterModulePaths`),
 //! - the faulting thread's registers and stack, with every stack value that is not a pointer
 //!   zeroed (`MiniDumpFilterMemory`), so text such as names or chat on the stack is not kept,
-//! - for every other thread only its registers, no stack,
+//! - no other thread (their registers alone made the dump about 1.3 MB with ~190 threads; the
+//!   `[americasm-stall]` snapshots in the crash log already show where they were),
 //! - no heap or other process memory.
 //!
 //! The launcher moves the file into its own folder and sends it only when the player presses
@@ -23,12 +24,16 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 /// File name inside `<data-mp>`.
 pub const DUMP_FILENAME: &str = "last-crash.dmp";
 
+/// Written when the process ends through a normal exit (for example the window's close button)
+/// that no crash came before. The launcher reads it as a clean end of the session.
+pub const EXIT_MARK_FILENAME: &str = "exit-clean.txt";
+
 /// `MiniDumpNormal | MiniDumpFilterMemory | MiniDumpFilterModulePaths`.
 pub const DUMP_TYPE: u32 = 0x0000_0008 | 0x0000_0080;
 
-/// Thread write flags removed for every thread but the faulting one: stack, backing store and
-/// the code bytes around its instruction pointer.
-pub const OTHER_THREAD_DROP_FLAGS: u32 = 0x0000_0002 | 0x0000_0008 | 0x0000_0010;
+/// Thread write flags removed for every thread but the faulting one: all of them, so the thread
+/// is left out (`ThreadWriteThread`, stack, context, backing store, instruction window, ...).
+pub const OTHER_THREAD_DROP_FLAGS: u32 = u32::MAX;
 
 /// `ThreadCallback` and `ThreadExCallback`.
 pub fn is_thread_callback(callback_type: u32) -> bool {
@@ -54,6 +59,84 @@ mod win {
     static WRITE_DUMP: AtomicUsize = AtomicUsize::new(0);
     static WRITTEN: AtomicBool = AtomicBool::new(false);
     static CRASH_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static EXIT_PATH: [AtomicU16; MAX_PATH_U16] = [const { AtomicU16::new(0) }; MAX_PATH_U16];
+    static EXIT_READY: AtomicBool = AtomicBool::new(false);
+
+    fn store_path(slot: &[AtomicU16; MAX_PATH_U16], path: &Path) -> bool {
+        use std::os::windows::ffi::OsStrExt;
+        let mut i = 0usize;
+        for u in path.as_os_str().encode_wide() {
+            if i + 1 >= MAX_PATH_U16 {
+                return false;
+            }
+            slot[i].store(u, Ordering::Relaxed);
+            i += 1;
+        }
+        slot[i].store(0, Ordering::Relaxed);
+        i > 0
+    }
+
+    fn load_path(slot: &[AtomicU16; MAX_PATH_U16]) -> [u16; MAX_PATH_U16] {
+        let mut path = [0u16; MAX_PATH_U16];
+        for (d, s) in path.iter_mut().zip(slot.iter()) {
+            *d = s.load(Ordering::Relaxed);
+            if *d == 0 {
+                break;
+            }
+        }
+        path
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *const core::ffi::c_void,
+            disposition: u32,
+            flags: u32,
+            template: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+        fn WriteFile(
+            file: *mut core::ffi::c_void,
+            buf: *const u8,
+            len: u32,
+            written: *mut u32,
+            overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const CREATE_ALWAYS: u32 = 2;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    const INVALID_HANDLE: isize = -1;
+
+    /// No allocation and no Rust lock: runs in `DllMain(DLL_PROCESS_DETACH)`.
+    pub fn write_exit_mark() {
+        if !EXIT_READY.load(Ordering::Acquire) {
+            return;
+        }
+        let path = load_path(&EXIT_PATH);
+        // SAFETY: Win32 calls with a NUL-terminated path and a static buffer.
+        unsafe {
+            let file = CreateFileW(
+                path.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                core::ptr::null(),
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                core::ptr::null_mut(),
+            );
+            if file.is_null() || file as isize == INVALID_HANDLE {
+                return;
+            }
+            let text = b"clean\n";
+            let mut n = 0u32;
+            WriteFile(file, text.as_ptr(), text.len() as u32, &mut n, core::ptr::null_mut());
+            windows_sys::Win32::Foundation::CloseHandle(file);
+        }
+    }
 
     type MiniDumpWriteDumpFn = unsafe extern "system" fn(
         process: *mut core::ffi::c_void,
@@ -112,22 +195,19 @@ mod win {
     }
 
     pub fn prepare(data_mp_dir: &Path) {
-        use std::os::windows::ffi::OsStrExt;
+        if let Ok(p) =
+            crate::sp_isolation::guard_mp_write_path(&data_mp_dir.join(EXIT_MARK_FILENAME))
+        {
+            EXIT_READY.store(false, Ordering::Release);
+            EXIT_READY.store(store_path(&EXIT_PATH, &p), Ordering::Release);
+        }
         let Ok(path) =
             crate::sp_isolation::guard_mp_write_path(&data_mp_dir.join(DUMP_FILENAME))
         else {
             return;
         };
         READY.store(false, Ordering::Release);
-        let mut i = 0usize;
-        for u in path.as_os_str().encode_wide() {
-            if i + 1 >= MAX_PATH_U16 {
-                return;
-            }
-            PATH[i].store(u, Ordering::Relaxed);
-            i += 1;
-        }
-        PATH[i].store(0, Ordering::Relaxed);
+        let stored = store_path(&PATH, &path);
         if WRITE_DUMP.load(Ordering::Acquire) == 0 {
             let name: Vec<u16> = "dbghelp.dll\0".encode_utf16().collect();
             // SAFETY: plain library load and symbol lookup at install time.
@@ -144,32 +224,16 @@ mod win {
                 }
             }
         }
-        READY.store(i > 0, Ordering::Release);
+        READY.store(stored, Ordering::Release);
     }
 
     /// # Safety
     /// Only from the final unhandled-exception filter, with the pointers the OS passed it.
     pub unsafe fn write(pointers: *const core::ffi::c_void) {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn CreateFileW(
-                name: *const u16,
-                access: u32,
-                share: u32,
-                security: *const core::ffi::c_void,
-                disposition: u32,
-                flags: u32,
-                template: *mut core::ffi::c_void,
-            ) -> *mut core::ffi::c_void;
-        }
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Threading::{
             GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
         };
-        const GENERIC_WRITE: u32 = 0x4000_0000;
-        const CREATE_ALWAYS: u32 = 2;
-        const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
-        const INVALID_HANDLE: isize = -1;
 
         if !READY.load(Ordering::Acquire) || WRITTEN.swap(true, Ordering::AcqRel) {
             return;
@@ -178,13 +242,7 @@ mod win {
         if f == 0 {
             return;
         }
-        let mut path = [0u16; MAX_PATH_U16];
-        for (d, s) in path.iter_mut().zip(PATH.iter()) {
-            *d = s.load(Ordering::Relaxed);
-            if *d == 0 {
-                break;
-            }
-        }
+        let path = load_path(&PATH);
         // SAFETY: Win32 calls with a NUL-terminated path; `f` is MiniDumpWriteDump.
         unsafe {
             let file = CreateFileW(
@@ -242,19 +300,23 @@ pub unsafe fn write_dump(pointers: *const core::ffi::c_void) {
     unsafe { win::write(pointers) }
 }
 
+/// Marks a normal process exit for the launcher, unless a crash came before it (see
+/// `crash::exit_looks_clean`). Called from `DllMain(DLL_PROCESS_DETACH)` at process exit.
+pub fn write_exit_mark() {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    win::write_exit_mark();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn only_the_faulting_thread_keeps_its_stack() {
+    fn only_the_faulting_thread_is_in_the_dump() {
         let all = 0x7f;
         assert_eq!(thread_write_flags(all, 5, 5), all);
-        let other = thread_write_flags(all, 6, 5);
-        assert_eq!(other & 0x2, 0, "stack dropped");
-        assert_eq!(other & 0x8, 0, "backing store dropped");
-        assert_eq!(other & 0x10, 0, "instruction window dropped");
-        assert_eq!(other & 0x4, 0x4, "registers kept");
+        // Every other thread is left out entirely (no ThreadWriteThread flag).
+        assert_eq!(thread_write_flags(all, 6, 5), 0);
         assert!(is_thread_callback(0) && is_thread_callback(1) && !is_thread_callback(2));
         // Filtered memory and no module paths, nothing beyond a normal dump.
         assert_eq!(DUMP_TYPE, 0x88);

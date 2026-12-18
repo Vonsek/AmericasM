@@ -1297,10 +1297,11 @@ pub fn send_crash_now(
     let json = match crate::session_health::dump_to_send(notice) {
         Some(dump) => {
             let with = format!(
-                "{},\"dump\":{{\"format\":\"minidump\",\"bytes\":{},\"base64\":{}}}}}",
+                "{},\"dump\":{{\"format\":\"minidump.gz\",\"bytes\":{},\"raw_bytes\":{},\"base64\":{}}}}}",
                 &json[..json.len() - 1],
-                dump.len(),
-                json_str(&crate::session_health::base64(&dump))
+                dump.gzip.len(),
+                dump.raw_bytes,
+                json_str(&crate::session_health::base64(&dump.gzip))
             );
             if with.len() <= MAX_REPORT_BYTES {
                 with
@@ -2105,9 +2106,8 @@ mod tests {
         };
         send_crash_now(&with_dump, &[], &|j| {
             assert!(
-                j.ends_with(
-                    ",\"dump\":{\"format\":\"minidump\",\"bytes\":8,\"base64\":\"TURNUDEyMzQ=\"}}"
-                ),
+                j.contains(",\"dump\":{\"format\":\"minidump.gz\",\"bytes\":")
+                    && j.contains(",\"raw_bytes\":8,\"base64\":\"H4sI"),
                 "{j}"
             );
             Ok(())

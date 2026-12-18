@@ -25,7 +25,8 @@ declare function print(...args: any[]): void;
 
 interface AmericasmLibCallback {
 register(name: string, handler: (source: number, ...args: any[]) => any): void;
-await(name: string, timeoutMs?: number, ...args: any[]): any;
+await(name: string, ...args: any[]): [any, true] | [undefined, string];
+awaitWithTimeout(name: string, timeoutMs: number | undefined, ...args: any[]): [any, true] | [undefined, string];
 trigger(name: string, callback: (...args: any[]) => void, ...args: any[]): void;
 }
 
@@ -33,15 +34,15 @@ interface AmericasmZoneHandle {
 id: number;
 kind: "sphere" | "box" | "poly";
 contains(x: number, y: number, z: number): boolean;
-remove(): void;
+remove(): boolean;
 }
 
 interface AmericasmLibZones {
 sphere(opts: Record<string, any>): AmericasmZoneHandle;
 box(opts: Record<string, any>): AmericasmZoneHandle;
 poly(opts: Record<string, any>): AmericasmZoneHandle;
-remove(idOrZone: number | AmericasmZoneHandle): void;
-tick(x?: number, y?: number, z?: number): number;
+step(x?: number, y?: number, z?: number): AmericasmZoneHandle[];
+tick(x?: number, y?: number, z?: number): AmericasmZoneHandle[];
 count(): number;
 }
 
@@ -221,6 +222,8 @@ interface AmericasmExports_americasm_compat_fivem {
   SetVehicleNumberPlateText(netId: number, text: string): boolean;
   /** Name -> real (answered from tracked state) or default (not tracked: logs once, answers FiveM's nothing-set value). */
   StateGetterKinds(): Record<string, any>;
+  /** Calls the server compat function `name` with errors caught: { ok, value | err } (for tests). */
+  TryCompat(name: string, ...args: any[]): Record<string, any>;
 }
 
 /** Opt-in ESX-style and QBCore-style bridge for converted FiveM resources: getSharedObject / GetCoreObject, xPlayer / Player money, accounts, jobs, items, metadata, server callbacks, usable items, commands, notifications, player events and locales. Uses americasm-economy and americasm-inventory when they run; works on its own otherwise. Also answers exports.qbx_core (Qbox) with the qbx helpers. Converted resources that depend on es_extended, qb-core or qbx_core import it automatically. (v1.0.0) */
@@ -645,14 +648,24 @@ interface AmericasmExports_americasm_shops {
 
 /** Authoritative Harbor/Westside spawn point & ServerRespawn coordinator with RPC spawn listing (v2.0.0) */
 interface AmericasmExports_americasm_spawnmanager {
+  /** FiveM spawnmanager compatibility. Asks the server to respawn the dead local player at a configured spawn point (same rules as cta:spawn:requestRespawn). */
+  forceRespawn(): void;
   /** Returns the most recent ServerRespawn directive received by the client. */
   getLastSpawn(): Record<string, any> | null;
   /** Returns all configured Harbor/Westside spawn point definitions. */
   getSpawnPoints(): Record<string, any>[];
+  /** The last value given to setAutoSpawn (true by default). */
+  isAutoSpawnEnabled(): boolean;
   /** Selects a requested or round-robin spawn point. */
   pickSpawnPoint(requestedId?: string): Record<string, any>;
   /** Authoritatively respawns a player at the chosen spawn point. */
   requestRespawn(playerId: number, requestedSpawnId?: string): Record<string, any> | null;
+  /** FiveM spawnmanager compatibility. Remembered only: the server (and americasm-death-respawn) always decides when a dead player respawns. */
+  setAutoSpawn(enabled: boolean): void;
+  /** FiveM spawnmanager compatibility. Accepted and ignored: the callback is never called, the server owns respawns. */
+  setAutoSpawnCallback(cb: (...args: any[]) => any): void;
+  /** FiveM spawnmanager compatibility. A dead player is respawned by the server at a configured spawn point (a spawn id string or a table with an id picks one; coordinates from the client are never used). A living player stays where the server placed them. `cb(spawn)` runs and `playerSpawned` fires once the server answers. */
+  spawnPlayer(spawn?: number | string | Record<string, any>, cb?: (...args: any[]) => any): void;
 }
 
 /** Stand-in for ox_target and qb-target: zones (sphere, box, poly), entity, model and global ped/vehicle/object/player options with canInteract, onSelect, events, commands, groups and items, on the americasm-lib Alt-key target menu. Scripts reach it as exports.ox_target and exports['qb-target']. (v1.0.0) */
@@ -1230,18 +1243,24 @@ declare function SetStateBag(bagName: string, key: string, value: any, replicate
 declare function SetPlayerStatePrivate(playerId: number, key: string, isPrivate?: boolean): void;
 
 /**
- * [server] Holds a player at the spawn until you release them: their character stays frozen, takes and deals no damage (also after a character model swap), and the server's loading page stays up. Use it from `playerJoining` to keep a player out of the world while your scripts load their character, then release them after `americasm:playerReady`. Writes the server-only player State Bag `player:spawnHold`; a reconnect starts unheld.
+ * [server] Holds a player at the spawn until you release them: their character stays frozen, takes and deals no damage (also after a character model swap), and the server's loading page stays up. Use it from `playerJoining` to keep a player out of the world while your scripts load their character, then release them after `americasm:playerReady`. Writes the server-only player State Bag `player:spawnHold`; a reconnect starts unheld, and the hold is released when the resource that set it stops or crashes.
  * @param playerId The player's server id.
  * @param held true holds the player, false lets them go.
  */
 declare function SetPlayerSpawnHold(playerId: number, held: boolean): void;
 
 /**
- * [server] Makes a player take no damage (from other players and from the game), or take damage again. It stays on the player's character after a model swap. Writes the server-only player State Bag `player:invincible`; a reconnect starts with it off.
+ * [server] Makes a player take no damage (from other players and from the game), or take damage again. It stays on the player's character after a model swap. Writes the server-only player State Bag `player:invincible`; a reconnect starts with it off, and it is switched off when the resource that set it stops or crashes.
  * @param playerId The player's server id.
  * @param invincible true for no damage.
  */
 declare function SetPlayerInvincible(playerId: number, invincible: boolean): void;
+
+/**
+ * [server] Returns true once the player is fully in the world on this connection (they sent `americasm:playerReady`). The `americasm:playerReady` event fires only once; use this to ask later, for example after a resource restart. False for an unknown id; a reconnect starts false.
+ * @param playerId The player's server id.
+ */
+declare function IsPlayerReady(playerId: number): boolean;
 
 /**
  * [shared] Returns true while a server script holds the player at the spawn (SetPlayerSpawnHold). On a client, no id means the local player.
@@ -1276,6 +1295,11 @@ declare function GetLocalPlayerServerId(): number | null;
  * @param y World Y.
  */
 declare function GetGroundZAt(x: number, y: number): number | null;
+
+/**
+ * [client] `true` once `americasm:playerReady` went out for this connection: the player is in the world, on the server's spawn, as their saved character with no swap left. `false` again after a disconnect. Use it in a resource that starts later than the event (a restart) instead of waiting for an event that already fired.
+ */
+declare function IsLocalPlayerReady(): boolean;
 
 /**
  * [client] Returns the player's language as a BCP 47 tag from their Windows settings, such as `pl-PL` or `pt-BR`, or `en-US` (English) when it cannot be read. Use it to pick a translation; it is the player's own setting, not the server's.
@@ -1989,7 +2013,7 @@ declare function IsPrincipalAceAllowed(principal: string, ace: string): boolean;
 declare function NetworkGetEntityOwner(entity: number): number;
 
 /**
- * [server] Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item).
+ * [server] Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item). Returns false, and changes nothing, for a model that is not one of the playable characters (a misspelt name).
  * @param src Player id.
  * @param patch Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories.
  */
@@ -3261,6 +3285,38 @@ declare function EndTextCommandGetWidth(font: boolean): number;
  * @param a Alpha 0-255.
  */
 declare function DrawRect(x: number, y: number, width: number, height: number, r: number, g: number, b: number, a: number): void;
+
+/**
+ * [client] Fades the screen to black over `ms` and keeps it black until a fade in. There is one fade for the whole client: a fade one resource starts, any other resource can end with `DoScreenFadeIn` and see with `IsScreenFadedOut`. Script drawing and pages stay on top of it.
+ * @param ms Fade time in milliseconds; 0 or nothing is instant.
+ */
+declare function DoScreenFadeOut(ms?: number): void;
+
+/**
+ * [client] Fades the screen back in from black over `ms` (the client's one fade, whichever resource started it).
+ * @param ms Fade time in milliseconds; 0 or nothing is instant.
+ */
+declare function DoScreenFadeIn(ms?: number): void;
+
+/**
+ * [client] `true` while the client's screen fade is fully black.
+ */
+declare function IsScreenFadedOut(): boolean;
+
+/**
+ * [client] `true` while the client's screen fade is fully clear.
+ */
+declare function IsScreenFadedIn(): boolean;
+
+/**
+ * [client] `true` while the client's screen fade is on its way to black.
+ */
+declare function IsScreenFadingOut(): boolean;
+
+/**
+ * [client] `true` while the client's screen fade is on its way back to clear.
+ */
+declare function IsScreenFadingIn(): boolean;
 
 /**
  * [client] Where a world point is on the screen with the live game camera (also `GetScreenCoordFromWorldCoord`): `onScreen, x, y` normalized. Behind the camera: `false, -1, -1`; in front but off screen: `false` with the coordinates. Text and boxes drawn at exactly the returned `x` (and `y`, or a little below it) follow the point smoothly between script ticks.

@@ -70,6 +70,30 @@ static UEF_INSTALLED: AtomicBool = AtomicBool::new(false);
 /// Filter that was registered before ours (0 = none); ours forwards to it.
 #[cfg(all(windows, target_arch = "x86_64"))]
 static UEF_PREVIOUS: AtomicUsize = AtomicUsize::new(0);
+/// Set while our final filter runs, so a filter that chains back to ours can't loop.
+#[cfg(all(windows, target_arch = "x86_64"))]
+static UEF_IN_FILTER: AtomicBool = AtomicBool::new(false);
+/// Set once an exception reached the final filter: the process is ending because of it.
+static PROCESS_CRASHED: AtomicBool = AtomicBool::new(false);
+/// `GetTickCount64` of the last fatal-class exception the VEH saw (0 = none).
+static LAST_FATAL_EXCEPTION_MS: AtomicU64 = AtomicU64::new(0);
+
+/// `GetTickCount64`, or 0 off Windows.
+pub fn tick_ms() -> u64 {
+    #[cfg(windows)]
+    // SAFETY: plain tick query.
+    return unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    #[cfg(not(windows))]
+    0
+}
+
+/// Whether a process exit now is a normal one: nothing reached the final filter and no
+/// fatal-class exception was seen in the last 5 s (another crash handler may have ended the
+/// process first). `now_ms` is `GetTickCount64`.
+pub fn exit_looks_clean(now_ms: u64) -> bool {
+    let last = LAST_FATAL_EXCEPTION_MS.load(Ordering::Acquire);
+    !PROCESS_CRASHED.load(Ordering::Acquire) && (last == 0 || now_ms.saturating_sub(last) > 5_000)
+}
 
 /// Size of the static exception report buffer.
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -1461,6 +1485,9 @@ unsafe extern "system" fn veh_handler(
     if !is_fatal_exception_code(code) && !is_unhandled_assert {
         return EXCEPTION_CONTINUE_SEARCH;
     }
+    // SAFETY: plain tick query.
+    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    LAST_FATAL_EXCEPTION_MS.store(now.max(1), Ordering::Release);
     // Re-entrancy guard plus a per-install report budget instead of a one-shot latch: this runs
     // before frame-based handlers, so the exception may still be handled further down.
     if !enter_report_section(0) {
@@ -1493,6 +1520,11 @@ unsafe extern "system" fn unhandled_filter(
     info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
     const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+    // A filter that wrapped ours and chains back to it: report once, don't loop.
+    if UEF_IN_FILTER.swap(true, Ordering::AcqRel) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    PROCESS_CRASHED.store(true, Ordering::Release);
     if UEF_INSTALLED.load(Ordering::Acquire) && !info.is_null() {
         // SAFETY: the OS passes valid `EXCEPTION_POINTERS` to the top-level filter.
         let rec_ptr = unsafe { (*info).ExceptionRecord };
@@ -1513,6 +1545,31 @@ unsafe extern "system" fn unhandled_filter(
     // SAFETY: `prev` is the non-null filter `SetUnhandledExceptionFilter` returned at install.
     let prev_fn = unsafe { core::mem::transmute::<usize, TopLevelFilter>(prev) };
     unsafe { prev_fn(info) }
+}
+
+/// Puts our final filter back on top when the game registered its own after ours (its
+/// Breakpad handler does, and ends the process without calling ours). Ours then reports and
+/// writes the dump first, and still hands the crash to the game's handler. Cheap; call it
+/// now and then from the runtime thread.
+pub fn reassert_unhandled_filter() {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter;
+        if !UEF_INSTALLED.load(Ordering::Acquire) {
+            return;
+        }
+        let ours = unhandled_filter as *const () as usize;
+        // SAFETY: same filter ABI as at install.
+        let current = unsafe { SetUnhandledExceptionFilter(Some(unhandled_filter)) };
+        let current = current.map_or(0, |f| f as *const () as usize);
+        if current != ours && current != 0 {
+            UEF_PREVIOUS.store(current, Ordering::Release);
+            crate::diag_log::log(
+                "crash_filter_reasserted",
+                &format!("previous=0x{current:x}"),
+            );
+        }
+    }
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]

@@ -1668,6 +1668,63 @@ Draws a filled box for this frame, centred on `(x, y)` (normalized), blended ove
 DrawRect(0.5, 0.95, 0.3, 0.04, 0, 0, 0, 150)
 ```
 
+### `DoScreenFadeOut(ms?: integer) -> nil` (`client`)
+
+Fades the screen to black over `ms` and keeps it black until a fade in. There is one fade for the whole client: a fade one resource starts, any other resource can end with `DoScreenFadeIn` and see with `IsScreenFadedOut`. Script drawing and pages stay on top of it.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `ms?` | `integer` | Fade time in milliseconds; 0 or nothing is instant. |
+
+```lua
+DoScreenFadeOut(500)
+while not IsScreenFadedOut() do Wait(0) end
+```
+
+### `DoScreenFadeIn(ms?: integer) -> nil` (`client`)
+
+Fades the screen back in from black over `ms` (the client's one fade, whichever resource started it).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `ms?` | `integer` | Fade time in milliseconds; 0 or nothing is instant. |
+
+```lua
+DoScreenFadeIn(500)
+```
+
+### `IsScreenFadedOut() -> boolean` (`client`)
+
+`true` while the client's screen fade is fully black.
+
+```lua
+if IsScreenFadedOut() then DoScreenFadeIn(500) end
+```
+
+### `IsScreenFadedIn() -> boolean` (`client`)
+
+`true` while the client's screen fade is fully clear.
+
+```lua
+local clear = IsScreenFadedIn()
+```
+
+### `IsScreenFadingOut() -> boolean` (`client`)
+
+`true` while the client's screen fade is on its way to black.
+
+```lua
+local going = IsScreenFadingOut()
+```
+
+### `IsScreenFadingIn() -> boolean` (`client`)
+
+`true` while the client's screen fade is on its way back to clear.
+
+```lua
+local coming = IsScreenFadingIn()
+```
+
 ### `World3dToScreen2d(x: number, y: number, z: number) -> boolean, number, number` (`client`)
 
 Where a world point is on the screen with the live game camera (also `GetScreenCoordFromWorldCoord`): `onScreen, x, y` normalized. Behind the camera: `false, -1, -1`; in front but off screen: `false` with the coordinates. Text and boxes drawn at exactly the returned `x` (and `y`, or a little below it) follow the point smoothly between script ticks.
@@ -2631,7 +2688,7 @@ RemovePrincipal('group.admin', 'group.mod')
 
 ### `SetPlayerSpawnHold(playerId: integer, held: boolean) -> nil` (`server`)
 
-Holds a player at the spawn until you release them: their character stays frozen, takes and deals no damage (also after a character model swap), and the server's loading page stays up. Use it from `playerJoining` to keep a player out of the world while your scripts load their character, then release them after `americasm:playerReady`. Writes the server-only player State Bag `player:spawnHold`; a reconnect starts unheld.
+Holds a player at the spawn until you release them: their character stays frozen, takes and deals no damage (also after a character model swap), and the server's loading page stays up. Use it from `playerJoining` to keep a player out of the world while your scripts load their character, then release them after `americasm:playerReady`. Writes the server-only player State Bag `player:spawnHold`; a reconnect starts unheld, and the hold is released when the resource that set it stops or crashes.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -2645,7 +2702,7 @@ AddEventHandler('americasm:playerReady', function() SetPlayerCoords(source, 100.
 
 ### `SetPlayerInvincible(playerId: integer, invincible: boolean) -> nil` (`server`)
 
-Makes a player take no damage (from other players and from the game), or take damage again. It stays on the player's character after a model swap. Writes the server-only player State Bag `player:invincible`; a reconnect starts with it off.
+Makes a player take no damage (from other players and from the game), or take damage again. It stays on the player's character after a model swap. Writes the server-only player State Bag `player:invincible`; a reconnect starts with it off, and it is switched off when the resource that set it stops or crashes.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -2654,6 +2711,18 @@ Makes a player take no damage (from other players and from the game), or take da
 
 ```lua
 SetPlayerInvincible(source, true)
+```
+
+### `IsPlayerReady(playerId: integer) -> boolean` (`server`)
+
+Returns true once the player is fully in the world on this connection (they sent `americasm:playerReady`). The `americasm:playerReady` event fires only once; use this to ask later, for example after a resource restart. False for an unknown id; a reconnect starts false.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `playerId` | `integer` | The player's server id. |
+
+```lua
+for _, id in ipairs(GetPlayers()) do if IsPlayerReady(id) then LoadCharacter(id) end end
 ```
 
 ### `IsPlayerSpawnHeld(playerId: integer?) -> boolean` (`shared`)
@@ -2702,6 +2771,14 @@ Returns this client's server player ID, or nil before the join completes.
 
 ```lua
 local me = GetLocalPlayerServerId()
+```
+
+### `IsLocalPlayerReady() -> boolean` (`client`)
+
+`true` once `americasm:playerReady` went out for this connection: the player is in the world, on the server's spawn, as their saved character with no swap left. `false` again after a disconnect. Use it in a resource that starts later than the event (a restart) instead of waiting for an event that already fired.
+
+```lua
+if IsLocalPlayerReady() then init() else AddEventHandler('americasm:playerReady', init) end
 ```
 
 ### `GetPlayerLanguage() -> string` (`client`)
@@ -2845,7 +2922,7 @@ if IsPlayerInVehicle() then print('Driving') end
 
 ### `SetPlayerAppearance(src: integer, patch: table) -> boolean` (`server`)
 
-Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item).
+Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item). Returns false, and changes nothing, for a model that is not one of the playable characters (a misspelt name).
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -4314,6 +4391,7 @@ Opt-in clean-room FiveM-style compatibility layer: json, vector3, promise, Citiz
 | `exports["americasm-compat-fivem"].OnPlayerConnecting` | `(handler: function)` | `boolean` | Registers a playerConnecting handler with normalized deferrals (defer/update/done). |
 | `exports["americasm-compat-fivem"].SafeExport` | `(resourceName: string, exportName: string, ...: any)` | `boolean, any` | Invokes another resource's export inside pcall and returns (ok, resultOrError). |
 | `exports["americasm-compat-fivem"].SelfTest` | `()` | `table` | Runs the json/vector/promise/helper self-checks and returns { ok, checks, failures }. |
+| `exports["americasm-compat-fivem"].TryCompat` | `(name: string, ...: any)` | `table` | Calls the server compat function `name` with errors caught: { ok, value \| err } (for tests). |
 | `exports["americasm-compat-fivem"].GetVehicleNumberPlateText` | `(netId: integer)` | `string` | Plate text in the vehicle's veh:plate state bag, or an empty string. |
 | `exports["americasm-compat-fivem"].SetVehicleNumberPlateText` | `(netId: integer, text: string)` | `boolean` | Stores a cleaned plate (8 of A-Z, 0-9, space, '-') in the vehicle's replicated veh:plate state bag. |
 | `exports["americasm-compat-fivem"].SetVehicleDirtLevel` | `(netId: integer, level: number)` | `boolean` | Sets a server vehicle's dirt (0.0-15.0, clamped) and syncs it to all clients, including late joiners. |
@@ -4790,6 +4868,11 @@ Authoritative Harbor/Westside spawn point & ServerRespawn coordinator with RPC s
 | Export | Signature | Returns | Description |
 |---|---|---|---|
 | `exports["americasm-spawnmanager"].getLastSpawn` | `()` | `table?` | Returns the most recent ServerRespawn directive received by the client. |
+| `exports["americasm-spawnmanager"].setAutoSpawn` | `(enabled: boolean)` | `nil` | FiveM spawnmanager compatibility. Remembered only: the server (and americasm-death-respawn) always decides when a dead player respawns. |
+| `exports["americasm-spawnmanager"].setAutoSpawnCallback` | `(cb: function)` | `nil` | FiveM spawnmanager compatibility. Accepted and ignored: the callback is never called, the server owns respawns. |
+| `exports["americasm-spawnmanager"].spawnPlayer` | `(spawn?: integer|string|table, cb?: function)` | `nil` | FiveM spawnmanager compatibility. A dead player is respawned by the server at a configured spawn point (a spawn id string or a table with an id picks one; coordinates from the client are never used). A living player stays where the server placed them. `cb(spawn)` runs and `playerSpawned` fires once the server answers. |
+| `exports["americasm-spawnmanager"].isAutoSpawnEnabled` | `()` | `boolean` | The last value given to setAutoSpawn (true by default). |
+| `exports["americasm-spawnmanager"].forceRespawn` | `()` | `nil` | FiveM spawnmanager compatibility. Asks the server to respawn the dead local player at a configured spawn point (same rules as cta:spawn:requestRespawn). |
 
 ### `americasm-target` (`v1.0.0`)
 

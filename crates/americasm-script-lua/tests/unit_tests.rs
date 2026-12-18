@@ -4480,6 +4480,63 @@ exports("startBoom", function() return exports["inv-b"]:tryBoom() end)
     }
 }
 
+/// Issues #308 and #309: another Lua resource gets every value an export returns (the host's
+/// `call_export` keeps the first), and a missing export or resource raises an error.
+#[test]
+fn lua_callers_get_every_export_result_and_missing_exports_raise_errors() {
+    let (dir_b, bundle_b) = make_resource(
+        "multi_b",
+        "multi-b",
+        r#"
+exports("pair", function(a) return true, a * 2 end)
+exports("none", function() end)
+"#,
+    );
+    let (dir_a, bundle_a) = make_resource(
+        "multi_a",
+        "multi-a",
+        r#"
+exports("count", function() return select('#', exports["multi-b"]:pair(21)) end)
+exports("second", function() local ok, v = exports["multi-b"].pair(21) return v end)
+exports("zero", function() return select('#', exports["multi-b"]:none()) end)
+exports("missingExport", function() local ok, e = pcall(function() return exports["multi-b"]:nope() end) return tostring(e) end)
+exports("missingResource", function() local ok, e = pcall(function() return exports["ghost"]:fn() end) return tostring(e) end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    for b in [&bundle_b, &bundle_a] {
+        rt.load_resource(b, &host).unwrap();
+    }
+    assert_eq!(
+        rt.call_export("multi-a", "count", vec![], &host).unwrap(),
+        ScriptValue::Int(2)
+    );
+    assert_eq!(
+        rt.call_export("multi-a", "second", vec![], &host).unwrap(),
+        ScriptValue::Int(42)
+    );
+    assert_eq!(
+        rt.call_export("multi-a", "zero", vec![], &host).unwrap(),
+        ScriptValue::Int(0)
+    );
+    // The host (not a script) gets the first value only.
+    assert_eq!(
+        rt.call_export("multi-b", "pair", vec![ScriptValue::Int(1)], &host)
+            .unwrap(),
+        ScriptValue::Bool(true)
+    );
+    let mut text = |name: &str| match rt.call_export("multi-a", name, vec![], &host).unwrap() {
+        ScriptValue::Str(s) => s,
+        other => panic!("{other:?}"),
+    };
+    assert!(text("missingExport").contains("export 'multi-b:nope' not found"));
+    assert!(text("missingResource").contains("export target resource 'ghost' is not loaded"));
+    for d in [dir_a, dir_b] {
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
 #[test]
 fn permissions_mutating_exports_refuse_untrusted_resource_and_admin_menu_console_bypass_blocked() {
     let repo_resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -5767,8 +5824,9 @@ fn ems_cpr_client(target: &str, completed: bool) -> (bool, Vec<ScriptEvent>) {
     // Simulate the NUI reply for the exact progress operation the resource opened.
     let mut started = false;
     for ev in host.drain_outbound_events() {
+        // The client asks for its downed state once at start; that is not a revive request.
         assert!(
-            !matches!(ev, OutboundEvent::Server { .. }),
+            !matches!(&ev, OutboundEvent::Server { name, .. } if name != "cta:death:syncRequest"),
             "request before CPR finished"
         );
         if let OutboundEvent::Local { name, args, .. } = ev
@@ -8632,6 +8690,85 @@ end)
 
     let mut server = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
     server.set_player_language(Some("pl-PL"));
+    server.load_resource(&bundle, &host).unwrap();
+    assert_eq!(probe(&mut server), "absent", "client only");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn screen_fade_is_drawn_until_the_session_resets_it() {
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_fade_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("lua")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"fade\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"lua/client.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("lua/client.lua"),
+        "exports('out', function() DoScreenFadeOut(0) end)\nexports('state', function() return IsScreenFadedIn() end)\n",
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    client.load_resource(&bundle, &host).unwrap();
+    client.call_export("fade", "out", vec![], &host).unwrap();
+    // The black box is drawn every frame, also frames where no script draws anything.
+    assert_eq!(client.take_draw_frame().items.len(), 1);
+    assert_eq!(client.take_draw_frame().items.len(), 1);
+    client.reset_screen_fade();
+    assert!(client.take_draw_frame().is_empty(), "a reset fade draws nothing");
+    assert_eq!(
+        client.call_export("fade", "state", vec![], &host).unwrap(),
+        ScriptValue::Bool(true)
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn local_player_ready_follows_the_host_and_is_client_only() {
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_ready_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("lua")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"ready\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"lua/client.lua\"]\nserver = [\"lua/server.lua\"]\n",
+    )
+    .unwrap();
+    let script = "exports('probe', function() if IsLocalPlayerReady == nil then return 'absent' end return tostring(IsLocalPlayerReady()) end)\n";
+    fs::write(dir.join("lua/client.lua"), script).unwrap();
+    fs::write(dir.join("lua/server.lua"), script).unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let probe = |rt: &mut LuaScriptRuntime| match rt
+        .call_export("ready", "probe", vec![], &host)
+        .unwrap()
+    {
+        ScriptValue::Str(s) => s,
+        other => panic!("probe: {other:?}"),
+    };
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    client.load_resource(&bundle, &host).unwrap();
+    assert_eq!(probe(&mut client), "false", "not ready before the event");
+    client.set_local_player_ready(true);
+    assert_eq!(probe(&mut client), "true");
+    client.set_local_player_ready(false);
+    assert_eq!(probe(&mut client), "false", "a disconnect clears it");
+    let mut server = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
     server.load_resource(&bundle, &host).unwrap();
     assert_eq!(probe(&mut server), "absent", "client only");
     let _ = fs::remove_dir_all(dir);

@@ -56,21 +56,36 @@ local function hasCommandPermission(src, perm)
     return false
 end
 
+-- Connected means "in the player list": a player without coordinates yet (character creator) or
+-- after an economy restart is still online.
 local function isPlayerOnline(pid)
-    if type(GetPlayerCoords) ~= "function" then
-        return false
-    end
-    local x = GetPlayerCoords(pid)
-    if x == nil then
-        return false
-    end
-    if type(GetPlayerIdentifier) == "function" then
-        local cid = GetPlayerIdentifier(pid)
-        if type(cid) ~= "string" or cid == "" then
-            return false
+    if type(GetPlayers) == "function" then
+        for _, raw in ipairs(GetPlayers()) do
+            if tonumber(raw) == pid then
+                return true
+            end
         end
+        return false
     end
-    return true
+    if type(GetPlayerName) == "function" then
+        local name = GetPlayerName(pid)
+        return type(name) == "string" and name ~= ""
+    end
+    return false
+end
+
+-- An id counts as online when it joined (activePlayers) or the engine still knows it. Only online
+-- ids may be marked active, so a stale id can never become a ghost player or leave a ledger that the
+-- next player on that slot inherits.
+local function isEconomyOnline(pid)
+    if activePlayers[pid] then
+        return true
+    end
+    if isPlayerOnline(pid) then
+        activePlayers[pid] = true
+        return true
+    end
+    return false
 end
 
 local function isBridgeUnavailable(err)
@@ -90,7 +105,6 @@ local function ensureLedger(playerId)
     if pid == nil then
         return nil
     end
-    activePlayers[pid] = true
     if playerAccounts[pid] == nil then
         local ledger = {}
         for acct, startVal in pairs(EconomyConfig.startingAccounts) do
@@ -138,10 +152,9 @@ end
 local function getMoney(playerId, account)
     local pid = parsePlayerId(playerId)
     local acct = NormalizeAccountName(account or "cash")
-    if pid == nil or acct == nil then
+    if pid == nil or acct == nil or not isEconomyOnline(pid) then
         return 0
     end
-    activePlayers[pid] = true
     if hasNativeEconomy() then
         local bal, err = GetPlayerMoney(pid, acct)
         if bal ~= nil then
@@ -165,7 +178,9 @@ local function setMoney(playerId, account, amount)
     if amt < 0 or amt > EconomyConfig.maxBalance then
         return false, "amount out of allowed bounds"
     end
-    activePlayers[pid] = true
+    if not isEconomyOnline(pid) then
+        return false, "player is not online"
+    end
     if hasNativeEconomy() then
         local ok, res = SetPlayerMoney(pid, acct, amt)
         if ok then
@@ -192,7 +207,9 @@ local function addMoney(playerId, account, amount)
     if amt <= 0 or amt > EconomyConfig.maxBalance then
         return false, "amount must be positive"
     end
-    activePlayers[pid] = true
+    if not isEconomyOnline(pid) then
+        return false, "player is not online"
+    end
     if hasNativeEconomy() then
         local ok, res = AddPlayerMoney(pid, acct, amt)
         if ok then
@@ -223,7 +240,9 @@ local function removeMoney(playerId, account, amount)
     if amt <= 0 or amt > EconomyConfig.maxBalance then
         return false, "amount must be positive"
     end
-    activePlayers[pid] = true
+    if not isEconomyOnline(pid) then
+        return false, "player is not online"
+    end
     if hasNativeEconomy() then
         local ok, res = RemovePlayerMoney(pid, acct, amt)
         if ok then
@@ -259,7 +278,9 @@ local function transferMoney(fromId, toId, account, amount)
     if not isPlayerOnline(toPid) then
         return false, "recipient player is not online"
     end
-    activePlayers[fromPid] = true
+    if not isEconomyOnline(fromPid) then
+        return false, "sender player is not online"
+    end
     activePlayers[toPid] = true
     if hasNativeEconomy() then
         local ok, resFrom, resTo = TransferPlayerMoney(fromPid, toPid, acct, amt)
@@ -533,8 +554,19 @@ end)
 AddEventHandler("playerDropped", function(playerId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
     if pid ~= nil then
-        playerAccounts[pid] = nil
-        activePlayers[pid] = nil
+        -- Other resources' playerDropped handlers may still pay or read this player: keep the
+        -- ledger usable until this tick's drop event has finished, then clear it.
+        local function clear()
+            if not isPlayerOnline(pid) then
+                playerAccounts[pid] = nil
+                activePlayers[pid] = nil
+            end
+        end
+        if type(SetTimeout) == "function" then
+            SetTimeout(0, clear)
+        else
+            clear()
+        end
     end
 end)
 
@@ -572,7 +604,7 @@ end)
 
 exports("GetAllAccounts", function(src)
     local pid = parsePlayerId(src)
-    if pid == nil then
+    if pid == nil or not isEconomyOnline(pid) then
         return nil
     end
     local ledger = ensureLedger(pid)
@@ -607,17 +639,19 @@ AddEventHandler("playerJoining", function(playerId)
     end
 end)
 
-AddEventHandler("playerSpawned", function(playerId)
-    local pid = parsePlayerId(playerId) or parsePlayerId(source)
-    if pid ~= nil then
-        activePlayers[pid] = true
-        ensureLedger(pid)
-    end
-end)
-
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-economy" then
         GlobalState.economy_addon_enabled = EconomyConfig.enabled
+        -- A restart misses the joins of players already on the server: track them for paychecks.
+        if type(GetPlayers) == "function" then
+            for _, raw in ipairs(GetPlayers() or {}) do
+                local pid = parsePlayerId(raw)
+                if pid ~= nil then
+                    activePlayers[pid] = true
+                    ensureLedger(pid)
+                end
+            end
+        end
         if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
             lib.callback.register("americasm:economy:accounts", function(src)
                 local pid = parsePlayerId(src)

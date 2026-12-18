@@ -457,6 +457,8 @@ struct BridgeState {
     ground_probe: Option<GroundProbe>,
     /// The player's normalized language tag for client `GetPlayerLanguage()`, once the host read it.
     player_language: Option<String>,
+    /// `americasm:playerReady` went out for this connection (client `IsLocalPlayerReady()`).
+    local_player_ready: bool,
     screen_effects: Option<Arc<dyn ScreenEffectHost>>,
     gearbox: Option<Arc<dyn VehicleGearboxHost>>,
     cfx_host: Option<Arc<dyn CfxHost>>,
@@ -569,6 +571,7 @@ impl Default for BridgeState {
             kvp_bridge: Arc::new(InMemoryKvpStore::default()),
             ground_probe: None,
             player_language: None,
+            local_player_ready: false,
             screen_effects: None,
             gearbox: None,
             cfx_host: None,
@@ -2000,6 +2003,12 @@ impl LuaScriptRuntime {
             raw.and_then(language_tag::normalize_language_tag);
     }
 
+    /// Sets what client `IsLocalPlayerReady()` returns: `true` once `americasm:playerReady` went
+    /// out for this connection, `false` before it and after a disconnect.
+    pub fn set_local_player_ready(&self, ready: bool) {
+        self.bridge.lock_recover().local_player_ready = ready;
+    }
+
     /// Attaches (or clears) the host's screen effects behind client `GetScreenEffects`,
     /// `StopScreenEffect` and `SetGameDeathScreenEnabled`.
     pub fn set_screen_effect_host(&self, host: Option<Arc<dyn ScreenEffectHost>>) {
@@ -2502,7 +2511,7 @@ impl LuaScriptRuntime {
 
     /// Updates the cached server-authoritative player health read by `GetPlayerHealth(id)`.
     pub fn sync_player_healths(&self, healths: HashMap<PlayerId, f32>) {
-        self.bridge.lock().expect("bridge lock").player_healths = healths;
+        self.bridge.lock().unwrap_or_else(|e| e.into_inner()).player_healths = healths;
     }
 
     /// Updates cached player routing buckets for synchronous `GetPlayerRoutingBucket` reads.
@@ -4800,6 +4809,36 @@ impl LuaScriptRuntime {
                 })?,
             )?;
         }
+        // `IsPlayerReady(playerId)` (server-only): the player sent `americasm:playerReady` on this
+        // connection. The hook fires once; this answers later too.
+        if self.side == ScriptSide::Server {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "IsPlayerReady",
+                lua.create_function(move |_, raw: Value| {
+                    // FiveM scripts often pass `source` as a string: read it as a Lua number
+                    // ("1", "1.0") and apply the same rules as every other player id.
+                    let raw = match raw {
+                        Value::String(s) => match s.to_str().ok().and_then(|s| s.trim().parse::<f64>().ok()) {
+                            Some(n) => Value::Number(n),
+                            None => return Ok(false),
+                        },
+                        other => other,
+                    };
+                    let id = parse_lua_player_id(raw).ok();
+                    let Some(id) = id else {
+                        return Ok(false);
+                    };
+                    Ok(matches!(
+                        bridge.lock_recover().get_bag(
+                            BagTarget::Player(id),
+                            americasm_proto::spawn_control::PLAYER_READY_BAG_KEY
+                        ),
+                        Some(BagValue::Bool(true))
+                    ))
+                })?,
+            )?;
+        }
         // `SetPlayerStatePrivate(playerId, key[, private])` (server-only; nil on client). A bad
         // argument raises, so the script stops before it writes a value everyone would get.
         if self.side == ScriptSide::Server {
@@ -5660,6 +5699,13 @@ impl LuaScriptRuntime {
                         .clone()
                         .unwrap_or_else(|| language_tag::DEFAULT_PLAYER_LANGUAGE.to_owned()))
                 })?,
+            )?;
+            // `IsLocalPlayerReady()` -> whether `americasm:playerReady` went out for this
+            // connection (a resource started after it can check instead of waiting).
+            let bridge = self.bridge.clone();
+            globals.set(
+                "IsLocalPlayerReady",
+                lua.create_function(move |_, ()| Ok(bridge.lock_recover().local_player_ready))?,
             )?;
         }
         {
@@ -6788,6 +6834,17 @@ impl LuaScriptRuntime {
                         };
                         let patch = parse_lua_appearance_patch(&patch);
                         if !target_id.is_valid() || patch.is_empty() {
+                            return Ok(false);
+                        }
+                        // A model no player character exists for (a misspelt name) is refused
+                        // here, so the caller (and compat `SetPlayerModel`) gets `false`.
+                        if patch.ped_model.is_some_and(|m| {
+                            m != 0 && !americasm_proto::ped_catalog::is_playable(m)
+                        }) {
+                            tracing::warn!(
+                                resource = %res,
+                                "SetPlayerAppearance: not a playable character model; refused"
+                            );
                             return Ok(false);
                         }
                         let mut br = bridge.lock_recover();
