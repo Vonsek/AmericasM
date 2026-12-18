@@ -189,6 +189,9 @@ lib.callback.register("asx:garages:park", function(src, id)
     if car == nil or (car.owner ~= xPlayer.citizenid and not vehicles("HasKey", xPlayer.citizenid, car.plate)) then
         return reply(src, id, false, "bring your vehicle closer")
     end
+    if car.occupied then
+        return reply(src, id, false, "everyone must get out of the vehicle first")
+    end
     local res = vehicles("Despawn", car.plate, "stored", id, 0)
     return reply(src, id, res.ok, res.error)
 end)
@@ -223,7 +226,11 @@ lib.callback.register("asx:garages:release", function(src, plate, account)
             -- the car really left the impound, and give the fee back when it did not.
             local after = db(MySQL.single.await, "SELECT state FROM asx_vehicles WHERE plate = ?", { plate })
             if after == nil or after.state ~= "stored" then
-                ASX.core("AddMoney", src, payAccount, row.impound_fee, "Impound release refund " .. plate)
+                local refunded, refundErr = ASX.core("AddMoney", src, payAccount, row.impound_fee, "Impound release refund " .. plate)
+                if not refunded then
+                    print(("[asx-garages] impound release refund FAILED: %s plate=%s fee=%s account=%s: %s"):format(
+                        tostring(xPlayer.citizenid), plate, tostring(row.impound_fee), payAccount, tostring(refundErr)))
+                end
                 return false, "that vehicle is not here"
             end
             return true
