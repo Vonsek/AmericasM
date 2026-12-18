@@ -804,6 +804,14 @@ AddEventHandler("onResourceStop", function(name)
         leave(pid, false)
         TriggerClientEvent("studio:closed", pid)
     end
+    -- Published scenes come back at the next start; their objects must not stay behind twice.
+    local ids = {}
+    for id in pairs(live) do
+        ids[#ids + 1] = id
+    end
+    for _, id in ipairs(ids) do
+        unpublishLive(id)
+    end
 end)
 
 exports("ListScenes", function()
