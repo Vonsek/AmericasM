@@ -3764,6 +3764,35 @@ Whether a vehicle's alarm is armed (SetVehicleAlarm(veh, true)); IsVehicleAlarmA
 if IsVehicleAlarmSet(veh) then print('armed') end
 ```
 
+### `GetVehicleHandlingGameValue(vehicle: integer|table, class: string, field: string) -> number|number[]|nil` (`client`)
+
+A handling value as the game keeps it, by GTA V field name: a number, three numbers for a vector, or nil when the game has no such field. Shared by every car using that handling block. FiveM's GetVehicleHandlingFloat (compat layer) builds on it.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `vehicle` | `integer|table` | Network ID, or the handle from GetVehicleNativeHandle. |
+| `class` | `string` | GTA V handling class name, e.g. "CHandlingData". |
+| `field` | `string` | GTA V handling field name, e.g. "fBrakeForce". |
+
+```lua
+print(GetVehicleHandlingGameValue(veh, 'CHandlingData', 'fBrakeForce'))
+```
+
+### `SetVehicleHandlingGameValue(vehicle: integer|table, class: string, field: string, value: number|number[]) -> boolean` (`client`)
+
+Writes a handling value the game keeps (checked range, finite only); false when the game has no such writable field. Changes every car using that handling block on this client, until it leaves the server.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `vehicle` | `integer|table` | Network ID, or the handle from GetVehicleNativeHandle. |
+| `class` | `string` | GTA V handling class name, e.g. "CHandlingData". |
+| `field` | `string` | GTA V handling field name, e.g. "fBrakeForce". |
+| `value` | `number|number[]` | The value, or { x, y, z } for a vector field. |
+
+```lua
+SetVehicleHandlingGameValue(veh, 'CHandlingData', 'fBrakeForce', 1.5)
+```
+
 ## Voice
 
 ### `MumbleIsActive() -> boolean` (`client`)

@@ -314,34 +314,12 @@ local handlingNames = {
     "SetVehicleHandlingField",
 }
 
--- The engine side: AmericasM's own handling natives (client). The field is GetHashKey(field
--- name); `part` is 0 for a float or int, 0..2 for a vector's x, y, z. Builds without them, or a
--- field the game has no value for, answer NaN / false: then the field is kept per model only.
-Compat.HANDLING_NATIVE = {
-    read = 0x414D48414E445244,  -- "AMHANDRD": (vehicle, field hash, part) -> f32 or NaN
-    write = 0x414D48414E445752, -- "AMHANDWR": (vehicle, field hash, part, f32) -> took
-}
-
+-- The engine side: the client's GetVehicleHandlingGameValue / SetVehicleHandlingGameValue
+-- (vehicle, class, field[, value]). They answer only fields confirmed in the running game; for
+-- the rest (and on builds without them) the value is kept per model only.
 local function engineBackend()
-    local nativeHandle = function(vehicle)
-        local net = type(Compat.VehicleNetId) == "function" and Compat.VehicleNetId(vehicle) or nil
-        if net ~= nil and type(GetVehicleNativeHandle) == "function" then
-            return GetVehicleNativeHandle(net)
-        end
-        return nil
-    end
-    local canCall = type(InvokeNativeFloat) == "function" and type(InvokeNativeBool) == "function"
-    local function readPart(nh, fh, part)
-        local ok, v = pcall(InvokeNativeFloat, Compat.HANDLING_NATIVE.read, nh, fh, part)
-        if not ok or type(v) ~= "number" or v ~= v then
-            return nil
-        end
-        return v
-    end
-    local function writePart(nh, fh, part, v)
-        local ok, took = pcall(InvokeNativeBool, Compat.HANDLING_NATIVE.write, nh, fh, part, v + 0.0)
-        return ok and took == true
-    end
+    local gameRead = rawget(_G, "GetVehicleHandlingGameValue")
+    local gameWrite = rawget(_G, "SetVehicleHandlingGameValue")
     return {
         model = function(vehicle)
             if not Compat.IsEntityAVehicle(vehicle) then
@@ -350,38 +328,33 @@ local function engineBackend()
             local m = Compat.GetEntityModel(vehicle)
             return m ~= 0 and m or vehicle
         end,
-        read = function(vehicle, _class, field, kind)
-            local nh = canCall and nativeHandle(vehicle)
-            if not nh then
+        read = function(vehicle, class, field, kind)
+            if type(gameRead) ~= "function" then
                 return nil
             end
-            local fh = Compat.GetHashKey(field)
+            local ok, v = pcall(gameRead, vehicle, class, field)
+            if not ok or v == nil then
+                return nil
+            end
             if kind == V then
-                local x, y, z = readPart(nh, fh, 0), readPart(nh, fh, 1), readPart(nh, fh, 2)
-                if x == nil or y == nil or z == nil then
+                if type(v) ~= "table" and type(v) ~= "userdata" then
                     return nil
                 end
-                return { x, y, z }
+                return { v.x or v[1], v.y or v[2], v.z or v[3] }
             end
-            local v = readPart(nh, fh, 0)
+            v = num(v)
             if v ~= nil and kind == I then
                 v = math.tointeger(math.floor(v + 0.5))
             end
             return v
         end,
-        write = function(vehicle, _class, field, kind, v)
-            local nh = canCall and nativeHandle(vehicle)
-            if not nh then
+        write = function(vehicle, class, field, kind, v)
+            if type(gameWrite) ~= "function" then
                 return false
             end
-            local fh = Compat.GetHashKey(field)
-            if kind == V then
-                local a = writePart(nh, fh, 0, v[1])
-                local b = writePart(nh, fh, 1, v[2])
-                local c = writePart(nh, fh, 2, v[3])
-                return a and b and c
-            end
-            return writePart(nh, fh, 0, v)
+            local value = kind == V and { v[1] + 0.0, v[2] + 0.0, v[3] + 0.0 } or v
+            local ok, took = pcall(gameWrite, vehicle, class, field, value)
+            return ok and took == true
         end,
         vector = function(x, y, z)
             if Compat.vector3 then

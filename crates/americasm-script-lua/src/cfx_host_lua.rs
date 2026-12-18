@@ -156,6 +156,11 @@ pub const CFX_HOST_NATIVES: &[CfxNativeSpec] = &[
     ("GetVehicleTopSpeedModifier", "v", CfxDefault::ZeroF),
     ("GetVehicleCheatPowerIncrease", "v", CfxDefault::ZeroF),
     ("IsVehicleAlarmSet", "v", CfxDefault::False),
+    // A vehicle's handling as the game keeps it (class, field): the number (or three for a
+    // vector), nil when the game has no such field. The FiveM compat layer builds
+    // `GetVehicleHandlingFloat` and friends on these.
+    ("GetVehicleHandlingGameValue", "v--", CfxDefault::Nil),
+    ("SetVehicleHandlingGameValue", "v---", CfxDefault::False),
 ];
 
 /// The game handle of an entity argument of kind `kind` (`v`, `p` or `e`).

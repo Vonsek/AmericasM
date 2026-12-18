@@ -1485,6 +1485,8 @@ impl ClientResourceManager {
             &americasm_script_lua::controls::BlockMasks::default(),
         );
         self.swap_script_draws();
+        // Handling values scripts changed go back to the game's own.
+        crate::vehicle_handling::restore_all();
     }
 
     /// Takes a finished download batch off the sync job without starting anything. The

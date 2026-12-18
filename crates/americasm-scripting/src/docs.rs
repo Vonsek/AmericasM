@@ -3669,6 +3669,61 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "if IsVehicleAlarmSet(veh) then print('armed') end",
     },
     ApiDocEntry {
+        name: "GetVehicleHandlingGameValue",
+        category: "Vehicles",
+        side: "client",
+        summary: "A handling value as the game keeps it, by GTA V field name: a number, three numbers for a vector, or nil when the game has no such field. Shared by every car using that handling block. FiveM's GetVehicleHandlingFloat (compat layer) builds on it.",
+        params: &[
+            ApiParamDoc {
+                name: "vehicle",
+                lua_type: "integer|table",
+                description: "Network ID, or the handle from GetVehicleNativeHandle.",
+            },
+            ApiParamDoc {
+                name: "class",
+                lua_type: "string",
+                description: "GTA V handling class name, e.g. \"CHandlingData\".",
+            },
+            ApiParamDoc {
+                name: "field",
+                lua_type: "string",
+                description: "GTA V handling field name, e.g. \"fBrakeForce\".",
+            },
+        ],
+        returns: "number|number[]|nil",
+        example: "print(GetVehicleHandlingGameValue(veh, 'CHandlingData', 'fBrakeForce'))",
+    },
+    ApiDocEntry {
+        name: "SetVehicleHandlingGameValue",
+        category: "Vehicles",
+        side: "client",
+        summary: "Writes a handling value the game keeps (checked range, finite only); false when the game has no such writable field. Changes every car using that handling block on this client, until it leaves the server.",
+        params: &[
+            ApiParamDoc {
+                name: "vehicle",
+                lua_type: "integer|table",
+                description: "Network ID, or the handle from GetVehicleNativeHandle.",
+            },
+            ApiParamDoc {
+                name: "class",
+                lua_type: "string",
+                description: "GTA V handling class name, e.g. \"CHandlingData\".",
+            },
+            ApiParamDoc {
+                name: "field",
+                lua_type: "string",
+                description: "GTA V handling field name, e.g. \"fBrakeForce\".",
+            },
+            ApiParamDoc {
+                name: "value",
+                lua_type: "number|number[]",
+                description: "The value, or { x, y, z } for a vector field.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetVehicleHandlingGameValue(veh, 'CHandlingData', 'fBrakeForce', 1.5)",
+    },
+    ApiDocEntry {
         name: "SetDoorState",
         category: "World",
         side: "server",
