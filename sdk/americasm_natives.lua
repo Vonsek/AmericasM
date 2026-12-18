@@ -276,10 +276,15 @@ lib = {}
 ---@field purchaseItem fun(playerId: integer, itemId: string, qty?: integer): table Authoritatively verifies proximity, RP lock, and debits economy cash for a shop purchase.
 
 ---@class AmericasmExports_americasm_spawnmanager
+---@field forceRespawn fun(): nil FiveM spawnmanager compatibility. Asks the server to respawn the dead local player at a configured spawn point (same rules as cta:spawn:requestRespawn).
 ---@field getLastSpawn fun(): table? Returns the most recent ServerRespawn directive received by the client.
 ---@field getSpawnPoints fun(): table[] Returns all configured Harbor/Westside spawn point definitions.
+---@field isAutoSpawnEnabled fun(): boolean The last value given to setAutoSpawn (true by default).
 ---@field pickSpawnPoint fun(requestedId?: string): table Selects a requested or round-robin spawn point.
 ---@field requestRespawn fun(playerId: integer, requestedSpawnId?: string): table? Authoritatively respawns a player at the chosen spawn point.
+---@field setAutoSpawn fun(enabled: boolean): nil FiveM spawnmanager compatibility. Remembered only: the server (and americasm-death-respawn) always decides when a dead player respawns.
+---@field setAutoSpawnCallback fun(cb: function): nil FiveM spawnmanager compatibility. Accepted and ignored: the callback is never called, the server owns respawns.
+---@field spawnPlayer fun(spawn?: integer|string|table, cb?: function): nil FiveM spawnmanager compatibility. A dead player is respawned by the server at a configured spawn point (a spawn id string or a table with an id picks one; coordinates from the client are never used). A living player stays where the server placed them. `cb(spawn)` runs and `playerSpawned` fires once the server answers.
 
 ---@class AmericasmExports_americasm_tuning
 ---@field PlanTune fun(model: string, fitted: string, choices: table, previous?: string): table Validates choices and returns removals and additions for a packed hex item list.
@@ -590,15 +595,20 @@ function SetStateBag(bagName, key, value, replicated) end
 ---@param isPrivate boolean? Defaults to true; false sends the key to every client again.
 function SetPlayerStatePrivate(playerId, key, isPrivate) end
 
---- [server] Holds a player at the spawn until you release them: their character stays frozen, takes and deals no damage (also after a character model swap), and the server's loading page stays up. Use it from `playerJoining` to keep a player out of the world while your scripts load their character, then release them after `americasm:playerReady`. Writes the server-only player State Bag `player:spawnHold`; a reconnect starts unheld.
+--- [server] Holds a player at the spawn until you release them: their character stays frozen, takes and deals no damage (also after a character model swap), and the server's loading page stays up. Use it from `playerJoining` to keep a player out of the world while your scripts load their character, then release them after `americasm:playerReady`. Writes the server-only player State Bag `player:spawnHold`; a reconnect starts unheld, and the hold is released when the resource that set it stops or crashes.
 ---@param playerId integer The player's server id.
 ---@param held boolean true holds the player, false lets them go.
 function SetPlayerSpawnHold(playerId, held) end
 
---- [server] Makes a player take no damage (from other players and from the game), or take damage again. It stays on the player's character after a model swap. Writes the server-only player State Bag `player:invincible`; a reconnect starts with it off.
+--- [server] Makes a player take no damage (from other players and from the game), or take damage again. It stays on the player's character after a model swap. Writes the server-only player State Bag `player:invincible`; a reconnect starts with it off, and it is switched off when the resource that set it stops or crashes.
 ---@param playerId integer The player's server id.
 ---@param invincible boolean true for no damage.
 function SetPlayerInvincible(playerId, invincible) end
+
+--- [server] Returns true once the player is fully in the world on this connection (they sent `americasm:playerReady`). The `americasm:playerReady` event fires only once; use this to ask later, for example after a resource restart. False for an unknown id; a reconnect starts false.
+---@param playerId integer The player's server id.
+---@return boolean
+function IsPlayerReady(playerId) end
 
 --- [shared] Returns true while a server script holds the player at the spawn (SetPlayerSpawnHold). On a client, no id means the local player.
 ---@param playerId integer? The player's server id (client: defaults to the local player).

@@ -25,6 +25,9 @@
 - **World drops.** Dropped items expire after 10 minutes, and at the cap the owner's oldest drop is evicted.
 - **Crashes.** The script host and the database recover from a poisoned lock instead of panicking.
 - **Launcher Home.** The banner no longer shows a dark box with hard edges.
+- **Death and respawn.** Restarting `death-respawn` brings downed players back alive, and an admin restart sends downed players to the hospital. Leaving while downed no longer escapes the downed state on RP servers (convar `amdeath_persist_downed`), and the downed screen comes back when the client script restarts.
+- **Spawn holds.** Spawn holds and invincibility are released when the resource that set them stops. `RevivePlayer` marks the player alive in `spawn:alive`, and the server has `IsPlayerReady`.
+- **FiveM spawnmanager.** FiveM scripts that expect `spawnmanager` get its exports and `playerSpawned` events. Death events (`baseevents`) now come from the server's own death detection, and client-sent ones are dropped. The economy tracks online players across a restart.
 - **Stuck story death screen after joining.** A player whose first character was swapped in before the world was ready could be stuck on the story's death screen. That character is now treated as the old one, so the death sequence is dropped. The red death look also stops on a living player after the story's death sequence, whichever character reference it used.
 
 ## Server owners
