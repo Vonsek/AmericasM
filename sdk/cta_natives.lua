@@ -2499,7 +2499,7 @@ function GetNativeCount() end
 
 --- [shared] Registers a handler for a typed network event. Never triggered by local TriggerEvent.
 ---@param name string Event name (reserved system prefixes are rejected).
----@param handler function Callback invoked when the network event arrives.
+---@param handler function Callback invoked when the network event arrives: `(payload, src)` on the server, `(payload)` on the client.
 function RegisterTypedNetEvent(name, handler) end
 
 --- [shared] Validates a payload table against the resource manifest [events] schema (when declared) and sends a typed event to the server.

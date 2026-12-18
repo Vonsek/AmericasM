@@ -11794,7 +11794,7 @@
     {
       "aliases": [],
       "category": "Events",
-      "example": "RegisterTypedNetEvent('shop:buy', function(src, payload) end)",
+      "example": "RegisterTypedNetEvent('shop:buy', function(payload, src) end)",
       "name": "RegisterTypedNetEvent",
       "overloads": [],
       "params": [
@@ -11805,7 +11805,7 @@
           "type": "string"
         },
         {
-          "description": "Callback invoked when the network event arrives.",
+          "description": "Callback invoked when the network event arrives: `(payload, src)` on the server, `(payload)` on the client.",
           "name": "handler",
           "optional": false,
           "type": "function"
