@@ -8607,6 +8607,7 @@ fn run_script_tick_inner(paused: bool) {
             if rt.transport.status() == ConnectionStatus::Connected {
                 crate::boot_guard::mark(crate::boot_guard::Stage::InWorld);
             }
+            crate::crash::reassert_unhandled_filter();
             let _ = rt.world_ready_since.get_or_insert(now);
             rt.world_ready_at = Some(now);
             crate::diag_log::log(
@@ -10760,6 +10761,8 @@ fn run_script_tick_inner(paused: bool) {
                 }
                 None => crate::diag_log::log("perf_30s", &perf),
             }
+            // The game registers its own crash handler late; keep ours first (crash::).
+            crate::crash::reassert_unhandled_filter();
             crate::diag_log::log(
                 "health_30s",
                 &format!(

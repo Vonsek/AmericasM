@@ -21,6 +21,7 @@ ask for help on Discord.
 |---|---|---|
 | The launcher starts the game and records the session (time, game process, version, host, data folder). | `apps/americasm-installer/src/session_health.rs` | `<app>\session.txt` |
 | The client records how far the start got and writes `stage=clean_exit` when the player quits. | `crates/americasm-client-asi/src/boot_guard.rs` | `<data-mp>\boot-state.txt` |
+| When the process ends normally without a crash before it (for example the window's close button), the client writes an exit mark from `DllMain`. | `crash_dump::write_exit_mark`, `crash::exit_looks_clean` | `<data-mp>\exit-clean.txt` |
 | The client records the title build it runs on. | `crash_context.rs` | `<data-mp>\title-build.txt` |
 | On a crash the client writes a report ending in a `context:` line (version, title build, last resource started, last native called). | `crash.rs`, `crash_context.rs` | `<data-mp>\asi-crash.log` |
 | A problem the client understands (for now: the signatures file is missing) is left for the launcher to explain. | `crash_context::record_last_error` | `<data-mp>\last-error.txt` |
@@ -28,11 +29,17 @@ ask for help on Discord.
 | Settled sessions are counted per AmericasM version, host and title build. | `session_health::record_stats` | `<app>\session-stats.txt` |
 | With bug reports on, the counts go out as `americasm.sessions/1`; crashes go out in `americasm.bugreport/1` with a `crash` and `session` object. | `bug_report.rs` | queue `<app>\bug-reports\queue\` |
 
-A session is **abnormal** when the client got past loading and never wrote `clean_exit` (a
+A session is **abnormal** when the client got past loading and never wrote `clean_exit` or the
+exit mark (a
 crash, a hang the player killed, a power cut), or when a fatal crash report was written during
 it. A first-chance exception the game survived is not a crash on its own.
 
 ## Crash dumps
+
+The game registers its own crash handler (Breakpad) after ours and ends the process without
+calling ours. The client puts its final filter back on top at world ready and every 30 s
+(`crash::reassert_unhandled_filter`, log line `crash_filter_reasserted`); ours then writes the
+report and the dump first and still hands the crash on to the game's handler.
 
 When the game dies, the client also writes a small crash dump (`crash_dump.rs`,
 `<data-mp>\last-crash.dmp`): the module list without folder paths, every thread's registers,
