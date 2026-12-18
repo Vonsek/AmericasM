@@ -10,7 +10,7 @@ dependencies = []
 nui = true
 
 [scripts]
-shared = ["shared/compat.lua", "shared/api_state.lua", "shared/cfxlua.lua"]
+shared = ["shared/compat.lua", "shared/api_state.lua", "shared/cfxlua.lua", "shared/missing_natives.lua"]
 server = ["server/compat.lua", "server/colshapes.lua", "server/install.lua"]
 client = ["client/compat.lua", "client/world.lua", "client/natives_named.lua", "client/cfx_extra.lua", "client/install.lua"]
 

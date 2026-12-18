@@ -19,7 +19,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use americasm_resources::fxmanifest::convert_fxmanifest_dir;
+use americasm_resources::fxmanifest::{
+    COMPAT_IMPORTS_CLIENT, COMPAT_IMPORTS_SERVER, COMPAT_IMPORTS_SHARED, convert_fxmanifest_dir,
+};
 use americasm_resources::{ResourceBundle, ResourceManifest};
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::LuaSandboxConfig;
@@ -304,15 +306,19 @@ fn write_probe(dir: &Path, compat_dir: Option<&Path>) -> Result<(), String> {
     let mut server = Vec::new();
     let mut client = Vec::new();
     if let Some(c) = compat_dir {
-        for (side, files, list) in [
-            ("shared", &["compat.lua"][..], &mut shared),
-            ("server", &["compat.lua", "install.lua"][..], &mut server),
-            ("client", &["compat.lua", "install.lua"][..], &mut client),
+        // What a converted resource imports, except the game's raw natives (reported apart).
+        for (files, list) in [
+            (COMPAT_IMPORTS_SHARED, &mut shared),
+            (COMPAT_IMPORTS_SERVER, &mut server),
+            (COMPAT_IMPORTS_CLIENT, &mut client),
         ] {
-            fs::create_dir_all(dir.join(side)).map_err(io)?;
-            for f in files {
-                fs::copy(c.join(side).join(f), dir.join(side).join(f)).map_err(io)?;
-                list.push(format!("\"{side}/{f}\""));
+            for f in files.iter().filter(|f| !f.ends_with("natives_named.lua")) {
+                let to = dir.join(f);
+                if let Some(parent) = to.parent() {
+                    fs::create_dir_all(parent).map_err(io)?;
+                }
+                fs::copy(c.join(f), &to).map_err(io)?;
+                list.push(format!("\"{f}\""));
             }
         }
     }

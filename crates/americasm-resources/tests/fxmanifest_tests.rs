@@ -116,6 +116,9 @@ fn converts_globs_imports_and_dependencies() {
     let world = at("@americasm-compat-fivem/client/world.lua").expect("world controls import");
     assert!(shims < world && world < named, "{client_imports:?}");
     assert!(shims < named && named < install, "{client_imports:?}");
+    // The 4.0 client names (entity finders, vehicle classes) reach converted resources too.
+    let extra = at("@americasm-compat-fivem/client/cfx_extra.lua").expect("cfx_extra import");
+    assert!(named < extra && extra < install, "{client_imports:?}");
     assert_eq!(m.exports.server[0].name, "GetGarage");
 
     assert!(
@@ -328,6 +331,8 @@ dependency 'es_extended'
         &vec![
             "@americasm-compat-fivem/shared/compat.lua".to_owned(),
             "@americasm-compat-fivem/shared/cfxlua.lua".to_owned(),
+            "@americasm-compat-fivem/shared/api_state.lua".to_owned(),
+            "@americasm-compat-fivem/shared/missing_natives.lua".to_owned(),
             "@americasm-compat-framework/shared/framework.lua".to_owned(),
             "@americasm-compat-framework/shared/locale.lua".to_owned(),
         ]
@@ -415,6 +420,7 @@ dependency 'oxmysql'
         conv.manifest.imports.server,
         vec![
             "@americasm-compat-fivem/server/compat.lua".to_owned(),
+            "@americasm-compat-fivem/server/colshapes.lua".to_owned(),
             "@americasm-compat-fivem/server/install.lua".to_owned(),
             "@americasm-mysql/lib/MySQL.lua".to_owned(),
         ]

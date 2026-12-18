@@ -28,6 +28,31 @@ pub const FX_MANIFEST_FILE_NAMES: [&str; 2] = ["fxmanifest.lua", "__resource.lua
 /// (`Citizen`, `json`, `vector3`, `PlayerPedId`, ...) exist before their own scripts run.
 pub const COMPAT_RESOURCE: &str = "americasm-compat-fivem";
 
+/// Compat layer files a converted Lua resource imports, per side, in load order (paths inside
+/// [`COMPAT_RESOURCE`]). `install.lua` comes last: it installs the globals the others define.
+/// The import report's probe loads the same files, so its score matches what resources get.
+pub const COMPAT_IMPORTS_SHARED: &[&str] = &[
+    "shared/compat.lua",
+    "shared/cfxlua.lua",
+    "shared/api_state.lua",
+    "shared/missing_natives.lua",
+];
+/// See [`COMPAT_IMPORTS_SHARED`].
+pub const COMPAT_IMPORTS_SERVER: &[&str] = &[
+    "server/compat.lua",
+    "server/colshapes.lua",
+    "server/install.lua",
+];
+/// See [`COMPAT_IMPORTS_SHARED`]. `natives_named.lua` holds the game's own natives under FiveM
+/// names.
+pub const COMPAT_IMPORTS_CLIENT: &[&str] = &[
+    "client/compat.lua",
+    "client/world.lua",
+    "client/natives_named.lua",
+    "client/cfx_extra.lua",
+    "client/install.lua",
+];
+
 /// Framework bridge resource that stands in for common FiveM framework resource names.
 pub const FRAMEWORK_BRIDGE_RESOURCE: &str = "americasm-compat-framework";
 
@@ -1094,14 +1119,13 @@ pub fn convert_fxmanifest(
     if lua_runtime {
         // FiveM-style globals first, so converted scripts find `Citizen`, `json`, `vector3`...
         push_dep(COMPAT_RESOURCE.to_owned(), &mut notes, &mut deps);
-        imports_shared.push(format!("@{COMPAT_RESOURCE}/shared/compat.lua"));
-        imports_shared.push(format!("@{COMPAT_RESOURCE}/shared/cfxlua.lua"));
-        imports_server.push(format!("@{COMPAT_RESOURCE}/server/compat.lua"));
-        imports_server.push(format!("@{COMPAT_RESOURCE}/server/install.lua"));
-        imports_client.push(format!("@{COMPAT_RESOURCE}/client/compat.lua"));
-        imports_client.push(format!("@{COMPAT_RESOURCE}/client/world.lua"));
-        imports_client.push(format!("@{COMPAT_RESOURCE}/client/natives_named.lua"));
-        imports_client.push(format!("@{COMPAT_RESOURCE}/client/install.lua"));
+        for (files, list) in [
+            (COMPAT_IMPORTS_SHARED, &mut imports_shared),
+            (COMPAT_IMPORTS_SERVER, &mut imports_server),
+            (COMPAT_IMPORTS_CLIENT, &mut imports_client),
+        ] {
+            list.extend(files.iter().map(|f| format!("@{COMPAT_RESOURCE}/{f}")));
+        }
     }
     for (list, target) in [
         (&shared_imports, &mut imports_shared),

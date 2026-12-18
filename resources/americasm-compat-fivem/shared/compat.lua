@@ -1811,6 +1811,12 @@ function Compat.InstallGlobals()
         { "StartFindKvp", Compat.StartFindKvp },
         { "FindKvp", Compat.FindKvp },
         { "EndFindKvp", Compat.EndFindKvp },
+        -- GTA's SIN/COS take degrees.
+        { "Sin", function(deg) return math.sin(math.rad(tonumber(deg) or 0)) end },
+        { "Cos", function(deg) return math.cos(math.rad(tonumber(deg) or 0)) end },
+        { "GetUtcTime", Compat.GetUtcTime },
+        { "GetCloudTimeAsInt", function() return os.time() end },
+        { "GetGameBuildNumber", function() return Compat.GAME_BUILD end },
     }
     for i = 1, #sharedGlobals do
         local entry = sharedGlobals[i]
@@ -1828,7 +1834,22 @@ function Compat.InstallGlobals()
         end
     end
 
+    -- Last: FiveM natives nothing above provides answer with a warn-once stand-in.
+    if type(Compat.InstallMissingNatives) == "function" then
+        Compat.InstallMissingNatives()
+    end
+
     return installed
+end
+
+--- FiveM's `GetGameBuildNumber()`: scripts compare it to gate newer GTA V natives. The newest
+--- build they test for, so they take their current code path.
+Compat.GAME_BUILD = 3258
+
+--- FiveM's `GetUtcTime()`: year, month, day, hour, minute, second (UTC).
+function Compat.GetUtcTime()
+    local t = os.date("!*t")
+    return t.year, t.month, t.day, t.hour, t.min, t.sec
 end
 
 return Compat

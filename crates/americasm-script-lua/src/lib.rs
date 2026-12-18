@@ -4050,10 +4050,12 @@ impl LuaScriptRuntime {
                             )));
                         }
                         let key = lua.create_registry_value(f)?;
-                        r.event_handlers.entry(name).or_default().push(key);
+                        let id = key.id();
+                        r.event_handlers.entry(name.clone()).or_default().push(key);
                         r.total_event_handlers += 1;
+                        return event_handler_data(lua, id, &name).map(Value::Table);
                     }
-                    Ok(())
+                    Ok(Value::Nil)
                 })?,
             )?;
         }
@@ -4107,9 +4109,42 @@ impl LuaScriptRuntime {
                         )));
                     }
                     let key = lua.create_registry_value(handler)?;
-                    r.event_handlers.entry(name).or_default().push(key);
+                    let id = key.id();
+                    r.event_handlers.entry(name.clone()).or_default().push(key);
                     r.total_event_handlers += 1;
-                    Ok(())
+                    event_handler_data(lua, id, &name)
+                })?,
+            )?;
+        }
+
+        // 3b. `RemoveEventHandler(data)`: removes the handler `AddEventHandler` (or
+        // `RegisterNetEvent` with a handler) returned `data` for, as in FiveM.
+        {
+            let regs = local_handlers.clone();
+            globals.set(
+                "RemoveEventHandler",
+                lua.create_function(move |lua, data: Option<Table>| {
+                    let Some(data) = data else { return Ok(()) };
+                    let (Ok(id), Ok(name)) = (data.get::<i64>("key"), data.get::<String>("name"))
+                    else {
+                        return Ok(());
+                    };
+                    let removed = {
+                        let mut r = regs.lock_recover();
+                        let Some(keys) = r.event_handlers.get_mut(&name) else {
+                            return Ok(());
+                        };
+                        let Some(pos) = keys.iter().position(|k| i64::from(k.id()) == id) else {
+                            return Ok(());
+                        };
+                        let key = keys.remove(pos);
+                        if keys.is_empty() {
+                            r.event_handlers.remove(&name);
+                        }
+                        r.total_event_handlers = r.total_event_handlers.saturating_sub(1);
+                        key
+                    };
+                    lua.remove_registry_value(removed)
                 })?,
             )?;
         }
@@ -10029,6 +10064,14 @@ impl LuaScriptRuntime {
         self.bridge.lock_recover().flush_to_host(host)?;
         res
     }
+}
+
+/// The value `AddEventHandler` returns, `{ key = <id>, name = <event> }`, for `RemoveEventHandler`.
+fn event_handler_data(lua: &Lua, id: std::ffi::c_int, name: &str) -> mlua::Result<Table> {
+    let t = lua.create_table_with_capacity(0, 2)?;
+    t.set("key", i64::from(id))?;
+    t.set("name", name)?;
+    Ok(t)
 }
 
 /// OnTick soft-budget overruns allowed in a row before quarantine.
