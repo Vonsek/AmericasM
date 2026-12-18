@@ -147,6 +147,26 @@ local function showState(state)
     nui({ action = "state", state = state })
 end
 
+-- One object changed: patch the last full state instead of sending the whole scene again.
+RegisterNetEvent("studio:obj", function(msg)
+    local st = lastState
+    if pending ~= nil or st == nil or type(msg) ~= "table" or type(st.scene) ~= "table" or st.scene.id ~= msg.scene then
+        return
+    end
+    local i, n = tonumber(msg.i), tonumber(msg.n)
+    if i == nil or n == nil or type(msg.obj) ~= "table" or type(st.objects) ~= "table" or i < 1 or i > n then
+        return
+    end
+    for k = #st.objects, n + 1, -1 do
+        st.objects[k] = nil
+    end
+    st.objects[i] = msg.obj
+    st.scene.objects = n
+    st.selected = tonumber(msg.selected) or st.selected
+    st.dirty = msg.dirty == true
+    showState(st)
+end)
+
 RegisterNetEvent("studio:home", function(header)
     receive(header, showHome)
 end)

@@ -132,6 +132,11 @@ local function sendInParts(pid, kind, header, lists)
     end
 end
 
+local function objectView(s, i)
+    local o = s.scene.objects[i]
+    return { t = o.t, m = o.m, label = labelOf(o), x = o.x, y = o.y, z = o.z, h = o.h, ok = s.drafts[i] ~= nil }
+end
+
 local function sendState(pid, selected)
     local s = sessions[pid]
     if s == nil then
@@ -139,8 +144,8 @@ local function sendState(pid, selected)
     end
     local scene = s.scene
     local objs = {}
-    for i, o in ipairs(scene.objects) do
-        objs[i] = { t = o.t, m = o.m, label = labelOf(o), x = o.x, y = o.y, z = o.z, h = o.h, ok = s.drafts[i] ~= nil }
+    for i in ipairs(scene.objects) do
+        objs[i] = objectView(s, i)
     end
     if selected then
         s.selected = selected
@@ -151,6 +156,23 @@ local function sendState(pid, selected)
         dirty = s.dirty == true,
         limit = cfg.maxObjectsPerScene,
     }, { objects = objs, grid = scene.grid or {}, checkpoints = scene.checkpoints or {} })
+end
+
+-- One object changed (or was added at the end): send just that one, not the whole scene.
+local function sendObject(pid, i)
+    local s = sessions[pid]
+    if s == nil or s.scene.objects[i] == nil then
+        return
+    end
+    s.selected = i
+    TriggerClientEvent("studio:obj", pid, {
+        scene = s.scene.id,
+        i = i,
+        n = #s.scene.objects,
+        obj = objectView(s, i),
+        selected = i,
+        dirty = s.dirty == true,
+    })
 end
 
 local function sendHome(pid)
@@ -436,7 +458,7 @@ function actions.place(pid, kind, model)
     if s.drafts[i] == nil then
         tell(pid, "'" .. model .. "' did not appear. The model may not exist in this game.", "warning")
     end
-    sendState(pid, i)
+    sendObject(pid, i)
 end
 
 -- Mouse placement: how far from the player a point picked with the mouse may be.
@@ -474,7 +496,7 @@ function actions.placeAt(pid, kind, model, x, y, z, h)
     if s.drafts[i] == nil then
         tell(pid, "'" .. model .. "' did not appear. The model may not exist in this game.", "warning")
     end
-    sendState(pid, i)
+    sendObject(pid, i)
 end
 
 -- Moves an object to where the mouse dropped it (the surface point; cars stand a bit above).
@@ -493,14 +515,14 @@ function actions.put(pid, i, x, y, z, h)
     o.x, o.y, o.z, o.h = x, y, o.t == "v" and z + 0.3 or z, h % 360
     s.dirty = true
     refresh(s, i)
-    sendState(pid, i)
+    sendObject(pid, i)
 end
 
 function actions.select(pid, i)
     local s = sessions[pid]
     i = tonumber(i)
     if s and i and s.scene.objects[i] then
-        sendState(pid, i)
+        sendObject(pid, i)
     end
 end
 
@@ -525,7 +547,7 @@ function actions.nudge(pid, i, right, forward, up, turn)
     o.h = (o.h + turn) % 360
     s.dirty = true
     refresh(s, i)
-    sendState(pid, i)
+    sendObject(pid, i)
 end
 
 function actions.set(pid, i, x, y, z, h)
@@ -542,7 +564,7 @@ function actions.set(pid, i, x, y, z, h)
     o.x, o.y, o.z, o.h = x, y, z, h % 360
     s.dirty = true
     refresh(s, i)
-    sendState(pid, i)
+    sendObject(pid, i)
 end
 
 function actions.bring(pid, i)
@@ -559,7 +581,7 @@ function actions.bring(pid, i)
     o.x, o.y, o.z, o.h = x, y, o.t == "v" and z + 0.3 or z - 0.95, h
     s.dirty = true
     refresh(s, i)
-    sendState(pid, i)
+    sendObject(pid, i)
 end
 
 function actions.visit(pid, i)
@@ -568,7 +590,7 @@ function actions.visit(pid, i)
     local o = s and i and s.scene.objects[i]
     if o then
         pcall(SetPlayerCoords, pid, o.x + 2.0, o.y, o.z + 1.0)
-        sendState(pid, i)
+        sendObject(pid, i)
     end
 end
 
@@ -585,7 +607,7 @@ function actions.duplicate(pid, i)
     s.scene.objects[n] = copy
     s.drafts[n] = spawn(copy, s.bucket)
     s.dirty = true
-    sendState(pid, n)
+    sendObject(pid, n)
 end
 
 function actions.remove(pid, i)
@@ -732,7 +754,7 @@ RegisterNetEvent("studio:act", function(action, a, b, c, d, e, f)
     if pid == nil or type(action) ~= "string" or actions[action] == nil then
         return
     end
-    if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("studio:act", pid, 60, 30) then
+    if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("studio:act", pid, 20, 10) then
         return
     end
     -- Closing always works, so a builder whose permission was taken away is not stuck inside.
