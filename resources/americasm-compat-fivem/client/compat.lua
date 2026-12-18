@@ -2060,4 +2060,12 @@ if type(exports) == "function" or type(exports) == "table" then
     exports("HasControlOf", Compat.HasControlOf)
     exports("SafeExport", Compat.SafeExport)
     exports("SelfTest", Compat.SelfTest)
+    -- Any client compat function by name, for the resource's own tests.
+    exports("CallCompat", function(name, ...)
+        local f = Compat[name]
+        if type(f) ~= "function" then
+            error("no compat function " .. tostring(name))
+        end
+        return f(...)
+    end)
 end

@@ -65150,6 +65150,36 @@
             }
           ],
           "returns": "table"
+        },
+        {
+          "description": "Calls the client compat function `name` (for tests).",
+          "name": "CallCompat",
+          "parameters": [
+            {
+              "name": "name",
+              "optional": false,
+              "type": "string"
+            },
+            {
+              "name": "...",
+              "optional": false,
+              "type": "any"
+            }
+          ],
+          "params": [
+            "name: string",
+            "...: any"
+          ],
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": false,
+              "type": "any",
+              "variadic": false
+            }
+          ],
+          "returns": "any"
         }
       ],
       "description": "Opt-in clean-room FiveM-style compatibility layer: json, vector3, promise, Citizen.Await, player/entity natives, OneSync-style entity shims, ExecuteCommand ACE/convars, and a NUI fetch() bridge. Converted fxmanifest.lua resources import it automatically.",

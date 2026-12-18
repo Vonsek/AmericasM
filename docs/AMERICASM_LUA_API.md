@@ -3682,6 +3682,7 @@ Opt-in clean-room FiveM-style compatibility layer: json, vector3, promise, Citiz
 | `exports["americasm-compat-fivem"].DrawnMarkerCount` | `()` | `integer` | Number of markers DrawMarker is currently showing for this resource. |
 | `exports["americasm-compat-fivem"].SafeExport` | `(resourceName: string, exportName: string, ...: any)` | `boolean, any` | Invokes another resource's client export inside pcall and returns (ok, resultOrError). |
 | `exports["americasm-compat-fivem"].SelfTest` | `()` | `table` | Runs the json/vector/promise/helper self-checks and returns { ok, checks, failures }. |
+| `exports["americasm-compat-fivem"].CallCompat` | `(name: string, ...: any)` | `any` | Calls the client compat function `name` (for tests). |
 
 ### `americasm-compat-framework` (`v1.0.0`)
 

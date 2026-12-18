@@ -137,6 +137,8 @@ interface AmericasmExports_americasm_chat {
 
 /** Opt-in clean-room FiveM-style compatibility layer: json, vector3, promise, Citizen.Await, player/entity natives, OneSync-style entity shims, ExecuteCommand ACE/convars, and a NUI fetch() bridge. Converted fxmanifest.lua resources import it automatically. (v3.1.0) */
 interface AmericasmExports_americasm_compat_fivem {
+  /** Calls the client compat function `name` (for tests). */
+  CallCompat(name: string, ...args: any[]): any;
   /** Returns true if the player may change their own look from client scripts (convar amcompat_client_appearance, ACE americasm.appearance). */
   ClientAppearanceAllowed(src: number): boolean;
   /** FiveM-style per-frame DrawMarker: shows a world marker while it keeps being drawn. */

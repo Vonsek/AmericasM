@@ -49,4 +49,5 @@ client = [
     { name = "DrawnMarkerCount", params = [], returns = "integer", description = "Number of markers DrawMarker is currently showing for this resource." },
     { name = "SafeExport", params = ["resourceName: string", "exportName: string", "...: any"], returns = "boolean, any", description = "Invokes another resource's client export inside pcall and returns (ok, resultOrError)." },
     { name = "SelfTest", params = [], returns = "table", description = "Runs the json/vector/promise/helper self-checks and returns { ok, checks, failures }." },
+    { name = "CallCompat", params = ["name: string", "...: any"], returns = "any", description = "Calls the client compat function `name` (for tests)." },
 ]

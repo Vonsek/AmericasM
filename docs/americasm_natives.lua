@@ -100,6 +100,7 @@ lib = {}
 ---@field sendSystemMessage fun(target: integer, message: string): boolean Sends a sanitized system chat message to a player or -1 (broadcast).
 
 ---@class AmericasmExports_americasm_compat_fivem
+---@field CallCompat fun(name: string, ...: any): any Calls the client compat function `name` (for tests).
 ---@field ClientAppearanceAllowed fun(src: integer): boolean Returns true if the player may change their own look from client scripts (convar amcompat_client_appearance, ACE americasm.appearance).
 ---@field DrawMarker fun(markerType: integer, x: number, y: number, z: number, ...: any): nil FiveM-style per-frame DrawMarker: shows a world marker while it keeps being drawn.
 ---@field DrawnMarkerCount fun(): integer Number of markers DrawMarker is currently showing for this resource.
