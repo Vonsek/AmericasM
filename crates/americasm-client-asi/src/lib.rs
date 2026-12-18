@@ -46,6 +46,7 @@ pub mod native_table;
 pub mod native_guard;
 mod native_params;
 pub mod native_notify;
+pub mod model_refs;
 pub mod native_prompts;
 pub mod net_feel;
 pub mod netdump;

@@ -243,6 +243,7 @@ impl PropBackend for LivePropBackend<'_> {
     }
 
     fn request_model(&mut self, model_index: u32, model_hash: u64) {
+        crate::model_refs::world_props_need(model_hash as i64);
         // The engine's car request (`vehicle_model_request`) only takes car models; the native
         // asks for any model kind. Natives run only inside the script tick, as this does.
         let asked = crate::native_table::invoke(

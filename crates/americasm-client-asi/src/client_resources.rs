@@ -959,6 +959,7 @@ impl ClientResourceManager {
         crate::settings_tabs::server_tabs::resource_stopped(name);
         crate::script_audio::resource_stopped(name);
         crate::native_prompts::resource_stopped(name);
+        crate::model_refs::resource_stopped(name);
         crate::custom_radio::resource_stopped(name);
         crate::script_cameras::resource_stopped(name);
         crate::overlay_d3d12::on_palette_resource_stopped(name);
