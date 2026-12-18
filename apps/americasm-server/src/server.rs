@@ -22110,6 +22110,11 @@ fn strip_hidden_text(raw: &str) -> String {
                 _ => continue,
             },
             '\u{9B}' => true,
+            // Line breaks and tabs separate words: they become a space, not nothing.
+            '\n' | '\r' | '\t' => {
+                out.push(' ');
+                continue;
+            }
             _ => false,
         };
         if csi {
@@ -23202,7 +23207,8 @@ mod nickname_tests {
         assert_eq!(sanitize_nickname("  \u{1B}[31mRed\u{1B}[0m  "), "Red");
         assert_eq!(sanitize_nickname("Bob\u{202E}nimdA"), "BobnimdA");
         assert_eq!(sanitize_nickname("Ad\u{200B}m\u{200D}in\u{FEFF}"), "Admin");
-        assert_eq!(sanitize_nickname("a\nb\tc\u{7}"), "abc");
+        assert_eq!(sanitize_nickname("a\nb\tc\u{7}"), "a b c");
+        assert_eq!(strip_hidden_text("one\r\ntwo"), "one  two");
         assert_eq!(sanitize_nickname("\u{1B}]0;title\u{7}Neo"), "Neo");
         assert_eq!(sanitize_nickname(" \u{2066}\u{200B} "), "");
         assert_eq!(sanitize_nickname("Ana María"), "Ana María");
