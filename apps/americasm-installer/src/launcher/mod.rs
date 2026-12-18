@@ -128,6 +128,9 @@ pub enum Page {
     Detail,
     Direct,
     Settings,
+    Graphics,
+    Controls,
+    Performance,
 }
 
 /// The page the launcher opens on: the server list, or Home until the setup checklist there has
@@ -443,6 +446,14 @@ pub struct State {
     cache_scan_rx: Receiver<(u64, LocalResourceCacheIndex)>,
     cache_scan_gen: u64,
     pub series_s: bool,
+    /// Graphics and Performance choices, and the Controls page's keys (read from the player's
+    /// data folder when one of those pages opens).
+    pub launch: americasm_installer::launch_settings::LaunchSettings,
+    pub keybinds: americasm_installer::keybind_file::Keybinds,
+    /// The action whose key is being picked (the next key press sets it).
+    pub bind_capture: Option<String>,
+    pub bind_note: Option<String>,
+    prefs_loaded: bool,
     /// The player follows the experimental update channel.
     pub experimental: bool,
     /// The player's answer to "send anonymous bug reports?" (Ask shows the popup).
@@ -661,6 +672,11 @@ impl State {
             cache_scan_rx,
             cache_scan_gen: 0,
             series_s,
+            launch: americasm_installer::launch_settings::LaunchSettings::default(),
+            keybinds: americasm_installer::keybind_file::Keybinds::load(std::path::Path::new("")),
+            bind_capture: None,
+            bind_note: None,
+            prefs_loaded: false,
             experimental: read_update_channel() == UpdateChannel::Experimental,
             // Tests must not read this machine's answer: the one-time popup would cover the page.
             bug_consent: if cfg!(test) {
@@ -1812,6 +1828,11 @@ impl State {
             return;
         }
         self.page = page;
+        if matches!(page, Page::Graphics | Page::Controls | Page::Performance) {
+            self.prefs_loaded = false;
+            self.bind_capture = None;
+            self.bind_note = None;
+        }
         self.page_t = 0.0;
         self.anim.forget_rows();
         if self.focus.as_ref().is_some_and(Id::is_input) {
@@ -1955,6 +1976,11 @@ impl State {
 
     /// Esc: leave a text box, else leave the server page, else clear the search.
     pub fn on_escape(&mut self) {
+        if self.bind_capture.take().is_some() {
+            self.bind_note = None;
+            self.invalidate();
+            return;
+        }
         if self.focus.as_ref().is_some_and(Id::is_input) {
             self.focus = None;
         } else if self.page == Page::Detail {
@@ -2651,6 +2677,98 @@ impl State {
         self.invalidate();
     }
 
+    /// `<data-mp>` of the install this launcher manages: where the game keeps its settings.
+    fn data_mp_dir(&self) -> Option<PathBuf> {
+        let target = self.target_dir.as_deref()?;
+        Some(
+            resolve_effective_launch_settings(target, true)
+                .appdata_layout
+                .map_or_else(
+                    || target.join(americasm_installer::DATA_MP_SUBDIR),
+                    |l| l.data_mp_dir,
+                ),
+        )
+    }
+
+    /// Reads the saved choices the first time a page that shows them is painted (and again after
+    /// the install folder changes).
+    pub fn refresh_launch_prefs(&mut self) {
+        if self.prefs_loaded {
+            return;
+        }
+        self.prefs_loaded = true;
+        if let Some(dir) = self.data_mp_dir() {
+            self.launch = americasm_installer::launch_settings::LaunchSettings::load(&dir.join("config"));
+            self.keybinds = americasm_installer::keybind_file::Keybinds::load(&dir);
+        }
+    }
+
+    fn save_launch_prefs(&mut self) {
+        let Some(dir) = self.data_mp_dir() else {
+            self.toast("Set up AmericasM first, then these choices can be saved.", ToastKind::Error);
+            return;
+        };
+        if self.launch.save(&dir.join("config")).is_err() {
+            self.toast("Couldn't save the choice.", ToastKind::Error);
+        }
+    }
+
+    fn save_keybinds(&mut self) {
+        if self.keybinds.save().is_err() {
+            self.toast("Couldn't save the keys.", ToastKind::Error);
+        }
+    }
+
+    fn choose_option(&mut self, option: u8, choice: usize) {
+        self.launch.choose(option, choice);
+        self.save_launch_prefs();
+    }
+
+    fn choose_preset(&mut self, index: usize) {
+        use americasm_installer::launch_settings::Preset;
+        if let Some(p) = Preset::ALL.get(index).copied() {
+            self.launch = self.launch.with_preset(p);
+            self.save_launch_prefs();
+        }
+    }
+
+    /// A key press while a bind waits for its key.
+    fn bind_key_pressed(&mut self, vk: u32) {
+        let Some(action) = self.bind_capture.clone() else {
+            return;
+        };
+        if vk == 0x1B {
+            self.bind_capture = None;
+            self.bind_note = None;
+            return;
+        }
+        // Shift, Ctrl, Alt alone are bound by their left/right names only.
+        let vk = match vk {
+            0x10 => {
+                if unsafe { GetKeyState(0xA1) } < 0 { 0xA1 } else { 0xA0 }
+            }
+            0x11 => {
+                if unsafe { GetKeyState(0xA3) } < 0 { 0xA3 } else { 0xA2 }
+            }
+            0x12 => {
+                if unsafe { GetKeyState(0xA5) } < 0 { 0xA5 } else { 0xA4 }
+            }
+            other => other,
+        };
+        let Some(name) = americasm_installer::keybind_file::key_for_vk(vk) else {
+            self.bind_note = Some("That key can't be used for a bind. Try another, or Esc to cancel.".to_owned());
+            return;
+        };
+        match self.keybinds.set(&action, &name) {
+            Ok(()) => {
+                self.bind_capture = None;
+                self.bind_note = None;
+                self.save_keybinds();
+            }
+            Err(e) => self.bind_note = Some(e.to_string()),
+        }
+    }
+
     fn set_experimental(&mut self, on: bool) {
         let channel = if on {
             UpdateChannel::Experimental
@@ -3142,6 +3260,34 @@ impl State {
                 self.connect(&t);
             }
             Id::SeriesToggle => self.set_series_s(!self.series_s),
+            Id::Opt(option, choice) => self.choose_option(option, usize::from(choice)),
+            Id::Preset(i) => self.choose_preset(usize::from(i)),
+            Id::GfxDefaults => {
+                let gpu = self.launch.gpu;
+                self.launch = americasm_installer::launch_settings::LaunchSettings {
+                    gpu,
+                    ..Default::default()
+                };
+                self.save_launch_prefs();
+            }
+            Id::BindRow(i) => {
+                self.bind_note = None;
+                let action = self.keybinds.binds().get(i).map(|b| b.action.clone());
+                self.bind_capture = if self.bind_capture == action { None } else { action };
+            }
+            Id::BindReset(i) => {
+                if let Some(a) = self.keybinds.binds().get(i).map(|b| b.action.clone()) {
+                    self.keybinds.reset(&a);
+                    self.bind_note = None;
+                    self.save_keybinds();
+                }
+            }
+            Id::BindResetAll => {
+                self.keybinds.reset_all();
+                self.bind_capture = None;
+                self.bind_note = None;
+                self.save_keybinds();
+            }
             Id::ExperimentalToggle => self.set_experimental(!self.experimental),
             Id::BugReportsToggle => self.set_bug_consent(
                 self.bug_consent != americasm_installer::bug_report::Consent::Yes,
@@ -3837,6 +3983,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             WM_KEYDOWN => {
                 let vk = wparam as u16;
                 let ctrl = GetKeyState(i32::from(VK_CONTROL)) < 0;
+                if st.bind_capture.is_some() {
+                    st.bind_key_pressed(u32::from(vk));
+                    st.invalidate();
+                    return 0;
+                }
                 if st.focus.as_ref().is_some_and(Id::is_input) && st.on_text_key(vk) {
                     return 0;
                 }
@@ -4073,6 +4224,9 @@ mod render_tests {
                 (Page::Detail, "detail", (1280.0, 800.0)),
                 (Page::Direct, "direct", (1280.0, 800.0)),
                 (Page::Settings, "settings", (1280.0, 800.0)),
+                (Page::Graphics, "graphics", (1280.0, 1300.0)),
+                (Page::Controls, "controls", (1280.0, 1000.0)),
+                (Page::Performance, "performance", (1280.0, 900.0)),
                 (Page::Home, "home-full", (1280.0, 2000.0)),
                 (Page::Detail, "detail-full", (1280.0, 1400.0)),
             ] {
@@ -4150,6 +4304,9 @@ mod render_tests {
                 (Page::Detail, "detail"),
                 (Page::Direct, "direct"),
                 (Page::Settings, "settings"),
+                (Page::Graphics, "graphics"),
+                (Page::Controls, "controls"),
+                (Page::Performance, "performance"),
             ] {
                 let path = std::path::Path::new(&out).join(format!("{name}_{tag}.png"));
                 render_offscreen_png(
