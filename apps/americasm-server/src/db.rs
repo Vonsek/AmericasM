@@ -426,7 +426,7 @@ impl ServerDbHandle {
     > {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         {
-            let guard = self.inner.tx.lock().expect("db tx lock");
+            let guard = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .send(DbCommand::LoadPlayerBlocks {
                     server_pubkey: *server_pubkey,
@@ -444,7 +444,7 @@ impl ServerDbHandle {
         // leave a phantom backlog behind. Undone below if the send fails.
         let pending = self.inner.pending_writes.fetch_add(1, Ordering::Relaxed) + 1;
         let send_res = {
-            let guard = self.inner.tx.lock().expect("db tx lock");
+            let guard = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner());
             match guard.try_send(cmd) {
                 Ok(()) => Ok(()),
                 Err(mpsc::TrySendError::Full(cmd)) => {
@@ -501,7 +501,7 @@ impl ServerDbHandle {
     pub fn flush(&self) -> Result<(), String> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         {
-            let guard = self.inner.tx.lock().expect("db tx lock");
+            let guard = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .send(DbCommand::Flush(reply_tx))
                 .map_err(|_| "SQLite WAL worker disconnected".to_owned())?;
@@ -542,7 +542,7 @@ impl DbBridge for ServerDbHandle {
         validate_resource_sql(resource, sql, params.len(), true)?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         {
-            let guard = self.inner.lua_tx.lock().expect("lua db tx lock");
+            let guard = self.inner.lua_tx.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .try_send(LuaDbCommand::Query {
                     resource: resource.to_owned(),
@@ -627,7 +627,7 @@ impl ServerDbHandle {
     pub fn lua_change_column(&self, resource: &str, change: ColumnChange) -> Result<(), String> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         {
-            let guard = self.inner.lua_tx.lock().expect("lua db tx lock");
+            let guard = self.inner.lua_tx.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .try_send(LuaDbCommand::ChangeColumn {
                     resource: resource.to_owned(),
@@ -689,7 +689,7 @@ impl ServerDbHandle {
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         {
-            let guard = self.inner.lua_tx.lock().expect("lua db tx lock");
+            let guard = self.inner.lua_tx.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .try_send(LuaDbCommand::Transaction {
                     resource: resource.to_owned(),
@@ -735,7 +735,7 @@ impl ServerDbHandle {
         validate_resource_sql(resource, sql, params.len(), false)?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         {
-            let guard = self.inner.lua_tx.lock().expect("lua db tx lock");
+            let guard = self.inner.lua_tx.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .try_send(LuaDbCommand::Execute {
                     resource: resource.to_owned(),
@@ -786,7 +786,7 @@ impl KvpBridge for ServerDbHandle {
         let k = validate_kvp_key(key)?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         {
-            let guard = self.inner.lua_tx.lock().expect("lua db tx lock");
+            let guard = self.inner.lua_tx.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .try_send(LuaDbCommand::KvpGet {
                     resource: res,
@@ -821,7 +821,7 @@ impl KvpBridge for ServerDbHandle {
         validate_kvp_value(&value)?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         {
-            let guard = self.inner.lua_tx.lock().expect("lua db tx lock");
+            let guard = self.inner.lua_tx.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .try_send(LuaDbCommand::KvpSet {
                     resource: res,
@@ -856,7 +856,7 @@ impl KvpBridge for ServerDbHandle {
         let k = validate_kvp_key(key)?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         {
-            let guard = self.inner.lua_tx.lock().expect("lua db tx lock");
+            let guard = self.inner.lua_tx.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .try_send(LuaDbCommand::KvpDelete {
                     resource: res,
@@ -890,7 +890,7 @@ impl KvpBridge for ServerDbHandle {
         let pref = validate_kvp_prefix(prefix)?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         {
-            let guard = self.inner.lua_tx.lock().expect("lua db tx lock");
+            let guard = self.inner.lua_tx.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .try_send(LuaDbCommand::KvpList {
                     resource: res,
@@ -1121,10 +1121,10 @@ impl ServerDb {
                 let scripts =
                     crate::pg_script_mirror::PgScriptMirror::spawn(db_path, cfg.clone(), synced)?;
                 script_writes = Some(scripts.writes());
-                *handle.inner.pg_scripts.lock().expect("pg scripts lock") = Some(scripts);
+                *handle.inner.pg_scripts.lock().unwrap_or_else(|e| e.into_inner()) = Some(scripts);
             }
             let mirror = crate::pg_mirror::PgMirror::spawn(db_path, cfg)?;
-            *handle.inner.pg_mirror.lock().expect("pg mirror lock") = Some(mirror);
+            *handle.inner.pg_mirror.lock().unwrap_or_else(|e| e.into_inner()) = Some(mirror);
         }
         let worker_inner = handle.inner.clone();
         let worker = thread::Builder::new()
@@ -1213,7 +1213,7 @@ impl ServerDb {
         if let Some(lua_join) = self.lua_worker.take() {
             self.handle.inner.lua_interrupt.interrupt();
             {
-                let guard = self.handle.inner.lua_tx.lock().expect("lua db tx lock");
+                let guard = self.handle.inner.lua_tx.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.send(LuaDbCommand::Shutdown).is_err() {
                     tracing::warn!("Lua SQLite worker already stopped");
                 }
@@ -1225,7 +1225,7 @@ impl ServerDb {
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let send_ok = {
-            let guard = self.handle.inner.tx.lock().expect("db tx lock");
+            let guard = self.handle.inner.tx.lock().unwrap_or_else(|e| e.into_inner());
             guard.send(DbCommand::Shutdown(reply_tx)).is_ok()
         };
         // A slow disk can take longer than FLUSH_DB_TIMEOUT to flush. The join below waits for
@@ -1259,7 +1259,7 @@ impl ServerDb {
             .inner
             .pg_mirror
             .lock()
-            .expect("pg mirror lock")
+            .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(mut m) = mirror
             && let Err(err) = m.shutdown()
@@ -1271,7 +1271,7 @@ impl ServerDb {
             .inner
             .pg_scripts
             .lock()
-            .expect("pg scripts lock")
+            .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(mut m) = scripts
             && let Err(err) = m.shutdown()
@@ -1816,7 +1816,7 @@ fn commit_writes(
     apply_write_batch(conn, cmds, next_seq)?;
     if let Some(seq) = next_seq {
         *pg_seq = Some(seq);
-        if let Some(m) = inner.pg_mirror.lock().expect("pg mirror lock").as_ref() {
+        if let Some(m) = inner.pg_mirror.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             m.mark(cmds.iter().flat_map(mirror_dirty_of).collect(), seq);
         }
     }
@@ -1936,7 +1936,7 @@ fn mark_legacy_import_done(conn: &Connection, kind: &str) -> Result<(), String> 
 fn worker_loop(conn: Connection, rx: mpsc::Receiver<DbCommand>, inner: Arc<DbHandleInner>) {
     // Counted also while `database_url` is switched off, so the next start with PostgreSQL
     // uploads those changes instead of pulling older rows over them.
-    let pg_seq = if inner.pg_mirror.lock().expect("pg mirror lock").is_some()
+    let pg_seq = if inner.pg_mirror.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         || crate::pg_mirror::was_used(&conn)
     {
         Some(crate::pg_mirror::read_local_seq(&conn))
