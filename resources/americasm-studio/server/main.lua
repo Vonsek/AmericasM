@@ -158,12 +158,39 @@ local function sendState(pid, selected)
     }, { objects = objs, grid = scene.grid or {}, checkpoints = scene.checkpoints or {} })
 end
 
+-- The server's per-area prop cap: warn once each time a spot goes over it.
+local function zoneCheck(pid, s, i)
+    local o = s.scene.objects[i]
+    if o == nil or o.t ~= "p" then
+        return
+    end
+    local r2, n = cfg.zoneRadius * cfg.zoneRadius, 0
+    for _, p in ipairs(s.scene.objects) do
+        if p.t == "p" then
+            local dx, dy, dz = p.x - o.x, p.y - o.y, p.z - o.z
+            if dx * dx + dy * dy + dz * dz <= r2 then
+                n = n + 1
+            end
+        end
+    end
+    if n > cfg.zoneProps then
+        if not s.zoneWarned then
+            s.zoneWarned = true
+            tell(pid, n .. " props within " .. math.floor(cfg.zoneRadius) .. " m here. The server shows at most "
+                .. cfg.zoneProps .. " in one area: spread them out or some will not appear.", "warning")
+        end
+    else
+        s.zoneWarned = false
+    end
+end
+
 -- One object changed (or was added at the end): send just that one, not the whole scene.
 local function sendObject(pid, i)
     local s = sessions[pid]
     if s == nil or s.scene.objects[i] == nil then
         return
     end
+    zoneCheck(pid, s, i)
     s.selected = i
     TriggerClientEvent("studio:obj", pid, {
         scene = s.scene.id,

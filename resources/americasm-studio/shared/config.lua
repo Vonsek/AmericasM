@@ -8,6 +8,10 @@ StudioConfig = {
     -- Most objects in one scene, and in all published scenes together.
     maxObjectsPerScene = 500,
     maxPublishedObjects = 2000,
+    -- The server shows at most 64 props within 160 m of any point in one world; more do not
+    -- appear. Studio warns the builder when a spot gets that crowded (the server's number).
+    zoneProps = 64,
+    zoneRadius = 160.0,
     -- While building you are in your own world from this number up (nobody sees your draft).
     buildBucketBase = 7300,
     -- New objects appear this many metres in front of you.

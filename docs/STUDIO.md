@@ -39,6 +39,8 @@ vote as its own mode, if `americasm-gamemodes` runs.
 **Publish** shows the scene to everyone and keeps it after a restart. **Save** on a published
 scene updates it for everyone. **Take down** removes it. Limits: 500 objects per scene and 2,000
 published objects in total (`shared/config.lua`); the server's own object limit also applies.
+The server shows at most 64 props within 160 m of any point in one world. Studio warns you when a
+spot holds more; spread them out, or the extra ones do not appear.
 
 Scenes are saved in the server database (the resource's key-value store).
 
