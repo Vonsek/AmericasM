@@ -85,7 +85,8 @@ local allowed = exports["americasm-compat-fivem"].IsAceAllowed(source, "admin.me
 | `Compat.TriggerLatentClientEvent(name, target, bps, ...)` | Server | Sends at once (payloads are bounded); the bandwidth cap is ignored. |
 | `Compat.TriggerLatentServerEvent(name, bps, ...)` | Client | Same, client to server. |
 | `Compat.TaskPlayAnim(ped, dict, clip, ..., flag)` / `Compat.ClearPedTasks(ped)` | Client | Local ped only; plays through the synced emote system so other players see it. |
-| `RequestModel`, `HasModelLoaded`, `RequestAnimDict`, `HasAnimDictLoaded` | Client | Installed as ready-at-once globals: assets stream in when used. |
+| `RequestModel`, `HasModelLoaded`, `SetModelAsNoLongerNeeded` | Client | Use the game's model streaming with the game's model key (from the name, or a `GetHashKey` result whose name was seen). An unknown 32-bit hash, or a model still not loaded 10 s after it was asked for, reports loaded, so wait loops never hang. |
+| `RequestAnimDict`, `HasAnimDictLoaded` | Client | Installed as ready-at-once globals: assets stream in when used. |
 | `Compat.InstallGlobals()` | Shared | Opt-in installer for missing global aliases (`Citizen`, `Player`, `Entity`, `LocalPlayer`, `GetPlayers`, `GetPlayerPed`, `IsAceAllowed`). |
 
 See [`docs/MIGRATING_FROM_FIVEM.md`](../../docs/MIGRATING_FROM_FIVEM.md) for the full migration guide.
