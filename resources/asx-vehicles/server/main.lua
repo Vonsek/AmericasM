@@ -396,4 +396,13 @@ exports("GetSpawned", function(plate)
     local st = GetSpawnedVehicleState(car.netId)
     return { netId = car.netId, owner = car.owner, locked = car.locked, pos = st and st.pos or car.pos }
 end)
+exports("SpawnedByNetId", function(netId)
+    netId = tonumber(netId)
+    for plate, car in pairs(spawned) do
+        if car.netId == netId then
+            return { plate = plate, netId = car.netId, owner = car.owner, locked = car.locked, distance = 0 }
+        end
+    end
+    return nil
+end)
 exports("NearestSpawned", function(src, radius) return nearest(tonumber(src) or -1, radius) end)

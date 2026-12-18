@@ -1183,7 +1183,15 @@ lib.callback.register("asx:inventory:trunk", function(src)
     end
     local inCar = IsPlayerInVehicle(src) == true
     local T = inCar and ASXInventoryConfig.glovebox or ASXInventoryConfig.trunk
+    -- The glovebox belongs to the car the player really sits in, not to whatever is closest.
+    local seatNetId = inCar and type(GetPlayerVehicle) == "function" and tonumber(GetPlayerVehicle(src)) or nil
+    if inCar and (seatNetId == nil or seatNetId <= 0) then
+        return { ok = false, error = "no vehicle close enough" }
+    end
     local found, car = pcall(function()
+        if inCar then
+            return exports["asx-vehicles"]:SpawnedByNetId(seatNetId)
+        end
         return exports["asx-vehicles"]:NearestSpawned(src, T.reach)
     end)
     if not found or type(car) ~= "table" or type(car.plate) ~= "string" then
