@@ -143,7 +143,8 @@ exports.ox_target:addBoxZone({
 - A function can call back into a resource that is still running (resource A calls B, B calls A's function).
 - When the owning resource stops, calling the function fails with `resource <name> stopped`. Errors name the resource: `function of resource 'my-shop' failed: ...`.
 - Functions never go over the network: `TriggerServerEvent`, `TriggerClientEvent`, state bags and callbacks still refuse them, as in FiveM.
-- Lua and Node.js share this: a Node resource (listed in `allow_node_resources`) can pass a JavaScript function to a Lua export or event and call a Lua function it is given, as in FiveM. The sandboxed JavaScript subset (`runtime = "js"`) still receives the reference as a table `{ __cfx_functionReference = "..." }` and can't call it.
+- Lua and JavaScript share this. Client `.js` scripts pass functions both ways, to Lua and to other JavaScript resources. A Node resource (listed in `allow_node_resources`) can pass a JavaScript function to a Lua export or event and call a Lua function it is given, as in FiveM.
+- The sandboxed server JavaScript subset (`runtime = "js"`) can call a Lua function it is given (several return values come back as an array) and hand it on to another export. It can't pass its own functions out yet: they arrive as `null`.
 
 ---
 

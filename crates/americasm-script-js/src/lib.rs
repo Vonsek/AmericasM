@@ -28,10 +28,11 @@ use americasm_scripting::{
 };
 
 pub use eval::{
-    ExportBridge, JsHostFunc, JsSandboxConfig, JsValue, js_to_script_value, script_to_js_value,
+    ExportBridge, FUNC_REF_EXPORT, FUNC_REF_KEY, FuncRefClaimer, FuncRefKeep, JsFuncRef,
+    JsHostFunc, JsSandboxConfig, JsValue, js_to_script_value, script_to_js_value,
 };
 
-use eval::JsResourceVm;
+use eval::{ClaimerGuard, JsResourceVm};
 use parser::parse_program;
 
 /// Sandboxed JS-subset [`ScriptRuntime`] managing isolated per-resource VMs.
@@ -42,6 +43,8 @@ pub struct JsScriptRuntime {
     metrics: BTreeMap<String, ResourceMetrics>,
     typed_events: TypedEventRegistry,
     canceled_any: bool,
+    /// Holds function references of other runtimes while JS values keep them.
+    func_ref_claimer: Option<FuncRefClaimer>,
 }
 
 impl JsScriptRuntime {
@@ -53,7 +56,14 @@ impl JsScriptRuntime {
             vms: BTreeMap::new(),
             metrics: BTreeMap::new(),
             typed_events: TypedEventRegistry::new(),
+            func_ref_claimer: None,
         }
+    }
+
+    /// Sets how function references from other runtimes (`{ __cfx_functionReference }`) are
+    /// held: while a JS value keeps one, the claim returned here is kept alive.
+    pub fn set_func_ref_claimer(&mut self, claimer: FuncRefClaimer) {
+        self.func_ref_claimer = Some(claimer);
     }
 
     pub fn typed_events(&self) -> &TypedEventRegistry {
@@ -95,6 +105,7 @@ impl JsScriptRuntime {
         host: &dyn ScriptHostApi,
         mut bridge: Option<&mut dyn ExportBridge>,
     ) -> Result<(), ScriptError> {
+        let _claim = ClaimerGuard::enter(self.func_ref_claimer.as_ref());
         let name = res.name().to_owned();
         self.typed_events
             .register_resource(&name, &res.manifest.events)?;
@@ -210,6 +221,7 @@ impl JsScriptRuntime {
         host: &dyn ScriptHostApi,
         mut bridge: Option<&mut dyn ExportBridge>,
     ) -> Result<(), ScriptError> {
+        let _claim = ClaimerGuard::enter(self.func_ref_claimer.as_ref());
         // Automatically validate network events against any declared typed schema BEFORE
         // invoking any JS handler. Untyped events pass through unchanged.
         let validated: Option<ValidatedTypedEvent> = if ev.source.is_some() {
@@ -327,6 +339,7 @@ impl JsScriptRuntime {
         host: &dyn ScriptHostApi,
         mut bridge: Option<&mut dyn ExportBridge>,
     ) -> Result<ScriptValue, ScriptError> {
+        let _claim = ClaimerGuard::enter(self.func_ref_claimer.as_ref());
         let vm = self
             .vms
             .get_mut(resource)
@@ -355,6 +368,7 @@ impl JsScriptRuntime {
         host: &dyn ScriptHostApi,
         mut bridge: Option<&mut dyn ExportBridge>,
     ) -> Result<(), ScriptError> {
+        let _claim = ClaimerGuard::enter(self.func_ref_claimer.as_ref());
         let mut first_err = None;
         for (name, vm) in &mut self.vms {
             if vm.pending_timers() == 0 {

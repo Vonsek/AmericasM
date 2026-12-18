@@ -131,7 +131,7 @@ pub(crate) fn purge_resource(refs: &SharedFuncRefs, resource: &str) {
 }
 
 /// Releases one reference when the proxy holding it is collected.
-struct Release {
+pub(crate) struct Release {
     refs: SharedFuncRefs,
     id: u64,
 }
@@ -283,6 +283,34 @@ impl FuncRefScope {
     }
 }
 
+/// Takes a hold on reference `reference` (`"<resource>:<id>"`) for a holder outside Lua (a
+/// JavaScript value): it stays callable until the returned guard drops. `None` if unknown.
+pub(crate) fn claim(refs: &SharedFuncRefs, reference: &str) -> Option<Release> {
+    let (_, id) = parse_ref_str(reference)?;
+    let mut r = refs.lock_recover();
+    let e = r.entries.get_mut(&id)?;
+    e.proxies += 1;
+    Some(Release {
+        refs: Arc::clone(refs),
+        id,
+    })
+}
+
+/// The owner resource and function of reference `reference`, if it is alive.
+pub(crate) fn lookup(refs: &SharedFuncRefs, reference: &str) -> Option<(Arc<str>, Function)> {
+    let (_, id) = parse_ref_str(reference)?;
+    let r = refs.lock_recover();
+    let e = r.entries.get(&id)?;
+    Some((Arc::clone(&e.resource), e.func.clone()))
+}
+
+/// `(owner resource, id)` of a reference string `"<resource>:<id>"`.
+pub(crate) fn parse_ref_str(s: &str) -> Option<(String, u64)> {
+    let (res, hex) = s.rsplit_once(':')?;
+    let id = u64::from_str_radix(hex, 16).ok()?;
+    Some((res.to_owned(), id))
+}
+
 /// `(owner resource, id)` of a function reference map.
 fn parse_ref(map: &BTreeMap<String, ScriptValue>) -> Option<(String, u64)> {
     if map.len() != 1 {
@@ -291,7 +319,5 @@ fn parse_ref(map: &BTreeMap<String, ScriptValue>) -> Option<(String, u64)> {
     let ScriptValue::Str(s) = map.get(FUNC_REF_KEY)? else {
         return None;
     };
-    let (res, hex) = s.rsplit_once(':')?;
-    let id = u64::from_str_radix(hex, 16).ok()?;
-    Some((res.to_owned(), id))
+    parse_ref_str(s)
 }

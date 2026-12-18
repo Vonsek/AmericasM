@@ -16,7 +16,7 @@ use americasm_proto::{
 use americasm_resources::{
     ManifestDiff, ResourceBundle, ResourceCatalog, ResourceError, Semver, parse_resource_toml,
 };
-use americasm_script_js::{JsSandboxConfig, JsScriptRuntime};
+use americasm_script_js::{FUNC_REF_EXPORT, JsSandboxConfig, JsScriptRuntime};
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::LuaSandboxConfig;
 use americasm_script_wasm::{WasmSandboxConfig, WasmScriptRuntime};
@@ -225,6 +225,35 @@ impl TypeScriptStep {
 
 /// Name a Lua export sees as `GetInvokingResource()` for a cross-runtime call: the calling
 /// JS/WASM resource, or the runtime tag (`@js` / `@wasm`) if the runtime did not name one.
+/// The server's sandboxed JavaScript runtime; Lua function references it receives stay alive
+/// while JavaScript holds them.
+fn js_runtime_for(lua: &LuaScriptRuntime) -> JsScriptRuntime {
+    let mut js = JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default());
+    let claim = lua.func_ref_claimer();
+    js.set_func_ref_claimer(std::sync::Arc::new(move |r: &str| {
+        claim(r).map(|c| std::sync::Arc::new(c) as americasm_script_js::FuncRefKeep)
+    }));
+    js
+}
+
+/// A JavaScript call of a Lua function reference (`reference` = `"<resource>:<id>"`): every
+/// value the function returned, as one value (none: null, several: an array).
+fn call_lua_func_ref(
+    lua_rt: &mut LuaScriptRuntime,
+    caller: &str,
+    reference: &str,
+    args: Vec<ScriptValue>,
+    host: &dyn ScriptHostApi,
+) -> Result<ScriptValue, ScriptError> {
+    let mut out =
+        lua_rt.call_func_ref(Some(bridge_invoker(caller, "@js")), reference, args, host)?;
+    Ok(match out.len() {
+        0 => ScriptValue::Null,
+        1 => out.swap_remove(0),
+        _ => ScriptValue::Array(out),
+    })
+}
+
 fn bridge_invoker<'a>(caller: &'a str, runtime_tag: &'a str) -> &'a str {
     if caller.is_empty() {
         runtime_tag
@@ -347,11 +376,13 @@ impl ResourceManager {
         );
         let mut catalog = ResourceCatalog::new(&resources_dir);
         catalog.set_prepare(typescript.clone().catalog_step());
+        let runtime = LuaScriptRuntime::new(ScriptSide::Server, sandbox);
+        let js_runtime = js_runtime_for(&runtime);
         Self {
             catalog,
-            runtime: LuaScriptRuntime::new(ScriptSide::Server, sandbox),
+            runtime,
             script_ms_remainder: 0,
-            js_runtime: JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default()),
+            js_runtime,
             wasm_runtime: WasmScriptRuntime::new(ScriptSide::Server, WasmSandboxConfig::default()),
             node_resources: BTreeSet::new(),
             node_for_typescript,
@@ -438,6 +469,9 @@ impl ResourceManager {
             let runtimes = &self.resource_runtimes;
             let mut bridge =
                 |caller: &str, target_res: &str, export_name: &str, args: Vec<ScriptValue>| {
+                    if export_name == FUNC_REF_EXPORT {
+                        return call_lua_func_ref(lua_rt, caller, target_res, args, host);
+                    }
                     match runtimes
                         .get(target_res)
                         .copied()
@@ -545,6 +579,9 @@ impl ResourceManager {
                 let runtimes = &self.resource_runtimes;
                 let mut bridge =
                     |caller: &str, target_res: &str, export_name: &str, args: Vec<ScriptValue>| {
+                        if export_name == FUNC_REF_EXPORT {
+                            return call_lua_func_ref(lua_rt, caller, target_res, args, host);
+                        }
                         match runtimes
                             .get(target_res)
                             .copied()
@@ -1638,6 +1675,9 @@ impl ResourceManager {
         let runtimes = &self.resource_runtimes;
         let mut bridge =
             |caller: &str, target_res: &str, export_name: &str, args: Vec<ScriptValue>| {
+                if export_name == FUNC_REF_EXPORT {
+                    return call_lua_func_ref(lua_rt, caller, target_res, args, host);
+                }
                 match runtimes
                     .get(target_res)
                     .copied()
@@ -1690,6 +1730,9 @@ impl ResourceManager {
                                   target_res: &str,
                                   export_name: &str,
                                   cb_args: Vec<ScriptValue>| {
+                    if export_name == FUNC_REF_EXPORT {
+                        return call_lua_func_ref(lua_rt, caller, target_res, cb_args, host);
+                    }
                     match runtimes
                         .get(target_res)
                         .copied()

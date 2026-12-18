@@ -619,3 +619,87 @@ exports("getSeen", function() return seen end)
 
     let _ = fs::remove_dir_all(&root);
 }
+
+/// FiveM function references in the sandboxed JS runtime: a Lua function a JS resource gets
+/// (an export result here) is callable from JS, keeps its owner's state, returns every value,
+/// can be handed on to another Lua export, stays alive while JS holds it, and fails by name
+/// once its resource stops.
+#[test]
+fn js_calls_lua_function_references() {
+    let root = temp_resources_root("funcref");
+    let lua_dir = root.join("lua_lib");
+    fs::create_dir_all(&lua_dir).unwrap();
+    fs::write(
+        lua_dir.join("resource.toml"),
+        "[resource]\napi_version = 2\nname = \"lua_lib\"\nversion = \"1.0.0\"\n\n[scripts]\nserver = [\"main.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        lua_dir.join("main.lua"),
+        r#"
+local count = 0
+exports('makeCounter', function()
+    return function(n) count = count + n; return count, GetInvokingResource() end
+end)
+exports('run', function(fn) local c = fn(100); return c end)
+"#,
+    )
+    .unwrap();
+    let js_dir = root.join("js_user");
+    fs::create_dir_all(&js_dir).unwrap();
+    fs::write(
+        js_dir.join("resource.toml"),
+        "[resource]\napi_version = 2\nname = \"js_user\"\nversion = \"1.0.0\"\nruntime = \"js\"\n\n[scripts]\nserver = [\"main.js\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        js_dir.join("main.js"),
+        r#"
+let counter = null;
+exports.register("get", () => { counter = exports.call("lua_lib", "makeCounter"); return 1; });
+exports.register("bump", (n) => counter(n));
+exports.register("handBack", () => exports.call("lua_lib", "run", counter));
+exports.register("drop", () => { counter = null; return 1; });
+"#,
+    )
+    .unwrap();
+
+    let mut rm = ResourceManager::new(&root, LuaSandboxConfig::default());
+    let (discovered, errs) = rm.refresh();
+    assert_eq!(discovered, 2, "manifest errors: {errs:?}");
+    rm.start("lua_lib").unwrap();
+    rm.start("js_user").unwrap();
+
+    rm.call_export("js_user", "get", vec![]).unwrap();
+    assert_eq!(rm.runtime().function_ref_count(), 1);
+    assert_eq!(
+        rm.call_export("js_user", "bump", vec![ScriptValue::Int(2)])
+            .unwrap(),
+        ScriptValue::Array(vec![
+            ScriptValue::Int(2),
+            ScriptValue::Str("js_user".to_owned())
+        ]),
+        "several results come back as an array; the caller is the JS resource"
+    );
+    assert_eq!(
+        rm.call_export("js_user", "handBack", vec![]).unwrap(),
+        ScriptValue::Int(102),
+        "a reference JS passes back to Lua is the same function"
+    );
+    rm.call_export("js_user", "drop", vec![]).unwrap();
+    rm.runtime().collect_garbage();
+    assert_eq!(
+        rm.runtime().function_ref_count(),
+        0,
+        "the reference is released once JS lets go of it"
+    );
+
+    rm.call_export("js_user", "get", vec![]).unwrap();
+    rm.stop("lua_lib").unwrap();
+    let err = rm
+        .call_export("js_user", "bump", vec![ScriptValue::Int(1)])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("lua_lib stopped"), "{err}");
+    let _ = fs::remove_dir_all(&root);
+}

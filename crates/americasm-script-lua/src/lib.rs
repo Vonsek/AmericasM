@@ -21,6 +21,9 @@ mod natives_lua;
 mod discord_lua;
 mod gearbox_lua;
 mod cfx_host_lua;
+/// A hold on a function reference (see [`LuaScriptRuntime::claim_func_ref`]).
+pub struct FuncRefClaim(#[allow(dead_code)] func_ref::Release);
+
 pub use cfx_host_lua::{CFX_HOST_NATIVES, CfxArg, CfxDefault, CfxHost, CfxNativeSpec};
 mod ped_audio_lua;
 pub use gearbox_lua::{GearboxState, MAX_GEAR_RATIO, VehicleGearboxHost};
@@ -1630,6 +1633,29 @@ impl ResourceVm {
                     message: e.to_string(),
                 })?
         };
+        let what = format!("export '{}:{export_name}'", self.name);
+        self.call_function_multi(invoker, func, &what, args)
+    }
+
+    /// Runs function reference `reference` (one of this resource's functions) for another
+    /// runtime, as [`Self::call_registered_export_multi`] runs an export.
+    fn call_func_ref_multi(
+        &mut self,
+        invoker: Option<&str>,
+        func: Function,
+        args: &[ScriptValue],
+    ) -> Result<Vec<ScriptValue>, ScriptError> {
+        let what = format!("function of resource '{}'", self.name);
+        self.call_function_multi(invoker, func, &what, args)
+    }
+
+    fn call_function_multi(
+        &mut self,
+        invoker: Option<&str>,
+        func: Function,
+        what: &str,
+        args: &[ScriptValue],
+    ) -> Result<Vec<ScriptValue>, ScriptError> {
         let mut lua_args = MultiValue::new();
         for a in args {
             let lv = self.refs.to_lua(&self.lua, a).map_err(|e| ScriptError::Runtime {
@@ -1649,10 +1675,10 @@ impl ResourceVm {
         let tripped = self.watchdog.tripped();
         self.record_sample("export", elapsed, warned, tripped);
 
-        // A failed export names itself, so the caller (any runtime) sees which call failed.
+        // A failed call names itself, so the caller (any runtime) sees which call failed.
         let failed = |message: String| ScriptError::Runtime {
             resource: self.name.clone(),
-            message: format!("export '{}:{export_name}' failed: {message}", self.name),
+            message: format!("{what} failed: {message}"),
         };
         match res {
             Ok(values) => values
@@ -1904,6 +1930,72 @@ impl LuaScriptRuntime {
             let _ = vm.lua.gc_collect();
             let _ = vm.lua.gc_collect();
         }
+    }
+
+    /// Keeps function reference `reference` (`"<resource>:<id>"`, minted by this runtime)
+    /// callable while the returned value lives; for holders outside Lua such as the JavaScript
+    /// runtime. `None` if the reference is unknown or its resource stopped.
+    pub fn claim_func_ref(&self, reference: &str) -> Option<FuncRefClaim> {
+        func_ref::claim(&self.func_refs, reference).map(FuncRefClaim)
+    }
+
+    /// A claimer for other runtimes: [`Self::claim_func_ref`] without borrowing the runtime.
+    pub fn func_ref_claimer(
+        &self,
+    ) -> impl Fn(&str) -> Option<FuncRefClaim> + Send + Sync + 'static {
+        let refs = Arc::clone(&self.func_refs);
+        move |reference: &str| func_ref::claim(&refs, reference).map(FuncRefClaim)
+    }
+
+    /// Calls function reference `reference` (a Lua function another resource was given) from
+    /// another runtime and returns every value it returned.
+    pub fn call_func_ref(
+        &mut self,
+        invoker: Option<&str>,
+        reference: &str,
+        args: Vec<ScriptValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<Vec<ScriptValue>, ScriptError> {
+        let owner_hint = func_ref::parse_ref_str(reference)
+            .map(|(r, _)| r)
+            .unwrap_or_else(|| reference.to_owned());
+        let (owner, func) = func_ref::lookup(&self.func_refs, reference).ok_or_else(|| {
+            ScriptError::Runtime {
+                resource: owner_hint.clone(),
+                message: format!(
+                    "cannot call a function of resource '{owner_hint}': resource {owner_hint} stopped"
+                ),
+            }
+        })?;
+        self.bridge.lock_recover().sync_from_host(host);
+        let vm_arc = self
+            .vms
+            .lock_recover()
+            .get(&*owner)
+            .cloned()
+            .ok_or_else(|| ScriptError::ResourceNotLoaded(owner.to_string()))?;
+        let now = self.watchdog_now();
+        let (res, quarantine_history) = {
+            let mut vm = vm_arc.lock().expect("vm lock");
+            vm.regs.lock_recover().refill_db_calls();
+            let res = vm.call_func_ref_multi(invoker, func, &args);
+            let quarantine_history = if let Err(ScriptError::WatchdogTimeout {
+                elapsed_us,
+                budget_us,
+                ..
+            }) = &res
+            {
+                vm.record_watchdog_strike("function reference", *elapsed_us, *budget_us, now)
+            } else {
+                None
+            };
+            (res, quarantine_history)
+        };
+        if let Some(history) = quarantine_history {
+            self.quarantine_resource_with_history(&owner, Some(host), Some(&history));
+        }
+        self.bridge.lock_recover().flush_to_host(host)?;
+        res
     }
 
     /// Function references alive in this runtime (all resources).

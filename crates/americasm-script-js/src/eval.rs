@@ -118,12 +118,75 @@ pub struct JsFunc {
 
 /// Strings, arrays and objects share their heap data, so copying a value is O(1); arrays and
 /// Host-provided callback handle callable from sandboxed JS (e.g. `playerConnecting` deferrals).
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum JsHostFunc {
     DeferralKick(u64),
     DeferralDefer(u64),
     DeferralUpdate(u64),
     DeferralDone(u64),
+    /// A function of another resource (a FiveM function reference), called through the
+    /// export bridge.
+    FuncRef(Arc<JsFuncRef>),
+}
+
+/// Map key of a function reference, as FiveM's JavaScript runtime names it.
+pub const FUNC_REF_KEY: &str = "__cfx_functionReference";
+
+/// Export name the bridge receives for a call of a function reference: the bridge's resource
+/// argument is then the reference (`"<resource>:<id>"`), not a resource name.
+pub const FUNC_REF_EXPORT: &str = "\0funcref";
+
+/// Something that keeps a function reference callable while a JS value holds it.
+pub type FuncRefKeep = Arc<dyn std::any::Any + Send + Sync>;
+
+/// Takes a hold on a function reference received from another runtime (`None`: unknown there).
+pub type FuncRefClaimer = Arc<dyn Fn(&str) -> Option<FuncRefKeep> + Send + Sync>;
+
+/// A function reference held by JS. While any copy is alive, the owner keeps the function.
+pub struct JsFuncRef {
+    pub reference: Arc<str>,
+    _keep: Option<FuncRefKeep>,
+}
+
+impl std::fmt::Debug for JsFuncRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "JsFuncRef({})", self.reference)
+    }
+}
+
+impl PartialEq for JsFuncRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.reference == other.reference
+    }
+}
+
+thread_local! {
+    static CLAIMER: std::cell::RefCell<Option<FuncRefClaimer>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sets the claimer [`script_to_js_value`] uses on this thread until the guard drops.
+pub(crate) struct ClaimerGuard(Option<FuncRefClaimer>);
+
+impl ClaimerGuard {
+    pub(crate) fn enter(claimer: Option<&FuncRefClaimer>) -> Self {
+        Self(CLAIMER.with(|c| c.replace(claimer.cloned())))
+    }
+}
+
+impl Drop for ClaimerGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        CLAIMER.with(|c| *c.borrow_mut() = prev);
+    }
+}
+
+/// The JS value of function reference `reference` (claimed, when a claimer is set).
+fn func_ref_value(reference: &str) -> JsValue {
+    let keep = CLAIMER.with(|c| c.borrow().as_ref().and_then(|claim| claim(reference)));
+    JsValue::HostFunc(JsHostFunc::FuncRef(Arc::new(JsFuncRef {
+        reference: Arc::from(reference),
+        _keep: keep,
+    })))
 }
 
 /// objects are copied on write (`Arc::make_mut`) only while another value still shares them.
@@ -212,6 +275,14 @@ impl JsValue {
 
 pub fn js_to_script_value(val: &JsValue) -> Result<ScriptValue, ScriptError> {
     match val {
+        JsValue::HostFunc(JsHostFunc::FuncRef(r)) => {
+            let mut m = BTreeMap::new();
+            m.insert(
+                FUNC_REF_KEY.to_owned(),
+                ScriptValue::Str(r.reference.to_string()),
+            );
+            Ok(ScriptValue::Map(m))
+        }
         JsValue::Null | JsValue::Func(_) | JsValue::HostFunc(_) => Ok(ScriptValue::Null),
         JsValue::Bool(b) => Ok(ScriptValue::Bool(*b)),
         JsValue::Int(n) => Ok(ScriptValue::Int(*n)),
@@ -245,6 +316,14 @@ pub fn script_to_js_value(val: &ScriptValue) -> JsValue {
         ScriptValue::Array(items) => {
             JsValue::Array(Arc::new(items.iter().map(script_to_js_value).collect()))
         }
+        ScriptValue::Map(map) if map.len() == 1 => match map.get(FUNC_REF_KEY) {
+            Some(ScriptValue::Str(r)) => func_ref_value(r),
+            _ => JsValue::Object(Arc::new(
+                map.iter()
+                    .map(|(k, v)| (k.clone(), script_to_js_value(v)))
+                    .collect(),
+            )),
+        },
         ScriptValue::Map(map) => JsValue::Object(Arc::new(
             map.iter()
                 .map(|(k, v)| (k.clone(), script_to_js_value(v)))
@@ -1498,7 +1577,7 @@ impl JsResourceVm {
                             return self.invoke_func(&func, args, host, bridge);
                         }
                         Some(JsValue::HostFunc(hf)) => {
-                            return self.invoke_host_func(hf, args, host);
+                            return self.invoke_host_func(hf, args, host, bridge);
                         }
                         _ => {}
                     }
@@ -1518,7 +1597,7 @@ impl JsResourceVm {
         }
         match func_val {
             JsValue::Func(func) => self.invoke_func(&func, args, host, bridge),
-            JsValue::HostFunc(hf) => self.invoke_host_func(hf, args, host),
+            JsValue::HostFunc(hf) => self.invoke_host_func(hf, args, host, bridge),
             _ => Err(ScriptError::Runtime {
                 resource: self.resource.clone(),
                 message: "attempted to call a non-function value".to_owned(),
@@ -2252,6 +2331,7 @@ impl JsResourceVm {
         hf: JsHostFunc,
         args: Vec<JsValue>,
         host: &dyn ScriptHostApi,
+        bridge: &mut Option<&mut dyn ExportBridge>,
     ) -> Result<JsValue, ScriptError> {
         fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
             if s.len() <= max_bytes {
@@ -2265,6 +2345,29 @@ impl JsResourceVm {
         }
 
         match hf {
+            JsHostFunc::FuncRef(r) => {
+                let mut sv_args = Vec::with_capacity(args.len());
+                for a in &args {
+                    self.charge_copy(a)?;
+                    sv_args.push(js_to_script_value(a)?);
+                }
+                let Some(cb) = bridge.as_deref_mut() else {
+                    return Err(ScriptError::Runtime {
+                        resource: self.resource.clone(),
+                        message: format!(
+                            "function reference '{}' can't be called here",
+                            r.reference
+                        ),
+                    });
+                };
+                let out = cb.call_cross_runtime_export(
+                    &self.resource,
+                    &r.reference,
+                    FUNC_REF_EXPORT,
+                    sv_args,
+                )?;
+                Ok(script_to_js_value(&out))
+            }
             JsHostFunc::DeferralKick(token) => {
                 let raw = args
                     .first()

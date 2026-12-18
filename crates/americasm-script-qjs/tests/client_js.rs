@@ -191,3 +191,79 @@ fn without_a_loader_client_javascript_is_refused_plainly() {
     assert!(err.contains("client JavaScript"), "{err}");
     let _ = fs::remove_dir_all(dir);
 }
+
+/// FiveM function references between client resources: a JavaScript function handed to
+/// another resource's export (an ox_target-style option) runs later in its own resource; a Lua
+/// function returned to JavaScript is callable; JavaScript to JavaScript works too.
+#[test]
+fn functions_cross_resources_between_javascript_and_lua() {
+    let (dir_ui, ui) = resource(
+        "fr_ui",
+        "fr_ui",
+        &[(
+            "client/ui.lua",
+            r#"
+local options = {}
+exports("addOption", function(opt) options[#options + 1] = opt end)
+exports("select", function(i) return options[i].onSelect({ id = i }) end)
+exports("getFormatter", function(prefix)
+    return function(s) return prefix .. s end
+end)
+"#,
+        )],
+    );
+    let (dir_lib, lib) = resource(
+        "fr_jslib",
+        "fr_jslib",
+        &[(
+            "client/lib.js",
+            r#"
+exports("adder", (base) => (n) => base + n);
+"#,
+        )],
+    );
+    let (dir_js, js) = resource(
+        "fr_js",
+        "fr_js",
+        &[(
+            "client/main.js",
+            r#"
+let picked = 0;
+exports.fr_ui.addOption({ label: "Open", onSelect: (data) => { picked = data.id; return "picked " + data.id; } });
+const fmt = exports.fr_ui.getFormatter("> ");
+console.log(fmt("hello"));
+const add5 = exports.fr_jslib.adder(5);
+console.log("add5", add5(2));
+exports("picked", () => picked);
+"#,
+        )],
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = runtime();
+    rt.load_resource(&ui, &host).unwrap();
+    rt.load_resource(&lib, &host).unwrap();
+    rt.load_resource(&js, &host).unwrap();
+    rt.tick(16, &host).unwrap();
+    assert_eq!(
+        rt.call_export("fr_ui", "select", vec![ScriptValue::Int(1)], &host)
+            .unwrap(),
+        ScriptValue::Str("picked 1".to_owned())
+    );
+    assert_eq!(
+        rt.call_export("fr_js", "picked", vec![], &host).unwrap(),
+        ScriptValue::Int(1)
+    );
+    let logs = texts(&host);
+    for want in ["> hello", "add5 7"] {
+        assert!(logs.iter().any(|l| l == want), "missing {want:?} in {logs:?}");
+    }
+    rt.unload_resource("fr_js").unwrap();
+    let err = rt
+        .call_export("fr_ui", "select", vec![ScriptValue::Int(1)], &host)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("fr_js stopped"), "{err}");
+    for d in [dir_ui, dir_lib, dir_js] {
+        let _ = fs::remove_dir_all(d);
+    }
+}
