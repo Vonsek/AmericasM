@@ -831,126 +831,185 @@ pub fn parse_server_listings_with_links(
     text: &str,
     accept_link: impl Fn(&str) -> Option<String>,
 ) -> Result<Vec<ServerListing>, String> {
-    let mut p = JsonReader::new(text);
-    p.skip_ws();
-    p.expect('[')?;
+    const MAX_LISTINGS: usize = 4096;
+    let bytes = text.trim_start_matches('\u{FEFF}').as_bytes();
+    let mut i = 0usize;
+    let skip_ws = |i: &mut usize| {
+        while bytes.get(*i).is_some_and(u8::is_ascii_whitespace) {
+            *i += 1;
+        }
+    };
+    skip_ws(&mut i);
+    if bytes.get(i) != Some(&b'[') {
+        return Err(format!("expected '[', got {:?}", bytes.get(i).map(|&b| b as char)));
+    }
+    i += 1;
     let mut out = Vec::new();
-    p.skip_ws();
-    if p.peek() == Some(']') {
-        p.advance();
+    skip_ws(&mut i);
+    if bytes.get(i) == Some(&b']') {
         return Ok(out);
     }
     loop {
-        p.skip_ws();
-        p.expect('{')?;
-        let mut server_id = String::new();
-        let mut name = String::new();
-        let mut endpoint = String::new();
-        let mut join_url = None;
-        let mut private = false;
-        let mut profile = ServerProfile::High;
-        let mut players = 0u16;
-        let mut max_players = 0u16;
-        let mut tags = Vec::new();
-        let mut whitelisted = false;
-        let mut last_seen_unix = 0u64;
-        let mut icon_url = None;
-        let mut banner_url = None;
-        let mut description = None;
-        let mut website = None;
-        let mut discord = None;
-
-        p.skip_ws();
-        if p.peek() != Some('}') {
-            loop {
-                p.skip_ws();
-                let key = p.read_string()?;
-                p.skip_ws();
-                p.expect(':')?;
-                p.skip_ws();
-                match key.as_str() {
-                    "server_id" => server_id = p.read_string()?,
-                    "name" => name = p.read_string()?,
-                    "endpoint" => endpoint = p.read_string()?,
-                    "join_url" => join_url = p.read_optional_string()?,
-                    "privacy" => private = p.read_bool()?,
-                    "profile" => {
-                        let s = p.read_string()?;
-                        profile = s.parse::<ServerProfile>().map_err(|e| e.to_owned())?;
-                    }
-                    "players" => {
-                        players = u16::try_from(p.read_u64()?)
-                            .map_err(|_| "players exceeds u16::MAX".to_owned())?;
-                    }
-                    "max_players" => {
-                        max_players = u16::try_from(p.read_u64()?)
-                            .map_err(|_| "max_players exceeds u16::MAX".to_owned())?;
-                    }
-                    "tags" => tags = p.read_string_array()?,
-                    "whitelisted" => whitelisted = p.read_bool()?,
-                    "last_seen_unix" => last_seen_unix = p.read_u64()?,
-                    "icon_url" => icon_url = p.read_optional_string()?,
-                    "banner_url" => banner_url = p.read_optional_string()?,
-                    "description" => description = p.read_optional_string()?,
-                    "website" => website = p.read_optional_string()?,
-                    "discord" => discord = p.read_optional_string()?,
-                    _ => p.skip_value()?,
+        skip_ws(&mut i);
+        if bytes.get(i) != Some(&b'{') {
+            return Err(format!("expected '{{', got {:?}", bytes.get(i).map(|&b| b as char)));
+        }
+        // Find the end of this object without validating its values, so one bad entry cannot
+        // take the rest of the list down with it.
+        let start = i;
+        let (mut depth, mut in_str, mut esc) = (0usize, false, false);
+        let mut end = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            i += 1;
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
                 }
-                p.skip_ws();
-                match p.peek() {
-                    Some(',') => p.advance(),
-                    Some('}') => break,
-                    other => return Err(format!("expected ',' or '}}', got {other:?}")),
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
                 }
+                _ => {}
             }
         }
-        p.expect('}')?;
-        if whitelisted
-            && !tags.iter().any(|t| t.eq_ignore_ascii_case("whitelisted"))
-            && tags.len() < 16
+        let end = end.ok_or_else(|| "unterminated server listing".to_owned())?;
+        if let Ok(object) = std::str::from_utf8(&bytes[start..end])
+            && let Ok(listing) = parse_listing_object(object, &accept_link)
         {
-            tags.push("whitelisted".to_owned());
-        }
-        if out.len() >= 4096 {
-            return Err("too many server listings".to_owned());
-        }
-        if private {
-            endpoint = join_url.as_deref().and_then(&accept_link).unwrap_or_default();
-        }
-        let meta = ServerMetadata {
-            icon_url,
-            banner_url,
-            description,
-            website,
-            discord,
-        }
-        .sanitized();
-        out.push(ServerListing {
-            server_id,
-            name,
-            endpoint,
-            profile,
-            players,
-            max_players,
-            tags,
-            last_seen_unix,
-            icon_url: meta.icon_url,
-            banner_url: meta.banner_url,
-            description: meta.description,
-            website: meta.website,
-            discord: meta.discord,
-        });
-        p.skip_ws();
-        match p.peek() {
-            Some(',') => p.advance(),
-            Some(']') => {
-                p.advance();
-                break;
+            out.push(listing);
+            if out.len() >= MAX_LISTINGS {
+                return Ok(out);
             }
-            other => return Err(format!("expected ',' or ']', got {other:?}")),
+        }
+        skip_ws(&mut i);
+        match bytes.get(i) {
+            Some(b',') => i += 1,
+            Some(b']') => break,
+            other => {
+                return Err(format!(
+                    "expected ',' or ']', got {:?}",
+                    other.map(|&b| b as char)
+                ));
+            }
         }
     }
     Ok(out)
+}
+
+fn parse_listing_object(
+    object: &str,
+    accept_link: &impl Fn(&str) -> Option<String>,
+) -> Result<ServerListing, String> {
+    let mut p = JsonReader::new(object);
+    p.skip_ws();
+    p.expect('{')?;
+    let mut server_id = String::new();
+    let mut name = String::new();
+    let mut endpoint = String::new();
+    let mut join_url = None;
+    let mut private = false;
+    let mut profile = ServerProfile::High;
+    let mut players = 0u16;
+    let mut max_players = 0u16;
+    let mut tags = Vec::new();
+    let mut whitelisted = false;
+    let mut last_seen_unix = 0u64;
+    let mut icon_url = None;
+    let mut banner_url = None;
+    let mut description = None;
+    let mut website = None;
+    let mut discord = None;
+
+    p.skip_ws();
+    if p.peek() != Some('}') {
+        loop {
+            p.skip_ws();
+            let key = p.read_string()?;
+            p.skip_ws();
+            p.expect(':')?;
+            p.skip_ws();
+            match key.as_str() {
+                "server_id" => server_id = p.read_string()?,
+                "name" => name = p.read_string()?,
+                "endpoint" => endpoint = p.read_string()?,
+                "join_url" => join_url = p.read_optional_string()?,
+                "privacy" => private = p.read_bool()?,
+                "profile" => {
+                    let s = p.read_string()?;
+                    profile = s.parse::<ServerProfile>().map_err(|e| e.to_owned())?;
+                }
+                "players" => {
+                    players = u16::try_from(p.read_u64()?)
+                        .map_err(|_| "players exceeds u16::MAX".to_owned())?;
+                }
+                "max_players" => {
+                    max_players = u16::try_from(p.read_u64()?)
+                        .map_err(|_| "max_players exceeds u16::MAX".to_owned())?;
+                }
+                "tags" => tags = p.read_string_array()?,
+                "whitelisted" => whitelisted = p.read_bool()?,
+                "last_seen_unix" => last_seen_unix = p.read_u64()?,
+                "icon_url" => icon_url = p.read_optional_string()?,
+                "banner_url" => banner_url = p.read_optional_string()?,
+                "description" => description = p.read_optional_string()?,
+                "website" => website = p.read_optional_string()?,
+                "discord" => discord = p.read_optional_string()?,
+                _ => p.skip_value()?,
+            }
+            p.skip_ws();
+            match p.peek() {
+                Some(',') => p.advance(),
+                Some('}') => break,
+                other => return Err(format!("expected ',' or '}}', got {other:?}")),
+            }
+        }
+    }
+    p.expect('}')?;
+    if whitelisted
+        && !tags.iter().any(|t| t.eq_ignore_ascii_case("whitelisted"))
+        && tags.len() < 16
+    {
+        tags.push("whitelisted".to_owned());
+    }
+        if private {
+        endpoint = join_url.as_deref().and_then(&accept_link).unwrap_or_default();
+    }
+    let meta = ServerMetadata {
+        icon_url,
+        banner_url,
+        description,
+        website,
+        discord,
+    }
+    .sanitized();
+    Ok(ServerListing {
+        server_id,
+        name,
+        endpoint,
+        profile,
+        players,
+        max_players,
+        tags,
+        last_seen_unix,
+        icon_url: meta.icon_url,
+        banner_url: meta.banner_url,
+        description: meta.description,
+        website: meta.website,
+        discord: meta.discord,
+    })
 }
 
 /// Broadcasts an `LMP2` LAN discovery probe to `target` (e.g. `255.255.255.255:30120` or
