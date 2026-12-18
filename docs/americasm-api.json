@@ -1,7 +1,7 @@
 {
   "counts": {
     "events": 29,
-    "functions": 328,
+    "functions": 329,
     "natives": 2124,
     "resources": 46,
     "types": 21
@@ -4837,6 +4837,33 @@
       "returns": "string",
       "side": "shared",
       "summary": "Returns the canonical name of the currently executing resource VM."
+    },
+    {
+      "aliases": [],
+      "category": "Resources",
+      "example": "if #payload > GetLimit('event_payload') then payload = payload:sub(1, 800) end",
+      "name": "GetLimit",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Limit name from docs/LIMITS.md.",
+          "name": "name",
+          "optional": false,
+          "type": "string"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": true,
+          "type": "integer",
+          "variadic": false
+        }
+      ],
+      "returns": "integer?",
+      "side": "shared",
+      "summary": "Returns the value of a script limit by name (for example `event_payload`, `runaway_server`, `memory_hard`), or nil for an unknown name. The full list is docs/LIMITS.md."
     },
     {
       "aliases": [],

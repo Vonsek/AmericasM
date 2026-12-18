@@ -19,11 +19,13 @@ Every test step uses `--no-fail-fast`, so one red test binary no longer hides th
 `dev` and `main` only take a commit whose CI checks are green on that exact commit (branch
 protection with required checks, no bypass). For work on a branch:
 
-1. Merge the latest `dev` into the branch and push the branch.
-2. Start CI on the branch: Actions > CI > Run workflow, or
-   `gh api -X POST repos/Vonsek/AmericasM/actions/workflows/ci.yml/dispatches -f ref=<branch>`.
-3. When all CI jobs are green, fast-forward `dev` to that commit:
+1. Merge the latest `dev` into the branch and push it to a `team/...` branch. CI starts by
+   itself on every push to `team/**`.
+2. When all six CI jobs are green on that commit, fast-forward `dev` to it:
    `git push origin <sha>:dev`. If `dev` moved in the meantime, go back to step 1.
+
+Checks from a run started by hand (Actions > Run workflow) don't count for this: GitHub only
+accepts checks from a push or a pull request.
 
 Pull requests get the same checks automatically. A merge commit made locally is a new commit
 without checks, so merge `dev` into the branch first and push `dev` as a fast-forward.
@@ -128,6 +130,9 @@ when the fix lands.
 
 Fixed: `sqlite_wal_persistence_legacy_import_off_tick_latency_and_lua_isolation` (the 2 ms
 watchdog stopped `mod_b` during slow first SQLite writes; the test now uses a runaway-size
-budget, as it tests isolation, not speed). Fixed on `dev` already: the TypeScript error path test (Windows short temp path), the installer
+budget, as it tests isolation, not speed; this also covers the Windows `mod_a` variant) and
+`review_transfer_is_one_persistence_command` (database shutdown reported a failure when the
+flush took over 5 s on a busy runner, although the data was saved; shutdown now reads the late
+reply). Fixed on `dev` already: the TypeScript error path test (Windows short temp path), the installer
 version test (one version source), and the NUI workbench HTTP 400 (accepted sockets inherited
 non-blocking mode on macOS).

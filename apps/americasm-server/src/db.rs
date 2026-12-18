@@ -1228,15 +1228,32 @@ impl ServerDb {
             let guard = self.handle.inner.tx.lock().expect("db tx lock");
             guard.send(DbCommand::Shutdown(reply_tx)).is_ok()
         };
-        let res = if send_ok {
-            reply_rx
-                .recv_timeout(FLUSH_DB_TIMEOUT)
-                .map_err(|e| format!("SQLite WAL shutdown wait failed: {e}"))
-                .and_then(|inner| inner)
+        // A slow disk can take longer than FLUSH_DB_TIMEOUT to flush. The join below waits for
+        // the worker anyway, so a late reply is read after it instead of being reported as a
+        // failed shutdown while the data was in fact saved.
+        let early = if send_ok {
+            match reply_rx.recv_timeout(FLUSH_DB_TIMEOUT) {
+                Ok(inner) => Some(inner),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    tracing::warn!(
+                        "SQLite WAL flush is taking longer than {}s; waiting for it to finish",
+                        FLUSH_DB_TIMEOUT.as_secs()
+                    );
+                    None
+                }
+                Err(e) => Some(Err(format!("SQLite WAL shutdown wait failed: {e}"))),
+            }
         } else {
-            Ok(())
+            Some(Ok(()))
         };
         let _ = join.join();
+        let res = match early {
+            Some(res) => res,
+            None => reply_rx
+                .try_recv()
+                .map_err(|e| format!("SQLite WAL shutdown wait failed: {e}"))
+                .and_then(|inner| inner),
+        };
         let mirror = self
             .handle
             .inner

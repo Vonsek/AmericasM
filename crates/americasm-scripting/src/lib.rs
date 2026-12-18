@@ -57,7 +57,7 @@ pub use db::{
     MAX_DB_SQL_LEN, TableSchema, resource_db_table_prefix, run_column_change, validate_resource_sql,
 };
 pub use docs::{ApiDocEntry, ApiParamDoc, BUILTIN_API_DOCS};
-pub use host::{
+pub use host::{warn_dropped, 
     AppearancePatch, AudioPlace, AudioStreamOp, AudioStreamSource, CapabilityPolicy,
     ClientWorldOp, CoalescedBagQueue, DEFAULT_AUDIO_RANGE, DiscordPresenceOp, GameRadioState,
     CUSTOM_RADIO_STATION_HASH, MAX_AUDIO_RANGE, MAX_AUDIO_SOURCE_BYTES, MAX_STATION_NAME_BYTES,

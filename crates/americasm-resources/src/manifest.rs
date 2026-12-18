@@ -187,6 +187,44 @@ impl fmt::Display for SemverReq {
     }
 }
 
+/// A platform requirement written in `[resource].dependencies` as `"/server:1.2.0"` (minimum
+/// server version) or `"/titleBuild:3258"` (minimum game title build). A resource that does not
+/// fit refuses to start with a plain reason.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum PlatformConstraint {
+    /// Minimum AmericasM server version.
+    Server(Semver),
+    /// Minimum game title build number.
+    TitleBuild(u32),
+}
+
+impl PlatformConstraint {
+    /// Parses `/server:<semver>` or `/titleBuild:<number>`.
+    pub fn parse(raw: &str) -> Result<Self, ResourceError> {
+        let bad = || {
+            ResourceError::InvalidManifest(format!(
+                "invalid platform dependency '{raw}' (use \"/server:1.2.0\" or \"/titleBuild:3258\")"
+            ))
+        };
+        let body = raw.trim().strip_prefix('/').ok_or_else(bad)?;
+        let (key, value) = body.split_once(':').ok_or_else(bad)?;
+        match key.trim().to_ascii_lowercase().as_str() {
+            "server" => Ok(Self::Server(Semver::parse(value)?)),
+            "titlebuild" => Ok(Self::TitleBuild(value.trim().parse().map_err(|_| bad())?)),
+            _ => Err(bad()),
+        }
+    }
+}
+
+impl fmt::Display for PlatformConstraint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Server(v) => write!(f, "/server:{}.{}.{}", v.major, v.minor, v.patch),
+            Self::TitleBuild(b) => write!(f, "/titleBuild:{b}"),
+        }
+    }
+}
+
 /// Structured dependency entry parsed from `[resource].dependencies`:
 /// accepts bare names (`"americasm-lib"`) or semver ranges (`"americasm-lib >= 2.0.0, < 3.0.0"`).
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -460,6 +498,8 @@ pub struct ResourceMeta {
     pub description: String,
     pub dependencies: Vec<DependencySpec>,
     pub provides: Vec<String>,
+    /// `/server:` and `/titleBuild:` entries of `dependencies` (empty for most resources).
+    pub platform: Vec<PlatformConstraint>,
 }
 
 impl Default for ResourceMeta {
@@ -472,11 +512,36 @@ impl Default for ResourceMeta {
             description: String::new(),
             dependencies: Vec::new(),
             provides: Vec::new(),
+            platform: Vec::new(),
         }
     }
 }
 
 impl ResourceMeta {
+    /// Why this resource cannot run here, or `None` when every `/server:` and `/titleBuild:`
+    /// requirement is met. `title_build` is `None` where the game build is not known (a server).
+    pub fn platform_mismatch(&self, server: Semver, title_build: Option<u32>) -> Option<String> {
+        for c in &self.platform {
+            match *c {
+                PlatformConstraint::Server(min) if server < min => {
+                    return Some(format!(
+                        "resource '{}' needs server version {}.{}.{} or newer ({c}), this server is {}.{}.{}",
+                        self.name, min.major, min.minor, min.patch, server.major, server.minor, server.patch
+                    ));
+                }
+                PlatformConstraint::TitleBuild(min) if title_build.is_some_and(|b| b < min) => {
+                    return Some(format!(
+                        "resource '{}' needs game build {min} or newer ({c}), this game is build {}",
+                        self.name,
+                        title_build.unwrap_or(0)
+                    ));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Returns `true` if `dep_name` is explicitly declared in `[resource].dependencies`.
     pub fn has_dependency(&self, dep_name: &str) -> bool {
         self.dependencies.iter().any(|d| d.name == dep_name)
@@ -1076,10 +1141,16 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
             ("resource", "dependencies") => {
                 let raw_deps = parse_toml_string_array(val)?;
                 let mut specs = Vec::with_capacity(raw_deps.len());
+                let mut platform = Vec::new();
                 for item in raw_deps {
-                    specs.push(DependencySpec::parse(&item)?);
+                    if item.trim_start().starts_with('/') {
+                        platform.push(PlatformConstraint::parse(&item)?);
+                    } else {
+                        specs.push(DependencySpec::parse(&item)?);
+                    }
                 }
                 manifest.resource.dependencies = specs;
+                manifest.resource.platform = platform;
             }
             ("capabilities", "db") => manifest.capabilities.db = parse_toml_bool(val)?,
             ("capabilities", "http") => manifest.capabilities.http = parse_toml_bool(val)?,
@@ -1786,5 +1857,54 @@ widgets = [
 ]
 "#;
         assert!(parse_resource_toml(dup_widget).is_err());
+    }
+}
+
+#[cfg(test)]
+mod platform_constraint_tests {
+    use super::*;
+
+    fn manifest(deps: &str) -> ResourceManifest {
+        parse_resource_toml(&format!(
+            "[resource]\nname = \"p\"\nversion = \"1.0.0\"\ndependencies = [{deps}]\n"
+        ))
+        .expect("manifest parses")
+    }
+
+    #[test]
+    fn platform_entries_are_split_from_normal_dependencies() {
+        let m = manifest("\"americasm-lib\", \"/server:4.0.0\", \"/titleBuild:3258\"");
+        assert_eq!(m.resource.dependencies.len(), 1);
+        assert_eq!(m.resource.platform.len(), 2);
+    }
+
+    #[test]
+    fn old_server_refuses_with_a_plain_reason() {
+        let m = manifest("\"/server:4.0.0\"");
+        let msg = m
+            .resource
+            .platform_mismatch(Semver::parse("3.6.0").unwrap(), None)
+            .expect("3.6.0 is older than 4.0.0");
+        assert!(msg.contains("needs server version 4.0.0"), "{msg}");
+        assert!(m.resource.platform_mismatch(Semver::parse("4.0.0").unwrap(), None).is_none());
+    }
+
+    #[test]
+    fn title_build_is_only_checked_where_it_is_known() {
+        let m = manifest("\"/titleBuild:3258\"");
+        let v = Semver::parse("4.0.0").unwrap();
+        assert!(m.resource.platform_mismatch(v, None).is_none());
+        assert!(m.resource.platform_mismatch(v, Some(3000)).is_some());
+        assert!(m.resource.platform_mismatch(v, Some(3258)).is_none());
+    }
+
+    #[test]
+    fn bad_platform_entries_are_manifest_errors() {
+        for bad in ["\"/server\"", "\"/server:x\"", "\"/nope:1\"", "\"/titleBuild:abc\""] {
+            let r = parse_resource_toml(&format!(
+                "[resource]\nname = \"p\"\nversion = \"1.0.0\"\ndependencies = [{bad}]\n"
+            ));
+            assert!(r.is_err(), "{bad} must be rejected");
+        }
     }
 }
