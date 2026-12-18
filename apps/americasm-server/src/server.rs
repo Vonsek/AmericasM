@@ -15517,19 +15517,46 @@ impl Server {
                         americasm_proto::ShopKind::Barber => "barber",
                     }
                 );
-                let authorized_price: Option<i64> = if !shops_enabled {
-                    Some(0)
+                // The token is `<shop>:<kind>:<price>`, with `:<slot>` (the item's slot) when
+                // the shop names one.
+                let (authorized_price, paid_slot): (Option<i64>, Option<String>) =
+                    if !shops_enabled {
+                        (Some(0), None)
+                    } else {
+                        match self
+                            .state_bags
+                            .get(BagTarget::Player(client_id), "shop:styling_paid")
+                        {
+                            Some(BagValue::Str(token)) => {
+                                match token.strip_prefix(&expected_prefix) {
+                                    Some(rest) => {
+                                        let (price, slot) = match rest.split_once(':') {
+                                            Some((p, s)) => (p, Some(s.to_owned())),
+                                            None => (rest, None),
+                                        };
+                                        (price.parse::<i64>().ok().filter(|&p| p >= 0), slot)
+                                    }
+                                    None => (None, None),
+                                }
+                            }
+                            _ => (None, None),
+                        }
+                    };
+                // A paid styling change may only touch what was paid for (a haircut does not
+                // also change the top): checked before anything is charged.
+                let outside_paid_slot = if shops_enabled && authorized_price.is_some() {
+                    self.character_store
+                        .get(identity_id.as_str())
+                        .and_then(|rec| {
+                            crate::character_store::styling_change_outside_paid_slot(
+                                &rec.appearance,
+                                &req,
+                                req.kind,
+                                paid_slot.as_deref(),
+                            )
+                        })
                 } else {
-                    match self
-                        .state_bags
-                        .get(BagTarget::Player(client_id), "shop:styling_paid")
-                    {
-                        Some(BagValue::Str(token)) => token
-                            .strip_prefix(&expected_prefix)
-                            .and_then(|p| p.parse::<i64>().ok())
-                            .filter(|&p| p >= 0),
-                        _ => None,
-                    }
+                    None
                 };
                 let mut settled_payment: Option<(&'static str, i64, i64)> = None;
                 let res = if !has_state {
@@ -15539,6 +15566,21 @@ impl Server {
                         locked: existing.is_some_and(|r| r.locked),
                         appearance: existing.map(|r| r.appearance.clone()),
                         reason: "player position not yet synchronized".to_owned(),
+                    }
+                } else if let Some(field) = outside_paid_slot {
+                    let existing = self.character_store.get(identity_id.as_str());
+                    CharacterResult {
+                        accepted: false,
+                        locked: existing.is_some_and(|r| r.locked),
+                        appearance: existing.map(|r| r.appearance.clone()),
+                        reason: format!(
+                            "this purchase does not cover a change to your {}; nothing was charged",
+                            match field {
+                                "acc" => "accessories",
+                                "under" => "undershirt",
+                                other => other,
+                            }
+                        ),
                     }
                 } else if let Some(price) = authorized_price {
                     // Atomically debit authoritative funds BEFORE persisting styling to

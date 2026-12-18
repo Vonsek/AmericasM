@@ -614,6 +614,75 @@ impl CharacterStore {
     }
 }
 
+/// The appearance fields (by their `character:appearance` key) a styling purchase of `slot`
+/// (the shop item's slot, from the payment token) may change. With no slot, or one this server
+/// does not know, every field of the shop's kind.
+fn paid_styling_fields(kind: ShopKind, slot: Option<&str>) -> &'static [&'static str] {
+    const BARBER: &[&str] = &["hair", "beard"];
+    const CLOTHING: &[&str] = &["top", "under", "outfit", "pants", "shoes", "acc", "hat", "glasses"];
+    match slot.map(str::trim) {
+        Some("hair") => &["hair"],
+        Some("beard") => &["beard"],
+        Some("top") => &["top", "under", "outfit"],
+        Some("pants") => &["pants"],
+        Some("shoes") => &["shoes"],
+        Some("accessories" | "acc") => &["acc", "hat", "glasses"],
+        _ => match kind {
+            ShopKind::Barber => BARBER,
+            ShopKind::Clothing => CLOTHING,
+        },
+    }
+}
+
+/// The first appearance field (its `character:appearance` key) `req` would change outside what
+/// a styling purchase of `kind`/`slot` pays for, or `None` when the change stays inside it.
+pub fn styling_change_outside_paid_slot(
+    current: &CharacterAppearance,
+    req: &ShopAppearanceRequest,
+    kind: ShopKind,
+    slot: Option<&str>,
+) -> Option<&'static str> {
+    fn differs<T: PartialEq + Copy>(new: Option<T>, old: T) -> bool {
+        new.is_some_and(|v| v != old)
+    }
+    let c = current;
+    let changed = [
+        (
+            "hair",
+            differs(req.hair_style, c.hair_style) || differs(req.hair_color, c.hair_color),
+        ),
+        ("beard", differs(req.beard_style, c.beard_style)),
+        (
+            "top",
+            differs(req.top_drawable, c.top_drawable) || differs(req.top_texture, c.top_texture),
+        ),
+        ("under", differs(req.undershirt, c.undershirt)),
+        ("outfit", differs(req.outfit, c.outfit)),
+        (
+            "pants",
+            differs(req.pants_drawable, c.pants_drawable)
+                || differs(req.pants_texture, c.pants_texture),
+        ),
+        (
+            "shoes",
+            differs(req.shoes_drawable, c.shoes_drawable)
+                || differs(req.shoes_texture, c.shoes_texture),
+        ),
+        (
+            "acc",
+            differs(req.accessories_drawable, c.accessories_drawable)
+                || differs(req.accessories_texture, c.accessories_texture),
+        ),
+        ("hat", differs(req.hat, c.hat)),
+        ("glasses", differs(req.glasses, c.glasses)),
+    ];
+    let paid = paid_styling_fields(kind, slot);
+    changed
+        .into_iter()
+        .find(|(field, changed)| *changed && !paid.contains(field))
+        .map(|(field, _)| field)
+}
+
 fn normalize_id(cta_id: &str) -> String {
     cta_id.trim().to_ascii_lowercase()
 }
