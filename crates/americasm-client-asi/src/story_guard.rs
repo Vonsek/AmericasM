@@ -454,8 +454,12 @@ fn on_guarded_native(regs: &mut americasm_hook::HookRegs, index: usize) {
         v = Verdict::Watch;
     }
     let now = guard_ms();
-    if v == Verdict::Watch && g.name == "resurrect_ped" {
-        // The story brings back one of its own characters (not the player): its death sequence.
+    if g.name == "resurrect_ped"
+        && resurrects_someone_else(&cells[..n], LOCAL_REF.lock().map_or([0; 2], |r| r.1))
+    {
+        // The story brings back a character that is not the player's current one (its remade
+        // protagonist, or the player's old character), whether the call itself ran or was
+        // dropped: its death sequence, which ends only after its fade-out.
         LAST_OTHER_RESURRECT_MS.store(now.max(1), Ordering::Relaxed);
     }
     if v == Verdict::Skip
@@ -724,6 +728,15 @@ static DEATH_FADE_BACK: AtomicBool = AtomicBool::new(true);
 const DEATH_FADE_WINDOW_MS: u64 = 3_000;
 /// How long the client waits for the story to fade back in after its death fade.
 pub const DEATH_FADE_BACK_MS: u64 = 10_000;
+
+/// True when a `resurrect_ped` names a character, and not the player's current one (`local`:
+/// its reference, `[0, 0]` when not known yet).
+fn resurrects_someone_else(cells: &[u64], local: [u64; 2]) -> bool {
+    match (cells.first(), cells.get(1)) {
+        (Some(&a), Some(&b)) => [a, b] != [0, 0] && (local == [0, 0] || [a, b] != local),
+        _ => false,
+    }
+}
 
 /// True when the story's fade-out belongs to its death sequence on one of its own characters
 /// and runs once: the story waits for the screen to be faded out before it ends the sequence,
@@ -1265,6 +1278,17 @@ mod tests {
         // Never longer than the hold, and never without a swap.
         assert!(!swap_holds_others(10_000, 15_000, 0, 0x40));
         assert!(!swap_holds_others(0, 11_000, 0, 0x40));
+    }
+
+    #[test]
+    fn a_resurrect_of_anyone_but_the_current_player_starts_the_death_fade() {
+        let me = [0xc7a5_340a_5736_5c75, 0x2_0079_6b25_7148];
+        let other = [me[0], 0x2_007a_6b25_7148];
+        assert!(resurrects_someone_else(&other, me));
+        assert!(resurrects_someone_else(&other, [0, 0]));
+        assert!(!resurrects_someone_else(&me, me));
+        assert!(!resurrects_someone_else(&[0, 0], me));
+        assert!(!resurrects_someone_else(&[me[0]], me));
     }
 
     #[test]
