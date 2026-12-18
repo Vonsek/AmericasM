@@ -68,7 +68,7 @@ them on.
 | `ace_mutate` | Changing permissions at runtime. |
 | `audio` | Game volume, mute and resource sound playback. |
 | `ped_damage` | Health, damage and death of the resource's own server peds. |
-| `kvp_shared` | Other resources may read this resource's key-value data, read-only. Off by default. |
+| `kvp_shared` | Other resources may read this resource's key-value data, read-only. Off by default (even for `api_version = 1`). |
 
 ## `[imports]`
 
@@ -141,7 +141,7 @@ Needs `[capabilities] nui = true`.
 | `lazy` | `true` loads the page on first use instead of at start. |
 | `loadscreen` | A page used as the loading screen. |
 | `loadscreen_manual_shutdown` | `true` keeps the loading screen until the script shuts it down. |
-| `callback_strict_mode` | Default on: only this resource's own pages may call its NUI callbacks. Set `false` to allow other resources' pages. |
+| `callback_strict_mode` | Default on: only this resource's own pages may call its NUI callbacks. Set `false` to allow other resources' pages. Also accepts `nui_callback_strict_mode` (and top-level or `[resource]`). |
 
 The page rules (strict content security policy) are in [MODDING_SDK.md](./MODDING_SDK.md).
 
@@ -152,12 +152,15 @@ Movable HUD widgets that players can arrange. At most 32 per resource.
 ```toml
 [hud]
 widgets = [
-  { id = "speedo", label = "Speedometer", anchor = "bottom-right", width = 220, height = 90, min_width = 120, min_height = 60, collapse_policy = "collapse", priority = 5, allow_hide = true },
+  { id = "speedo", label = "Speedometer", anchor = "bottom-right", width = 220, height = 90, min_width = 120, min_height = 60, collapse_policy = "collapse-on-pause", priority = 5, allow_hide = true },
 ]
 ```
 
 `anchor` is one of `top-left`, `top-center`, `top-right`, `middle-left`, `center`,
-`middle-right`, `bottom-left`, `bottom-center`, `bottom-right`. Widget ids must be unique.
+`middle-right`, `bottom-left`, `bottom-center`, `bottom-right`. `collapse_policy` is one of
+`never` (default), `collapse-on-pause`, `collapse-on-creator`, `collapse-on-low-space`, or
+`auto-hide-when-idle`. `width`/`height` are aliases for `default_width`/`default_height`. Widget
+ids must be unique.
 
 ## `[stream]`
 
