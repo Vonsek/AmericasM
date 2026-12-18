@@ -26,4 +26,4 @@ blake3.workspace = true
 serde_json.workspace = true
 clap.workspace = true
 mlua.workspace = true
-rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
