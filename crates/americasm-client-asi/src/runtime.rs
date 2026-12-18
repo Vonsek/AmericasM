@@ -8723,6 +8723,29 @@ fn run_script_tick_inner(paused: bool) {
         && compute_local_ped_slot(ped_pool_global, local_ped).is_some();
     LOCAL_PED_FOR_FIRE.store(if in_play { local_ped } else { 0 }, Ordering::Relaxed);
     crate::story_guard::set_local_player_slot(title.base + title.resolved.local_player);
+    crate::story_guard::set_world_ready(rt.world_ready);
+    // The story let its death fade run and never faded back in: the client does, on every fader
+    // layer, as at boot, so a living player is never left on a black screen.
+    if in_play
+        && crate::story_guard::death_fade_overdue()
+        && let Some(rva) = title.save_free_boot.cam_fade_in_ex
+    {
+        type FadeInExFn = unsafe extern "C" fn(u32, *const u32, u32, u32);
+        // SAFETY: the resolved `camInterface::FadeInEx`, on the main script tick thread.
+        let f: FadeInExFn = unsafe { std::mem::transmute(title.base.wrapping_add(rva)) };
+        let color = crate::boot_spawn::CAM_FADE_BLACK_ARGB;
+        for layer in [3u32, crate::boot_spawn::CAM_FADE_LAYER_LOADING, 1, 0] {
+            // SAFETY: as above.
+            unsafe { f(crate::boot_spawn::CAM_FADE_IN_DURATION_MS, &color, layer, 0) };
+        }
+        crate::diag_log::log(
+            "story_guard",
+            &format!(
+                "death fade: the story did not fade back in within {} ms, the client faded in",
+                crate::story_guard::DEATH_FADE_BACK_MS
+            ),
+        );
+    }
     crate::story_guard::set_local_ped(if rt.world_ready && in_play { local_ped } else { 0 });
     // Read as soon as the player is in play, not only once the world is ready: a character swap
     // before `world_ready` otherwise left the first character's reference unknown, and the story
