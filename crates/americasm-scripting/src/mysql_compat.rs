@@ -263,11 +263,18 @@ fn is_sym_at(toks: &[Tok], idx: usize, s: &str) -> bool {
 }
 
 fn lex(sql: &str) -> Result<Vec<Tok>, String> {
-    lex_with(sql, false)
+    lex_with(sql, SqlSource::Statement)
 }
 
-/// `split`: `;` becomes a token (for `.sql` files) instead of ending the input.
-fn lex_with(sql: &str, split: bool) -> Result<Vec<Tok>, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SqlSource {
+    Statement,
+    Resource,
+    Export,
+}
+
+/// In `.sql` files, `;` becomes a token instead of ending the input.
+fn lex_with(sql: &str, source: SqlSource) -> Result<Vec<Tok>, String> {
     let chars: Vec<char> = sql.chars().collect();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -294,6 +301,26 @@ fn lex_with(sql: &str, split: bool) -> Result<Vec<Tok>, String> {
             }
             if j + 1 >= chars.len() {
                 return Err("unterminated /* comment */".to_owned());
+            }
+            if source == SqlSource::Export {
+                let comment: String = chars[i + 2..j].iter().collect();
+                if let Some(body) = comment
+                    .strip_prefix('!')
+                    .or_else(|| comment.strip_prefix("M!"))
+                {
+                    // mysqldump also wraps executable SQL in comments. Ignore only its
+                    // session setup and index maintenance, never rows or stored programs.
+                    let body = body.trim_start_matches(|c: char| c.is_ascii_digit()).trim();
+                    let words = body.to_ascii_uppercase();
+                    if body.contains(';')
+                        || !(words.starts_with("SET ")
+                            || (words.starts_with("ALTER TABLE ")
+                                && (words.ends_with(" DISABLE KEYS")
+                                    || words.ends_with(" ENABLE KEYS"))))
+                    {
+                        return Err("unsupported executable comment".to_owned());
+                    }
+                }
             }
             i = j + 2;
             continue;
@@ -352,7 +379,7 @@ fn lex_with(sql: &str, split: bool) -> Result<Vec<Tok>, String> {
             out.push(Tok::Word(chars[start..i].iter().collect()));
             continue;
         }
-        if c == ';' && split {
+        if c == ';' && source != SqlSource::Statement {
             out.push(Tok::sym(";"));
             i += 1;
             continue;
@@ -1378,6 +1405,30 @@ struct DumpTable {
 ///   statement of its own; index-only changes are dropped.
 /// - Long multi-row `INSERT`s are cut into several statements.
 pub fn prepare_mysql_dump(script: &str) -> MySqlDump {
+    prepare_dump(script, SqlSource::Resource)
+}
+
+/// Prepare a single-database export for a new file.
+/// A skipped row, unsupported statement or conflicting key must abort the whole import.
+/// Never return parser notes here: they can include fragments of the operator's data.
+pub fn prepare_mysql_export(script: &str) -> Result<Vec<String>, String> {
+    if script.len() > MAX_DUMP_BYTES {
+        return Err(format!("SQL export exceeds {MAX_DUMP_BYTES} bytes"));
+    }
+    if script.contains('\0') || script.contains("\\0") {
+        return Err("SQL export contains unsupported binary data".to_owned());
+    }
+    let dump = prepare_dump(script.trim_start_matches('\u{feff}'), SqlSource::Export);
+    if !dump.notes.is_empty() || dump.statements.is_empty() {
+        return Err(format!(
+            "Expected one SQL export with CREATE TABLE and literal INSERT INTO statements (up to {MAX_DUMP_STATEMENTS} converted statements)"
+        ));
+    }
+    Ok(dump.statements)
+}
+
+fn prepare_dump(script: &str, source: SqlSource) -> MySqlDump {
+    let export = source == SqlSource::Export;
     let mut dump = MySqlDump::default();
     if script.len() > MAX_DUMP_BYTES {
         dump.notes.push(format!(
@@ -1385,7 +1436,7 @@ pub fn prepare_mysql_dump(script: &str) -> MySqlDump {
         ));
         return dump;
     }
-    let toks = match lex_with(script, true) {
+    let toks = match lex_with(script, source) {
         Ok(t) => t,
         Err(e) => {
             dump.notes.push(format!("could not read the file: {e}"));
@@ -1397,11 +1448,28 @@ pub fn prepare_mysql_dump(script: &str) -> MySqlDump {
     let mut skipped_session = 0usize;
     let mut skipped_index = 0usize;
     for stmt in toks.split(|t| t.is_sym(";")).filter(|s| !s.is_empty()) {
+        // The resource parser ignores table options after the closing parenthesis.
+        // Never lose a whole INSERT because the export lacks a statement separator.
+        if export
+            && stmt.windows(2).any(|w| {
+                (w[0].is_kw("ON") && w[1].is_kw("CONFLICT"))
+                    || ["INSERT", "SELECT", "REPLACE", "CREATE", "ALTER", "DROP"]
+                        .iter()
+                        .any(|kw| w[1].is_kw(kw))
+            })
+        {
+            dump.notes
+                .push("unsupported or joined statements".to_owned());
+            return dump;
+        }
         let verb = stmt[0]
             .name()
             .map(str::to_ascii_uppercase)
             .unwrap_or_default();
         match verb.as_str() {
+            "ROLLBACK" | "USE" | "REPLACE" | "UPDATE" | "DELETE" | "TRUNCATE" if export => {
+                dump.notes.push("not an export statement".to_owned());
+            }
             "SET" | "USE" | "LOCK" | "UNLOCK" | "START" | "BEGIN" | "COMMIT" | "ROLLBACK" => {
                 skipped_session += 1;
             }
@@ -1409,6 +1477,8 @@ pub fn prepare_mysql_dump(script: &str) -> MySqlDump {
                 Ok((name, table)) => {
                     if !tables.contains_key(&name) {
                         order.push(DumpEntry::Create(name.clone()));
+                    } else if export {
+                        dump.notes.push("duplicate table definition".to_owned());
                     }
                     tables.insert(name, table);
                 }
@@ -1419,6 +1489,17 @@ pub fn prepare_mysql_dump(script: &str) -> MySqlDump {
             }
             "CREATE" if is_kw_at(stmt, 1, "INDEX") || is_kw_at(stmt, 2, "INDEX") => {
                 dump_create_index(stmt, &mut tables, &mut skipped_index, &mut dump.notes);
+            }
+            "DROP" if export => {
+                // A fresh file has nothing to drop. Only allow the usual dump preamble.
+                let initial_drop = is_kw_at(stmt, 1, "TABLE")
+                    && is_kw_at(stmt, 2, "IF")
+                    && is_kw_at(stmt, 3, "EXISTS")
+                    && dump_table_name(stmt, 4)
+                        .is_some_and(|(t, end)| end == stmt.len() && !tables.contains_key(&t));
+                if !initial_drop {
+                    dump.notes.push("unexpected DROP".to_owned());
+                }
             }
             "DROP" => {
                 if is_kw_at(stmt, 1, "TABLE") {
@@ -1439,6 +1520,13 @@ pub fn prepare_mysql_dump(script: &str) -> MySqlDump {
                     &mut dump.notes,
                 );
             }
+            "INSERT" if export => {
+                if export_values(stmt) {
+                    order.push(DumpEntry::Plain(stmt.to_vec()));
+                } else {
+                    dump.notes.push("expected literal INSERT INTO".to_owned());
+                }
+            }
             "INSERT" | "REPLACE" => order.push(DumpEntry::Plain(insert_ignore(stmt))),
             "UPDATE" | "DELETE" | "TRUNCATE" => order.push(DumpEntry::Plain(stmt.to_vec())),
             other => dump.notes.push(format!(
@@ -1451,12 +1539,12 @@ pub fn prepare_mysql_dump(script: &str) -> MySqlDump {
             )),
         }
     }
-    if skipped_session > 0 {
+    if !export && skipped_session > 0 {
         dump.notes.push(format!(
             "{skipped_session} session statement(s) left out (SET, USE, LOCK TABLES, transactions, CREATE DATABASE)"
         ));
     }
-    if skipped_index > 0 {
+    if !export && skipped_index > 0 {
         dump.notes.push(format!(
             "{skipped_index} index-only change(s) left out (indexes only change speed)"
         ));
@@ -1473,7 +1561,7 @@ pub fn prepare_mysql_dump(script: &str) -> MySqlDump {
                 out.push(Tok::sym(")"));
                 vec![out]
             }
-            DumpEntry::Plain(stmt) => split_long_insert(stmt, &mut dump.notes),
+            DumpEntry::Plain(stmt) => split_long_insert(stmt, &mut dump.notes, export),
         };
         for part in parts {
             if dump.statements.len() >= MAX_DUMP_STATEMENTS {
@@ -1485,6 +1573,54 @@ pub fn prepare_mysql_dump(script: &str) -> MySqlDump {
         }
     }
     dump
+}
+
+/// Only accept exported rows, never SELECT, computed expressions, placeholders or upserts.
+fn export_values(stmt: &[Tok]) -> bool {
+    let Some((_, mut pos)) = dump_table_name(stmt, 2) else {
+        return false;
+    };
+    if !is_kw_at(stmt, 1, "INTO") {
+        return false;
+    }
+    if is_sym_at(stmt, pos, "(") {
+        let Ok(end) = matching_paren(stmt, pos) else {
+            return false;
+        };
+        pos = end + 1;
+    }
+    if !is_kw_at(stmt, pos, "VALUES") {
+        return false;
+    }
+    pos += 1;
+    while is_sym_at(stmt, pos, "(") {
+        let Ok(end) = matching_paren(stmt, pos) else {
+            return false;
+        };
+        for value in stmt[pos + 1..end].split(|t| t.is_sym(",")) {
+            if matches!(value, [Tok::Str(_)])
+                || matches!(value, [t] if t.is_kw("NULL") || t.is_kw("TRUE") || t.is_kw("FALSE"))
+            {
+                continue;
+            }
+            let number = render_mysql(value).replace(' ', "");
+            if number.parse::<i64>().is_err()
+                && !(number.contains(['.', 'e', 'E'])
+                    && number.parse::<f64>().is_ok_and(f64::is_finite))
+            {
+                return false;
+            }
+        }
+        pos = end + 1;
+        if pos == stmt.len() {
+            return true;
+        }
+        if !is_sym_at(stmt, pos, ",") {
+            return false;
+        }
+        pos += 1;
+    }
+    false
 }
 
 /// Lower-case table name at `idx` (skipping a `database.` qualifier) and the index after it.
@@ -1673,7 +1809,7 @@ fn insert_ignore(stmt: &[Tok]) -> Vec<Tok> {
 
 /// Cuts a multi-row `INSERT ... VALUES (..), (..)` into statements whose SQLite form fits the
 /// statement limit.
-fn split_long_insert(stmt: Vec<Tok>, notes: &mut Vec<String>) -> Vec<Vec<Tok>> {
+fn split_long_insert(stmt: Vec<Tok>, notes: &mut Vec<String>, export: bool) -> Vec<Vec<Tok>> {
     let fits = |toks: &[Tok]| {
         translate_mysql(&render_mysql(toks), &MySqlParams::None)
             .map(|t| t.sql.len() <= DUMP_INSERT_TARGET)
@@ -1713,8 +1849,27 @@ fn split_long_insert(stmt: Vec<Tok>, notes: &mut Vec<String>) -> Vec<Vec<Tok>> {
     let mut start = 0usize;
     while start < rows.len() {
         let mut take = 1usize;
-        while start + take < rows.len() && fits(&build(&rows[start..start + take + 1])) {
-            take += 1;
+        if export {
+            // Literal export rows only add bytes. Bracket the largest fitting batch
+            // before bisecting so large dumps don't retranslate every growing prefix.
+            let remaining = rows.len() - start;
+            let mut end = 2.min(remaining);
+            while end < remaining && fits(&build(&rows[start..start + end])) {
+                take = end;
+                end = (end * 2).min(remaining);
+            }
+            while take < end {
+                let mid = (take + end).div_ceil(2);
+                if fits(&build(&rows[start..start + mid])) {
+                    take = mid;
+                } else {
+                    end = mid - 1;
+                }
+            }
+        } else {
+            while start + take < rows.len() && fits(&build(&rows[start..start + take + 1])) {
+                take += 1;
+            }
         }
         let part = build(&rows[start..start + take]);
         if take == 1 && !fits(&part) {
@@ -1754,6 +1909,50 @@ fn render_mysql(toks: &[Tok]) -> String {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exported_multi_row_insert_preserves_every_row_in_order() {
+        use super::*;
+        let rows: Vec<_> = (0..400)
+            .map(|id| format!("({id}, 'a long label for item {id} in this table')"))
+            .collect();
+        let sql = format!(
+            "CREATE TABLE t (id INT, label TEXT); INSERT INTO t VALUES {};",
+            rows.join(",")
+        );
+        let export = prepare_mysql_export(&sql).unwrap();
+        assert!(export.len() > 2);
+        let rebuilt = export[1..]
+            .iter()
+            .map(|s| s.strip_prefix("INSERT INTO t VALUES ").unwrap())
+            .collect::<Vec<_>>()
+            .join(" , ");
+        assert_eq!(rebuilt, render_mysql(&lex(&rows.join(",")).unwrap()));
+        assert!(prepare_mysql_export("CREATE TABLE t (id INT) INSERT INTO t VALUES (1);").is_err());
+    }
+
+    #[test]
+    fn export_rejects_lossy_input_and_keeps_resource_seeding_idempotent() {
+        use super::*;
+        let valid = "CREATE TABLE t (id INT PRIMARY KEY, label TEXT);
+                     INSERT INTO t VALUES (1, 'a; b'), (-2, 'O''Neil');";
+        assert!(prepare_mysql_dump(valid).statements[1].starts_with("INSERT IGNORE"));
+        let statements = prepare_mysql_export(valid).unwrap();
+        assert!(statements[1].starts_with("INSERT INTO"));
+        for extra in [
+            "CREATE TABLE t (other INT);",
+            "INSERT INTO t SELECT * FROM t;",
+            "INSERT INTO t VALUES (1, 'a') ON DUPLICATE KEY UPDATE label='b';",
+            "ROLLBACK;",
+            "CREATE TRIGGER secret_marker BEFORE INSERT ON t FOR EACH ROW SET NEW.id=2;",
+            "INSERT INTO t VALUES (3, 'a\\0b');",
+            "INSERT INTO t VALUES (3, @name);",
+            "REPLACE INTO t VALUES (1, 'a');",
+        ] {
+            let err = prepare_mysql_export(&format!("{valid}{extra}")).unwrap_err();
+            assert!(!err.contains("secret_marker"));
+        }
+    }
+
     #[test]
     fn transaction_is_translated_whole_or_rejected_before_running() {
         use super::*;
