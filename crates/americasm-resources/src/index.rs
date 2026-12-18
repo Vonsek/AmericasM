@@ -715,7 +715,23 @@ fn expand_script_globs(
     expand(&mut manifest.scripts.server, &ignore)?;
     expand(&mut manifest.scripts.client, &ignore)?;
     expand(&mut manifest.nui.files, &[])?;
+    let plain_stream: Vec<String> = manifest
+        .stream
+        .assets
+        .iter()
+        .filter(|e| !crate::glob::is_glob(e))
+        .cloned()
+        .collect();
     expand(&mut manifest.stream.assets, &[])?;
+    // A stream glob such as `stream/**` must not pick up a stray `Thumbs.db`, script or readme
+    // that every client would then reject, failing the whole resource (same skip list as dirs).
+    manifest.stream.assets.retain(|p| {
+        let ext = p
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        plain_stream.contains(p) || !STREAM_DIR_SKIPPED_EXTENSIONS.contains(&ext.as_str())
+    });
     for note in notes {
         eprintln!("warning: resource '{}': {note}", manifest.resource.name);
     }
