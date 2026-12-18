@@ -16481,6 +16481,18 @@ impl Server {
             return;
         }
 
+        // `baseevents:*` deaths come from the server's own death detection only. In FiveM the
+        // client sends them, so a client copy here would be a forged death or kill report.
+        if name_lc.starts_with("baseevents:") {
+            tracing::warn!(
+                security_event = "baseevents_spoof",
+                %sender_id,
+                event = %name,
+                "dropped client NetEvent in the server-only baseevents namespace"
+            );
+            return;
+        }
+
         // Authenticate ALL `admin:*` events case-insensitively (`SEC-22`) via admin_identities or ACE!
         if name_lc.starts_with("admin:") {
             let Some((identity_id, src_ip)) = self
@@ -23949,6 +23961,20 @@ end)
         assert_eq!(int(&server, "killer"), Some(i64::from(killer.raw())));
         assert_eq!(int(&server, "killed_weapon"), Some(0x1b06_d571));
         assert_eq!(int(&server, "died"), Some(1));
+
+        // A client cannot forge either event: only the server's dispatch reaches handlers.
+        for name in ["baseevents:onPlayerDied", "baseevents:onPlayerKilled"] {
+            let payload = encode_script_args(&[
+                ScriptValue::Int(i64::from(killer.raw())),
+                ScriptValue::Map(BTreeMap::new()),
+            ])
+            .unwrap();
+            server.handle_net_event(victim, EventTarget::Server, name.to_owned(), payload, now);
+            server.flush_script_outputs(now);
+        }
+        assert_eq!(int(&server, "died"), Some(1));
+        assert_eq!(int(&server, "killed"), Some(1));
+        assert!(server.clients.contains_key(&victim), "no kick for a dropped event");
         let _ = std::fs::remove_dir_all(&root);
     }
 
