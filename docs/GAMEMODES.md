@@ -32,8 +32,8 @@ the whole playlist; races published in Studio join the playlist.
 - Shooting modes hand out the `loadout` weapons and take them back after the round. A weapon the
   player already owned before the round (bought in a shop) stays theirs.
 - Race checkpoints are checked on the server, in order, with a speed check (70 m/s in a straight
-  line between checkpoints) and only from the racer's own race car: a teleport to the finish or a
-  run on foot does not count.
+  line between checkpoints) and only from the racer's own race car while it exists: a teleport to
+  the finish or a run on foot does not count.
 
 ## Make your own mode
 
