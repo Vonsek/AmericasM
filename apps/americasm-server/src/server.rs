@@ -8063,9 +8063,12 @@ impl Server {
         let Some(identity_id) = self.clients.get(&target_id).map(|c| c.identity_id.clone()) else {
             return;
         };
-        let res = self
-            .character_store
-            .apply_script_appearance(identity_id.as_str(), patch);
+        let resource_mgr = &self.resource_mgr;
+        let res = self.character_store.apply_script_appearance(
+            identity_id.as_str(),
+            patch,
+            &|m| resource_mgr.is_streamed_model(m),
+        );
         let Some(app) = res.appearance.clone().filter(|_| res.accepted) else {
             tracing::info!(player = %target_id, reason = %res.reason, "script appearance change refused");
             return;
@@ -21301,14 +21304,18 @@ impl Server {
     }
 
     /// Why `ped_model` may not be this player's new character, or `None` when it may: one of
-    /// the four player bodies, or (with `[characters] game_characters`) a listed game character
-    /// whose group is open or for which the player holds `character.group.<name>`.
+    /// the four player bodies, an add-on model a running resource streams, or (with
+    /// `[characters] game_characters`) a listed game character whose group is open or for which
+    /// the player holds `character.group.<name>`.
     fn character_model_refusal(&self, client_id: PlayerId, ped_model: u64) -> Option<String> {
         use americasm_proto::ped_catalog::{is_creator_body, ped_model_info};
         if is_creator_body(ped_model) {
             return None;
         }
         let Some(info) = ped_model_info(ped_model) else {
+            if self.resource_mgr.is_streamed_model(ped_model) {
+                return None;
+            }
             return Some("that character is not available on this server".to_owned());
         };
         if !self.config.game_characters {
@@ -26264,6 +26271,62 @@ mod tests {
         assert_eq!(c.ped_model, CREATOR_BODIES[2]);
         assert_eq!(c.latest_state.ped_model, CREATOR_BODIES[2]);
         server.shutdown();
+    }
+
+    #[test]
+    fn set_model_takes_a_streamed_add_on_model_and_refuses_an_unknown_one() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm_addon_ped_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let res_dir = root.join("addon-peds");
+        std::fs::create_dir_all(res_dir.join("stream")).unwrap();
+        std::fs::write(
+            res_dir.join("resource.toml"),
+            "[resource]\nname = \"addon-peds\"\nversion = \"1.0.0\"\n[stream]\nassets = [\"stream/my_addon_ped.yft\", \"stream/my_addon_ped.ytd\"]\n",
+        )
+        .unwrap();
+        std::fs::write(res_dir.join("stream/my_addon_ped.yft"), b"yft").unwrap();
+        std::fs::write(res_dir.join("stream/my_addon_ped.ytd"), b"ytd").unwrap();
+        let mut server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            asset_http_bind: None,
+            web_panel_bind: None,
+            enable_anticheat: true,
+            resources_dir: root.clone(),
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        let _ = server.resource_mgr.refresh();
+        server.resource_mgr.start("addon-peds").unwrap();
+        let addon = americasm_proto::weapon_drops::rage9_model_key_u64("my_addon_ped");
+        let (pid, _c1) = review_connect(&mut server);
+        let mut now = server.started_at + Duration::from_secs(1);
+        let mut set_model = |server: &mut Server, ped_model: u64| {
+            now += Duration::from_secs(1);
+            server.handle_client_reliable(
+                pid,
+                ReliableMsg::SetModel {
+                    player_id: pid,
+                    ped_model,
+                },
+                now,
+            );
+            server.clients.get(&pid).unwrap().ped_model
+        };
+        assert_eq!(set_model(&mut server, 0xdead_beef_cafe_babe), 0, "unknown model refused");
+        assert_eq!(set_model(&mut server, addon), addon, "streamed add-on model taken");
+        // Once the resource stops, its model is unknown again.
+        assert!(server.resource_mgr.stop("addon-peds").unwrap());
+        let body = americasm_proto::ped_catalog::CREATOR_BODIES[0];
+        assert_eq!(set_model(&mut server, body), body);
+        assert_eq!(set_model(&mut server, addon), body, "no longer streamed");
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

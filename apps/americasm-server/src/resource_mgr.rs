@@ -4,7 +4,7 @@
 //! [`LuaScriptRuntime`], hot-reload BLAKE3 diffs, and tick-boundary flushing of
 //! outbound script NetEvents and coalesced State Bag writes.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -319,6 +319,9 @@ pub struct ResourceManager {
     /// Last time a client event with an undecodable payload was logged, and how many were
     /// dropped without a log line since then.
     bad_payload_log: (Option<Instant>, u64),
+    /// Model keys of the ped/prop model files running resources stream (see
+    /// [`americasm_proto::ped_catalog::stream_file_model_key`]): add-on models a player may be.
+    streamed_models: HashSet<u64>,
 }
 
 /// The server's file cache next to its resources folder: `<server>\cache\files\hashes.tsv`.
@@ -369,6 +372,31 @@ impl ResourceManager {
             typed_events: TypedEventRegistry::new(),
             unloaded_resources: Vec::new(),
             bad_payload_log: (None, 0),
+            streamed_models: HashSet::new(),
+        }
+    }
+
+    /// Whether a running resource streams a model file for `key` (an add-on model).
+    pub fn is_streamed_model(&self, key: u64) -> bool {
+        self.streamed_models.contains(&key)
+    }
+
+    /// Rebuilds [`Self::is_streamed_model`]'s set from the running resources plus `extra` (a
+    /// group being started, so its own scripts may use its models in `onResourceStart`), and
+    /// hands it to the Lua runtime.
+    fn refresh_streamed_models(&mut self, extra: &[&ResourceBundle]) {
+        let set: HashSet<u64> = self
+            .catalog
+            .running()
+            .values()
+            .chain(extra.iter().copied())
+            .flat_map(|bundle| bundle.files.iter())
+            .filter(|(_, f)| f.kind == americasm_resources::FileKind::StreamAsset)
+            .filter_map(|(path, _)| americasm_proto::ped_catalog::stream_file_model_key(path))
+            .collect();
+        if set != self.streamed_models {
+            self.runtime.sync_streamed_models(set.clone());
+            self.streamed_models = set;
         }
     }
 
@@ -1094,6 +1122,7 @@ impl ResourceManager {
         // A failed start leaves nothing in `Starting`; a successful one is Started.
         self.lifecycle
             .retain(|_, state| *state != ResourceLifecycle::Starting);
+        self.refresh_streamed_models(&[]);
         result
     }
 
@@ -1120,6 +1149,8 @@ impl ResourceManager {
             detect_resource_runtime(bundle, &self.node_resources)?;
         }
 
+        let staged_bundles: Vec<&ResourceBundle> = staged.bundles().iter().collect();
+        self.refresh_streamed_models(&staged_bundles);
         let mut started_names = Vec::with_capacity(staged.bundles().len());
         for bundle in staged.bundles() {
             let rname = bundle.name().to_owned();
@@ -1211,6 +1242,7 @@ impl ResourceManager {
         self.unload_from_runtime(name);
         self.catalog.stop(name);
         self.lifecycle.remove(name);
+        self.refresh_streamed_models(&[]);
         Ok(true)
     }
 
@@ -1231,6 +1263,16 @@ impl ResourceManager {
     }
 
     pub(crate) fn apply_restart(
+        &mut self,
+        name: &str,
+        staged: (ResourceBundle, ManifestDiff),
+    ) -> Result<ManifestDiff, ScriptError> {
+        let result = self.apply_restart_inner(name, staged);
+        self.refresh_streamed_models(&[]);
+        result
+    }
+
+    fn apply_restart_inner(
         &mut self,
         name: &str,
         (bundle, diff): (ResourceBundle, ManifestDiff),
@@ -1256,6 +1298,7 @@ impl ResourceManager {
             bundle.manifest.resource.api_version,
             bundle.manifest.capabilities,
         );
+        self.refresh_streamed_models(&[&bundle]);
         if let Err(err) = self.load_into_runtime(&bundle) {
             let _ = self.host.dispose_resource(name);
             self.catalog.stop(name);

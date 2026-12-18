@@ -126,6 +126,18 @@ pub fn is_playable(key: u64) -> bool {
     is_creator_body(key) || ped_model_info(key).is_some()
 }
 
+/// The model key a streamed resource file adds, when it is a model file (`.yft`, `.ydd` or
+/// `.ymt`): the file name without its extension, hashed like every model key. `None` for other
+/// files.
+pub fn stream_file_model_key(path: &str) -> Option<u64> {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let (stem, ext) = name.rsplit_once('.')?;
+    let is_model = ["yft", "ydd", "ymt"]
+        .iter()
+        .any(|e| ext.eq_ignore_ascii_case(e));
+    (is_model && !stem.is_empty()).then(|| crate::weapon_drops::rage9_model_key_u64(stem))
+}
+
 /// The playable model with this key.
 pub fn ped_model_info(key: u64) -> Option<&'static PedModelInfo> {
     let idx = index();
@@ -204,6 +216,20 @@ mod tests {
             assert_eq!(ped_model_position(m.key), Some(i));
         }
         assert!(ped_model_info(0).is_none());
+    }
+
+    #[test]
+    fn stream_model_files_hash_to_model_keys() {
+        let m = &PED_MODELS[10];
+        assert_eq!(
+            stream_file_model_key(&format!("stream/peds/{}.YFT", m.model)),
+            Some(m.key)
+        );
+        assert_eq!(stream_file_model_key(&format!("{}.ydd", m.model)), Some(m.key));
+        assert_eq!(stream_file_model_key(&format!("{}.ymt", m.model)), Some(m.key));
+        assert_eq!(stream_file_model_key(&format!("{}.ytd", m.model)), None);
+        assert_eq!(stream_file_model_key("noext"), None);
+        assert_eq!(stream_file_model_key("stream/.yft"), None);
     }
 
     #[test]

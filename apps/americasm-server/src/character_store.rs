@@ -444,10 +444,12 @@ impl CharacterStore {
 
     /// Applies a server script's appearance change (`SetPlayerAppearance`). Unlike shop edits there
     /// is no zone check: server scripts are trusted. The player must already have a character.
+    /// `is_streamed` says whether a running resource streams a model (an add-on model).
     pub fn apply_script_appearance(
         &mut self,
         cta_id: &str,
         patch: &AppearancePatch,
+        is_streamed: &dyn Fn(u64) -> bool,
     ) -> CharacterResult {
         let key = normalize_id(cta_id);
         let Some(rec) = self.records.get_mut(&key) else {
@@ -458,12 +460,12 @@ impl CharacterStore {
                 reason: "player has no character yet".to_owned(),
             };
         };
-        // A model the game has no playable character for (a misspelt name hashes to one) would
-        // be saved and the player's client could never swap to it: the change is refused.
-        if let Some(v) = patch
-            .ped_model
-            .filter(|m| *m != 0 && !americasm_proto::ped_catalog::is_playable(*m))
-        {
+        // A model that is neither a game character nor streamed by a running resource (a
+        // misspelt name hashes to one) would be saved and the player's client could never swap
+        // to it: the change is refused.
+        if let Some(v) = patch.ped_model.filter(|m| {
+            *m != 0 && !americasm_proto::ped_catalog::is_playable(*m) && !is_streamed(*m)
+        }) {
             return CharacterResult {
                 accepted: false,
                 locked: rec.locked,
@@ -997,7 +999,7 @@ mod tests {
             top: Some(7),
             ..Default::default()
         };
-        let r = store.apply_script_appearance(cta, &bad);
+        let r = store.apply_script_appearance(cta, &bad, &|_| false);
         assert!(!r.accepted, "an unknown model is refused");
         assert!(r.reason.contains("not a playable"), "{}", r.reason);
         let app = r.appearance.expect("appearance");
@@ -1009,8 +1011,30 @@ mod tests {
             ped_model: Some(other),
             ..Default::default()
         };
-        let r = store.apply_script_appearance(cta, &good);
+        let r = store.apply_script_appearance(cta, &good, &|_| false);
         assert_eq!(r.appearance.expect("appearance").ped_model, other);
+        // An add-on model a running resource streams is taken; another unknown one is not.
+        let addon = americasm_proto::weapon_drops::rage9_model_key_u64("my_addon_ped");
+        let streamed = |m: u64| m == addon;
+        let r = store.apply_script_appearance(
+            cta,
+            &AppearancePatch {
+                ped_model: Some(addon),
+                ..Default::default()
+            },
+            &streamed,
+        );
+        assert!(r.accepted, "{}", r.reason);
+        assert_eq!(r.appearance.expect("appearance").ped_model, addon);
+        let r = store.apply_script_appearance(
+            cta,
+            &AppearancePatch {
+                ped_model: Some(0x5555_6666),
+                ..Default::default()
+            },
+            &streamed,
+        );
+        assert!(!r.accepted, "an unknown hash is still refused");
     }
 
     #[test]

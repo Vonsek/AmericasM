@@ -394,6 +394,8 @@ struct PlayerAudioView {
 struct BridgeState {
     // Snapshot of host state refreshed before every VM entry:
     player_count: usize,
+    /// Model keys the running resources stream (add-on models `SetPlayerAppearance` may use).
+    streamed_models: HashSet<u64>,
     player_positions: HashMap<PlayerId, [f32; 3]>,
     player_identifiers: HashMap<PlayerId, String>,
     player_federated_identities: HashMap<PlayerId, Vec<String>>,
@@ -523,6 +525,7 @@ impl Default for BridgeState {
     fn default() -> Self {
         Self {
             player_count: 0,
+            streamed_models: HashSet::new(),
             player_positions: HashMap::new(),
             player_identifiers: HashMap::new(),
             player_federated_identities: HashMap::new(),
@@ -2611,6 +2614,12 @@ impl LuaScriptRuntime {
     /// Updates the cached entity owners (net ID -> player) read by `NetworkGetEntityOwner`.
     pub fn sync_entity_owners(&self, owners: HashMap<u32, PlayerId>) {
         self.bridge.lock_recover().entity_owners = owners;
+    }
+
+    /// Updates the model keys running resources stream, which `SetPlayerAppearance` accepts
+    /// besides the game's own characters.
+    pub fn sync_streamed_models(&self, models: HashSet<u64>) {
+        self.bridge.lock_recover().streamed_models = models;
     }
 
     /// Updates cached connected player cryptographic `cta:<hex>` identities for `GetPlayerIdentifier`.
@@ -6806,18 +6815,21 @@ impl LuaScriptRuntime {
                         if !target_id.is_valid() || patch.is_empty() {
                             return Ok(false);
                         }
-                        // A model no player character exists for (a misspelt name) is refused
-                        // here, so the caller (and compat `SetPlayerModel`) gets `false`.
+                        let mut br = bridge.lock_recover();
+                        // A model that is neither a game character nor streamed by a running
+                        // resource (a misspelt name) is refused here, so the caller (and compat
+                        // `SetPlayerModel`) gets `false`.
                         if patch.ped_model.is_some_and(|m| {
-                            m != 0 && !americasm_proto::ped_catalog::is_playable(m)
+                            m != 0
+                                && !americasm_proto::ped_catalog::is_playable(m)
+                                && !br.streamed_models.contains(&m)
                         }) {
                             tracing::warn!(
                                 resource = %res,
-                                "SetPlayerAppearance: not a playable character model; refused"
+                                "SetPlayerAppearance: not a playable or streamed model; refused"
                             );
                             return Ok(false);
                         }
-                        let mut br = bridge.lock_recover();
                         if br.world_ops.len() >= MAX_PENDING_OPS {
                             return Ok(false);
                         }

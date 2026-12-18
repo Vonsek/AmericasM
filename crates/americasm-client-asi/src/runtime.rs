@@ -14142,9 +14142,9 @@ fn send_player_ready(rt: &mut AsiRuntime, pos: [f32; 3], heading: f32, model: u6
     }
 }
 
-/// How long a saved model the game did not know waits before it is looked up again. Only a
-/// cheap safety net (one lookup, one log line): the game's model list does not grow during a
-/// session today, and add-on ped models streamed by servers are not supported.
+/// How long a saved model the game did not know waits before it is looked up again (one lookup,
+/// one log line each time). An add-on ped model a server resource streams can still be on its
+/// way when the character is first put on, so the lookup is repeated rather than given up.
 const MISSING_MODEL_RETRY: Duration = Duration::from_secs(30);
 
 /// Whether the per-tick swap to the saved character may queue `model`: `false` for a model the

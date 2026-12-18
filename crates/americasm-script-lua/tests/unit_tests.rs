@@ -5688,6 +5688,34 @@ end)
     let _ = fs::remove_dir_all(dir);
 }
 
+#[test]
+fn set_player_appearance_takes_streamed_add_on_models_and_refuses_unknown_ones() {
+    let (dir, bundle) = make_resource(
+        "addon_look",
+        "addon-look",
+        "exports('look', function(model) return SetPlayerAppearance(3, { model = model }) end)\n",
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.load_resource(&bundle, &host).unwrap();
+    let look = |rt: &mut LuaScriptRuntime, model: &str| {
+        rt.call_export(
+            "addon-look",
+            "look",
+            vec![ScriptValue::Str(model.into())],
+            &host,
+        )
+        .unwrap()
+    };
+    assert_eq!(look(&mut rt, "my_addon_ped"), ScriptValue::Bool(false), "unknown model");
+    let addon = americasm_proto::ped_catalog::stream_file_model_key("stream/my_addon_ped.yft")
+        .expect("model file");
+    rt.sync_streamed_models(std::collections::HashSet::from([addon]));
+    assert_eq!(look(&mut rt, "my_addon_ped"), ScriptValue::Bool(true), "streamed model");
+    assert_eq!(look(&mut rt, "my_other_ped"), ScriptValue::Bool(false), "still unknown");
+    let _ = fs::remove_dir_all(dir);
+}
+
 fn ems_session() -> (LuaScriptRuntime, InMemoryHostApi) {
     let host = InMemoryHostApi::new();
     let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
