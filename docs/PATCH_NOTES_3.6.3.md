@@ -24,6 +24,7 @@
 - **Reconnect.** `americasm:playerReady` waits for the loading page and the local session reset. FiveM compat: `NetworkResurrectLocalPlayer` asks the server to revive a downed player (convar `amcompat_client_revive`, default true).
 - **World drops.** Dropped items expire after 10 minutes, and at the cap the owner's oldest drop is evicted.
 - **Crashes.** The script host and the database recover from a poisoned lock instead of panicking.
+- **Launcher Home.** The banner no longer shows a dark box with hard edges.
 - **Stuck story death screen after joining.** A player whose first character was swapped in before the world was ready could be stuck on the story's death screen. That character is now treated as the old one, so the death sequence is dropped. The red death look also stops on a living player after the story's death sequence, whichever character reference it used.
 
 ## Server owners
