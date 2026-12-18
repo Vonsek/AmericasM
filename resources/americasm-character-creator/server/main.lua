@@ -237,6 +237,20 @@ local function authoritativeAppearance(pid)
     return nil
 end
 
+--- first, last and model from the authoritative bag: a real JSON decode where the runtime has
+--- one, the field patterns otherwise.
+local function appearanceFields(appearance)
+    if type(json) == "table" and type(json.decode) == "function" then
+        local ok, t = pcall(json.decode, appearance)
+        if ok and type(t) == "table" then
+            return tostring(t.first or ""), tostring(t.last or ""), tostring(t.model or "")
+        end
+    end
+    return string.match(appearance, '"first":"([^"]*)"') or "",
+        string.match(appearance, '"last":"([^"]*)"') or "",
+        string.match(appearance, '"model":"([^"]*)"') or ""
+end
+
 local function hasCreatorRecord(ctaId)
     return lockedCharacters[ctaId] ~= nil or grantedIdentities[ctaId] == true or loadLockedFromDb(ctaId)
 end
@@ -276,10 +290,14 @@ local function finalizeCreation(pid, ctaId, fullName, modelStr)
     })
 end
 
-local function completeCreator(playerId, firstName, lastName, pedModel)
+-- The name and model come from the server's own record, never from what the caller sends.
+local function completeCreator(playerId)
     local pid, ctaId = resolvePlayerIdentity(playerId)
     if pid == nil or ctaId == nil then
         return false, "player identity unavailable"
+    end
+    if activeSessions[pid] ~= true then
+        return false, "no character creator session is open"
     end
     if not CreatorConfig.enabled then
         return false, "character creator add-on is disabled"
@@ -292,6 +310,18 @@ local function completeCreator(playerId, firstName, lastName, pedModel)
         )
         return false, "character already RP-locked"
     end
+    -- No lock, bag or grant without the authoritative record: a character that only this
+    -- resource knew about would look new again to the server after a reconnect.
+    local appearance = authoritativeAppearance(pid)
+    if appearance == nil then
+        TriggerClientEvent(
+            "cta:creator:rejected",
+            pid,
+            "Your character has not been saved by the server yet."
+        )
+        return false, "character not saved by the server character store yet"
+    end
+    local firstName, lastName, pedModel = appearanceFields(appearance)
     local okName, fullOrErr = ValidateCharacterName(firstName, lastName)
     if not okName then
         TriggerClientEvent("cta:creator:rejected", pid, fullOrErr)
@@ -301,16 +331,6 @@ local function completeCreator(playerId, firstName, lastName, pedModel)
     if not okModel then
         TriggerClientEvent("cta:creator:rejected", pid, modelOrErr)
         return false, modelOrErr
-    end
-    -- No lock, bag or grant without the authoritative record: a character that only this
-    -- resource knew about would look new again to the server after a reconnect.
-    if authoritativeAppearance(pid) == nil then
-        TriggerClientEvent(
-            "cta:creator:rejected",
-            pid,
-            "Your character has not been saved by the server yet."
-        )
-        return false, "character not saved by the server character store yet"
     end
     finalizeCreation(pid, ctaId, fullOrErr, modelOrErr)
     return true, fullOrErr
@@ -328,9 +348,7 @@ local function onAuthoritativeCharacter(bagName)
     if ctaId == nil or appearance == nil or hasCreatorRecord(ctaId) then
         return
     end
-    local first = string.match(appearance, '"first":"([^"]*)"') or ""
-    local last = string.match(appearance, '"last":"([^"]*)"') or ""
-    local model = string.match(appearance, '"model":"([^"]*)"') or ""
+    local first, last, model = appearanceFields(appearance)
     local full = string.gsub(string.gsub(first .. " " .. last, "^%s+", ""), "%s+$", "")
     finalizeCreation(pid, ctaId, full ~= "" and full or "Character", model)
 end
@@ -368,7 +386,7 @@ end)
 RegisterNetEvent("cta:creator:submit", function(firstName, lastName, pedModel)
     local src = source
     if src and src > 0 and lib.throttle("creator", src, 3, 0.5) then
-        completeCreator(src, firstName, lastName, pedModel)
+        completeCreator(src)
     end
 end)
 
@@ -458,7 +476,7 @@ exports("BeginCreator", function(src)
 end)
 
 exports("CompleteCreator", function(src, firstName, lastName, pedModel)
-    local ok, msg = completeCreator(src, firstName, lastName, pedModel)
+    local ok, msg = completeCreator(src)
     return { ok = ok, message = msg }
 end)
 
@@ -483,7 +501,7 @@ AddEventHandler("onResourceStart", function(resName)
                 if pid == nil or (type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("creator", pid, 3, 0.5)) then
                     return { ok = false, message = "Slow down." }
                 end
-                local ok, msg = completeCreator(pid, firstName, lastName, pedModel)
+                local ok, msg = completeCreator(pid)
                 return { ok = ok, message = msg }
             end)
         end

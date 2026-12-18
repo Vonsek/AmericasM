@@ -2878,6 +2878,16 @@ fn w4_sec12_jobs_creator_spawnmanager_economy_exploit_guards() {
         &host,
     )
     .unwrap();
+    // Completing needs an open creator session.
+    let begun = rt
+        .call_export(
+            "americasm-character-creator",
+            "BeginCreator",
+            vec![ScriptValue::Int(1)],
+            &host,
+        )
+        .unwrap();
+    assert_purchase_ok(&begun, true);
     // The server character store's record (replicated bag) exists before the creator completes.
     rt.sync_host_cache(
         HashMap::new(),
