@@ -544,12 +544,15 @@ fn to_wide(s: &str) -> Vec<u16> {
 impl State {
     fn new(target_override: Option<PathBuf>) -> Self {
         let appdata_from_env = AppDataLayout::resolve();
+        // Read the launcher config once on startup instead of 3 separate disk reads/parses.
+        let env_appdata_cfg = appdata_from_env
+            .as_ref()
+            .and_then(|layout| read_appdata_launcher_config(layout).ok());
         let target_dir = target_override
             .or_else(|| {
-                appdata_from_env
+                env_appdata_cfg
                     .as_ref()
-                    .and_then(|layout| read_appdata_launcher_config(layout).ok())
-                    .and_then(|c| c.target_runtime_dir)
+                    .and_then(|c| c.target_runtime_dir.clone())
                     .filter(|d| d.is_dir())
             })
             .or_else(|| {
@@ -563,6 +566,18 @@ impl State {
             None if !is_portable_mode_enabled() => appdata_from_env.clone(),
             None => None,
         };
+        let active_appdata_cfg = match (&active_appdata, &appdata_from_env) {
+            (Some(a), Some(b)) if a.app_dir == b.app_dir => env_appdata_cfg.as_ref(),
+            _ => None,
+        };
+        let owned_active_cfg = if active_appdata_cfg.is_none() {
+            active_appdata
+                .as_ref()
+                .and_then(|layout| read_appdata_launcher_config(layout).ok())
+        } else {
+            None
+        };
+        let active_cfg = active_appdata_cfg.or(owned_active_cfg.as_ref());
         let known_servers_path = if let Some(ref layout) = active_appdata {
             let p = layout.known_servers_path();
             guard_installer_mp_write_path(&p).ok().map(|()| p)
@@ -595,16 +610,9 @@ impl State {
             .map(|d| {
                 resolve_effective_launch_settings_with(d, active_appdata.clone()).series_s_mode
             })
-            .unwrap_or_else(|| {
-                active_appdata
-                    .as_ref()
-                    .and_then(|layout| read_appdata_launcher_config(layout).ok())
-                    .is_some_and(|c| c.series_s_mode)
-            });
-        let onboarding_dismissed = active_appdata
-            .as_ref()
-            .or(appdata_from_env.as_ref())
-            .and_then(|layout| read_appdata_launcher_config(layout).ok())
+            .unwrap_or_else(|| active_cfg.is_some_and(|c| c.series_s_mode));
+        let onboarding_dismissed = active_cfg
+            .or(env_appdata_cfg.as_ref())
             .is_some_and(|c| c.onboarding_dismissed);
         let direct_initial = entries
             .iter()
