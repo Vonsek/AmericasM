@@ -37,8 +37,10 @@ pub fn collect_bundle_tree_hashes(
         if meta.is_dir() {
             collect_bundle_tree_hashes(root, &path, out)?;
         } else if meta.is_file() {
-            let bytes = std::fs::read(&path)?;
-            let digest = blake3::hash(&bytes);
+            let mut file = std::fs::File::open(&path)?;
+            let mut hasher = blake3::Hasher::new();
+            hasher.update_reader(&mut file)?;
+            let digest = hasher.finalize();
             out.insert(rel_posix, *digest.as_bytes());
         }
     }
