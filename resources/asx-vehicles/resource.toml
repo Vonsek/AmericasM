@@ -30,7 +30,7 @@ server = [
     { name = "Despawn", params = ["plate: string", "state: string", "garage?: string", "fee?: integer"], returns = "table", description = "Removes a spawned vehicle and sets it stored or impounded. Result { ok, error }. asx-* only." },
     { name = "GetSpawned", params = ["plate: string"], returns = "table?", description = "Net id and position of a spawned owned vehicle." },
     { name = "SpawnedByNetId", params = ["netId: integer"], returns = "table?", description = "The spawned owned vehicle with that network id: plate, net id, owner, locked." },
-    { name = "NearestSpawned", params = ["src: integer", "radius: number"], returns = "table?", description = "The closest spawned owned vehicle to a player within the radius: plate, net id, owner, distance." },
+    { name = "NearestSpawned", params = ["src: integer", "radius: number"], returns = "table?", description = "The closest spawned owned vehicle to a player within the radius: plate, net id, owner, distance, occupied." },
 ]
 
 [nui]

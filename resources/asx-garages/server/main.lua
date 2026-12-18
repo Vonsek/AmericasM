@@ -256,8 +256,14 @@ lib.callback.register("asx:garages:impound", function(src)
     if car == nil then
         return { ok = false, error = "no vehicle close enough" }
     end
+    if car.occupied then
+        return { ok = false, error = "someone is still inside that vehicle" }
+    end
     local res = vehicles("Despawn", car.plate, "impound", "", C.impoundFee)
     if res.ok then
+        print(("[asx-garages] impound: %s (%s) impounded %s owned by %s"):format(tostring(xPlayer.citizenid), tostring(job.name), car.plate, tostring(car.owner)))
+        db(MySQL.update.await, "INSERT INTO asx_audit (created_at, action, actor, target, amount, data) VALUES (?, ?, ?, ?, ?, ?)",
+            { os.time(), "garage.impound", xPlayer.citizenid, car.owner, C.impoundFee, ('{"plate":"%s"}'):format(car.plate) })
         local owner = ASX.GetPlayerFromCitizenId(car.owner)
         if owner then
             TriggerClientEvent("asx:garages:notice", owner.source, ("Your vehicle %s was impounded. Collect it at %s."):format(car.plate, C.impound.label))

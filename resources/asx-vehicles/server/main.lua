@@ -227,7 +227,10 @@ local function nearest(src, radius, citizenid)
         if car.pos then
             local d = dist2(x, y, z, car.pos)
             if d <= reach2 then
-                local found = { plate = plate, netId = car.netId, owner = car.owner, locked = car.locked, distance = math.sqrt(d) }
+                local found = {
+                    plate = plate, netId = car.netId, owner = car.owner, locked = car.locked, distance = math.sqrt(d),
+                    occupied = st ~= nil and next(st.seats or {}) ~= nil,
+                }
                 if d <= bestD then
                     best, bestD = found, d
                 end
@@ -492,7 +495,7 @@ exports("GetSpawned", function(plate)
         return nil
     end
     local st = GetSpawnedVehicleState(car.netId)
-    return { netId = car.netId, owner = car.owner, locked = car.locked, pos = st and st.pos or car.pos }
+    return { netId = car.netId, owner = car.owner, locked = car.locked, pos = st and st.pos or car.pos, occupied = st ~= nil and next(st.seats or {}) ~= nil }
 end)
 exports("SpawnedByNetId", function(netId)
     netId = tonumber(netId)
