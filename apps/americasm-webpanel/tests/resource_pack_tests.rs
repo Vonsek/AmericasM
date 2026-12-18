@@ -763,7 +763,8 @@ fn modular_addon_resources_e2e_callbacks_economy_perms_creator_voice() {
     server_host.set_player_identifier(p2, "cta:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned());
     let mut online_coords = BTreeMap::new();
     online_coords.insert(p1, [-5361.0_f32, 3481.0, 66.8]);
-    online_coords.insert(p2, [-5355.0_f32, 3481.0, 66.8]);
+    // Within the 3 m cash hand-over range.
+    online_coords.insert(p2, [-5359.0_f32, 3481.0, 66.8]);
     server_host.set_player_snapshot(online_coords.clone());
     server_rt.sync_host_cache(online_coords.into_iter().collect(), std::iter::empty());
 
@@ -4628,6 +4629,12 @@ fn m4_in_car_q_radio_wheel_gated_on_vehicle() {
         "RAD-05: nothing of ours opens over the game's radio wheel in a car"
     );
 
+    // The server only lets a seated player tune the car radio.
+    server_rt.sync_world_vehicles(vec![americasm_scripting::ScriptVehicle {
+        net_id: 1,
+        occupants: vec![(0, p1)],
+        ..Default::default()
+    }]);
     // Server validates and syncs cta:voice:setCarStation.
     server_rt
         .dispatch_event(
