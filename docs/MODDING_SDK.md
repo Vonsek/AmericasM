@@ -32,6 +32,24 @@ files = ["ui/index.html", "ui/style.css", "ui/app.js"]
 assets = ["stream/custom_car.zft", "stream/custom_car.ztd"]
 ```
 
+Script lists also take globs, expanded each time resources are loaded (so a new file is picked
+up on the next `refresh`):
+
+```toml
+[scripts]
+shared = ["shared/**/*.lua"]
+server = ["server/main.lua", "server/**/*.lua"]   # main.lua first, the rest sorted by path
+client = ["client/{core,jobs}/**/*.lua"]
+ignore = ["**/*.test.lua", "server/dev/**"]       # drops files matched by the globs above
+```
+
+`*` and `?` match inside one folder level, `**` matches any number of folders (also none),
+`{a,b}` matches either alternative. `[` and `]` are plain characters, so `[core]/main.lua`
+works. Files keep the order of the list, are loaded once, and a glob that matches nothing logs
+a warning. `.git`, `node_modules`, `resource.toml`, `fxmanifest.lua` and `*.sig.json` are skipped,
+and a pattern can't point outside the resource folder. `ignore` only filters glob matches, not
+files you list by name. Only the `[scripts]` lists take globs for now.
+
 Run these commands in the server console. After editing a file, repeat the last command.
 ```text
 refresh

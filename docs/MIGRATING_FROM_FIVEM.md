@@ -37,7 +37,7 @@ Run `americasm-cli import-fivem <folder> --dry-run` to review the proposed manif
 | `name`, `version`, `author` | `name`, `version`, `author` under `[resource]` | Directory name must match `resource.name`. |
 | `dependency 'ox_lib'` | `dependencies = ["americasm-lib >= 2.0.0"]` | Semver-checked topological start order. |
 | `shared_script '@ox_lib/init.lua'` | `[imports]` `shared = ["@americasm-lib/init.lua"]` | Statically inlined into your resource's isolated Lua 5.4 VM. |
-| `shared_scripts`, `server_scripts`, `client_scripts` | `[scripts]` `shared`, `server`, `client` | Explicit relative file arrays. |
+| `shared_scripts`, `server_scripts`, `client_scripts` | `[scripts]` `shared`, `server`, `client` | Relative file paths or globs (`server/**/*.lua`, `{a,b}`), plus `ignore`. |
 | `ui_page` + `files` | `[nui]` `page`, `layer`, `cursor_allowed`, `files` | Strict CSP audited; requires `[capabilities] nui = true`. |
 | `server_exports` / `exports` | `[exports]` `server = [...]`, `client = [...]` | Typed metadata used by `americasm-api-docgen` and `exports["res"].fn(...)`. |
 

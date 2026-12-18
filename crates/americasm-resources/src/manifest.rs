@@ -554,6 +554,8 @@ pub struct ScriptsManifest {
     pub shared: Vec<String>,
     pub server: Vec<String>,
     pub client: Vec<String>,
+    /// Globs that drop files from the `shared`, `server` and `client` globs (not from plain paths).
+    pub ignore: Vec<String>,
 }
 
 /// Privacy classification declared under `[nui].privacy` for F07 Streamer Mode.
@@ -799,6 +801,9 @@ impl ResourceManifest {
         normalize_list(&mut self.scripts.shared)?;
         normalize_list(&mut self.scripts.server)?;
         normalize_list(&mut self.scripts.client)?;
+        for pattern in &mut self.scripts.ignore {
+            *pattern = crate::glob::check_glob_pattern(pattern)?;
+        }
         normalize_list(&mut self.nui.files)?;
         normalize_list(&mut self.stream.assets)?;
         normalize_list(&mut self.stream.dirs)?;
@@ -1178,6 +1183,7 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
             ("scripts", "shared") => manifest.scripts.shared = parse_toml_string_array(val)?,
             ("scripts", "server") => manifest.scripts.server = parse_toml_string_array(val)?,
             ("scripts", "client") => manifest.scripts.client = parse_toml_string_array(val)?,
+            ("scripts", "ignore") => manifest.scripts.ignore = parse_toml_string_array(val)?,
             ("nui", "page") => {
                 let s = parse_toml_string(val)?;
                 manifest.nui.page = if s.is_empty() { None } else { Some(s) };

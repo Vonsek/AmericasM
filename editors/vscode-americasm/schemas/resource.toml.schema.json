@@ -127,7 +127,7 @@
     },
     "scripts": {
       "type": "object",
-      "description": "Lua 5.4 script files loaded on shared, server, and client runtimes.",
+      "description": "Lua 5.4 script files loaded on shared, server, and client runtimes. Entries may be paths or globs (`*`, `?`, `**`, `{a,b}`).",
       "additionalProperties": false,
       "properties": {
         "shared": {
@@ -146,6 +146,14 @@
         },
         "client": {
           "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "ignore": {
+          "type": "array",
+          "description": "Globs that drop files matched by the shared, server and client globs.",
           "items": {
             "type": "string",
             "minLength": 1

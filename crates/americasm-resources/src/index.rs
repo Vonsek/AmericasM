@@ -128,6 +128,7 @@ impl ResourceBundle {
     ) -> Result<Self, ResourceError> {
         let manifest_path = root_dir.join("resource.toml");
         let mut manifest = ResourceManifest::load(&manifest_path)?;
+        expand_script_globs(root_dir, &mut manifest)?;
         expand_stream_dirs(root_dir, &mut manifest)?;
         let mut files: BTreeMap<String, IndexedFile> = BTreeMap::new();
 
@@ -684,6 +685,45 @@ const STREAM_DIR_SKIPPED_EXTENSIONS: &[&str] = &[
 const MAX_STREAM_DIR_FILES: usize = 8_192;
 const MAX_STREAM_DIR_DEPTH: usize = 16;
 
+/// Replaces glob entries in the `[scripts]` lists with the files they match right now, so a
+/// script added later is picked up the next time resources are loaded.
+fn expand_script_globs(
+    root_dir: &Path,
+    manifest: &mut ResourceManifest,
+) -> Result<(), ResourceError> {
+    let scripts = &manifest.scripts;
+    if !scripts
+        .shared
+        .iter()
+        .chain(&scripts.server)
+        .chain(&scripts.client)
+        .any(|e| crate::glob::is_glob(e))
+    {
+        return Ok(());
+    }
+    let ignore = scripts.ignore.clone();
+    let mut walked = None;
+    let mut notes = Vec::new();
+    for list in 0..3 {
+        let entries = match list {
+            0 => &manifest.scripts.shared,
+            1 => &manifest.scripts.server,
+            _ => &manifest.scripts.client,
+        };
+        let expanded =
+            crate::glob::expand_list(entries, &ignore, &mut walked, root_dir, &mut notes)?;
+        match list {
+            0 => manifest.scripts.shared = expanded,
+            1 => manifest.scripts.server = expanded,
+            _ => manifest.scripts.client = expanded,
+        }
+    }
+    for note in notes {
+        eprintln!("warning: resource '{}': {note}", manifest.resource.name);
+    }
+    Ok(())
+}
+
 /// Appends every eligible file under each `[stream].dirs` folder to `manifest.stream.assets`
 /// (sorted, de-duplicated, never following symlinks or reparse points).
 fn expand_stream_dirs(
@@ -1215,13 +1255,13 @@ fn escape_json(s: &str) -> String {
 }
 
 #[cfg(windows)]
-fn is_windows_reparse_point(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_windows_reparse_point(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
 }
 
 #[cfg(not(windows))]
-fn is_windows_reparse_point(_meta: &fs::Metadata) -> bool {
+pub(crate) fn is_windows_reparse_point(_meta: &fs::Metadata) -> bool {
     false
 }
