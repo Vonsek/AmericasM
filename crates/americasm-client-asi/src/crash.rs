@@ -1433,8 +1433,36 @@ unsafe fn write_full_report(
     unsafe { write_crash_report_raw_win32(&buf[..n], path) };
 }
 
+/// Releases the report section if the calling thread owns it (after a panic inside a report).
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn release_report_section_if_owner() {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    // SAFETY: plain thread-id query.
+    let tid = unsafe { GetCurrentThreadId() };
+    if REPORT_OWNER_TID.load(Ordering::Acquire) == tid {
+        leave_report_section();
+    }
+}
+
+/// The vectored handler. A panic inside it must never unwind into the OS exception dispatcher
+/// (that would abort the process on top of the original fault), so any panic is swallowed, the
+/// report section is released and the exception search simply continues.
 #[cfg(all(windows, target_arch = "x86_64"))]
 unsafe extern "system" fn veh_handler(
+    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
+    // SAFETY: forwards the OS-provided pointer unchanged.
+    match std::panic::catch_unwind(|| unsafe { veh_handler_impl(info) }) {
+        Ok(v) => v,
+        Err(_) => {
+            release_report_section_if_owner();
+            0
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn veh_handler_impl(
     info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
     const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
@@ -1492,7 +1520,26 @@ type TopLevelFilter = unsafe extern "system" fn(
 unsafe extern "system" fn unhandled_filter(
     info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
-    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+    // A panic while reporting must not replace the original fault with an abort: swallow it,
+    // release the report section and still chain to the previous filter.
+    // SAFETY: forwards the OS-provided pointer unchanged.
+    if std::panic::catch_unwind(|| unsafe { report_unhandled(info) }).is_err() {
+        release_report_section_if_owner();
+    }
+    let prev = UEF_PREVIOUS.load(Ordering::Acquire);
+    if prev == 0 {
+        return 0;
+    }
+    // SAFETY: `prev` is the non-null filter `SetUnhandledExceptionFilter` returned at install.
+    let prev_fn = unsafe { core::mem::transmute::<usize, TopLevelFilter>(prev) };
+    unsafe { prev_fn(info) }
+}
+
+/// Writes the final report and dump for an unhandled exception (no chaining).
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn report_unhandled(
+    info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) {
     if UEF_INSTALLED.load(Ordering::Acquire) && !info.is_null() {
         // SAFETY: the OS passes valid `EXCEPTION_POINTERS` to the top-level filter.
         let rec_ptr = unsafe { (*info).ExceptionRecord };
@@ -1506,13 +1553,6 @@ unsafe extern "system" fn unhandled_filter(
             leave_report_section();
         }
     }
-    let prev = UEF_PREVIOUS.load(Ordering::Acquire);
-    if prev == 0 {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-    // SAFETY: `prev` is the non-null filter `SetUnhandledExceptionFilter` returned at install.
-    let prev_fn = unsafe { core::mem::transmute::<usize, TopLevelFilter>(prev) };
-    unsafe { prev_fn(info) }
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
