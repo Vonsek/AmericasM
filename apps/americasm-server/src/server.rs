@@ -17711,12 +17711,15 @@ impl Server {
             {
                 continue;
             }
-            *affected.entry(pid).or_insert(false) |= key == "player:downed";
+            // A spawn hold or invincibility left behind is only released, never a respawn.
+            if crate::resource_mgr::RESPAWN_FLAGS.contains(&key) {
+                *affected.entry(pid).or_insert(false) |= key == "player:downed";
+            }
             if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
                 target,
                 key,
                 BagValue::Bool(false),
-                key == "player:downed",
+                key != "death:respawnPending",
             ) && delta.replicated
             {
                 self.pending_state_bag_deltas
@@ -24329,6 +24332,39 @@ mod tests {
         }
         respawns.sort();
         assert_eq!(respawns, vec![first, second]);
+    }
+
+    #[test]
+    fn spawn_hold_and_invincibility_end_with_the_resource_that_set_them() {
+        use americasm_proto::spawn_control::{INVINCIBLE_BAG_KEY, SPAWN_HOLD_BAG_KEY};
+        use americasm_scripting::ScriptHostApi;
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let (other, _other_client) = review_connect(&mut server);
+        let host = server.resource_mgr.host();
+        for key in [SPAWN_HOLD_BAG_KEY, INVINCIBLE_BAG_KEY] {
+            host.set_state_bag("loader", BagTarget::Player(pid), key, BagValue::Bool(true), true)
+                .unwrap();
+            host.set_state_bag("keeper", BagTarget::Player(other), key, BagValue::Bool(true), true)
+                .unwrap();
+        }
+        server.flush_script_outputs(Instant::now());
+        assert_eq!(life_flag(&server, pid, SPAWN_HOLD_BAG_KEY), Some(BagValue::Bool(true)));
+        server.resource_mgr.host().dispose_resource("loader");
+        server.flush_script_outputs(Instant::now());
+        for key in [SPAWN_HOLD_BAG_KEY, INVINCIBLE_BAG_KEY] {
+            assert_eq!(life_flag(&server, pid, key), Some(BagValue::Bool(false)), "{key}");
+            assert_eq!(life_flag(&server, other, key), Some(BagValue::Bool(true)), "{key}");
+            // Clients must hear the release.
+            assert!(
+                server
+                    .pending_state_bag_deltas
+                    .contains_key(&(BagTarget::Player(pid), key.to_owned()))
+            );
+        }
+        // Released, not respawned.
+        assert!(!server.script_revived_in_hook.contains(&pid));
+        assert!(!server.lag_comp.is_dead(pid));
     }
 
     #[test]

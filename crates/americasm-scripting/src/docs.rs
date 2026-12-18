@@ -315,7 +315,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "SetPlayerSpawnHold",
         category: "Players",
         side: "server",
-        summary: "Holds a player at the spawn until you release them: their character stays frozen, takes and deals no damage (also after a character model swap), and the server's loading page stays up. Use it from `playerJoining` to keep a player out of the world while your scripts load their character, then release them after `americasm:playerReady`. Writes the server-only player State Bag `player:spawnHold`; a reconnect starts unheld.",
+        summary: "Holds a player at the spawn until you release them: their character stays frozen, takes and deals no damage (also after a character model swap), and the server's loading page stays up. Use it from `playerJoining` to keep a player out of the world while your scripts load their character, then release them after `americasm:playerReady`. Writes the server-only player State Bag `player:spawnHold`; a reconnect starts unheld, and the hold is released when the resource that set it stops or crashes.",
         params: &[
             ApiParamDoc {
                 name: "playerId",
@@ -335,7 +335,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "SetPlayerInvincible",
         category: "Players",
         side: "server",
-        summary: "Makes a player take no damage (from other players and from the game), or take damage again. It stays on the player's character after a model swap. Writes the server-only player State Bag `player:invincible`; a reconnect starts with it off.",
+        summary: "Makes a player take no damage (from other players and from the game), or take damage again. It stays on the player's character after a model swap. Writes the server-only player State Bag `player:invincible`; a reconnect starts with it off, and it is switched off when the resource that set it stops or crashes.",
         params: &[
             ApiParamDoc {
                 name: "playerId",
