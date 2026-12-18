@@ -90,17 +90,17 @@ jobs:
         run: cargo test --locked --no-fail-fast -p americasm-script-node
 
   # Windows, Linux and macOS each run as a few jobs at the same time: the tests split in parts
-  # (nextest --partition), plus one job for clippy and other checks. The job named like the
+  # (nextest --partition), plus jobs for clippy and other checks. The job named like the
   # required check (branch protection) only waits for its parts and fails if any part failed,
   # so the required check names stay the same.
 
   windows-tests:
-    name: Windows tests (part ${{ matrix.part }}/3)
+    name: Windows tests (part ${{ matrix.part }}/2)
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3]
+        part: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -122,10 +122,10 @@ jobs:
       - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-nextest
-      - name: Test (full workspace, part ${{ matrix.part }} of 3)
+      - name: Test (full workspace, part ${{ matrix.part }} of 2)
         env:
           AMERICASM_CS_TESTS: "1"
-        run: cargo nextest run --locked --workspace --profile ci --partition count:${{ matrix.part }}/3
+        run: cargo nextest run --locked --workspace --profile ci --partition count:${{ matrix.part }}/2
       - name: Doc tests (full workspace)
         if: matrix.part == 1
         run: cargo test --locked --no-fail-fast --workspace --doc
@@ -195,10 +195,10 @@ jobs:
         include:
           - { os_name: Linux, os: ubuntu-latest, target: x86_64-unknown-linux-gnu, part: 1, parts: 2 }
           - { os_name: Linux, os: ubuntu-latest, target: x86_64-unknown-linux-gnu, part: 2, parts: 2 }
-          # macOS runners have 3 cores, Linux 4: macOS gets one more part.
-          - { os_name: macOS, os: macos-latest, target: aarch64-apple-darwin, part: 1, parts: 3 }
-          - { os_name: macOS, os: macos-latest, target: aarch64-apple-darwin, part: 2, parts: 3 }
-          - { os_name: macOS, os: macos-latest, target: aarch64-apple-darwin, part: 3, parts: 3 }
+          # GitHub runs only a few macOS jobs at once for the whole account, so macOS keeps to
+          # two jobs and its clippy runs in part 1 instead of a job of its own.
+          - { os_name: macOS, os: macos-latest, target: aarch64-apple-darwin, part: 1, parts: 2 }
+          - { os_name: macOS, os: macos-latest, target: aarch64-apple-darwin, part: 2, parts: 2 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -206,6 +206,7 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: tests-${{ matrix.target }}
@@ -268,6 +269,29 @@ jobs:
           -p americasm-script-wasm
           -p americasm-pcap
           -p americasm-bench
+      - name: Clippy (macOS)
+        if: matrix.os_name == 'macOS' && matrix.part == 1
+        run: >-
+          cargo clippy --locked --target ${{ matrix.target }} --all-targets
+          -p americasm-proto
+          -p americasm-aob
+          -p americasm-resources
+          -p americasm-scripting
+          -p americasm-script-lua
+          -p americasm-script-cs
+          -p americasm-vfs
+          -p americasm-nui
+          -p americasm-browser
+          -p americasm-server
+          -p americasm-webpanel
+          -p americasm-diag
+          -p americasm-api-docgen
+          -p americasm-cli
+          -p americasm-script-js
+          -p americasm-script-wasm
+          -p americasm-pcap
+          -p americasm-bench
+          -- -D warnings
       - name: Validate bundled 29-resource V2 RP pack & check conflicts
         if: matrix.part == 2
         run: |
@@ -281,7 +305,6 @@ jobs:
       matrix:
         include:
           - { os_name: Linux, os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
-          - { os_name: macOS, os: macos-latest, target: aarch64-apple-darwin }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -317,7 +340,6 @@ jobs:
           -p americasm-bench
           -- -D warnings
       - name: Generated API docs and editor types are up to date
-        if: runner.os == 'Linux'
         run: sh tools/gen-api.sh --check
 
   # The two required checks below wait for both systems' parts. A failure on one system also

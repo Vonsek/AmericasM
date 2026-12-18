@@ -101,7 +101,7 @@ all of them agree.
 
 CI runs the tests with [cargo-nextest](https://nexte.st) (`.config/nextest.toml`, profile `ci`):
 every test in its own process, several at once, and each system's tests split in parts that run
-as separate jobs at the same time (Windows 3, macOS 3, Linux 2). Clippy, the idle performance gate
+as separate jobs at the same time (two parts per system). Clippy, the idle performance gate
 and the generated-docs check are their own jobs too. The jobs named like the required checks only
 wait for their parts, so branch protection did not change.
 
