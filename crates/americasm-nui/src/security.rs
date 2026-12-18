@@ -126,10 +126,11 @@ pub const NUI_REFERRER_POLICY: &str = "no-referrer";
 /// Returns `(resource_name, normalized_rel_path)`.
 pub fn validate_nui_url(url: &str) -> Result<(String, String), NuiError> {
     let trimmed = url.trim();
-    if trimmed.contains('\0') || trimmed.contains('@') || trimmed.chars().any(|c| (c as u32) < 0x20)
-    {
+    if trimmed.contains('\0') || trimmed.chars().any(|c| (c as u32) < 0x20) {
         return Err(NuiError::ForbiddenUrl(url.to_owned()));
     }
+    // The prefix fixes the authority, so an `@` after it is part of the path (`logo@2x.png`),
+    // never credentials.
     let Some(rest) = trimmed.strip_prefix(VIRTUAL_HOST_PREFIX) else {
         return Err(NuiError::ForbiddenUrl(url.to_owned()));
     };
@@ -153,9 +154,35 @@ pub fn validate_nui_url(url: &str) -> Result<(String, String), NuiError> {
     {
         return Err(NuiError::ForbiddenUrl(url.to_owned()));
     }
+    // Browsers percent-encode spaces and non-ASCII names (`my%20icon.png`, `%C3%B6.png`): decode
+    // once so the path matches the file the resource declared. Encoded dots, slashes, backslashes
+    // and NUL were refused above.
+    let decoded = percent_decode_path(rel).ok_or_else(|| NuiError::ForbiddenUrl(url.to_owned()))?;
+    if decoded.chars().any(|c| (c as u32) < 0x20 || c == '\x7f') {
+        return Err(NuiError::ForbiddenUrl(url.to_owned()));
+    }
     let normalized_rel =
-        validate_relative_path(rel).map_err(|_| NuiError::ForbiddenUrl(url.to_owned()))?;
+        validate_relative_path(&decoded).map_err(|_| NuiError::ForbiddenUrl(url.to_owned()))?;
     Ok((resource.to_owned(), normalized_rel))
+}
+
+/// Decodes `%XX` escapes in a URL path; `None` for a malformed escape or a result that is not
+/// UTF-8.
+fn percent_decode_path(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = path.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Validates that an incoming WebView2 `WebMessageReceived` origin strictly matches

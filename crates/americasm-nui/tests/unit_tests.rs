@@ -1626,3 +1626,31 @@ fn host_page_frame_cap_is_the_hard_maximum() {
     // so it has no frame cap of its own.
     assert!(!americasm_nui::HOST_SHELL_JS.contains("MAX_FRAMES"));
 }
+
+#[test]
+fn nui_urls_with_at_spaces_and_unicode_reach_their_files() {
+    let ok = |u: &str| validate_nui_url(u).map(|(_, rel)| rel);
+    assert_eq!(
+        ok("https://americasm-nui.local/hud/img/logo@2x.png").unwrap(),
+        "img/logo@2x.png"
+    );
+    assert_eq!(
+        ok("https://americasm-nui.local/hud/img/my%20icon.png").unwrap(),
+        "img/my icon.png"
+    );
+    assert_eq!(
+        ok("https://americasm-nui.local/hud/img/%C3%B6.png?v=2").unwrap(),
+        "img/\u{f6}.png"
+    );
+    for bad in [
+        "https://americasm-nui.local/hud/%2E%2E/x.lua",
+        "https://americasm-nui.local/hud/a%zz.png",
+        "https://americasm-nui.local/hud/a%FF.png",
+        "https://americasm-nui.local/hud/a%0a.png",
+    ] {
+        assert!(
+            matches!(validate_nui_url(bad), Err(NuiError::ForbiddenUrl(_))),
+            "expected ForbiddenUrl for '{bad}'"
+        );
+    }
+}
