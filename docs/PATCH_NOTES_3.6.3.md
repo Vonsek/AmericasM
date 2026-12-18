@@ -10,7 +10,7 @@
 - **Files with `@`, spaces or non-ASCII names.** NUI pages can now load such files.
 - **Missing files.** A resource that every client would load with missing files (over the per-resource file limit) is refused with a clear error instead of failing for each player.
 - **Signed resources with globs.** Signed resources that use globs or stream folders start again.
-- **Stuck story death screen after joining.** A player whose first character was swapped in before the world was ready could be stuck on the story's death screen. That character is now treated as the old one, so the death sequence is dropped.
+- **Stuck story death screen after joining.** A player whose first character was swapped in before the world was ready could be stuck on the story's death screen. That character is now treated as the old one, so the death sequence is dropped. The red death look also stops on a living player after the story's death sequence, whichever character reference it used.
 
 ## Server owners
 
