@@ -100,15 +100,30 @@ local function hasNativeEconomy()
         and type(TransferPlayerMoney) == "function"
 end
 
+local ledgersByIdentifier = {} -- [identifier] = ledger, kept after the player leaves
+
 local function ensureLedger(playerId)
     local pid = parsePlayerId(playerId)
     if pid == nil then
         return nil
     end
     if playerAccounts[pid] == nil then
-        local ledger = {}
-        for acct, startVal in pairs(EconomyConfig.startingAccounts) do
-            ledger[acct] = startVal
+        -- The fallback ledger belongs to the player's identifier, not to the session id: leaving
+        -- and rejoining must not refill the starting balances.
+        local ident
+        if type(GetPlayerIdentifier) == "function" then
+            local okId, id = pcall(GetPlayerIdentifier, pid)
+            ident = okId and type(id) == "string" and id ~= "" and id or nil
+        end
+        local ledger = ident and ledgersByIdentifier[ident] or nil
+        if ledger == nil then
+            ledger = {}
+            for acct, startVal in pairs(EconomyConfig.startingAccounts) do
+                ledger[acct] = startVal
+            end
+            if ident then
+                ledgersByIdentifier[ident] = ledger
+            end
         end
         playerAccounts[pid] = ledger
     end
