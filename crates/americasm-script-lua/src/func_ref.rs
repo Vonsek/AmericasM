@@ -207,7 +207,7 @@ impl FuncRefScope {
         let (owner, id) = id;
         // Only references this runtime minted are callable; the rest fail when called.
         let known = match self.refs.lock_recover().entries.get_mut(&id) {
-            Some(e) if &*e.resource == owner => {
+            Some(e) if *e.resource == owner => {
                 e.proxies = e.proxies.saturating_add(1);
                 true
             }
