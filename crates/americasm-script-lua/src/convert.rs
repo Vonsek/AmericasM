@@ -69,36 +69,14 @@ fn lua_to_script_value_budgeted(
             Err(_) => Ok(ScriptValue::Bytes(s.as_bytes().to_vec())),
         },
         Value::Table(t) => {
-            // Detect sequential 1..=N array vs string-keyed map (bounded by remaining node budget).
-            let remaining = MAX_LUA_CONVERT_NODES.saturating_sub(*nodes);
-            let mut is_array = true;
-            let mut count = 0usize;
-            for pair in t.clone().pairs::<Value, Value>() {
-                let (k, _) = pair?;
-                count += 1;
-                if count > remaining {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "Lua value exceeds maximum conversion node limit ({MAX_LUA_CONVERT_NODES})"
-                    )));
-                }
-                match k {
-                    Value::Integer(i) if i >= 1 && (i as usize) == count => {}
-                    _ => {
-                        is_array = false;
-                        break;
-                    }
-                }
-            }
-            if is_array && count > 0 {
-                let mut arr = Vec::with_capacity(count);
-                for v in t.sequence_values::<Value>() {
-                    arr.push(lua_to_script_value_budgeted(v?, depth + 1, nodes, func)?);
-                }
-                Ok(ScriptValue::Array(arr))
-            } else {
-                let mut map = BTreeMap::new();
-                for pair in t.pairs::<Value, Value>() {
-                    let (k, v) = pair?;
+            // Single-pass conversion: speculatively build an array while keys arrive sequentially
+            // as 1, 2, ..., k; promote to a map on the first non-sequential key.
+            let mut arr: Vec<ScriptValue> = Vec::new();
+            let mut map: Option<BTreeMap<String, ScriptValue>> = None;
+            for pair in t.pairs::<Value, Value>() {
+                let (k, v) = pair?;
+                let sv = lua_to_script_value_budgeted(v, depth + 1, nodes, func)?;
+                if let Some(ref mut m) = map {
                     let key_str = match k {
                         Value::String(s) => s.to_str()?.to_owned(),
                         Value::Integer(i) => i.to_string(),
@@ -106,12 +84,35 @@ fn lua_to_script_value_budgeted(
                         Value::Boolean(b) => b.to_string(),
                         _ => continue,
                     };
-                    map.insert(
-                        key_str,
-                        lua_to_script_value_budgeted(v, depth + 1, nodes, func)?,
-                    );
+                    m.insert(key_str, sv);
+                } else if matches!(k, Value::Integer(i) if i >= 1 && (i as usize) == arr.len() + 1)
+                {
+                    arr.push(sv);
+                } else {
+                    let mut m = BTreeMap::new();
+                    for (idx, item) in arr.drain(..).enumerate() {
+                        m.insert((idx + 1).to_string(), item);
+                    }
+                    let key_str = match k {
+                        Value::String(s) => s.to_str()?.to_owned(),
+                        Value::Integer(i) => i.to_string(),
+                        Value::Number(n) => n.to_string(),
+                        Value::Boolean(b) => b.to_string(),
+                        _ => {
+                            map = Some(m);
+                            continue;
+                        }
+                    };
+                    m.insert(key_str, sv);
+                    map = Some(m);
                 }
-                Ok(ScriptValue::Map(map))
+            }
+            if let Some(m) = map {
+                Ok(ScriptValue::Map(m))
+            } else if arr.is_empty() {
+                Ok(ScriptValue::Map(BTreeMap::new()))
+            } else {
+                Ok(ScriptValue::Array(arr))
             }
         }
         Value::Function(f) if func.is_some() => func.map_or(Ok(ScriptValue::Null), |g| g(f)),
@@ -170,7 +171,7 @@ fn script_to_lua_value_inner(
         ScriptValue::Array(items) => {
             let tbl = lua.create_table_with_capacity(items.len(), 0)?;
             for (i, item) in items.iter().enumerate() {
-                tbl.set(i + 1, script_to_lua_value_inner(lua, item, hook)?)?;
+                tbl.raw_set(i + 1, script_to_lua_value_inner(lua, item, hook)?)?;
             }
             Ok(Value::Table(tbl))
         }
@@ -182,7 +183,7 @@ fn script_to_lua_value_inner(
             }
             let tbl = lua.create_table_with_capacity(0, map.len())?;
             for (k, v) in map {
-                tbl.set(k.as_str(), script_to_lua_value_inner(lua, v, hook)?)?;
+                tbl.raw_set(k.as_str(), script_to_lua_value_inner(lua, v, hook)?)?;
             }
             Ok(Value::Table(tbl))
         }
