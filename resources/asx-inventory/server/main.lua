@@ -854,7 +854,10 @@ end)
 
 --- Containers this player may touch right now.
 local function allowed(src, id)
-    return id == pocketsOf(src) or (id ~= nil and openFor[src] == id and trunkStillOpen(src, id)
+    if id == nil then
+        return false
+    end
+    return id == pocketsOf(src) or (openFor[src] == id and trunkStillOpen(src, id)
         and searchStillOpen(src, id) and dropStillOpen(src, id) and placeStillOpen(src, id))
 end
 
