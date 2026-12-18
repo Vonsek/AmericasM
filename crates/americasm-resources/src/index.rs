@@ -996,6 +996,14 @@ impl ResourceCatalog {
                 }
                 Err(_) => false,
             };
+            if has_toml
+                && self.import_fxmanifest
+                && crate::fxmanifest::has_fxmanifest(&path)
+                && let Err(err) = crate::fxmanifest::refresh_generated_toml(&path, &dir_name)
+            {
+                // Keep serving the last good conversion; the owner sees why it did not update.
+                eprintln!("warning: resource '{dir_name}': fxmanifest.lua not re-imported: {err}");
+            }
             if !has_toml {
                 if !self.import_fxmanifest || !crate::fxmanifest::has_fxmanifest(&path) {
                     continue;
