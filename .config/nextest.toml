@@ -1,0 +1,12 @@
+# cargo-nextest settings (https://nexte.st). CI runs `cargo nextest run --profile ci`.
+#
+# nextest runs every test in its own process and runs several at once, so the test binaries
+# no longer wait for each other. That is most of why CI went from ~25 to a few minutes.
+
+[profile.ci]
+fail-fast = false
+failure-output = "immediate-final"
+# A test that runs past 2 minutes is reported, and stopped after 10.
+slow-timeout = { period = "120s", terminate-after = 5 }
+# The three WAN soak tests run in release mode in nightly.yml (docs/GATE.md).
+default-filter = 'not test(/^v3_(128|256)_bot_wan_impaired_soak_exit_gates$/) and not test(/^soak_32_clients_wan_3pct_loss_100ms_rtt_jitter_reordering_and_nat_rebind$/)'

@@ -27,6 +27,11 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # CI never debugs the test binaries: no debug info makes compiling and above all linking much
+  # faster (Windows PDBs). Panics still name the file and line.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
   commit-text:
@@ -84,18 +89,27 @@ jobs:
           AMERICASM_NODE_TESTS: "1"
         run: cargo test --locked --no-fail-fast -p americasm-script-node
 
-  windows-workspace:
-    name: Windows (x86_64 full workspace + resources)
+  # Windows, Linux and macOS each run as a few jobs at the same time: the tests split in parts
+  # (nextest --partition), plus one job for clippy and other checks. The job named like the
+  # required check (branch protection) only waits for its parts and fails if any part failed,
+  # so the required check names stay the same.
+
+  windows-tests:
+    name: Windows tests (part ${{ matrix.part }}/3)
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
-          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          save-if: ${{ github.event_name == 'push' }}
+          key: tests
+          save-if: ${{ github.event_name == 'push' && matrix.part == 1 }}
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: "8.0.x"
@@ -105,23 +119,37 @@ jobs:
           dotnet build dotnet/CitizenFX.Core.Server -c Release -o target/dotnet
           dotnet build dotnet/tests/Fixture -c Release -o target/dotnet-fixture
           dotnet build dotnet/tests/CfxFixture -c Release -o target/dotnet-cfx-fixture
-      - name: Clippy (full workspace)
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Test (full workspace)
-        # The three WAN soak tests run in release mode in nightly.yml (docs/GATE.md).
-        # One test at a time: client/server tests run real sockets and per-tick Lua budgets
-        # that shared 2-vCPU CI runners miss when tests compete for the CPU.
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with:
+          tool: cargo-nextest
+      - name: Test (full workspace, part ${{ matrix.part }} of 3)
         env:
           AMERICASM_CS_TESTS: "1"
-        run: >-
-          cargo test --locked --no-fail-fast --workspace -- --test-threads=1
-          --skip v3_128_bot_wan_impaired_soak_exit_gates --skip v3_256_bot_wan_impaired_soak_exit_gates --skip soak_32_clients_wan_3pct_loss_100ms_rtt_jitter_reordering_and_nat_rebind
+        run: cargo nextest run --locked --workspace --profile ci --partition count:${{ matrix.part }}/3
+      - name: Doc tests (full workspace)
+        if: matrix.part == 1
+        run: cargo test --locked --no-fail-fast --workspace --doc
       - name: Validate bundled 29-resource V2 RP pack & check conflicts
+        if: matrix.part == 2
         run: |
           cargo run --locked -p americasm-cli -- validate resources
           cargo run --locked -p americasm-cli -- conflicts resources
-      - name: Idle performance budget gate (resources/ <= 0.02 ms)
-        run: cargo run --locked --release -p americasm-cli -- test resources --profile --budget-ms 0.02
+
+  windows-checks:
+    name: Windows clippy and CSS lint
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: clippy
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Clippy (full workspace)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Design #2 Flat Industrial CSS lint (zero gradients in resources/)
         shell: pwsh
         run: |
@@ -131,18 +159,129 @@ jobs:
             exit 1
           }
 
-  unix-server-tooling:
-    name: ${{ matrix.name }}
+  windows-perf:
+    name: Windows idle performance gate (release build)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: perf
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Idle performance budget gate (resources/ <= 0.02 ms)
+        run: cargo run --locked --release -p americasm-cli -- test resources --profile --budget-ms 0.02
+
+  windows-workspace:
+    name: Windows (x86_64 full workspace + resources)
+    if: always()
+    needs: [windows-tests, windows-checks, windows-perf]
+    runs-on: ubuntu-latest
+    steps:
+      - name: All Windows parts passed
+        env:
+          RESULTS: ${{ needs.windows-tests.result }} ${{ needs.windows-checks.result }} ${{ needs.windows-perf.result }}
+        run: |
+          echo "tests / clippy+lint / perf: $RESULTS"
+          for r in $RESULTS; do [ "$r" = success ] || exit 1; done
+
+  unix-tests:
+    name: ${{ matrix.os_name }} tests (part ${{ matrix.part }}/${{ matrix.parts }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: Linux x86_64 (server / webpanel / cli / diag)
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - name: macOS arm64 (server / webpanel / cli / diag)
-            os: macos-latest
-            target: aarch64-apple-darwin
+          - { os_name: Linux, os: ubuntu-latest, target: x86_64-unknown-linux-gnu, part: 1, parts: 2 }
+          - { os_name: Linux, os: ubuntu-latest, target: x86_64-unknown-linux-gnu, part: 2, parts: 2 }
+          # macOS runners have 3 cores, Linux 4: macOS gets one more part.
+          - { os_name: macOS, os: macos-latest, target: aarch64-apple-darwin, part: 1, parts: 3 }
+          - { os_name: macOS, os: macos-latest, target: aarch64-apple-darwin, part: 2, parts: 3 }
+          - { os_name: macOS, os: macos-latest, target: aarch64-apple-darwin, part: 3, parts: 3 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: tests-${{ matrix.target }}
+          save-if: ${{ github.event_name == 'push' && matrix.part == 1 }}
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "8.0.x"
+      - name: Build C# runtime and test fixture
+        run: |
+          dotnet build dotnet/AmericasM.Runtime -c Release -o target/dotnet
+          dotnet build dotnet/CitizenFX.Core.Server -c Release -o target/dotnet
+          dotnet build dotnet/tests/Fixture -c Release -o target/dotnet-fixture
+          dotnet build dotnet/tests/CfxFixture -c Release -o target/dotnet-cfx-fixture
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with:
+          tool: cargo-nextest
+      - name: Test (cross-platform server, CLI & shared crates, part ${{ matrix.part }})
+        env:
+          AMERICASM_CS_TESTS: "1"
+        run: >-
+          cargo nextest run --locked --target ${{ matrix.target }} --profile ci
+          --partition count:${{ matrix.part }}/${{ matrix.parts }}
+          -p americasm-proto
+          -p americasm-aob
+          -p americasm-resources
+          -p americasm-scripting
+          -p americasm-script-lua
+          -p americasm-script-cs
+          -p americasm-vfs
+          -p americasm-nui
+          -p americasm-browser
+          -p americasm-server
+          -p americasm-webpanel
+          -p americasm-diag
+          -p americasm-api-docgen
+          -p americasm-cli
+          -p americasm-script-js
+          -p americasm-script-wasm
+          -p americasm-pcap
+          -p americasm-bench
+      - name: Doc tests
+        if: matrix.part == 1
+        run: >-
+          cargo test --locked --no-fail-fast --doc --target ${{ matrix.target }}
+          -p americasm-proto
+          -p americasm-aob
+          -p americasm-resources
+          -p americasm-scripting
+          -p americasm-script-lua
+          -p americasm-script-cs
+          -p americasm-vfs
+          -p americasm-nui
+          -p americasm-browser
+          -p americasm-server
+          -p americasm-webpanel
+          -p americasm-diag
+          -p americasm-api-docgen
+          -p americasm-cli
+          -p americasm-script-js
+          -p americasm-script-wasm
+          -p americasm-pcap
+          -p americasm-bench
+      - name: Validate bundled 29-resource V2 RP pack & check conflicts
+        if: matrix.part == 2
+        run: |
+          cargo run --locked --target ${{ matrix.target }} -p americasm-cli -- validate resources
+          cargo run --locked --target ${{ matrix.target }} -p americasm-cli -- conflicts resources
+
+  unix-checks:
+    name: ${{ matrix.os_name }} clippy and generated docs
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os_name: Linux, os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os_name: macOS, os: macos-latest, target: aarch64-apple-darwin }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -153,17 +292,8 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: ${{ matrix.target }}
+          key: clippy-${{ matrix.target }}
           save-if: ${{ github.event_name == 'push' }}
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          dotnet-version: "8.0.x"
-      - name: Build C# runtime and test fixture
-        run: |
-          dotnet build dotnet/AmericasM.Runtime -c Release -o target/dotnet
-          dotnet build dotnet/CitizenFX.Core.Server -c Release -o target/dotnet
-          dotnet build dotnet/tests/Fixture -c Release -o target/dotnet-fixture
-          dotnet build dotnet/tests/CfxFixture -c Release -o target/dotnet-cfx-fixture
       - name: Clippy (cross-platform server, CLI & shared crates)
         run: >-
           cargo clippy --locked --target ${{ matrix.target }} --all-targets
@@ -186,38 +316,26 @@ jobs:
           -p americasm-pcap
           -p americasm-bench
           -- -D warnings
-      - name: Test (cross-platform server, CLI & shared crates)
-        # The three WAN soak tests run in release mode in nightly.yml (docs/GATE.md).
-        # One test at a time: the server tests run real sockets and per-tick time budgets,
-        # and the smaller Linux/macOS runners miss those deadlines when tests share the CPU.
-        env:
-          AMERICASM_CS_TESTS: "1"
-        run: >-
-          cargo test --locked --no-fail-fast --target ${{ matrix.target }}
-          -p americasm-proto
-          -p americasm-aob
-          -p americasm-resources
-          -p americasm-scripting
-          -p americasm-script-lua
-          -p americasm-script-cs
-          -p americasm-vfs
-          -p americasm-nui
-          -p americasm-browser
-          -p americasm-server
-          -p americasm-webpanel
-          -p americasm-diag
-          -p americasm-api-docgen
-          -p americasm-cli
-          -p americasm-script-js
-          -p americasm-script-wasm
-          -p americasm-pcap
-          -p americasm-bench
-          -- --test-threads=1
-          --skip v3_128_bot_wan_impaired_soak_exit_gates --skip v3_256_bot_wan_impaired_soak_exit_gates --skip soak_32_clients_wan_3pct_loss_100ms_rtt_jitter_reordering_and_nat_rebind
       - name: Generated API docs and editor types are up to date
         if: runner.os == 'Linux'
         run: sh tools/gen-api.sh --check
-      - name: Validate bundled 29-resource V2 RP pack & check conflicts
+
+  # The two required checks below wait for both systems' parts. A failure on one system also
+  # turns the other system's check red; the job log names the part that failed.
+  unix-server-tooling:
+    name: ${{ matrix.name }}
+    if: always()
+    needs: [unix-tests, unix-checks]
+    strategy:
+      matrix:
+        name:
+          - Linux x86_64 (server / webpanel / cli / diag)
+          - macOS arm64 (server / webpanel / cli / diag)
+    runs-on: ubuntu-latest
+    steps:
+      - name: All parts passed
+        env:
+          RESULTS: ${{ needs.unix-tests.result }} ${{ needs.unix-checks.result }}
         run: |
-          cargo run --locked --target ${{ matrix.target }} -p americasm-cli -- validate resources
-          cargo run --locked --target ${{ matrix.target }} -p americasm-cli -- conflicts resources
+          echo "tests / clippy+docs: $RESULTS"
+          for r in $RESULTS; do [ "$r" = success ] || exit 1; done
