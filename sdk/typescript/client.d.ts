@@ -916,12 +916,6 @@ declare function GetVehicleWheelTireColliderSize(this: void, vehicle: number | R
 declare function GetVehicleWheelFlags(this: void, vehicle: number | Record<string, any>, wheelIndex: number): number;
 
 /**
- * Which turn indicators a vehicle shows: 0 none, 1 left, 2 right, 3 both (hazards).
- * @param vehicle - Network ID, or the handle from GetVehicleNativeHandle.
- */
-declare function GetVehicleIndicatorLights(this: void, vehicle: number | Record<string, any>): number;
-
-/**
  * The top speed modifier ModifyVehicleTopSpeed last set on a vehicle (0.0 when it cannot be read).
  * @param vehicle - Network ID, or the handle from GetVehicleNativeHandle.
  */

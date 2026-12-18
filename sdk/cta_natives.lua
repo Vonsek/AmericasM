@@ -1760,11 +1760,6 @@ function GetVehicleWheelTireColliderSize(vehicle, wheelIndex) end
 ---@return integer
 function GetVehicleWheelFlags(vehicle, wheelIndex) end
 
---- [client] Which turn indicators a vehicle shows: 0 none, 1 left, 2 right, 3 both (hazards).
----@param vehicle integer|table Network ID, or the handle from GetVehicleNativeHandle.
----@return integer
-function GetVehicleIndicatorLights(vehicle) end
-
 --- [client] The top speed modifier ModifyVehicleTopSpeed last set on a vehicle (0.0 when it cannot be read).
 ---@param vehicle integer|table Network ID, or the handle from GetVehicleNativeHandle.
 ---@return number

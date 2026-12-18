@@ -3487,21 +3487,6 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "local steers = (GetVehicleWheelFlags(veh, 0) & 8) ~= 0",
     },
     ApiDocEntry {
-        name: "GetVehicleIndicatorLights",
-        category: "Vehicles",
-        side: "client",
-        summary: "Which turn indicators a vehicle shows: 0 none, 1 left, 2 right, 3 both (hazards).",
-        params: &[
-            ApiParamDoc {
-                name: "vehicle",
-                lua_type: "integer|table",
-                description: "Network ID, or the handle from GetVehicleNativeHandle.",
-            },
-        ],
-        returns: "integer",
-        example: "if GetVehicleIndicatorLights(veh) == 3 then print('hazards on') end",
-    },
-    ApiDocEntry {
         name: "GetVehicleTopSpeedModifier",
         category: "Vehicles",
         side: "client",

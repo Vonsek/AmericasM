@@ -150,7 +150,6 @@ pub const CFX_HOST_NATIVES: &[CfxNativeSpec] = &[
     ("GetVehicleWheelSteeringAngle", "v-", CfxDefault::ZeroF),
     ("GetVehicleWheelTireColliderSize", "v-", CfxDefault::ZeroF),
     ("GetVehicleWheelFlags", "v-", CfxDefault::Zero),
-    ("GetVehicleIndicatorLights", "v", CfxDefault::Zero),
     ("GetVehicleTopSpeedModifier", "v", CfxDefault::ZeroF),
     ("GetVehicleCheatPowerIncrease", "v", CfxDefault::ZeroF),
     ("IsVehicleAlarmSet", "v", CfxDefault::False),

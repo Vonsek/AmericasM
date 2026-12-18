@@ -155,7 +155,6 @@ GetVehicleExtraColours
 GetVehicleFuelLevel
 GetVehicleGearRatio
 GetVehicleHighGear
-GetVehicleIndicatorLights
 GetVehicleLightsState
 GetVehicleLivery
 GetVehicleNextGear

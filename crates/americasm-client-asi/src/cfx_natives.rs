@@ -93,20 +93,6 @@ impl CfxHost for GameCfx {
                 m.u32(comp + cv::ALARM_BITS)
                     .map(|b| ScriptValue::Bool(b & 1 != 0))
             }),
-            "GetVehicleIndicatorLights" => vehicle_read(&arg(0), |_, _, a, veh| {
-                use americasm_proto::sync::vehicle_flags::{INDICATOR_LEFT, INDICATOR_RIGHT};
-                // SAFETY: the script tick thread, with the live vehicle under the script lock.
-                let flags =
-                    unsafe { crate::world_sync::read_vehicle_light_keys(a.base, &a.cv, veh) }?;
-                let mut out = 0;
-                if flags & INDICATOR_LEFT != 0 {
-                    out |= 1;
-                }
-                if flags & INDICATOR_RIGHT != 0 {
-                    out |= 2;
-                }
-                Some(ScriptValue::Int(out))
-            }),
             _ => None,
         }
     }
