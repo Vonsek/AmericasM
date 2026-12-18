@@ -302,6 +302,10 @@ local function endCall(playerId, reason)
     return true, "call ended"
 end
 
+local RING_TIMEOUT_MS = 30000
+local RING_COOLDOWN_SECONDS = 10
+local lastRing = {} -- ["caller:callee"] = os.time() of the last ring
+
 local function startCall(callerId, calleeId)
     local caller, callee = parsePlayerId(callerId), parsePlayerId(calleeId)
     if caller == nil or callee == nil or caller == callee then
@@ -316,8 +320,23 @@ local function startCall(callerId, calleeId)
     if calls[callee] ~= nil then
         return false, "line busy"
     end
-    calls[caller] = { peer = callee, state = "ringing", outgoing = true }
+    local pairKey = caller .. ":" .. callee
+    local now = os.time()
+    if lastRing[pairKey] ~= nil and now - lastRing[pairKey] < RING_COOLDOWN_SECONDS then
+        return false, "wait a moment before calling them again"
+    end
+    lastRing[pairKey] = now
+    local mine = { peer = callee, state = "ringing", outgoing = true }
+    calls[caller] = mine
     calls[callee] = { peer = caller, state = "ringing", outgoing = false }
+    -- An unanswered call stops ringing after a while.
+    if type(SetTimeout) == "function" then
+        SetTimeout(RING_TIMEOUT_MS, function()
+            if calls[caller] == mine and mine.state == "ringing" then
+                endCall(caller, "no answer")
+            end
+        end)
+    end
     -- Only the caller names the callee: no audio until the callee answers.
     setCallBag(caller, callee)
     notifyCall(caller, "ringing")
@@ -336,6 +355,7 @@ local function acceptCall(playerId)
         calls[pid] = nil
         return false, "the caller hung up"
     end
+    lastRing[c.peer .. ":" .. pid] = nil -- an answered call is not spam
     c.state = "active"
     peer.state = "active"
     setCallBag(pid, c.peer)
@@ -407,6 +427,12 @@ AddEventHandler("playerDropped", function(playerId)
     if pid ~= nil then
         endCall(pid, "disconnected")
         playerVoiceState[pid] = nil
+        for key in pairs(lastRing) do
+            local a, b = key:match("^(%d+):(%d+)$")
+            if tonumber(a) == pid or tonumber(b) == pid then
+                lastRing[key] = nil
+            end
+        end
     end
 end)
 
