@@ -80,6 +80,19 @@ Test.assert(r.ok and r.locked == true, "locked again")
 r = call(2, "asx:vehicles:lock")
 Test.assert(not r.ok, "stranger cannot lock (far away or no key)")
 
+-- Keys: a stranger cannot revoke, the owner can hand one out and take it back.
+r = call(2, "asx:vehicles:revokekey", 1)
+Test.assert(not r.ok, "stranger cannot revoke keys")
+r = call(1, "asx:vehicles:givekey", 2)
+if r.ok then
+    Test.assert(veh("HasKey", friend, plate), "key handed out")
+    r = call(1, "asx:vehicles:revokekey", 2)
+    Test.assert(r.ok, "owner revokes the key: " .. tostring(r.error))
+    Test.assert(not veh("HasKey", friend, plate), "key gone after revoke")
+    r = call(1, "asx:vehicles:revokekey", 2)
+    Test.assert(not r.ok, "second revoke finds no key")
+end
+
 -- Despawn to impound, then back to stored.
 res = veh("Despawn", plate, "impound", "", 250)
 Test.assert(res.ok, "impounded")

@@ -211,25 +211,33 @@ local function despawn(plate, state, garage, fee)
     return true
 end
 
---- Closest spawned owned vehicle to a player.
-local function nearest(src, radius)
+--- Closest spawned owned vehicle to a player. With a citizenid, cars that character owns or holds a
+--- key for win over closer cars of strangers.
+local function nearest(src, radius, citizenid)
     local x, y, z = GetPlayerCoords(src)
     if not tonumber(x) then
         return nil
     end
-    local best, bestD = nil, (tonumber(radius) or 5) ^ 2
+    local reach2 = (tonumber(radius) or 5) ^ 2
+    local best, bestD, mine, mineD = nil, reach2, nil, reach2
     for plate, car in pairs(spawned) do
         -- The live position is synced once per server tick; until then use where it was spawned.
         local st = GetSpawnedVehicleState(car.netId)
         car.pos = st and st.pos or car.pos
         if car.pos then
             local d = dist2(x, y, z, car.pos)
-            if d <= bestD then
-                best, bestD = { plate = plate, netId = car.netId, owner = car.owner, locked = car.locked, distance = math.sqrt(d) }, d
+            if d <= reach2 then
+                local found = { plate = plate, netId = car.netId, owner = car.owner, locked = car.locked, distance = math.sqrt(d) }
+                if d <= bestD then
+                    best, bestD = found, d
+                end
+                if citizenid ~= nil and d <= mineD and (car.owner == citizenid or hasKey(citizenid, plate)) then
+                    mine, mineD = found, d
+                end
             end
         end
     end
-    return best
+    return mine or best
 end
 
 -- Network --------------------------------------------------------------------------------------
@@ -239,7 +247,7 @@ lib.callback.register("asx:vehicles:lock", function(src)
         return { ok = false, error = "slow down" }
     end
     local xPlayer = ASX.GetPlayerFromId(src)
-    local car = xPlayer and nearest(src, D.keyReach)
+    local car = xPlayer and nearest(src, D.keyReach, xPlayer.citizenid)
     if car == nil then
         return { ok = false, error = "no vehicle of yours nearby" }
     end
@@ -253,12 +261,14 @@ lib.callback.register("asx:vehicles:lock", function(src)
     return { ok = true, locked = locked, plate = car.plate, netId = car.netId }
 end)
 
+local MAX_KEYS_PER_PLATE = 8
+
 lib.callback.register("asx:vehicles:givekey", function(src, target)
     if not lib.throttle("asx:vehicles:key", src, 4, 1) then
         return { ok = false, error = "slow down" }
     end
     local xPlayer, other = ASX.GetPlayerFromId(src), ASX.GetPlayerFromId(tonumber(target) or -1)
-    local car = xPlayer and nearest(src, D.keyReach)
+    local car = xPlayer and nearest(src, D.keyReach, xPlayer.citizenid)
     if car == nil or car.owner ~= xPlayer.citizenid then
         return { ok = false, error = "stand next to a vehicle you own" }
     end
@@ -269,6 +279,13 @@ lib.callback.register("asx:vehicles:givekey", function(src, target)
     if dist2(ax, ay, az, other.getCoords()) > 25 then
         return { ok = false, error = "you need to be next to them" }
     end
+    local held = db(MySQL.single.await, "SELECT COUNT(*) AS n FROM asx_vehicle_keys WHERE plate = ? AND citizenid <> ?", { car.plate, other.citizenid })
+    if held == nil then
+        return { ok = false, error = "busy" }
+    end
+    if (tonumber(held.n) or 0) >= MAX_KEYS_PER_PLATE then
+        return { ok = false, error = "that vehicle already has too many keys out" }
+    end
     local okInsert = db(MySQL.query.await,
         "INSERT INTO asx_vehicle_keys (plate, citizenid, granted_by, created_at) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE created_at = VALUES(created_at)",
         { car.plate, other.citizenid, xPlayer.citizenid, os.time() })
@@ -276,6 +293,36 @@ lib.callback.register("asx:vehicles:givekey", function(src, target)
         return { ok = false, error = "busy" }
     end
     TriggerClientEvent("asx:vehicles:notice", other.source, ("You got a key for %s."):format(car.plate))
+    return { ok = true, plate = car.plate }
+end)
+
+--- The owner takes a key back; the target is a player id or, for someone offline, a citizen id.
+lib.callback.register("asx:vehicles:revokekey", function(src, target)
+    if not lib.throttle("asx:vehicles:key", src, 4, 1) then
+        return { ok = false, error = "slow down" }
+    end
+    local xPlayer = ASX.GetPlayerFromId(src)
+    local car = xPlayer and nearest(src, D.keyReach, xPlayer.citizenid)
+    if car == nil or car.owner ~= xPlayer.citizenid then
+        return { ok = false, error = "stand next to a vehicle you own" }
+    end
+    local citizenid
+    if tonumber(target) then
+        local other = ASX.GetPlayerFromId(tonumber(target))
+        citizenid = other and other.citizenid or nil
+    elseif type(target) == "string" and #target <= 12 then
+        citizenid = target
+    end
+    if citizenid == nil or citizenid == xPlayer.citizenid then
+        return { ok = false, error = "no such key" }
+    end
+    local n = db(MySQL.update.await, "DELETE FROM asx_vehicle_keys WHERE plate = ? AND citizenid = ?", { car.plate, citizenid })
+    if n == nil then
+        return { ok = false, error = "busy" }
+    end
+    if n < 1 then
+        return { ok = false, error = "no such key" }
+    end
     return { ok = true, plate = car.plate }
 end)
 
