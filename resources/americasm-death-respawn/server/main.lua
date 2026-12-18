@@ -625,6 +625,39 @@ local function takePersistedDowned(pid)
     return { respawnSecsLeft = respawnLeft, bleedoutSecsLeft = bleedoutLeft }
 end
 
+-- Players who never come back would leave their record forever: drop the expired ones (and
+-- anything unreadable) when the resource starts.
+local function sweepExpiredDowned()
+    if type(StartFindKvp) ~= "function" or type(FindKvp) ~= "function"
+        or type(GetResourceKvpString) ~= "function" or type(DeleteResourceKvp) ~= "function" then
+        return 0
+    end
+    local keys = {}
+    local handle = StartFindKvp(PERSIST_KVP_PREFIX)
+    if handle == nil or handle < 0 then
+        return 0
+    end
+    while true do
+        local key = FindKvp(handle)
+        if key == nil then
+            break
+        end
+        keys[#keys + 1] = key
+    end
+    if type(EndFindKvp) == "function" then
+        EndFindKvp(handle)
+    end
+    local now, removed = os.time(), 0
+    for i = 1, #keys do
+        local savedAt = tonumber(string.match(tostring(GetResourceKvpString(keys[i])), "^(%d+),%d+,%d+$"))
+        if savedAt == nil or now - savedAt > PERSIST_MAX_AGE_SECS then
+            DeleteResourceKvp(keys[i])
+            removed = removed + 1
+        end
+    end
+    return removed
+end
+
 AddEventHandler("americasm:playerReady", function(playerId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
     if pid == nil then
@@ -806,6 +839,10 @@ AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-death-respawn" then
         GlobalState.death_respawn_addon_enabled = DeathRespawnConfig.enabled
         GlobalState.rp_downed_state_enabled = DeathRespawnConfig.rpDownedStateEnabled
+        local swept = sweepExpiredDowned()
+        if swept > 0 then
+            print("[americasm-death-respawn] removed " .. tostring(swept) .. " expired downed record(s)")
+        end
         print("americasm-death-respawn v2 ready (downed state " .. (DeathRespawnConfig.rpDownedStateEnabled and "on" or "off") .. ", hospital respawn)")
     end
 end)

@@ -24423,6 +24423,33 @@ end)
     }
 
     #[test]
+    fn death_respawn_start_drops_expired_downed_records() {
+        use americasm_scripting::{KvpValue, ScriptHostApi};
+        let mut server = life_cycle_server(&[]);
+        let res = "americasm-death-respawn";
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let host = server.resource_mgr.host();
+        let put = |key: &str, value: String| {
+            host.set_resource_kvp(res, key, KvpValue::String(value)).unwrap();
+        };
+        put("downed:cta:fresh", format!("{},10,60", now - 60));
+        put("downed:cta:old", format!("{},10,60", now - 2 * 24 * 60 * 60));
+        put("downed:cta:junk", "not a record".to_owned());
+        put("other:key", "kept".to_owned());
+        server.restart_resource(res).unwrap();
+        server.flush_script_outputs(Instant::now());
+        let host = server.resource_mgr.host();
+        let has = |key: &str| host.get_resource_kvp(res, key).unwrap().is_some();
+        assert!(has("downed:cta:fresh"));
+        assert!(!has("downed:cta:old"));
+        assert!(!has("downed:cta:junk"));
+        assert!(has("other:key"));
+    }
+
+    #[test]
     fn restarting_death_respawn_leaves_no_one_stuck_and_downs_again_later() {
         let mut server = life_cycle_server(&[]);
         let (pid, _client) = review_connect(&mut server);
