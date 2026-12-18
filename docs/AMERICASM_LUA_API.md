@@ -2022,10 +2022,10 @@ Registers a handler for a typed network event. Never triggered by local TriggerE
 | Parameter | Type | Description |
 |---|---|---|
 | `name` | `string` | Event name (reserved system prefixes are rejected). |
-| `handler` | `function` | Callback invoked when the network event arrives. |
+| `handler` | `function` | Callback invoked when the network event arrives: `(payload, src)` on the server, `(payload)` on the client. |
 
 ```lua
-RegisterTypedNetEvent('shop:buy', function(src, payload) end)
+RegisterTypedNetEvent('shop:buy', function(payload, src) end)
 ```
 
 ### `TriggerTypedServerEvent(name: string, payload: table) -> nil` (`shared`)

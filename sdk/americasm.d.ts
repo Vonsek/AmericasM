@@ -3446,7 +3446,7 @@ declare function GetNativeCount(): number;
 /**
  * [shared] Registers a handler for a typed network event. Never triggered by local TriggerEvent.
  * @param name Event name (reserved system prefixes are rejected).
- * @param handler Callback invoked when the network event arrives.
+ * @param handler Callback invoked when the network event arrives: `(payload, src)` on the server, `(payload)` on the client.
  */
 declare function RegisterTypedNetEvent(name: string, handler: (...args: any[]) => any): void;
 

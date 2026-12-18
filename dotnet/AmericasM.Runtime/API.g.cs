@@ -374,7 +374,7 @@ public static class ServerNatives
 
     /// <summary>Registers a handler for a typed network event. Never triggered by local TriggerEvent.</summary>
     /// <param name="name">Event name (reserved system prefixes are rejected).</param>
-    /// <param name="handler">Callback invoked when the network event arrives.</param>
+    /// <param name="handler">Callback invoked when the network event arrives: `(payload, src)` on the server, `(payload)` on the client.</param>
     public static void RegisterTypedNetEvent(string name, object? handler) => Natives.Call("RegisterTypedNetEvent", name, handler);
 
     /// <summary>Removes an ephemeral ACE rule previously added by this resource; requires `ace_mutate = true` capability on `api_version = 2`.</summary>

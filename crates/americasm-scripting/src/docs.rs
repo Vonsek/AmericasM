@@ -5881,11 +5881,11 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
             ApiParamDoc {
                 name: "handler",
                 lua_type: "function",
-                description: "Callback invoked when the network event arrives.",
+                description: "Callback invoked when the network event arrives: `(payload, src)` on the server, `(payload)` on the client.",
             },
         ],
         returns: "nil",
-        example: "RegisterTypedNetEvent('shop:buy', function(src, payload) end)",
+        example: "RegisterTypedNetEvent('shop:buy', function(payload, src) end)",
     },
     ApiDocEntry {
         name: "TriggerTypedServerEvent",
