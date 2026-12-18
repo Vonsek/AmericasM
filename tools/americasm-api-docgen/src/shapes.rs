@@ -644,6 +644,12 @@ pub const RETURN_NAMES: &[(&str, &[(&str, &str)])] = &[
             ("result", "The native's result."),
             ("...", "Values of PointerValue* out-arguments."),
         ],
+    ),    (
+        "InvokeNativeHandle",
+        &[
+            ("result", "The native's result, as an entity handle."),
+            ("...", "Values of PointerValue* out-arguments."),
+        ],
     ),
 ];
 

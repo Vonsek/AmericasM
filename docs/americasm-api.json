@@ -9697,14 +9697,14 @@
       ],
       "returnValues": [
         {
-          "description": "",
-          "name": "",
+          "description": "The native's result, as an entity handle.",
+          "name": "result",
           "optional": false,
           "type": "table",
           "variadic": false
         },
         {
-          "description": "",
+          "description": "Values of PointerValue* out-arguments.",
           "name": "...",
           "optional": true,
           "type": "any",
