@@ -61,6 +61,16 @@ pub fn needs_owner(hash: u64) -> bool {
     OWNED_NATIVES.contains(&hash)
 }
 
+/// Owned natives that are safe to call with no owner (they make nothing that reads the slot):
+/// with no game script to own them they run unowned instead of failing, so a client script's
+/// `RequestModel` never errors. Unowned, the game may drop the request; scripts ask again
+/// until the model is loaded, and the next ask finds an owner.
+const UNOWNED_OK: [u64; 2] = [0x9DB9_03CF_05D7_01C5, 0xD742_B065_B526_9106];
+
+pub fn runs_unowned(hash: u64) -> bool {
+    UNOWNED_OK.contains(&hash)
+}
+
 /// The slot offset written by the code before the call at `call_site`, when that code is the
 /// expected one.
 ///
@@ -158,11 +168,25 @@ pub fn note_running() {
 
 /// Calls `f` with the owner in the slot when `hash` needs one, and puts back what was there.
 /// Without an owner, or when the game no longer finds a handle list for it, such a native is
-/// refused rather than called.
+/// refused rather than called, except the ones in [`UNOWNED_OK`], which then run unowned.
 pub fn with_owner<R>(hash: u64, f: impl FnOnce() -> R) -> Result<R, String> {
     if !needs_owner(hash) {
         return Ok(f());
     }
+    let mut f = Some(f);
+    match owned_call(hash, || f.take().map(|f| f())) {
+        Ok(Some(out)) => Ok(out),
+        Err(_) if runs_unowned(hash) => match f.take() {
+            Some(f) => Ok(f()),
+            None => Err("the native already ran".to_owned()),
+        },
+        Ok(None) => Err("the native already ran".to_owned()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Runs `f` with the kept game script as owner, or refuses when there is none.
+fn owned_call<R>(hash: u64, f: impl FnOnce() -> R) -> Result<R, String> {
     let refused = || {
         format!(
             "native 0x{hash:016x} needs a running game script to own what it makes, and none runs"
@@ -358,6 +382,20 @@ mod tests {
         c.extend([0x49, 0x89, 0xB6]);
         c.extend(write.to_le_bytes());
         c
+    }
+
+    #[test]
+    fn model_requests_run_unowned_when_no_game_script_owns_them() {
+        // No owner is kept in tests: the model natives still run, camera natives are refused.
+        let mut ran = false;
+        assert!(with_owner(0x9DB9_03CF_05D7_01C5, || ran = true).is_ok());
+        assert!(ran);
+        let mut ran = false;
+        assert!(with_owner(0x15B9_93B9_A832_0786, || ran = true).is_err());
+        assert!(!ran);
+        for h in UNOWNED_OK {
+            assert!(needs_owner(h));
+        }
     }
 
     #[test]
