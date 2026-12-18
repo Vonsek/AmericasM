@@ -53,6 +53,9 @@ ASXInventoryConfig = {
     dropLifetimeSeconds = 900, -- a drop disappears with its items this long after its last change
     dropReach = 2.0,           -- metres from a drop to use it
     maxDrops = 200,
+    maxDropsPerPlayer = 10,    -- drops one character may have on the ground at once
+    newDropBurst = 5,          -- new drops a player may start at once ...
+    newDropPerSecond = 0.5,    -- ... then this many more each second
     -- Weapons load rounds from ammo items and wear with every shot once the engine reports shots
     -- (engine task T-016); that switches on by itself at the first report. true = from the start.
     itemAmmo = false,

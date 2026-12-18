@@ -763,6 +763,20 @@ local function createDrop(src)
     if dropCount() >= C.maxDrops then
         return nil, "too many things on the ground here; pick some up first"
     end
+    local owner = pocketsOf(src)
+    local mine = 0
+    for _, d in pairs(drops) do
+        if owner ~= nil and d.owner == owner then
+            mine = mine + 1
+        end
+    end
+    if mine >= (C.maxDropsPerPlayer or 10) then
+        return nil, "you have dropped too much already; pick some up first"
+    end
+    -- A burst of new drops is fine; a steady stream of them is not.
+    if not lib.throttle("asx:inventory:newdrop", src, C.newDropBurst or 5, C.newDropPerSecond or 0.5) then
+        return nil, "slow down"
+    end
     local x, y, z = GetPlayerCoords(src)
     if not tonumber(x) then
         return nil, "try again"
@@ -775,7 +789,7 @@ local function createDrop(src)
     end
     local bucket = GetPlayerRoutingBucket(src)
     local okProp, prop = pcall(SpawnWorldProp, "prop_cs_box_clothes", x, y, z - 0.9, 0.0, { frozen = true, persist = false, routing_bucket = bucket })
-    drops[id] = { x = x, y = y, z = z, bucket = bucket, expires = os.time() + C.dropLifetimeSeconds, prop = okProp and tonumber(prop) or nil }
+    drops[id] = { owner = owner, x = x, y = y, z = z, bucket = bucket, expires = os.time() + C.dropLifetimeSeconds, prop = okProp and tonumber(prop) or nil }
     return id
 end
 
