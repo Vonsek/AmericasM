@@ -11,6 +11,42 @@ use crate::file_hash_cache::FileHashCache;
 use crate::graph::resolve_start_order;
 use crate::manifest::{ResourceManifest, parse_import_spec, resolve_confined_path};
 
+/// Most files of one resource a client accepts (its manifest table keeps no more, so any file past
+/// it would silently be missing in game).
+pub const CLIENT_MAX_FILES_PER_RESOURCE: usize = 1024;
+/// Largest single file a client downloads.
+pub const CLIENT_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Refuses a resource that every client would load broken: more client files than
+/// [`CLIENT_MAX_FILES_PER_RESOURCE`] or a client file over [`CLIENT_MAX_FILE_BYTES`].
+fn check_client_limits(
+    name: &str,
+    files: &BTreeMap<String, IndexedFile>,
+) -> Result<(), ResourceError> {
+    let client_files: Vec<&IndexedFile> = files
+        .values()
+        .filter(|f| f.kind != FileKind::ServerScript)
+        .collect();
+    if client_files.len() > CLIENT_MAX_FILES_PER_RESOURCE {
+        return Err(ResourceError::InvalidManifest(format!(
+            "resource '{name}' sends {} files to players, more than the {CLIENT_MAX_FILES_PER_RESOURCE} a client accepts; split it into several resources",
+            client_files.len()
+        )));
+    }
+    if let Some(big) = client_files
+        .iter()
+        .find(|f| f.size_bytes > CLIENT_MAX_FILE_BYTES)
+    {
+        return Err(ResourceError::InvalidManifest(format!(
+            "resource '{name}': {} is {} MB, more than the {} MB a client downloads per file",
+            big.rel_path,
+            big.size_bytes / (1024 * 1024),
+            CLIENT_MAX_FILE_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
 /// Classification of a file declared in `resource.toml`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum FileKind {
@@ -172,6 +208,7 @@ impl ResourceBundle {
         index_group(&manifest.nui.files, FileKind::NuiFile)?;
         index_group(&manifest.stream.assets, FileKind::StreamAsset)?;
         index_group(&["resource.toml".to_owned()], FileKind::Manifest)?;
+        check_client_limits(&manifest.resource.name, &files)?;
 
         Ok(Self {
             root_dir: root_dir.to_path_buf(),
