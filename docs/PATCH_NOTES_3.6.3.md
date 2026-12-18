@@ -10,6 +10,11 @@
 - **Files with `@`, spaces or non-ASCII names.** NUI pages can now load such files.
 - **Missing files.** A resource that every client would load with missing files (over the per-resource file limit) is refused with a clear error instead of failing for each player.
 - **Signed resources with globs.** Signed resources that use globs or stream folders start again.
+- **Chat.** Lines that start with `/` are never broadcast as public chat, and the NUI chat shows a notice when a command did not really run.
+- **Economy.** The economy refuses offline player ids instead of creating ghost players, and keeps a dropping player usable for the drop event.
+- **Admin.** Kick, ban, freeze and teleport need an online target, and `givecash` goes through the economy when it is started (and falls back if that fails).
+- **Garage and cars.** The garage refuses a spawn while another car stands on the spot, and first tries nearby spots. `/dv` is throttled.
+- **Inventory and core.** `asx-inventory` gives no access to containers without a character, and `asx-core` trusts only the shipped asx resources by name.
 - **Stuck story death screen after joining.** A player whose first character was swapped in before the world was ready could be stuck on the story's death screen. That character is now treated as the old one, so the death sequence is dropped. The red death look also stops on a living player after the story's death sequence, whichever character reference it used.
 
 ## Server owners
