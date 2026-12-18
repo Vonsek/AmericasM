@@ -11911,8 +11911,8 @@ impl Server {
             return;
         }
 
-        // Scripts see the nickname as the server will keep it (`finalize_client_join` cleans it
-        // again and makes it unique).
+        // Scripts see the cleaned nickname. It can still change at join: `finalize_client_join`
+        // gives it a numeric suffix when it is reserved or already in use.
         let nickname = sanitize_nickname(&nickname);
 
         // Dispatch `playerConnecting` deferral hook before finalizing join!
