@@ -983,6 +983,10 @@ exports("SpawnSceneInWorld", function(id, bucket)
             failed = failed + 1
         end
     end
+    if failed > 0 then
+        print("[americasm-studio] scene " .. scene.id .. " in world " .. math.floor(bucket) .. ": " .. failed
+            .. " of " .. #scene.objects .. " object(s) not shown (unknown model or the object limit)")
+    end
     nextCopy = nextCopy + 1
     copies[nextCopy] = refs
     return nextCopy, failed
