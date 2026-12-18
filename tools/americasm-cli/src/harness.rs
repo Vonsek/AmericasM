@@ -326,6 +326,8 @@ struct DualVmState {
     players: BTreeMap<PlayerId, [f32; 3]>,
     local_player_id: PlayerId,
     local_pos: [f32; 3],
+    seated: BTreeSet<PlayerId>,
+    buckets: std::collections::HashMap<PlayerId, u32>,
     loaded_order: Vec<String>,
     ticks_executed: u64,
     next_rpc_req_id: u32,
@@ -389,6 +391,8 @@ impl DualVmState {
             players: BTreeMap::new(),
             local_player_id: initial_id,
             local_pos: [0.0, 0.0, 0.0],
+            seated: BTreeSet::new(),
+            buckets: std::collections::HashMap::new(),
             loaded_order: Vec::new(),
             ticks_executed: 0,
             next_rpc_req_id: 1,
@@ -973,6 +977,69 @@ fn run_lua_test_file(path: &Path, state: Arc<Mutex<DualVmState>>) -> Result<(), 
                     let mut st = st_arc.lock().expect("state lock");
                     st.local_pos = [x, y, z];
                     st.update_local_snapshot();
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+    }
+
+    // Test.setPlayerVehicle(id, seated): seat a player in a car (or take them out) on the server.
+    {
+        let st_arc = Arc::clone(&state);
+        test_tbl
+            .set(
+                "setPlayerVehicle",
+                lua.create_function(move |_, (id, seated): (u16, bool)| {
+                    let mut st = st_arc.lock().expect("state lock");
+                    if seated {
+                        st.seated.insert(PlayerId(id));
+                    } else {
+                        st.seated.remove(&PlayerId(id));
+                    }
+                    let cars: Vec<americasm_scripting::ScriptVehicle> = st
+                        .seated
+                        .iter()
+                        .map(|p| americasm_scripting::ScriptVehicle {
+                            net_id: 1000 + u32::from(p.0),
+                            occupants: vec![(0, *p)],
+                            ..americasm_scripting::ScriptVehicle::default()
+                        })
+                        .collect();
+                    st.server_rt.sync_world_vehicles(cars);
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+    }
+
+    // Test.setPlayerBucket(id, bucket): put a player in a routing bucket on the server.
+    {
+        let st_arc = Arc::clone(&state);
+        test_tbl
+            .set(
+                "setPlayerBucket",
+                lua.create_function(move |_, (id, bucket): (u16, u32)| {
+                    let mut st = st_arc.lock().expect("state lock");
+                    st.buckets.insert(PlayerId(id), bucket);
+                    st.server_rt.sync_routing_buckets(st.buckets.clone());
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+    }
+
+    // Test.setConvar(name, value): set a server convar the resources read with GetConvar.
+    {
+        let st_arc = Arc::clone(&state);
+        test_tbl
+            .set(
+                "setConvar",
+                lua.create_function(move |_, (name, value): (String, String)| {
+                    let st = st_arc.lock().expect("state lock");
+                    st.server_rt.sync_convars([(name, value, false)]);
                     Ok(())
                 })
                 .map_err(|e| e.to_string())?,
