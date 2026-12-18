@@ -655,3 +655,11 @@ fn unedited_generated_toml_follows_fxmanifest_and_new_build_files() {
     catalog.refresh();
     assert_eq!(std::fs::read_to_string(res.join("resource.toml")).unwrap(), edited);
 }
+
+#[test]
+fn spawnmanager_dependency_maps_to_americasm_spawnmanager() {
+    assert_eq!(
+        americasm_resources::fxmanifest::alias_for_dependency("spawnmanager"),
+        Some("americasm-spawnmanager")
+    );
+}

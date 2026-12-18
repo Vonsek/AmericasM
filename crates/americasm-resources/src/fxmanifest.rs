@@ -65,14 +65,11 @@ const DEPENDENCY_ALIASES: &[(&str, &str, &[(&str, &str)])] = &[
         &[("lib/MySQL.lua", "lib/MySQL.lua")],
     ),
     ("ghmattimysql", MYSQL_BRIDGE_RESOURCE, &[]),
+    ("spawnmanager", "americasm-spawnmanager", &[]),
 ];
 
 /// FiveM resources with no drop-in replacement, and what to use instead.
 const UNAVAILABLE_DEPENDENCY_HINTS: &[(&str, &str)] = &[
-    (
-        "spawnmanager",
-        "use americasm-spawnmanager (exports requestRespawn / getSpawnPoints)",
-    ),
     (
         "chat",
         "use americasm-chat (TriggerClientEvent 'cta:ui:chatMessage')",
