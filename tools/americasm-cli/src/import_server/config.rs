@@ -3,6 +3,7 @@
 use super::check_entry;
 use americasm_resources::fxmanifest::alias_for_dependency;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Component, Path},
 };
@@ -53,6 +54,41 @@ impl Config {
         let mut cfg = Self::default();
         cfg.include(root, Path::new("server.cfg"), 0)?;
         Ok(cfg)
+    }
+
+    /// Replaced resources move out of their category and into the adapter root.
+    /// Keep the category itself so the server still discovers all other members.
+    pub fn include_group_adapters(&mut self, resources: &Path, report: &crate::ImportFivemReport) {
+        let mut groups = BTreeMap::<&str, BTreeSet<&str>>::new();
+        for res in &report.resources {
+            let Some(adapter) = alias_for_dependency(&res.name) else {
+                continue;
+            };
+            let Some(parent) = res.dir.strip_prefix(resources).ok().and_then(Path::parent) else {
+                continue;
+            };
+            for folder in parent.iter().filter_map(|part| part.to_str()) {
+                if americasm_resources::is_category_dir_name(folder) {
+                    groups.entry(folder).or_default().insert(adapter);
+                }
+            }
+        }
+        if groups.is_empty() {
+            return;
+        }
+        let original = std::mem::take(&mut self.text);
+        for line in original.lines() {
+            if let Some((cmd @ ("start" | "restart" | "stop" | "ensure"), group)) =
+                line.split_once(' ')
+                && let Some(adapters) = groups.get(group.trim_matches('"'))
+            {
+                for name in adapters {
+                    self.text.push_str(&format!("{cmd} {name}\n"));
+                }
+            }
+            self.text.push_str(line);
+            self.text.push('\n');
+        }
     }
 
     fn include(&mut self, root: &Path, file: &Path, depth: usize) -> io::Result<()> {

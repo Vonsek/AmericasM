@@ -125,3 +125,84 @@ fn import_is_isolated_ordered_and_does_not_publish_credentials() {
     }
     fs::remove_dir_all(source).unwrap();
 }
+
+#[test]
+fn category_directives_keep_replaced_adapters_in_their_original_startup_slot() {
+    let source = std::env::temp_dir().join(format!("fivem-group-{}", std::process::id()));
+    let output = source.with_extension("imported");
+    for name in [
+        "[standalone]/[helpers]/spawnmanager",
+        "[standalone]/normal",
+        "[database]/oxmysql",
+        "[database]/mysql-async",
+    ] {
+        let dir = source.join("resources").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("fxmanifest.lua"),
+            "fx_version 'cerulean'\ngame 'gta5'\n",
+        )
+        .unwrap();
+    }
+    fs::write(
+        source.join("server.cfg"),
+        "ensure pre\nexec groups.cfg\nensure post\nstop [helpers]\n",
+    )
+    .unwrap();
+    fs::write(
+        source.join("groups.cfg"),
+        "ensure [database]\nsetr locale sv\nensure [standalone]\n",
+    )
+    .unwrap();
+    let adapters = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources");
+    let result = Command::new(env!("CARGO_BIN_EXE_americasm-cli"))
+        .arg("import-server")
+        .arg(&source)
+        .arg("--output")
+        .arg(&output)
+        .arg("--adapters")
+        .arg(adapters)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let cfg = fs::read_to_string(output.join("server.cfg")).unwrap();
+    let commands: Vec<_> = cfg
+        .lines()
+        .filter(|line| !line.ends_with(']'))
+        .take(6)
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            "ensure pre",
+            "ensure americasm-mysql",
+            "setr locale \"sv\"",
+            "ensure americasm-spawnmanager",
+            "ensure post",
+            "stop americasm-spawnmanager",
+        ]
+    );
+    assert!(cfg.contains("ensure americasm-spawnmanager\nensure [standalone]\nensure post"));
+    assert!(
+        output
+            .join("resources/[standalone]/normal/resource.toml")
+            .is_file()
+    );
+    assert!(
+        output
+            .join("resources/americasm-spawnmanager/resource.toml")
+            .is_file()
+    );
+    assert!(
+        output
+            .join("replaced/spawnmanager/fxmanifest.lua")
+            .is_file()
+    );
+    assert!(
+        source
+            .join("resources/[standalone]/[helpers]/spawnmanager/fxmanifest.lua")
+            .is_file()
+    );
+    fs::remove_dir_all(output).unwrap();
+    fs::remove_dir_all(source).unwrap();
+}

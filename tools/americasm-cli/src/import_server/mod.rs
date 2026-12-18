@@ -60,10 +60,11 @@ fn stage(
     sql: Option<&Path>,
     script_characters: bool,
 ) -> io::Result<bool> {
-    let cfg = config::Config::read(source)?;
+    let mut cfg = config::Config::read(source)?;
     let resources = out.join("resources");
     copy_tree(&source.join("resources"), &resources)?;
     let report = import_fivem(&resources, false, false).map_err(io::Error::other)?;
+    cfg.include_group_adapters(&resources, &report);
     let mut required: BTreeSet<_> = cfg.aliases.iter().map(|name| name.to_string()).collect();
     required.insert(COMPAT_RESOURCE.to_owned());
     let mut names = BTreeSet::new();
