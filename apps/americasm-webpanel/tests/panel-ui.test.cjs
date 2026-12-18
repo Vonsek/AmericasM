@@ -237,3 +237,57 @@ test("an up-to-date server shows no update banner", async t => {
   });
   assert.equal(await page.locator("#update-banner").isHidden(), true);
 });
+test("local FiveM report shows static mappings and safely displays imported text", async t => {
+  const page = await panel(t, 1280);
+  await page.locator('[data-view="resources"]').click();
+  const requests = [];
+  page.on("request", r => { if (r.method() !== "GET") requests.push(r.url()); });
+  const malicious = '<img src=x onerror=alert(1)>';
+  const report = { version: 1, resources: [
+    { name: malicious, status: "works", missing: [], notes: [malicious] },
+    { name: "garage", status: "partly", missing: ["MissingNative"], notes: [] },
+    { name: "jobs", status: "missing", missing: ["OtherNative"], notes: ["Manual review"] },
+  ] };
+  await page.locator("#compat-report-file").setInputFiles({
+    name: "compatibility.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(report)),
+  });
+  const rows = page.locator("#compat-report-results tbody tr");
+  await rows.nth(2).waitFor();
+  assert.equal(await rows.count(), 3);
+  assert.match(await rows.nth(0).innerText(), /Statically mapped/);
+  assert.match(await rows.nth(0).innerText(), /<img src=x onerror=alert\(1\)>/);
+  assert.equal(await rows.locator("img").count(), 0);
+  assert.match(await rows.nth(1).innerText(), /MissingNative/);
+  assert.match(await rows.nth(2).innerText(), /Manual review/);
+  assert.match(await page.locator("#compat-report").innerText(), /gameplay certification/i);
+  assert.deepEqual(requests, []);
+});
+
+test("invalid FiveM reports clear previous results and show an error", async t => {
+  const page = await panel(t, 1280);
+  await page.locator('[data-view="resources"]').click();
+  const picker = page.locator("#compat-report-file");
+  async function importText(text) {
+    await picker.setInputFiles({
+      name: "report.json", mimeType: "application/json", buffer: Buffer.from(text),
+    });
+  }
+  await importText(JSON.stringify({version: 1, resources: [
+    {name:"initial", status:"works", missing:[], notes:[]},
+  ]}));
+  await page.locator("#compat-report-results tbody tr").waitFor();
+  const invalid = [
+    "{", JSON.stringify({version: 2, resources: []}),
+    JSON.stringify({version: 1, resources: [{name:"bad", status:"works", missing:[4], notes:[]}]}),
+    JSON.stringify({version: 1, resources: [{name:"bad", status:"unknown", missing:[], notes:[]}]}),
+    JSON.stringify({version: 1, resources: [{name:"bad", status:["works"], missing:[], notes:[]}]}),
+  ];
+  for (const text of invalid) {
+    await importText(text);
+    await page.locator("#compat-report-error").waitFor();
+    assert.equal(await page.locator("#compat-report-results").isVisible(), false);
+  }
+  await importText(JSON.stringify({version: 1, resources: []}));
+  await page.locator("#compat-report-status").getByText("0 resources", {exact: false}).waitFor();
+  assert.equal(await page.locator("#compat-report-error").isVisible(), false);
+});

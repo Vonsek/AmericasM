@@ -514,6 +514,30 @@
             </table>
           </div>
         </div>
+        <div id="compat-report" class="card panel-card compat-report">
+          <div class="card-head">
+            <h3>FiveM compatibility report</h3>
+            <p class="muted">Import a version 1 JSON report from your computer. The file stays in this browser.</p>
+            <p class="muted">Static mappings only. A "works" status indicates a static mapping, without gameplay certification.</p>
+          </div>
+          <label for="compat-report-file" class="field-label">Compatibility report (.json)</label>
+          <input id="compat-report-file" class="input compat-file" type="file" accept=".json,application/json">
+          <p id="compat-report-status" class="muted" role="status">No report loaded.</p>
+          <p id="compat-report-error" class="error-text hidden" role="alert"></p>
+          <div id="compat-report-results" class="table-wrap hidden">
+            <table>
+              <thead>
+                <tr>
+                  <th>Resource</th>
+                  <th>Static status</th>
+                  <th>Missing natives</th>
+                  <th>Notes</th>
+                </tr>
+              </thead>
+              <tbody id="compat-report-body"></tbody>
+            </table>
+          </div>
+        </div>
       </section>
 
       <!-- View 5: Bans Manager -->
