@@ -156,17 +156,40 @@ for (const width of [320, 375, 820, 1024, 1440]) {
     const page = await panel(t, width);
     assert.equal(await page.locator("#kpi-players").innerText(), "27 / 64");
     assert.equal(await page.locator(".bot-cmd-btn:visible").count(), 5);
-    const views = await page.locator(".nav-btn").evaluateAll(nodes => nodes.map(n => n.dataset.view));
-    assert.equal(views.length, 12);
+    const coreViews = ["dashboard", "presets", "players", "resources", "resmon", "bans",
+      "whitelist", "console", "schedule", "switches", "admins", "audit"];
+    const dynamicViews = [
+      ["#nav-server-rules-btn", "server-rules"],
+      ["#ops-nav-resource-config", "ops-resource-config"],
+      ["#ops-nav-webhooks", "ops-webhooks"],
+      ["#mm-nav-btn", "map-markers"],
+      ["#nav-approvals-btn", "approvals"],
+      ["#nav-temp-perms-btn", "temp-perms"],
+      ["#ops-nav-live-overview", "ops-live-overview"],
+    ];
+    const core = coreViews.map(view => ['.nav-btn[data-view="' + view + '"]', view]);
+    const views = [...core, ...dynamicViews];
+    assert.equal(await page.locator("#panel-nav .nav-btn").count(), views.length);
     const overflow = [];
-    for (const view of views) {
+    async function navigate([selector, view]) {
       const menu = page.locator("#mobile-nav-toggle");
-      if (await menu.isVisible()) await menu.click();
-      await page.locator('[data-view="' + view + '"]').click();
+      const mobile = await menu.isVisible();
+      if (mobile && await menu.getAttribute("aria-expanded") !== "true") await menu.click();
+      const button = page.locator(selector);
+      assert.equal(await button.count(), 1, selector);
+      await button.click();
       await page.locator("#view-" + view).waitFor();
+      assert.equal(await page.locator("main.main > section.view:visible").count(), 1, view);
+      assert.equal(await button.getAttribute("aria-current"), "page", view);
+      if (mobile) assert.equal(await menu.getAttribute("aria-expanded"), "false", view);
       await capture(page, view);
       const size = await page.evaluate(() => document.documentElement.scrollWidth);
       if (size > width) overflow.push({view, size});
+    }
+    for (const entry of core) await navigate(entry);
+    for (const entry of dynamicViews) {
+      await navigate(entry);
+      await navigate(core[0]);
     }
     assert.deepEqual(overflow, []);
   });

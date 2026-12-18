@@ -460,30 +460,10 @@
     }
     state.activeView = viewName;
     if (byId("panel-nav").classList.contains("open")) setNavigation(false);
-    const views = [
-      "dashboard",
-      "presets",
-      "players",
-      "resources",
-      "resmon",
-      "bans",
-      "whitelist",
-      "console",
-      "schedule",
-      "switches",
-      "admins",
-      "audit",
-    ];
-    for (const v of views) {
-      const el = byId("view-" + v);
-      if (el) {
-        if (v === viewName) {
-          el.classList.remove("hidden");
-        } else {
-          el.classList.add("hidden");
-        }
-      }
-    }
+    // Feature scripts mount additional sections after the core panel starts.
+    document.querySelectorAll("main.main > section.view").forEach(function (section) {
+      section.classList.toggle("hidden", section.id !== "view-" + viewName);
+    });
     document.querySelectorAll(".nav-btn").forEach(function (btn) {
       if (btn.dataset.view === viewName) {
         btn.classList.add("active");
@@ -2413,6 +2393,12 @@
     const target = open ? sidebar.querySelector(".nav-btn.active") : mobileNavBtn;
     target.focus();
   }
+  // Feature-owned navigation buttons are mounted after the core click bindings.
+  // Close the drawer after their own handler selects the requested section too.
+  sidebar.addEventListener("click", event => {
+    const button = event.target.closest(".nav-btn");
+    if (button && sidebar.classList.contains("open")) setNavigation(false);
+  });
   mobileNavBtn.addEventListener("click", () => setNavigation(!sidebar.classList.contains("open")));
   byId("nav-close").addEventListener("click", () => setNavigation(false));
   sidebar.addEventListener("keydown", event => {
