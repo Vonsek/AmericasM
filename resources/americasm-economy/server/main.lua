@@ -56,21 +56,22 @@ local function hasCommandPermission(src, perm)
     return false
 end
 
+-- Connected means "in the player list": a player without coordinates yet (character creator) or
+-- after an economy restart is still online.
 local function isPlayerOnline(pid)
-    if type(GetPlayerCoords) ~= "function" then
-        return false
-    end
-    local x = GetPlayerCoords(pid)
-    if x == nil then
-        return false
-    end
-    if type(GetPlayerIdentifier) == "function" then
-        local cid = GetPlayerIdentifier(pid)
-        if type(cid) ~= "string" or cid == "" then
-            return false
+    if type(GetPlayers) == "function" then
+        for _, raw in ipairs(GetPlayers()) do
+            if tonumber(raw) == pid then
+                return true
+            end
         end
+        return false
     end
-    return true
+    if type(GetPlayerName) == "function" then
+        local name = GetPlayerName(pid)
+        return type(name) == "string" and name ~= ""
+    end
+    return false
 end
 
 -- An id counts as online when it joined (activePlayers) or the engine still knows it. Only online
@@ -553,8 +554,19 @@ end)
 AddEventHandler("playerDropped", function(playerId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
     if pid ~= nil then
-        playerAccounts[pid] = nil
-        activePlayers[pid] = nil
+        -- Other resources' playerDropped handlers may still pay or read this player: keep the
+        -- ledger usable until this tick's drop event has finished, then clear it.
+        local function clear()
+            if not isPlayerOnline(pid) then
+                playerAccounts[pid] = nil
+                activePlayers[pid] = nil
+            end
+        end
+        if type(SetTimeout) == "function" then
+            SetTimeout(0, clear)
+        else
+            clear()
+        end
     end
 end)
 
