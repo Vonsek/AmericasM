@@ -29,7 +29,7 @@ use americasm_installer::hub::alerts::{
 use americasm_installer::hub::catalog::canonical_endpoint_key;
 use americasm_installer::hub::language::{LANGUAGE_FILTERS, LanguageFilter};
 use americasm_installer::hub::media::{
-    MEDIA_FETCH_TIMEOUT, default_media_cache_dir, fetch_server_media_bytes,
+    MEDIA_FETCH_TIMEOUT, fetch_server_media_bytes,
     validate_discord_invite_url, validate_media_url, validate_website_url,
 };
 use americasm_installer::hub::news::{
@@ -666,7 +666,7 @@ impl State {
             bug_consent: if cfg!(test) {
                 americasm_installer::bug_report::Consent::No
             } else {
-                AppDataLayout::resolve().map_or(
+                appdata_from_env.as_ref().map_or(
                     americasm_installer::bug_report::Consent::No,
                     |l| americasm_installer::bug_report::BugReportSettings::load(&l.app_dir).consent,
                 )
@@ -677,7 +677,7 @@ impl State {
             crash_notice: if cfg!(test) {
                 None
             } else {
-                AppDataLayout::resolve().and_then(|l| {
+                appdata_from_env.as_ref().and_then(|l| {
                     use americasm_installer::session_health as sh;
                     let _ = sh::finish_previous(&l.app_dir, &super::process_running);
                     sh::load_notice(&l.app_dir)
@@ -695,7 +695,12 @@ impl State {
             refreshing: false,
             refreshed_once: false,
             discovery_issue: None,
-            news: load_initial_news(default_news_cache_path().as_deref()),
+            news: {
+                let news_path = appdata_from_env
+                    .as_ref()
+                    .map(|l| l.root.join(americasm_installer::hub::news::NEWS_CACHE_FILENAME));
+                load_initial_news(news_path.as_deref())
+            },
             news_rx: None,
             news_tab: 0,
             preflight: PreflightReport::checking(),
@@ -705,7 +710,9 @@ impl State {
             media_rx,
             media_queue: VecDeque::new(),
             media_inflight: 0,
-            media_cache: default_media_cache_dir(),
+            media_cache: appdata_from_env
+                .as_ref()
+                .map(|l| l.root.join("media-cache")),
             hero: None,
             alert_tracker,
             pending_alert_join: None,
