@@ -20,8 +20,9 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// Fields added without changing existing ones (readers of `schemaVersion` 1 keep working).
 /// `schemaRevision` counts these additions.
 /// Revision 3: `runtimes` on each function and the `nodeGlobals` list. Revision 4: the
-/// `pageMessages` and `pageGlobals` lists.
-pub const SCHEMA_REVISION: u32 = 4;
+/// `pageMessages` and `pageGlobals` lists. Revision 5: `scope`, `otherSide`, `resultCount` and
+/// `callerReceives` on each resource export.
+pub const SCHEMA_REVISION: u32 = 5;
 
 /// `returnValues` entries for a `returns` string, with names and table types where known.
 fn return_values(owner: &str, returns: &str) -> Vec<Value> {
@@ -92,6 +93,11 @@ const ALIASES: &[(&str, &[&str])] = &[(
         "AddTextComponentSubstringKeyboardDisplay",
     ],
 )];
+
+/// Every alias of every function.
+pub fn aliases_of_all() -> Vec<&'static str> {
+    ALIASES.iter().flat_map(|(_, a)| a.iter().copied()).collect()
+}
 
 /// Published file names (minified) made from the full JSON: everything, everything but the
 /// natives, and only the natives.
@@ -191,20 +197,55 @@ pub fn render_json(
             })
         })
         .collect();
-    let export_list = |list: &[americasm_resources::ExportSignatureDoc]| -> Vec<Value> {
+    // `scope` is where the export is registered: `server`, `client`, or `shared` (a shared script
+    // registers it on both sides). A server or client export that also exists on the other side
+    // carries that side's signature as `otherSide`; the two are one export only when `shared`.
+    let export_list = |list: &[americasm_resources::ExportSignatureDoc],
+                       scope: &str,
+                       other: &[americasm_resources::ExportSignatureDoc]|
+     -> Vec<Value> {
         list.iter()
             .map(|x| {
-                json!({
+                let values = return_values("", &x.returns);
+                let (lua, node) = match values.len() {
+                    0 => (json!({ "kind": "none" }), json!({ "kind": "none", "type": "undefined" })),
+                    1 => (
+                        json!({ "kind": "value", "type": values[0]["type"] }),
+                        json!({ "kind": "value", "type": values[0]["type"] }),
+                    ),
+                    _ => (
+                        json!({ "kind": "values", "types": values.iter().map(|v| v["type"].clone()).collect::<Vec<_>>() }),
+                        json!({ "kind": "array", "items": values.iter().map(|v| v["type"].clone()).collect::<Vec<_>>() }),
+                    ),
+                };
+                let mut v = json!({
                     "name": x.name,
+                    "scope": scope,
                     "params": x.params,
                     "parameters": x.params.iter().map(|p| {
                         let (name, ty, optional) = shapes::parse_export_param(p);
                         json!({ "name": name, "type": ty, "optional": optional })
                     }).collect::<Vec<_>>(),
                     "returns": x.returns,
-                    "returnValues": return_values("", &x.returns),
+                    "returnValues": values,
+                    "resultCount": values.len(),
+                    // What a caller in another resource gets: a Lua caller every value, a
+                    // JavaScript caller (Node, client) an array when there are several.
+                    "callerReceives": { "lua": lua, "node": node },
                     "description": x.description,
-                })
+                });
+                if scope != "shared" {
+                    v["otherSide"] = match other.iter().find(|o| o.name == x.name) {
+                        Some(o) => json!({
+                            "scope": if scope == "server" { "client" } else { "server" },
+                            "params": o.params,
+                            "returns": o.returns,
+                            "sameSignature": o.params == x.params && o.returns == x.returns,
+                        }),
+                        None => Value::Null,
+                    };
+                }
+                v
             })
             .collect()
     };
@@ -215,9 +256,9 @@ pub fn render_json(
                 "resource": r.resource,
                 "version": r.version,
                 "description": r.description,
-                "server": export_list(&r.server),
-                "client": export_list(&r.client),
-                "shared": export_list(&r.shared),
+                "server": export_list(&r.server, "server", &r.client),
+                "client": export_list(&r.client, "client", &r.server),
+                "shared": export_list(&r.shared, "shared", &[]),
             })
         })
         .collect();
@@ -510,6 +551,66 @@ mod tests {
         assert!(core.get("natives").is_none());
         let nat: Value = serde_json::from_str(&published[2].1).unwrap();
         assert_eq!(nat["natives"][0]["name"], "WaypointRecordingGetCoord");
+    }
+
+    fn sig(name: &str, params: &[&str], returns: &str) -> americasm_resources::ExportSignatureDoc {
+        americasm_resources::ExportSignatureDoc {
+            name: name.to_owned(),
+            params: params.iter().map(|p| (*p).to_owned()).collect(),
+            returns: returns.to_owned(),
+            description: String::new(),
+        }
+    }
+
+    /// Issues #309 and #310: every export says where it is registered, whether the other side
+    /// has the same name with the same signature, and what a caller in another resource gets.
+    #[test]
+    fn exports_carry_scope_other_side_and_what_callers_receive() {
+        let entry = ResourceExportsEntry {
+            resource: "demo".to_owned(),
+            version: "1.0.0".to_owned(),
+            description: String::new(),
+            server: vec![
+                sig("Notify", &["target: integer", "message: string"], "boolean"),
+                sig("Same", &["a: string"], "table"),
+                sig("AddMoney", &["src: integer"], "boolean, integer|string"),
+                sig("Nothing", &[], "nil"),
+                sig("OnlyServer", &[], "string"),
+            ],
+            client: vec![
+                sig("Notify", &["text: string"], "boolean"),
+                sig("Same", &["a: string"], "table"),
+            ],
+            shared: vec![sig("fmt", &["n: number"], "string")],
+        };
+        let text = render_json("4.0.0", &[], &[], &[entry], &[]);
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["schemaVersion"], 1);
+        assert_eq!(v["schemaRevision"], SCHEMA_REVISION);
+        let r = &v["resourceExports"][0];
+        let by = |side: &str, name: &str| {
+            r[side].as_array().unwrap().iter().find(|e| e["name"] == name).unwrap().clone()
+        };
+        let notify = by("server", "Notify");
+        assert_eq!(notify["scope"], "server");
+        assert_eq!(notify["otherSide"]["scope"], "client");
+        assert_eq!(notify["otherSide"]["sameSignature"], false);
+        assert_eq!(notify["otherSide"]["params"][0], "text: string");
+        assert_eq!(by("client", "Notify")["otherSide"]["scope"], "server");
+        assert_eq!(by("server", "Same")["otherSide"]["sameSignature"], true);
+        assert!(by("server", "OnlyServer")["otherSide"].is_null());
+        let shared = by("shared", "fmt");
+        assert_eq!(shared["scope"], "shared");
+        assert!(shared.get("otherSide").is_none());
+        // A caller in Lua gets every value, a caller in Node or client JavaScript an array.
+        let add = by("server", "AddMoney");
+        assert_eq!(add["resultCount"], 2);
+        assert_eq!(add["callerReceives"]["lua"]["kind"], "values");
+        assert_eq!(add["callerReceives"]["lua"]["types"], json!(["boolean", "integer|string"]));
+        assert_eq!(add["callerReceives"]["node"]["kind"], "array");
+        assert_eq!(by("server", "Same")["callerReceives"]["node"]["kind"], "value");
+        assert_eq!(by("server", "Nothing")["callerReceives"]["lua"]["kind"], "none");
+        assert_eq!(by("server", "Nothing")["resultCount"], 0);
     }
 
     #[test]
