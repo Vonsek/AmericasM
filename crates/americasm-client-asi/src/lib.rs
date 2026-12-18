@@ -443,7 +443,15 @@ pub unsafe extern "system" fn DllMain(
             // Always signal lock-free teardown first; skip blocking waits when `reserved != null`
             // (process exit) and never acquire `runtime_lock()` under Loader Lock.
             runtime::mark_detaching();
-            let _ = reserved;
+            // Process exit (`reserved != null`) with no crash before it, e.g. the window's close
+            // button: tell the launcher the session ended normally. Lock- and allocation-free.
+            if !reserved.is_null() {
+                // SAFETY: plain tick query.
+                let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+                if crate::crash::exit_looks_clean(now) {
+                    crate::crash_dump::write_exit_mark();
+                }
+            }
         }
         _ => {}
     }

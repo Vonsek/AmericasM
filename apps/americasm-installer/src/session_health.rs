@@ -32,6 +32,9 @@ pub const STATS_FILENAME: &str = "session-stats.txt";
 pub const LAST_ERROR_FILENAME: &str = "last-error.txt";
 /// Written by the client into the data folder when the game dies (`crash_dump.rs`).
 pub const DUMP_FILENAME: &str = "last-crash.dmp";
+/// Written by the client when the game process ends normally with no crash before it (for
+/// example the window's close button), in `<data-mp>`.
+pub const EXIT_MARK_FILENAME: &str = "exit-clean.txt";
 /// Folder in the launcher's app folder where crash dumps are kept until sent or replaced.
 pub const DUMPS_DIR: &str = "crash-dumps";
 /// Crash dumps kept on the PC.
@@ -463,9 +466,14 @@ pub fn evaluate(start: &SessionStart) -> SessionResult {
         })
         .unwrap_or_default();
 
+    // The client saw the process end normally (close button) with no crash before it.
+    let exit_mark = dir.join(EXIT_MARK_FILENAME);
+    let exited_clean = fresh(&exit_mark);
+    let _ = fs::remove_file(&exit_mark);
+
     // A first-chance exception the game survived is not a crash on its own.
     let crashed = crash.as_ref().is_some_and(|c| c.fatal);
-    let outcome = if stage == "clean_exit" && !crashed {
+    let outcome = if (stage == "clean_exit" || exited_clean) && !crashed {
         Outcome::Clean
     } else if stage != "not_started" || crashed {
         Outcome::Abnormal
@@ -686,6 +694,26 @@ mod tests {
         );
         // Settled once only.
         assert!(finish_previous(&app, &|_| false).is_none());
+    }
+
+    #[test]
+    fn closing_the_window_in_world_is_a_clean_end() {
+        let app = tmp("closebtn");
+        let s = start(&app, 11);
+        fs::create_dir_all(&s.data_mp_dir).unwrap();
+        begin(&app, &s, &|_| false);
+        fs::write(s.data_mp_dir.join("boot-state.txt"), "stage=in_world\n").unwrap();
+        fs::write(s.data_mp_dir.join(EXIT_MARK_FILENAME), "clean\n").unwrap();
+        let r = finish_previous(&app, &|_| false).unwrap();
+        assert_eq!(r.outcome, Outcome::Clean);
+        assert!(load_notice(&app).is_none());
+        assert!(!s.data_mp_dir.join(EXIT_MARK_FILENAME).exists());
+        // Without the mark the same session is abnormal.
+        let s2 = start(&app, 12);
+        begin(&app, &s2, &|_| false);
+        fs::write(s2.data_mp_dir.join("boot-state.txt"), "stage=in_world\n").unwrap();
+        let r2 = finish_previous(&app, &|_| false).unwrap();
+        assert_eq!(r2.outcome, Outcome::Abnormal);
     }
 
     #[test]
