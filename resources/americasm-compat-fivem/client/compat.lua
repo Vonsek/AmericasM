@@ -1195,12 +1195,42 @@ function Compat.IsScreenFadingIn()
     return fade.to <= 0.0 and a > 0.0
 end
 
---- `NetworkResurrectLocalPlayer(x, y, z, heading, ...)`: ambulance scripts call it on the client
---- after the server decided to revive the player. The server owns the downed state (a local
---- revive alone is undone by it), so this asks the server to revive the player where they are
---- (see amcompat_client_revive on the server).
-function Compat.NetworkResurrectLocalPlayer()
+--- `NetworkResurrectLocalPlayer(x, y, z, heading, ...)` (or `(vector3, heading, ...)`):
+--- ambulance scripts call it on the client after the server decided to revive the player. The
+--- server owns the downed state (a local revive alone is undone by it), so this asks the server
+--- to revive the player where they are (see amcompat_client_revive on the server). The server
+--- never moves the player to coordinates a client sent: once its revive is done, the player is
+--- placed at `x, y, z` facing `heading` here, the way a client script moves its own player.
+function Compat.NetworkResurrectLocalPlayer(x, y, z, heading)
+    if (type(x) == "table" or type(x) == "userdata") and tonumber(x.x) ~= nil then
+        x, y, z, heading = x.x, x.y, x.z, y
+    end
+    x, y, z, heading = tonumber(x), tonumber(y), tonumber(z), tonumber(heading)
     Compat.TriggerServerEvent(Compat.RESURRECT_EVENT)
+    local function finite(v)
+        return v ~= nil and v == v and v > -1e6 and v < 1e6
+    end
+    if not (finite(x) and finite(y) and finite(z)) or type(SetEntityCoords) ~= "function" then
+        return
+    end
+    Compat.CreateThread(function()
+        local bag = "player:" .. tostring(Compat.LocalServerId())
+        local deadline = (tonumber(Compat.GetGameTimer()) or 0) + 10000
+        while (tonumber(Compat.GetGameTimer()) or 0) < deadline do
+            -- Revived (or never held down): let the server's in-place respawn land first.
+            if type(GetStateBag) ~= "function" or GetStateBag(bag, "player:downed") ~= true then
+                Compat.Wait(300)
+                local ped = Compat.PlayerPedId()
+                SetEntityCoords(ped, x, y, z, false, false, false, false)
+                if finite(heading) and type(SetEntityHeading) == "function" then
+                    SetEntityHeading(ped, heading)
+                end
+                return
+            end
+            Compat.Wait(100)
+        end
+        -- Still down after 10 s: the server refused the revive; the player stays where they are.
+    end)
 end
 
 -- Register non-destructive client global aliases for Compat.InstallGlobals()

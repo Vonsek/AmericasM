@@ -1002,6 +1002,12 @@ characters.locked_groups ""
 shop_zones.harbor_clothing_1 "clothing | Harbor Outfitters | -5284.2, 3466.2, 65.9 | 8"
 shop_zones.harbor_barber_1 "barber | Back Alley Barber | -5364.0, 3456.1, 66.8 | 8"
 
+## FiveM compatibility ---------------------------------------------------------
+# FiveM ambulance scripts revive on the client (NetworkResurrectLocalPlayer); the server then
+# revives the downed player in place. true (default, as on FiveM) also lets a modified client get
+# itself up while downed; false counts only server revives (FiveM ambulance resources stop working).
+# set amcompat_client_revive false
+
 ## Resources -------------------------------------------------------------------
 resources_dir "resources"
 # Script cameras are on by default. Uncomment to disable them for all clients.
