@@ -585,7 +585,7 @@ mod tests {
             .ok()
             .unwrap_or(0);
         let _ = ops(&rt);
-        lua.load(&format!(
+        lua.load(format!(
             "SendDuiMessage({id}, '{{\"a\":1}}'); SendDuiMessage({id}, {{ channel = 3 }}); SendDuiMessage({id}, {{1,2}})"
         ))
         .exec()
