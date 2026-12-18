@@ -9973,9 +9973,6 @@ impl ScriptRuntime for LuaScriptRuntime {
         host: &dyn ScriptHostApi,
     ) -> Result<(), ScriptError> {
         let name = res.name().to_owned();
-        self.metadata
-            .lock_recover()
-            .insert(name.clone(), resource_metadata(res));
         // Two names that normalise to the same `res_<clean>__` DB prefix (e.g. `a-b`, `a_b`,
         // `A--B`) would share each other's SQL tables; the first one loaded keeps the namespace.
         let db_prefix = resource_db_table_prefix(&name);
@@ -9993,6 +9990,9 @@ impl ScriptRuntime for LuaScriptRuntime {
             ScriptSide::Server => res.load_server_script_sources()?,
             ScriptSide::Client => res.load_client_script_sources()?,
         };
+        self.metadata
+            .lock_recover()
+            .insert(name.clone(), resource_metadata(res));
         // Client `.js` scripts go to the JavaScript loader after the Lua ones.
         let (js_sources, sources): (Vec<(String, String)>, Vec<(String, String)>) =
             if self.side == ScriptSide::Client {

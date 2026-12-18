@@ -207,11 +207,11 @@ impl FuncRefScope {
         let (owner, id) = id;
         // Only references this runtime minted are callable; the rest fail when called.
         let known = match self.refs.lock_recover().entries.get_mut(&id) {
-            Some(e) => {
-                e.proxies += 1;
+            Some(e) if &*e.resource == owner => {
+                e.proxies = e.proxies.saturating_add(1);
                 true
             }
-            None => false,
+            _ => false,
         };
         let release = known.then(|| Release {
             refs: Arc::clone(&self.refs),
@@ -243,6 +243,7 @@ impl FuncRefScope {
             .lock_recover()
             .entries
             .get(&id)
+            .filter(|e| &*e.resource == owner)
             .cloned()
             .ok_or_else(|| {
                 mlua::Error::RuntimeError(format!(
