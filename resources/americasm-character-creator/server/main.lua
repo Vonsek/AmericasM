@@ -297,6 +297,8 @@ local function completeCreator(playerId)
         return false, "player identity unavailable"
     end
     if activeSessions[pid] ~= true then
+        -- Tell the client, so its creator window closes instead of waiting for an answer.
+        TriggerClientEvent("cta:creator:rejected", pid, "The character creator is not open.")
         return false, "no character creator session is open"
     end
     if not CreatorConfig.enabled then
