@@ -155,7 +155,9 @@ if type(RegisterNUICallback) == "function" then
             -- the engine offers one; otherwise tell the player instead of broadcasting it.
             local ran = false
             if type(ExecuteCommand) == "function" then
-                ran = pcall(ExecuteCommand, string.sub(cleaned, 2))
+                -- The compat stub returns false (unsupported): only a real `true` counts as run.
+                local okCall, res = pcall(ExecuteCommand, string.sub(cleaned, 2))
+                ran = okCall and res == true
             end
             if not ran and type(SendNUIMessage) == "function" then
                 pcall(SendNUIMessage, {
