@@ -93,6 +93,8 @@ pub enum Id {
     OpenLogs,
     ExportCrash,
     BugReportsToggle,
+    BugNoteInput,
+    BugNoteSend,
     BugConsentYes,
     BugConsentNo,
     CrashNoticeCopy,
@@ -113,6 +115,7 @@ impl Id {
                 | Self::DirectInput
                 | Self::WhitelistDisplayName
                 | Self::WhitelistTextField(_)
+                | Self::BugNoteInput
         )
     }
 }

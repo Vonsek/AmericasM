@@ -74,6 +74,11 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     bootstrap_appdata: bool,
 
+    /// Send the bug reports the player wrote in the game ("Report a bug") that are still waiting
+    /// in `data-mp\bug-reports\outbox\`, then exit. The game starts this in the background.
+    #[arg(long, default_value_t = false)]
+    send_bug_reports: bool,
+
     /// Print the current status of the `%LOCALAPPDATA%\AmericasM\` single-EXE AppData layout.
     #[arg(long, default_value_t = false)]
     appdata_status: bool,
@@ -327,6 +332,28 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     #[cfg(windows)]
     gui::set_launch_pubkey_override(cli.pubkey.as_deref());
+
+    if cli.send_bug_reports && cli.command.is_none() {
+        use americasm_installer::bug_report;
+        let layout = AppDataLayout::resolve();
+        let target = cli.target.clone().or_else(|| {
+            layout
+                .as_ref()
+                .and_then(|l| read_appdata_launcher_config(l).ok())
+                .and_then(|c| c.target_runtime_dir)
+        });
+        let layouts: Vec<AppDataLayout> = layout.into_iter().collect();
+        let (mps, logs, plays) = bug_report::player_paths(&layouts, target.as_deref());
+        let out = bug_report::send_player_outbox(&mps, &logs, &plays, &bug_report::send_report);
+        if let Some(e) = out.error {
+            anyhow::bail!(
+                "sent {} bug report(s); {} still waiting: {e}",
+                out.sent,
+                out.still_waiting
+            );
+        }
+        return Ok(());
+    }
 
     if cli.appdata_status && cli.command.is_none() {
         let layout = AppDataLayout::resolve()
