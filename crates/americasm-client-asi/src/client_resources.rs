@@ -4003,14 +4003,23 @@ pub fn http_get_with_range_resume(
 // ============================================================================
 
 /// Sanitizes a resource name into a flat, traversal-proof `<name>.json` filename.
+///
+/// Distinct names must never share a file (one resource would read or overwrite another's
+/// persistent data, and the store is shared across servers). A name that is already plain
+/// (`[A-Za-z0-9_-]`, at most 64 characters, not a Windows device name) maps to its lowercase
+/// self, as before. Any other name has its odd characters replaced and gets a hash of the full
+/// lowercase name appended, so `a.b`, `a_b` and a 64-character prefix of a longer name all land
+/// in different files.
 pub fn sanitize_client_kvp_filename(resource: &str) -> Result<String, ScriptError> {
     let valid = validate_kvp_resource(resource)?;
-    let mut out = String::with_capacity(valid.len().min(64) + 5);
+    let mut out = String::with_capacity(valid.len().min(64) + 22);
+    let mut exact = valid.chars().count() <= 64;
     for ch in valid.chars().take(64) {
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
             out.push(ch.to_ascii_lowercase());
         } else {
             out.push('_');
+            exact = false;
         }
     }
     if out.is_empty() || out.chars().all(|c| c == '_') {
@@ -4018,8 +4027,22 @@ pub fn sanitize_client_kvp_filename(resource: &str) -> Result<String, ScriptErro
             "invalid resource name for client KVP filename: '{resource}'"
         )));
     }
+    if !exact || is_windows_device_name(&out) {
+        let digest = blake3::hash(valid.to_ascii_lowercase().as_bytes()).to_hex();
+        out.push('-');
+        out.push_str(&digest[..16]);
+    }
     out.push_str(".json");
     Ok(out)
+}
+
+/// Windows resolves `con.json`, `nul.json`, `com1.json`... to the device, not a file.
+fn is_windows_device_name(stem: &str) -> bool {
+    matches!(stem, "con" | "prn" | "aux" | "nul")
+        || ["com", "lpt"].iter().any(|p| {
+            stem.strip_prefix(p)
+                .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
+        })
 }
 
 /// Persistent per-resource client KVP store backed by `<data-mp>\kvp\<sanitized_resource>.json`.
@@ -4767,6 +4790,40 @@ mod nui_attach_tests {
 #[cfg(test)]
 mod kvp_tests {
     use super::*;
+
+    #[test]
+    fn distinct_resource_names_never_share_a_kvp_file() {
+        let file = |n: &str| sanitize_client_kvp_filename(n).unwrap();
+        // Plain names keep their file (existing stores stay readable), and case still folds.
+        assert_eq!(file("hud_res"), "hud_res.json");
+        assert_eq!(file("QB-Core"), "qb-core.json");
+        // Names that only differ in a replaced character no longer collide.
+        assert_ne!(file("a.b"), file("a_b"));
+        assert_ne!(file("a.b"), file("a b"));
+        // Nor do names that share a 64-character prefix.
+        let long_a = format!("{}x", "p".repeat(64));
+        let long_b = format!("{}y", "p".repeat(64));
+        assert_ne!(file(&long_a), file(&long_b));
+        assert_ne!(file(&long_a), file(&"p".repeat(64)));
+        // Case folding of a disambiguated name is stable.
+        assert_eq!(file("My.Res"), file("my.res"));
+        // Windows device names would write into the device, not a file.
+        for dev in ["nul", "CON", "com1", "lpt9"] {
+            let f = file(dev);
+            assert!(f.contains('-'), "{dev} -> {f} must carry a hash suffix");
+        }
+        assert_eq!(file("com10"), "com10.json");
+        // Everything stays a flat, safe name.
+        for n in ["../../x", "a/b", "a\\b", "a:b", "éa"] {
+            let f = file(n);
+            assert!(
+                f.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)),
+                "{f}"
+            );
+        }
+        // A name with nothing usable in it is still refused.
+        assert!(sanitize_client_kvp_filename("é").is_err());
+    }
 
     #[test]
     fn client_json_kvp_persists_isolates_and_rejects_sp_data() {
