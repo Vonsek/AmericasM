@@ -170,6 +170,54 @@ fn stream_folder_is_streamed_without_listing_files() {
 }
 
 #[test]
+fn explicitly_listed_game_assets_in_stream_are_still_streamed() {
+    let root = unique_temp_dir("listed_stream");
+    write(
+        &root,
+        "fxmanifest.lua",
+        r#"
+fx_version 'cerulean'
+game 'gta5'
+files { 'stream/cars/car.ZFT', 'stream/maps/**/*', 'stream/clothes/*', 'ui/index.html' }
+ui_page 'ui/index.html'
+"#,
+    );
+    let game_assets = [
+        "stream/cars/car.ZFT",
+        "stream/maps/interior/room.ztyp",
+        "stream/maps/interior/room.zmap",
+        "stream/maps/interior/room.zbn",
+        "stream/maps/legacy.ymap",
+        "stream/clothes/jacket.zdd",
+        "stream/clothes/jacket.ztd",
+        "stream/clothes/jacket.zmt",
+    ];
+    for path in game_assets {
+        write(&root, path, "asset fixture");
+    }
+    write(&root, "stream/maps/preview.png", "preview fixture");
+    write(&root, "ui/index.html", "<!doctype html>");
+    write(&root, "stream/cars/car.ztd", "unlisted texture fixture");
+
+    let conv = convert_fxmanifest_dir(&root, "listed_stream").unwrap();
+    let text = render_resource_toml(&conv.manifest, conv.runtime, &[]);
+    fs::write(root.join("resource.toml"), &text).unwrap();
+    let bundle = americasm_resources::ResourceBundle::load_from_dir(&root).unwrap();
+
+    for path in game_assets.into_iter().chain(["stream/cars/car.ztd"]) {
+        assert_eq!(
+            bundle.files[path].kind,
+            americasm_resources::FileKind::StreamAsset,
+            "{path} must reach the engine streaming plan"
+        );
+    }
+    for path in ["stream/maps/preview.png", "ui/index.html"] {
+        assert_eq!(bundle.files[path].kind, americasm_resources::FileKind::NuiFile);
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn js_only_resources_select_the_js_runtime() {
     let root = unique_temp_dir("js");
     write(

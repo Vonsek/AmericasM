@@ -832,6 +832,21 @@ fn expand_entries(
     Ok(out)
 }
 
+/// Game files explicitly named in an fxmanifest `files` list still belong to the stream
+/// loader. Keep this limited to recognised RAGE9 and legacy GTA V resource extensions;
+/// an explicitly listed image or other UI file under `stream/` may have a separate purpose.
+fn is_stream_folder_game_asset(path: &str) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "zft", "zdr", "zdd", "ztd", "zbn", "zmap", "ztyp", "zmt", "znv", "zld", "zvr", "zcd", "zpt",
+        "yft", "ydr", "ydd", "ytd", "ybn", "ymap", "ytyp", "ymt", "ynv", "yld", "yvr", "ycd", "ypt",
+    ];
+    let lower = path.to_ascii_lowercase();
+    lower.starts_with("stream/")
+        && lower
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| EXTENSIONS.contains(&ext))
+}
+
 /// Splits script entries into local paths and `@resource/path` imports.
 fn split_imports(entries: Vec<String>) -> (Vec<String>, Vec<String>) {
     let (imports, local): (Vec<String>, Vec<String>) =
@@ -1247,7 +1262,14 @@ pub fn convert_fxmanifest(
         .map(|s| s.to_ascii_lowercase())
         .collect();
     files.retain(|f| !script_set.contains(&f.to_ascii_lowercase()));
-    manifest.nui.files = files;
+    // FiveM often explicitly lists map archetypes (and other stream files) in `files`.
+    // Leaving those entries in NUI suppresses automatic stream indexing on both sides.
+    (manifest.stream.assets, manifest.nui.files) = files
+        .into_iter()
+        .partition(|path| is_stream_folder_game_asset(path));
+    if !manifest.stream.assets.is_empty() {
+        manifest.capabilities.stream = true;
+    }
     if manifest.nui.page.is_some() || manifest.nui.loadscreen.is_some() {
         manifest.capabilities.nui = true;
         // A loading screen always shows on the loading layer; `layer` is the page's.
