@@ -96,6 +96,9 @@ Test.triggerServerEvent(4, "studio:act", "place", "prop", "prop_am_roadcone_01a"
 Test.triggerServerEvent(4, "studio:act", "save")
 Test.advanceTicks(2)
 Test.assertEq(#sceneOf(id).objects, 3, "the second builder did not get in")
+Test.triggerServerEvent(4, "studio:act", "unpublish", id)
+Test.advanceTicks(2)
+Test.assert(sceneOf(id).published == true, "nobody takes down a scene someone else is building in")
 
 -- Leaving a published scene without Save keeps what everyone sees.
 local before = sceneOf(id).objects[1].x

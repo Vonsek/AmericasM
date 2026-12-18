@@ -7,7 +7,9 @@ local cfg = StudioConfig
 local sessions = {} -- [playerId] = { scene, drafts = { [index] = { kind, id } }, bucket, returnTo, dirty }
 local live = {} -- [sceneId] = { { kind, id } } published objects
 local copies = {} -- [handle] = { { kind, id } } a published scene shown in another world (a race round)
-local nextCopy = 0
+-- Handles start from the clock, so one left over in game modes from before a Studio restart
+-- never matches a new copy.
+local nextCopy = os.time() * 1000
 local liveCount = 0
 
 local function pidOf(v)
@@ -374,6 +376,11 @@ local function publish(id)
     end
     scene.published = true
     Storage.save(scene)
+    for _, s in pairs(sessions) do
+        if s.scene.id == id then
+            s.scene.published = true
+        end
+    end
     local failed = showLive(scene)
     if failed > 0 then
         return true, failed .. " object(s) could not be shown (unknown model or the object limit)."
@@ -388,6 +395,11 @@ local function unpublish(id)
     end
     scene.published = false
     Storage.save(scene)
+    for _, s in pairs(sessions) do
+        if s.scene.id == id then
+            s.scene.published = false
+        end
+    end
     unpublishLive(id)
     local note = nil
     if scene.kind == "race" and gamemodes() ~= nil then
@@ -746,8 +758,28 @@ function actions.exit(pid)
     TriggerClientEvent("studio:closed", pid)
 end
 
+-- Someone else has the scene open: publishing or taking it down under them would leave their
+-- copy saying the opposite (and their next Save would undo it).
+local function openByOther(pid, id)
+    for other, s in pairs(sessions) do
+        if other ~= pid and s.scene.id == id then
+            tell(pid, "Someone is building in it right now.", "error")
+            if sessions[pid] then
+                sendState(pid)
+            else
+                sendHome(pid)
+            end
+            return true
+        end
+    end
+    return false
+end
+
 function actions.publish(pid, id)
     id = tostring(id)
+    if openByOther(pid, id) then
+        return
+    end
     local s = sessions[pid]
     if s and s.scene.id == id and s.dirty and not (s.scene.published and raceProblem(s.scene)) then
         Storage.save(s.scene)
@@ -767,6 +799,9 @@ end
 
 function actions.unpublish(pid, id)
     id = tostring(id)
+    if openByOther(pid, id) then
+        return
+    end
     local ok, note = unpublish(id)
     if ok then
         tell(pid, "Taken down. Only you see it while building." .. (note and (" " .. note) or ""))
