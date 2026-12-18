@@ -125,7 +125,8 @@ pub fn parse_http_response(raw: &[u8]) -> io::Result<MasterlistResponse> {
     };
     let decoded;
     if header("transfer-encoding:").is_some_and(|v| v.contains("chunked")) {
-        decoded = decode_chunked(body);
+        decoded = decode_chunked(body)
+            .ok_or_else(|| bad("masterlist sent a chunked body over the size limit"))?;
         body = &decoded;
     } else if let Some(len) = header("content-length:").and_then(|v| v.parse::<usize>().ok()) {
         body = &body[..len.min(body.len())];
@@ -153,7 +154,9 @@ pub fn http_response_complete(raw: &[u8]) -> bool {
         .is_some_and(|len| body.len() >= len)
 }
 
-fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
+/// The decoded body, or `None` when the chunk sizes add up past [`MAX_MASTERLIST_BODY_BYTES`]
+/// (a hostile size such as `ffffffffffffffff` must not overflow the sum).
+fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     while let Some(line_end) = data.windows(2).position(|w| w == b"\r\n") {
         let size_text = String::from_utf8_lossy(&data[..line_end]);
@@ -162,14 +165,21 @@ fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
             break;
         };
         data = &data[line_end + 2..];
-        if size == 0 || out.len() + size > MAX_MASTERLIST_BODY_BYTES {
+        if size == 0 {
             break;
+        }
+        if out
+            .len()
+            .checked_add(size)
+            .is_none_or(|total| total > MAX_MASTERLIST_BODY_BYTES)
+        {
+            return None;
         }
         let take = size.min(data.len());
         out.extend_from_slice(&data[..take]);
         data = data.get(take + 2..).unwrap_or(&[]);
     }
-    out
+    Some(out)
 }
 
 /// Reads a top-level string field from a small flat JSON object, unescaping `\"`, `\\` and `\/`.
@@ -413,6 +423,15 @@ mod tests {
             status,
             body: body.to_owned(),
         }
+    }
+
+    #[test]
+    fn chunked_size_overflow_fails_instead_of_panicking() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+2\r\nok\r\nffffffffffffffff\r\nxx\r\n0\r\n\r\n";
+        assert!(parse_http_response(raw).is_err());
+        let fine = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
+        assert_eq!(parse_http_response(fine).unwrap().body, "ok");
     }
 
     #[test]
