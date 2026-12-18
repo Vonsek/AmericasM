@@ -12060,10 +12060,28 @@ impl Server {
             .character_store
             .get(identity_id.as_str())
             .map(|r| r.appearance.clone());
+        // The Hello model goes through the same policy as character creation. The player is not
+        // in `clients` yet, so group permissions cannot be checked here: a locked group model is
+        // refused at join and can still be picked in the Creator. A refused model becomes 0
+        // (no model yet), the same as a client that sent none.
+        let hello_ped_model = if ped_model != 0
+            && let Some(reason) = self.character_model_refusal(player_id, ped_model)
+        {
+            tracing::warn!(
+                security_event = "hello_model_refused",
+                %player_id,
+                ped_model = format_args!("0x{ped_model:016x}"),
+                %reason,
+                "ignored Hello ped_model refused by the character model policy"
+            );
+            0
+        } else {
+            ped_model
+        };
         let effective_ped_model = persisted_char
             .as_ref()
             .filter(|a| a.ped_model != 0)
-            .map_or(ped_model, |a| a.ped_model);
+            .map_or(hello_ped_model, |a| a.ped_model);
 
         let initial_bucket =
             if self.config.isolate_character_creator_bucket && persisted_char.is_none() {
@@ -14238,6 +14256,19 @@ impl Server {
                         %client_id,
                         identity = %identity_id,
                         "rejected SetModel for RP-locked character"
+                    );
+                    return;
+                }
+                // Same model policy as character creation: a refused model is neither stored
+                // nor broadcast, so the player keeps the current model. Server scripts change
+                // models through `apply_script_appearance`, not through this message.
+                if let Some(reason) = self.character_model_refusal(client_id, ped_model) {
+                    tracing::warn!(
+                        security_event = "set_model_refused",
+                        %client_id,
+                        ped_model = format_args!("0x{ped_model:016x}"),
+                        %reason,
+                        "rejected SetModel by the character model policy"
                     );
                     return;
                 }
@@ -25728,6 +25759,37 @@ mod tests {
                 _ => {}
             }
         }
+        server.shutdown();
+    }
+
+    #[test]
+    fn set_model_refused_by_character_policy_is_not_stored() {
+        use americasm_proto::ped_catalog::CREATOR_BODIES;
+        let mut server = review_server();
+        let (pid, _c1) = review_connect(&mut server);
+        // The Hello model 1 is not a player body, so the join keeps no model.
+        assert_eq!(server.clients.get(&pid).unwrap().ped_model, 0);
+        let now = server.started_at + Duration::from_secs(1);
+        server.handle_client_reliable(
+            pid,
+            ReliableMsg::SetModel {
+                player_id: pid,
+                ped_model: 0xdead_beef_cafe_babe,
+            },
+            now,
+        );
+        assert_eq!(server.clients.get(&pid).unwrap().ped_model, 0);
+        server.handle_client_reliable(
+            pid,
+            ReliableMsg::SetModel {
+                player_id: pid,
+                ped_model: CREATOR_BODIES[2],
+            },
+            now + Duration::from_secs(1),
+        );
+        let c = server.clients.get(&pid).unwrap();
+        assert_eq!(c.ped_model, CREATOR_BODIES[2]);
+        assert_eq!(c.latest_state.ped_model, CREATOR_BODIES[2]);
         server.shutdown();
     }
 

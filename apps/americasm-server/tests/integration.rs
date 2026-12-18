@@ -266,7 +266,7 @@ fn three_clients_connect_sync_state_model_chat_events_and_disconnect_timeout() {
     assert_eq!(alice.sample_remote_players().len(), 2);
 
     // 3. SetModel, Chat, and NetEvent (Broadcast + Targeted).
-    bob.send_set_model(0xfeed_face_cafe_0001).unwrap();
+    bob.send_set_model(americasm_proto::ped_catalog::CREATOR_BODIES[1]).unwrap();
     charlie.send_chat("hello squad").unwrap();
     alice
         .send_net_event_to(EventTarget::Broadcast, "race:countdown", b"321")
@@ -283,10 +283,10 @@ fn three_clients_connect_sync_state_model_chat_events_and_disconnect_timeout() {
         |_, cls, evs| {
             let model_seen = cls[0]
                 .remote_player(bob_id)
-                .is_some_and(|p| p.ped_model == 0xfeed_face_cafe_0001)
+                .is_some_and(|p| p.ped_model == americasm_proto::ped_catalog::CREATOR_BODIES[1])
                 && cls[2]
                     .remote_player(bob_id)
-                    .is_some_and(|p| p.ped_model == 0xfeed_face_cafe_0001);
+                    .is_some_and(|p| p.ped_model == americasm_proto::ped_catalog::CREATOR_BODIES[1]);
             let chat_all = evs.iter().all(|log| {
                 log.iter().any(|e| {
                     matches!(
