@@ -167,7 +167,16 @@ RegisterNetEvent("cta:chat:say", function(message)
     if msg == "" then
         return
     end
+    -- A slash line is a command, never public chat: broadcasting "/pay 5 1000" would leak it to everyone.
+    if IsChatCommandLine(msg) then
+        sendSystem(src, "Commands cannot be sent from this chat window. Use the in-game command console.")
+        return
+    end
     broadcastPlayerChat(src, characterName(src), msg)
+end)
+
+exports("isChatCommandLine", function(text)
+    return IsChatCommandLine(SanitizeChatText(text))
 end)
 
 exports("sendSystemMessage", function(target, message)
