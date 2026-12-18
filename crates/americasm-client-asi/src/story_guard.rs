@@ -513,9 +513,25 @@ pub fn local_ref_needed(ped: usize) -> bool {
 }
 
 /// Tells the guard the script reference of the local player's character `ped`.
+/// A living character keeps its reference, so a different one read for the player means the
+/// character changed: the earlier one is kept as an old character, also when the change was not
+/// a swap the guard was told of.
 pub fn set_local_ref(ped: usize, cells: [u64; 2]) {
     if let Ok(mut r) = LOCAL_REF.lock() {
+        if r.1 != [0, 0] && r.1 != cells {
+            remember_old_ref(r.1);
+        }
         *r = (ped, cells);
+    }
+}
+
+/// Tells the guard the script reference of the player's character that a model swap is about to
+/// destroy. Read at the swap itself: when the swap came before the client tick had learned that
+/// reference (a swap before `world_ready`), the story script's death on the old character was
+/// taken for a call on someone else and ran (SixLife report on 3.6.2: `watch resurrect_ped`).
+pub fn note_old_player_ref(cells: [u64; 2]) {
+    if cells != [0, 0] {
+        remember_old_ref(cells);
     }
 }
 
@@ -1072,6 +1088,24 @@ mod tests {
         assert!(!names_old_player(&[old[0]]));
         forget_old_refs();
         assert!(!names_old_player(&[old[0], old[1]]));
+
+        // A swap before the tick read the first character's reference (before `world_ready`):
+        // the reference read at the swap itself is kept.
+        let first = [0x5555_6666_7777_8888, 0x2_0000_0000_0002];
+        note_local_swap();
+        note_old_player_ref(first);
+        note_old_player_ref([0, 0]);
+        assert!(names_old_player(&[first[0], first[1]]));
+        assert!(!names_old_player(&[0, 0]));
+
+        // A new reference read for the player without a swap the guard was told of: the earlier
+        // one is an old character too.
+        let a = [0x9999_aaaa_bbbb_cccc, 0x2_0000_0000_0003];
+        let b = [0xdddd_eeee_ffff_0000, 0x2_0000_0000_0004];
+        set_local_ref(0x20, a);
+        set_local_ref(0x30, b);
+        assert!(names_old_player(&[a[0], a[1]]));
+        forget_old_refs();
     }
 
     #[test]

@@ -8636,8 +8636,10 @@ fn run_script_tick_inner(paused: bool) {
     LOCAL_PED_FOR_FIRE.store(if in_play { local_ped } else { 0 }, Ordering::Relaxed);
     crate::story_guard::set_local_player_slot(title.base + title.resolved.local_player);
     crate::story_guard::set_local_ped(if rt.world_ready && in_play { local_ped } else { 0 });
-    if rt.world_ready
-        && in_play
+    // Read as soon as the player is in play, not only once the world is ready: a character swap
+    // before `world_ready` otherwise left the first character's reference unknown, and the story
+    // script's death on it ran.
+    if in_play
         && crate::story_guard::local_ref_needed(local_ped)
         // SAFETY: client tick on the game's script thread, with the live local ped.
         && let Some(guid) = unsafe {

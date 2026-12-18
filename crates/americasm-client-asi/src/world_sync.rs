@@ -5714,6 +5714,14 @@ impl StandaloneWorldSync {
         // ped never leaves dangling physics state during `engine_destroy_ped`.
         let _ = unsafe { Self::set_local_ped_frozen(title, old_player, false) };
         self.last_local_swap_at = Some(now);
+        // The story script may still hold this character as its protagonist and play its death
+        // on it later: its reference is kept as the player's, whether or not the tick read it.
+        // SAFETY: main script tick thread, `old_player` is the live local ped.
+        if let Some(guid) = unsafe {
+            entity_ptr_to_native_guid(title.base, &title.combat_veh_sync, old_player)
+        } {
+            crate::story_guard::note_old_player_ref(guid.0);
+        }
         unsafe { engine_destroy_ped(title.base, &ws, old_player) };
         if read_usize_safe(local_player_addr).unwrap_or(1) != 0 {
             unsafe { engine_ped_model_release(title.base, &ws, &mut swap.req) };
