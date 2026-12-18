@@ -55,6 +55,50 @@ const PUMP_BUDGET: Duration = Duration::from_millis(8);
 const PUMP_LINGER: Duration = Duration::from_micros(1500);
 /// Most lines of Node's own error output kept between ticks.
 const MAX_STDERR_LINES: usize = 512;
+/// Hard byte cap on a single bridge stdout line (16 MiB) so a misbehaving child cannot OOM the host.
+const MAX_STDOUT_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Hard byte cap on a single stderr line (16 KiB).
+const MAX_STDERR_LINE_BYTES: usize = 16 * 1024;
+
+/// Reads one newline-terminated line, keeping at most `max_bytes` (the remainder of an
+/// oversized line is discarded up to `\n`). Returns `Ok(None)` at EOF.
+fn read_line_bounded(reader: &mut impl BufRead, max_bytes: usize) -> std::io::Result<Option<(String, bool)>> {
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if avail.is_empty() {
+            if buf.is_empty() && !truncated {
+                return Ok(None);
+            }
+            break;
+        }
+        let nl = avail.iter().position(|&b| b == b'\n');
+        let take = nl.map_or(avail.len(), |i| i + 1);
+        let chunk = nl.map_or(avail, |i| &avail[..i]);
+        if !truncated {
+            let room = max_bytes.saturating_sub(buf.len());
+            if chunk.len() <= room {
+                buf.extend_from_slice(chunk);
+            } else {
+                buf.extend_from_slice(&chunk[..room]);
+                truncated = true;
+            }
+        }
+        reader.consume(take);
+        if nl.is_some() {
+            break;
+        }
+    }
+    if !truncated && buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some((String::from_utf8_lossy(&buf).into_owned(), truncated)))
+}
 
 fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -651,8 +695,13 @@ impl NodeResource {
         std::thread::Builder::new()
             .name(format!("node-out-{resource}"))
             .spawn(move || {
-                for line in BufReader::new(stdout).lines() {
-                    let Ok(line) = line else { break };
+                let mut reader = BufReader::new(stdout);
+                while let Ok(Some((line, truncated))) =
+                    read_line_bounded(&mut reader, MAX_STDOUT_LINE_BYTES)
+                {
+                    if truncated {
+                        continue;
+                    }
                     if tx.send(line).is_err() {
                         break;
                     }
@@ -664,8 +713,10 @@ impl NodeResource {
         std::thread::Builder::new()
             .name(format!("node-err-{resource}"))
             .spawn(move || {
-                for line in BufReader::new(stderr_pipe).lines() {
-                    let Ok(line) = line else { break };
+                let mut reader = BufReader::new(stderr_pipe);
+                while let Ok(Some((line, _))) =
+                    read_line_bounded(&mut reader, MAX_STDERR_LINE_BYTES)
+                {
                     let mut q = locked(&sink);
                     if q.len() >= MAX_STDERR_LINES {
                         q.pop_front();
@@ -790,5 +841,30 @@ impl AssemblyLoader for NodeLoader {
         Ok(Box::new(NodeResource::start(
             &self.node, resource, root_dir, lua, scripts,
         )?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_line_bounded_caps_oversized_lines_and_keeps_following_lines() {
+        let data = b"hello\r\n0123456789ABCDEF\nworld\n";
+        let mut reader = Cursor::new(&data[..]);
+        assert_eq!(
+            read_line_bounded(&mut reader, 8).unwrap(),
+            Some(("hello".to_owned(), false))
+        );
+        assert_eq!(
+            read_line_bounded(&mut reader, 8).unwrap(),
+            Some(("01234567".to_owned(), true))
+        );
+        assert_eq!(
+            read_line_bounded(&mut reader, 8).unwrap(),
+            Some(("world".to_owned(), false))
+        );
+        assert_eq!(read_line_bounded(&mut reader, 8).unwrap(), None);
     }
 }
