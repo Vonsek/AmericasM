@@ -3664,6 +3664,7 @@ Opt-in clean-room FiveM-style compatibility layer: json, vector3, promise, Citiz
 | `exports["americasm-compat-fivem"].OnPlayerConnecting` | `(handler: function)` | `boolean` | Registers a playerConnecting handler with normalized deferrals (defer/update/done). |
 | `exports["americasm-compat-fivem"].SafeExport` | `(resourceName: string, exportName: string, ...: any)` | `boolean, any` | Invokes another resource's export inside pcall and returns (ok, resultOrError). |
 | `exports["americasm-compat-fivem"].SelfTest` | `()` | `table` | Runs the json/vector/promise/helper self-checks and returns { ok, checks, failures }. |
+| `exports["americasm-compat-fivem"].TryCompat` | `(name: string, ...: any)` | `table` | Calls the server compat function `name` with errors caught: { ok, value \| err } (for tests). |
 | `exports["americasm-compat-fivem"].GetVehicleNumberPlateText` | `(netId: integer)` | `string` | Plate text in the vehicle's veh:plate state bag, or an empty string. |
 | `exports["americasm-compat-fivem"].SetVehicleNumberPlateText` | `(netId: integer, text: string)` | `boolean` | Stores a cleaned plate (8 of A-Z, 0-9, space, '-') in the vehicle's replicated veh:plate state bag. |
 | `exports["americasm-compat-fivem"].SetVehicleDirtLevel` | `(netId: integer, level: number)` | `boolean` | Sets a server vehicle's dirt (0.0-15.0, clamped) and syncs it to all clients, including late joiners. |

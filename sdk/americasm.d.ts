@@ -183,6 +183,8 @@ interface AmericasmExports_americasm_compat_fivem {
   SetVehicleDirtLevel(netId: number, level: number): boolean;
   /** Stores a cleaned plate (8 of A-Z, 0-9, space, '-') in the vehicle's replicated veh:plate state bag. */
   SetVehicleNumberPlateText(netId: number, text: string): boolean;
+  /** Calls the server compat function `name` with errors caught: { ok, value | err } (for tests). */
+  TryCompat(name: string, ...args: any[]): Record<string, any>;
 }
 
 /** Opt-in ESX-style and QBCore-style bridge for converted FiveM resources: getSharedObject / GetCoreObject, xPlayer / Player money, accounts, jobs, items, metadata, server callbacks, usable items, commands, notifications, player events and locales. Uses americasm-economy and americasm-inventory when they run; works on its own otherwise. Converted resources that depend on es_extended or qb-core import it automatically. (v1.0.0) */

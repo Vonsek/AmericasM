@@ -65505,6 +65505,36 @@
           "returns": "table"
         },
         {
+          "description": "Calls the server compat function `name` with errors caught: { ok, value | err } (for tests).",
+          "name": "TryCompat",
+          "parameters": [
+            {
+              "name": "name",
+              "optional": false,
+              "type": "string"
+            },
+            {
+              "name": "...",
+              "optional": false,
+              "type": "any"
+            }
+          ],
+          "params": [
+            "name: string",
+            "...: any"
+          ],
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": false,
+              "type": "table",
+              "variadic": false
+            }
+          ],
+          "returns": "table"
+        },
+        {
           "description": "Plate text in the vehicle's veh:plate state bag, or an empty string.",
           "name": "GetVehicleNumberPlateText",
           "parameters": [
