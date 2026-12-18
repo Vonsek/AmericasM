@@ -31,6 +31,10 @@ Test.assert(Test.callServerExport("americasm-compat-fivem", "ClientAppearanceAll
 Test.triggerServerEvent(3, "americasm-compat:appearance", { top = 2, evil = "x", model = "mp_m_freemode_01" })
 Test.advanceTicks(1)
 
+-- A client script's revive of a player who is not downed changes nothing and does not error.
+Test.triggerServerEvent(3, "americasm-compat:resurrect")
+Test.advanceTicks(1)
+
 -- DrawMarker: the same marker drawn again stays one marker; markers go away once scripts
 -- stop drawing them.
 local function draw(markerType, x)

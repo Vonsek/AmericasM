@@ -759,6 +759,64 @@ if type(GetCurrentResourceName) == "function" and GetCurrentResourceName() == "a
     end)
 end
 
+--- Whether a client script may revive its own downed player (`NetworkResurrectLocalPlayer`, as
+--- FiveM ambulance jobs do after the server decided to revive). `amcompat_client_revive`:
+--- true (the default, as on FiveM) or false (only server revives count). ACE
+--- `americasm.revive` always allows it.
+function Compat.ClientReviveAllowed(src)
+    if type(IsPlayerAceAllowed) == "function" and IsPlayerAceAllowed(src, "americasm.revive") then
+        return true
+    end
+    return convarSwitch("amcompat_client_revive", "true") ~= false
+end
+
+local refusedReviveWarned = {}
+
+--- Revives `src` in place when a client script resurrected them and that is allowed. Only a
+--- player the server holds downed is revived. Returns true when revived.
+function Compat.HandleClientResurrect(src)
+    local pid = toPlayerId(src)
+    if pid == nil or type(RevivePlayer) ~= "function" or type(GetStateBag) ~= "function" then
+        return false
+    end
+    if GetStateBag("player:" .. tostring(pid), "player:downed") ~= true then
+        return false
+    end
+    if not Compat.ClientReviveAllowed(pid) then
+        if not refusedReviveWarned[pid] then
+            refusedReviveWarned[pid] = true
+            print(string.format("[compat-fivem] player %d was revived by a client script; "
+                .. "set amcompat_client_revive true (or grant americasm.revive) to allow it", pid))
+        end
+        return false
+    end
+    print(string.format("[compat-fivem] player %d revived by a client script (NetworkResurrectLocalPlayer)", pid))
+    RevivePlayer(pid, 100.0)
+    return true
+end
+
+if type(GetCurrentResourceName) == "function" and GetCurrentResourceName() == "americasm-compat-fivem"
+    and type(RegisterNetEvent) == "function" and type(AddEventHandler) == "function" then
+    RegisterNetEvent(Compat.RESURRECT_EVENT)
+    AddEventHandler(Compat.RESURRECT_EVENT, function()
+        local pid = toPlayerId(source)
+        if pid == nil then
+            return
+        end
+        if type(lib) == "table" and type(lib.throttle) == "function"
+            and not lib.throttle("compat:resurrect", pid, 2, 0.2) then
+            return
+        end
+        Compat.HandleClientResurrect(pid)
+    end)
+    AddEventHandler("playerDropped", function(playerId)
+        local pid = toPlayerId(playerId) or toPlayerId(source)
+        if pid ~= nil then
+            refusedReviveWarned[pid] = nil
+        end
+    end)
+end
+
 -- Vehicles from converted resources' vehicles.meta files, gathered in the compat resource so
 -- spawn commands and menus in any resource can list and find them.
 local dataVehiclesByResource = {}
