@@ -384,8 +384,10 @@ impl ResourceBundle {
                     path: dep_file.disk_path.display().to_string(),
                     source,
                 })?;
-                let actual_hex = blake3::hash(&bytes).to_hex().to_string();
-                if actual_hex != dep_file.blake3_hex || bytes.len() as u64 != dep_file.size_bytes {
+                let actual_hex = blake3::hash(&bytes).to_hex();
+                if actual_hex.as_str() != dep_file.blake3_hex
+                    || bytes.len() as u64 != dep_file.size_bytes
+                {
                     return Err(ResourceError::InvalidImport {
                         resource: res_name,
                         import: spec.clone(),
@@ -422,8 +424,8 @@ impl ResourceBundle {
             path: entry.disk_path.display().to_string(),
             source,
         })?;
-        let actual = blake3::hash(&bytes).to_hex().to_string();
-        if actual != entry.blake3_hex || bytes.len() as u64 != entry.size_bytes {
+        let actual = blake3::hash(&bytes).to_hex();
+        if actual.as_str() != entry.blake3_hex || bytes.len() as u64 != entry.size_bytes {
             return Err(ResourceError::InvalidImport {
                 resource: self.name().to_owned(),
                 import: label.to_owned(),
@@ -794,8 +796,16 @@ fn expand_stream_dirs(
         .map(|p| p.to_ascii_lowercase())
         .collect();
     let mut found: Vec<String> = Vec::new();
-    for dir in manifest.stream.dirs.clone() {
-        let mut stack = vec![(root_dir.join(&dir), dir.clone(), 0usize)];
+    for raw_dir in manifest.stream.dirs.clone() {
+        let dir = crate::manifest::validate_relative_path(&raw_dir)?;
+        let start = root_dir.join(&dir);
+        let Ok(meta) = fs::symlink_metadata(&start) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) || !meta.is_dir() {
+            continue;
+        }
+        let mut stack = vec![(start, dir, 0usize)];
         while let Some((abs, rel, depth)) = stack.pop() {
             let Ok(entries) = fs::read_dir(&abs) else {
                 continue;
@@ -838,9 +848,11 @@ fn expand_stream_dirs(
         }
     }
     found.sort();
+    let mut existing: std::collections::HashSet<String> =
+        manifest.stream.assets.iter().cloned().collect();
     for rel in found {
         let norm = crate::manifest::validate_relative_path(&rel)?;
-        if !manifest.stream.assets.contains(&norm) {
+        if existing.insert(norm.clone()) {
             manifest.stream.assets.push(norm);
         }
     }
