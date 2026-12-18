@@ -131,6 +131,16 @@ unsafe extern "system" fn get_async_key_state_hook(vk: i32) -> i16 {
     if orig == 0 {
         return 0;
     }
+    // A panic must never unwind into the game's input polling: fall back to the real answer.
+    americasm_hook::ffi_guard_else(
+        "asi::get_async_key_state",
+        // SAFETY: `orig` is the import-table target this hook replaced, same signature.
+        || unsafe { std::mem::transmute::<usize, GetAsyncKeyStateFn>(orig)(vk) },
+        || get_async_key_state_gated(orig, vk),
+    )
+}
+
+fn get_async_key_state_gated(orig: usize, vk: i32) -> i16 {
     if !is_mouse_vk(vk)
         && keys_hidden(
             GATED.load(Ordering::Acquire) || CAPTURE_GATED.load(Ordering::Acquire),

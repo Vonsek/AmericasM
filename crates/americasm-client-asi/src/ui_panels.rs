@@ -53,13 +53,16 @@ pub unsafe fn hook_panels(
 
 /// Before each call on a UI panel: hands it to the features that want panels.
 extern "system" fn on_panel_call(slot: u32, this: usize) {
-    if slot == 0 || !heap(this) {
-        return;
-    }
-    // SAFETY: a live panel the game is calling; all are 0x1c8 bytes or more.
-    let id = unsafe { ((this + PANEL_ID) as *const u64).read() };
-    crate::pause_trim::panel_called(id, this);
-    crate::settings_tabs::panel_called(id, this);
+    // The game calls this on its UI thread: a panic must never unwind into it.
+    americasm_hook::ffi_guard("asi::on_panel_call", (), || {
+        if slot == 0 || !heap(this) {
+            return;
+        }
+        // SAFETY: a live panel the game is calling; all are 0x1c8 bytes or more.
+        let id = unsafe { ((this + PANEL_ID) as *const u64).read() };
+        crate::pause_trim::panel_called(id, this);
+        crate::settings_tabs::panel_called(id, this);
+    });
 }
 
 /// One vtable slot's thunk size.
