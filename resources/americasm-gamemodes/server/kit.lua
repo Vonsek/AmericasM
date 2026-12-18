@@ -722,18 +722,32 @@ local function closeLobby(lobby)
     lobbies[lobby.id] = nil
 end
 
+-- Three modes from the whole playlist, picked at random each vote so every mode (and every
+-- published race) gets its turn. They are shown in playlist order, which also breaks ties.
+local VOTE_OPTIONS = 3
+
 local function startVote(lobby)
-    local options = {}
-    local count3 = 0
-    for _, id in ipairs(playlist()) do
+    local fits = {}
+    for i, id in ipairs(playlist()) do
         local m = modes[id]
         if m and count(lobby.players) <= m.maxPlayers then
-            options[#options + 1] = id
-            count3 = count3 + 1
-            if count3 == 3 then
-                break
-            end
+            fits[#fits + 1] = { id = id, order = i }
         end
+    end
+    for i = #fits, 2, -1 do
+        local j = math.random(i)
+        fits[i], fits[j] = fits[j], fits[i]
+    end
+    local picked = {}
+    for i = 1, math.min(VOTE_OPTIONS, #fits) do
+        picked[i] = fits[i]
+    end
+    table.sort(picked, function(a, b)
+        return a.order < b.order
+    end)
+    local options = {}
+    for i, p in ipairs(picked) do
+        options[i] = p.id
     end
     if #options == 0 then
         options = { lobby.modeId }

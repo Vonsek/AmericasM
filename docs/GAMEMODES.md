@@ -19,7 +19,8 @@ Turn it on with the **Game modes** choice in the setup guide (web panel or launc
 
 All numbers are in `resources/americasm-gamemodes/shared/config.lua`, each with a comment:
 menu key, countdown, vote length, which modes are in the vote (`playlist`), weapons handed out,
-race cars, race tracks and deathmatch spawn points.
+race cars, race tracks and deathmatch spawn points. Each vote offers 3 modes picked at random from
+the whole playlist; races published in Studio join the playlist.
 
 - `rewardPlaces = 3` fires `gamemodes:reward(playerId, place, modeId)` for the top 3, so your
   economy script can pay out. Only rounds with at least 2 players count, and only players who
