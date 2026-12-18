@@ -58,6 +58,13 @@ pub const EVENT_RESOURCE_STOPPED: &str = "cta:resource_stopped";
 /// Player flags by which a script takes responsibility for bringing a dead player back.
 pub(crate) const RESPAWN_FLAGS: [&str; 2] = ["player:downed", "death:respawnPending"];
 
+/// Player flags a script sets and must release itself (`SetPlayerSpawnHold`,
+/// `SetPlayerInvincible`). The server clears them when the owning resource stops or crashes.
+pub(crate) const HELD_PLAYER_FLAGS: [&str; 2] = [
+    americasm_proto::spawn_control::SPAWN_HOLD_BAG_KEY,
+    americasm_proto::spawn_control::INVINCIBLE_BAG_KEY,
+];
+
 /// Result of flushing script side-effects at a tick or command boundary.
 #[derive(Default)]
 pub struct ScriptFlush {
@@ -329,6 +336,7 @@ impl ResourceManager {
     pub fn new(resources_dir: impl Into<PathBuf>, sandbox: LuaSandboxConfig) -> Self {
         let host = InMemoryHostApi::new();
         host.watch_player_flags(&RESPAWN_FLAGS);
+        host.watch_player_flags(&HELD_PLAYER_FLAGS);
         let resources_dir: PathBuf = resources_dir.into();
         let node_for_typescript = Arc::default();
         let typescript = TypeScriptStep::new(
