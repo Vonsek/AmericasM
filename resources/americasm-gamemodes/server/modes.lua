@@ -167,7 +167,10 @@ local function makeRace(id, label, trackId, description)
             end
             spot = gridSpot(track, lobby.data.grid[pid])
         end
-        giveCar(lobby, pid, spot)
+        -- After the round (results, vote) a respawn gets no car: nothing would remove it again.
+        if lobby.state == "countdown" or lobby.state == "running" then
+            giveCar(lobby, pid, spot)
+        end
         return sideOf(spot, 2.8)
     end
 
