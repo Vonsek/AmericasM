@@ -1337,7 +1337,8 @@ fn v2_4_webpanel_proxies_resmon_and_live_logs_with_flat_industrial_css() {
 
 #[test]
 fn bytes_after_declared_content_length_are_not_treated_as_body() {
-    let cfg = WebPanelConfig::new("http://127.0.0.1:1", "super-secret-token");
+    let mock = MockUpstream::start(|_, _, _, _| (200, "{}".to_owned()));
+    let cfg = WebPanelConfig::new(format!("http://{}", mock.addr), "super-secret-token");
     let panel = PanelHarness::start(cfg);
     let addr = panel.addr;
     let send = |content_length: usize| -> String {
@@ -1352,14 +1353,31 @@ fn bytes_after_declared_content_length_are_not_treated_as_body() {
         let _ = s.read_to_string(&mut out);
         out
     };
-    // Full body declared: parsed, so the panel tries (and fails) to reach the dead upstream.
-    assert!(send(27).contains("502"), "declared body must be parsed");
+    // Full body declared: parsed and forwarded to the upstream.
+    assert!(send(27).contains("200 OK"), "declared body must be parsed");
     // Content-Length: 0 with a smuggled trailing body: ignored, so player_id is missing.
     let resp = send(0);
     assert!(
         resp.contains("400") && resp.contains("missing valid player_id"),
         "{resp}"
     );
+}
+
+#[test]
+fn mutating_routes_fail_closed_when_authorization_upstream_is_unreachable() {
+    let cfg = WebPanelConfig::new("http://127.0.0.1:1", "super-secret-token");
+    let panel = PanelHarness::start(cfg);
+    let auth = [("Authorization", "Bearer super-secret-token")];
+    let (st, _, body) = raw_http_request(
+        panel.addr,
+        "POST",
+        "/api/kick",
+        &auth,
+        Some(r#"{"player_id":3,"reason":"x"}"#),
+    )
+    .unwrap();
+    assert_eq!(st, 503, "{body}");
+    assert!(body.contains("authorization service unavailable"), "{body}");
 }
 
 #[test]
