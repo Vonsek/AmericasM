@@ -320,7 +320,12 @@ fn main() -> Result<()> {
     // Started from a terminal or a script (output goes somewhere), not from Explorer or Settings.
     #[cfg(windows)]
     let has_console = {
-        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        // `args()` panics on non-Unicode arguments; refuse them with a plain error instead.
+        let raw_args: Vec<String> = std::env::args_os()
+            .skip(1)
+            .map(|a| a.into_string())
+            .collect::<Result<_, _>>()
+            .map_err(|_| anyhow::anyhow!("invalid americasm:// protocol launch: argument is not valid Unicode"))?;
         is_explicit_cli_invocation(&raw_args) && gui::attach_parent_console_if_needed()
     };
 
