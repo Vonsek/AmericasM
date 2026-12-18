@@ -749,6 +749,9 @@ fn expand_stream_dirs(
         .chain(&manifest.nui.files)
         .map(|p| p.to_ascii_lowercase())
         .collect();
+    let Ok(canon_root) = fs::canonicalize(root_dir) else {
+        return Ok(());
+    };
     let mut found: Vec<String> = Vec::new();
     for raw_dir in manifest.stream.dirs.clone() {
         let dir = crate::manifest::validate_relative_path(&raw_dir)?;
@@ -757,6 +760,12 @@ fn expand_stream_dirs(
             continue;
         };
         if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) || !meta.is_dir() {
+            continue;
+        }
+        let Ok(canon_start) = fs::canonicalize(&start) else {
+            continue;
+        };
+        if !canon_start.starts_with(&canon_root) {
             continue;
         }
         let mut stack = vec![(start, dir, 0usize)];
@@ -1011,9 +1020,27 @@ impl ResourceCatalog {
                             })
                         })
                         .collect();
-                    for h in handles {
-                        if let Ok(part) = h.join() {
-                            results.push(part);
+                    for (h, chunk) in handles.into_iter().zip(candidates.chunks(chunk_size)) {
+                        match h.join() {
+                            Ok(part) => results.push(part),
+                            Err(_) => {
+                                results.push(
+                                    chunk
+                                        .iter()
+                                        .map(|(path, dir_name)| {
+                                            (
+                                                dir_name.clone(),
+                                                Err(ResourceError::Io {
+                                                    path: path.display().to_string(),
+                                                    source: std::io::Error::other(format!(
+                                                        "resource discovery worker panicked while loading '{dir_name}'"
+                                                    )),
+                                                }),
+                                            )
+                                        })
+                                        .collect(),
+                                );
+                            }
                         }
                     }
                 });
@@ -1347,4 +1374,118 @@ pub(crate) fn is_windows_reparse_point(meta: &fs::Metadata) -> bool {
 #[cfg(not(windows))]
 pub(crate) fn is_windows_reparse_point(_meta: &fs::Metadata) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link_dir(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy(),
+                    &target.to_string_lossy(),
+                ])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    #[test]
+    fn expand_stream_dirs_skips_final_and_intermediate_linked_dirs() {
+        let tmp = std::env::temp_dir().join(format!(
+            "americasm_stream_link_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let root = tmp.join("res");
+        let outside = tmp.join("outside");
+        fs::create_dir_all(root.join("local")).unwrap();
+        fs::create_dir_all(outside.join("stream")).unwrap();
+        fs::write(root.join("local/ok.bin"), b"ok").unwrap();
+        fs::write(outside.join("secret.bin"), b"no").unwrap();
+        fs::write(outside.join("stream/nested_secret.bin"), b"no").unwrap();
+        assert!(link_dir(&root.join("final_link"), &outside));
+        assert!(link_dir(&root.join("sub"), &outside));
+
+        let manifest_toml = r#"
+[resource]
+name = "link_test"
+[stream]
+dirs = ["local", "final_link", "sub/stream"]
+"#;
+        let manifest_path = root.join("resource.toml");
+        fs::write(&manifest_path, manifest_toml).unwrap();
+        let mut manifest = ResourceManifest::load(&manifest_path).unwrap();
+        expand_stream_dirs(&root, &mut manifest).unwrap();
+        assert_eq!(manifest.stream.assets, vec!["local/ok.bin".to_owned()]);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn collect_bundle_tree_hashes_matches_in_memory_blake3() {
+        let tmp = std::env::temp_dir().join(format!(
+            "americasm_bundle_hash_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("sub")).unwrap();
+        let manifest = b"[resource]\nname = \"h\"\n";
+        let payload: Vec<u8> = (0..(256 * 1024 + 17)).map(|i| (i % 251) as u8).collect();
+        fs::write(tmp.join("resource.toml"), manifest).unwrap();
+        fs::write(tmp.join("sub/blob.bin"), &payload).unwrap();
+        fs::write(tmp.join("resource.toml.sig.json"), b"{}").unwrap();
+
+        let mut entries = std::collections::BTreeMap::new();
+        crate::bundle_tree::collect_bundle_tree_hashes(&tmp, &tmp, &mut entries).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries.get("resource.toml").copied(),
+            Some(*blake3::hash(manifest).as_bytes())
+        );
+        assert_eq!(
+            entries.get("sub/blob.bin").copied(),
+            Some(*blake3::hash(&payload).as_bytes())
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parallel_catalog_refresh_loads_all_resources_deterministically() {
+        let tmp = std::env::temp_dir().join(format!(
+            "americasm_parallel_refresh_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let names = ["delta", "alpha", "charlie", "bravo", "echo", "foxtrot"];
+        for name in names {
+            let dir = tmp.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("resource.toml"),
+                format!("[resource]\nname = \"{name}\"\n[scripts]\nserver = [\"main.lua\"]\n"),
+            )
+            .unwrap();
+            fs::write(dir.join("main.lua"), format!("print('{name}')\n")).unwrap();
+        }
+        let mut catalog = ResourceCatalog::new(tmp.clone());
+        let (count, errs) = catalog.refresh();
+        assert_eq!(count, names.len());
+        assert!(errs.is_empty(), "unexpected refresh errors: {errs:?}");
+        let mut expected: Vec<String> = names.iter().map(|s| (*s).to_owned()).collect();
+        expected.sort();
+        let actual: Vec<String> = catalog.discovered().keys().cloned().collect();
+        assert_eq!(actual, expected);
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
