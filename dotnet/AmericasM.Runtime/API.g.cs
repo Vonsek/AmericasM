@@ -368,7 +368,7 @@ public static class ServerNatives
     /// <param name="maxHealth">New max health, 1 to 10000.</param>
     public static bool SetPedMaxHealth(long netId, double maxHealth) => Natives.Call<bool>("SetPedMaxHealth", netId, maxHealth)!;
 
-    /// <summary>Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item).</summary>
+    /// <summary>Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item). Returns false, and changes nothing, for a model that is not one of the playable characters (a misspelt name).</summary>
     /// <param name="src">Player id.</param>
     /// <param name="patch">Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories.</param>
     public static bool SetPlayerAppearance(long src, object? patch) => Natives.Call<bool>("SetPlayerAppearance", src, patch)!;

@@ -1994,7 +1994,7 @@ declare function IsPrincipalAceAllowed(principal: string, ace: string): boolean;
 declare function NetworkGetEntityOwner(entity: number): number;
 
 /**
- * [server] Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item).
+ * [server] Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item). Returns false, and changes nothing, for a model that is not one of the playable characters (a misspelt name).
  * @param src Player id.
  * @param patch Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories.
  */
