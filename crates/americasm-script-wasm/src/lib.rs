@@ -138,19 +138,14 @@ impl WasmScriptRuntime {
         host: &dyn ScriptHostApi,
         mut bridge: Option<&mut dyn WasmExportBridge>,
     ) -> Result<(), ScriptError> {
-        let names: Vec<String> = self.instances.keys().cloned().collect();
         let mut first_err: Option<ScriptError> = None;
-        for rname in names {
-            let Some(inst) = self.instances.get_mut(&rname) else {
-                continue;
-            };
-            let start = Instant::now();
+        let is_network = ev.source.is_some();
+        for (rname, inst) in self.instances.iter_mut() {
             // Client NetEvents reach only `on_event`, and only for names the module registered.
-            let is_network = ev.source.is_some();
-
             if is_network && !inst.is_net_event(&ev.name) {
                 continue;
             }
+            let start = Instant::now();
             // A failing instance must not stop delivery to the rest; report the first error.
             let mut deliver = || -> Result<(), ScriptError> {
                 if !is_network
@@ -198,7 +193,7 @@ impl WasmScriptRuntime {
             }
 
             let elapsed_us = start.elapsed().as_micros() as u64;
-            if let Some(m) = self.metrics.get_mut(&rname) {
+            if let Some(m) = self.metrics.get_mut(rname) {
                 m.last_tick_us = elapsed_us;
                 m.memory_bytes = inst.memory_bytes();
             }
@@ -766,5 +761,42 @@ mod tests {
         dispatch(&mut rt, &host, "__americasm:lmp3:scope", true, "");
         assert!(host.drain_logs().is_empty());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wasm_rejects_excessive_control_nesting() {
+        let depth = crate::decoder::MAX_CONTROL_DEPTH + 1;
+        let mut b = WasmModuleBuilder::new();
+        let t_void = b.add_type(&[], &[]);
+        let mut body = Vec::new();
+        for _ in 0..depth {
+            body.push(0x02); // block
+            body.push(0x40); // void
+        }
+        body.resize(body.len() + depth, 0x0B); // end
+        let f = b.add_func(t_void, body);
+        b.export_func("deep", f);
+        let bytes = b.finish();
+        let err = WasmModule::decode_and_validate(&bytes, 16, "deep_ctrl").unwrap_err();
+        assert!(
+            matches!(err, ScriptError::SandboxViolation(_)),
+            "expected SandboxViolation on deep control nesting, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn wasm_rejects_excessive_instruction_count() {
+        let count = crate::decoder::MAX_CODE_INSTRS + 1;
+        let mut b = WasmModuleBuilder::new();
+        let t_void = b.add_type(&[], &[]);
+        let body = vec![0x01; count]; // nops
+        let f = b.add_func(t_void, body);
+        b.export_func("huge", f);
+        let bytes = b.finish();
+        let err = WasmModule::decode_and_validate(&bytes, 16, "huge_body").unwrap_err();
+        assert!(
+            matches!(err, ScriptError::SandboxViolation(_)),
+            "expected SandboxViolation on excessive instruction count, got {err:?}"
+        );
     }
 }

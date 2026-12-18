@@ -6,19 +6,18 @@
   <a href="https://github.com/Vonsek/AmericasM/releases/latest/download/AmericasM-Setup.exe"><img src="docs/media/download.svg" width="184" height="37" alt="Download for Windows"></a>
   <a href="#host-a-server"><img src="docs/media/host.svg" width="184" height="37" alt="Host a server"></a>
   <a href="#make-a-gamemode"><img src="docs/media/develop.svg" width="184" height="37" alt="Build a game mode"></a>
-  <a href="https://discord.gg/8CRqESWxuS"><img src="docs/media/discord.svg" width="184" height="37" alt="Join the Discord"></a>
 </p>
 
 <p align="center">
   <a href="https://americasm.tech/">Website</a> &nbsp;·&nbsp;
   <a href="https://americasm.tech/servers">Servers</a> &nbsp;·&nbsp;
   <a href="https://discord.gg/8CRqESWxuS"><b>Discord</b></a> &nbsp;·&nbsp;
-  <a href="https://github.com/Vonsek/AmericasM/releases/latest">Releases (v3.1.0)</a> &nbsp;·&nbsp;
+  <a href="https://github.com/Vonsek/AmericasM/releases/latest">Releases (v3.7.0)</a> &nbsp;·&nbsp;
   <a href="#screenshots">Screenshots</a> &nbsp;·&nbsp;
   <a href="#documentation">Docs</a>
 </p>
 
-**AmericasM 3.1** is an open-source multiplayer mod and dedicated server written in Rust. You can [host a server](#host-a-server) on **Windows, Linux or macOS** with sandboxed **Lua 5.4**, **C# (.NET 8)**, **JavaScript** (or opt-in **Node.js 22+** with npm), and **WASM** scripts. Each server runs its own game mode and keeps player data isolated.
+**AmericasM 3.7** is an open-source multiplayer mod and dedicated server written in Rust. You can [host a server](#host-a-server) on **Windows, Linux or macOS** with sandboxed **Lua 5.4**, **C# (.NET 8)**, **JavaScript** (or opt-in **Node.js 22+** with npm), and **WASM** scripts. Each server runs its own game mode and keeps player data isolated.
 
 ## Play
 
@@ -129,7 +128,7 @@ ensure americasm-spawnmanager
 ensure americasm-vehicles
 ```
 
-The default `high` profile has 64 slots (`standard` has 32; both scale up to 1,024). Use `ensure` to load any of the **29 [bundled resources](resources/)**, or select **RP Starter**, **Freeroam**, or **Blank Sandbox** in the web panel.
+The default `high` profile has 64 slots (`standard` has 32; both scale up to 1,024). Use `ensure` to load any of the **57 [bundled resources](resources/)**, or select **RP Starter**, **Freeroam**, or **Blank Sandbox** in the web panel.
 
 See the [server admin guide](docs/SERVER_ADMIN_GUIDE.md) for permissions, bans, and backups, and the [Linux VPS guide](docs/VPS_HOSTING.md) for systemd hosting.
 
@@ -188,7 +187,7 @@ The [race example](examples/example-race/) shows client/server checkpoint sync. 
 
 ### Offline reference
 
-Build the searchable docs site, validate the 29 bundled resources and examples, and check for resource conflicts:
+Build the searchable docs site, validate the 57 bundled resources and examples, and check for resource conflicts:
 
 ```sh
 cargo run --locked -p americasm-api-docgen -- --html-site target/docs-site

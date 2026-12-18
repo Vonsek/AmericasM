@@ -69,49 +69,57 @@ fn lua_to_script_value_budgeted(
             Err(_) => Ok(ScriptValue::Bytes(s.as_bytes().to_vec())),
         },
         Value::Table(t) => {
-            // Detect sequential 1..=N array vs string-keyed map (bounded by remaining node budget).
-            let remaining = MAX_LUA_CONVERT_NODES.saturating_sub(*nodes);
-            let mut is_array = true;
-            let mut count = 0usize;
-            for pair in t.clone().pairs::<Value, Value>() {
-                let (k, _) = pair?;
-                count += 1;
-                if count > remaining {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "Lua value exceeds maximum conversion node limit ({MAX_LUA_CONVERT_NODES})"
-                    )));
+            // Single-pass conversion: speculatively build an array while keys arrive sequentially
+            // as 1, 2, ..., k; promote to a map on the first non-sequential key.
+            let mut arr: Vec<ScriptValue> = Vec::new();
+            let mut map: Option<BTreeMap<String, ScriptValue>> = None;
+            for pair in t.pairs::<Value, Value>() {
+                let (k, v) = pair?;
+                if map.is_none()
+                    && matches!(k, Value::Integer(i) if i >= 1 && (i as usize) == arr.len() + 1)
+                {
+                    let sv = lua_to_script_value_budgeted(v, depth + 1, nodes, func)?;
+                    arr.push(sv);
+                    continue;
                 }
-                match k {
-                    Value::Integer(i) if i >= 1 && (i as usize) == count => {}
+                let key_str = match k {
+                    Value::String(s) => s.to_str()?.to_owned(),
+                    Value::Integer(i) => i.to_string(),
+                    Value::Number(n) => n.to_string(),
+                    Value::Boolean(b) => b.to_string(),
                     _ => {
-                        is_array = false;
-                        break;
+                        *nodes = nodes.saturating_add(1);
+                        if *nodes > MAX_LUA_CONVERT_NODES {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "Lua value exceeds maximum conversion node limit ({MAX_LUA_CONVERT_NODES})"
+                            )));
+                        }
+                        if map.is_none() {
+                            let mut m = BTreeMap::new();
+                            for (idx, item) in arr.drain(..).enumerate() {
+                                m.insert((idx + 1).to_string(), item);
+                            }
+                            map = Some(m);
+                        }
+                        continue;
                     }
-                }
+                };
+                let sv = lua_to_script_value_budgeted(v, depth + 1, nodes, func)?;
+                let m = map.get_or_insert_with(|| {
+                    let mut m = BTreeMap::new();
+                    for (idx, item) in arr.drain(..).enumerate() {
+                        m.insert((idx + 1).to_string(), item);
+                    }
+                    m
+                });
+                m.insert(key_str, sv);
             }
-            if is_array && count > 0 {
-                let mut arr = Vec::with_capacity(count);
-                for v in t.sequence_values::<Value>() {
-                    arr.push(lua_to_script_value_budgeted(v?, depth + 1, nodes, func)?);
-                }
-                Ok(ScriptValue::Array(arr))
+            if let Some(m) = map {
+                Ok(ScriptValue::Map(m))
+            } else if arr.is_empty() {
+                Ok(ScriptValue::Map(BTreeMap::new()))
             } else {
-                let mut map = BTreeMap::new();
-                for pair in t.pairs::<Value, Value>() {
-                    let (k, v) = pair?;
-                    let key_str = match k {
-                        Value::String(s) => s.to_str()?.to_owned(),
-                        Value::Integer(i) => i.to_string(),
-                        Value::Number(n) => n.to_string(),
-                        Value::Boolean(b) => b.to_string(),
-                        _ => continue,
-                    };
-                    map.insert(
-                        key_str,
-                        lua_to_script_value_budgeted(v, depth + 1, nodes, func)?,
-                    );
-                }
-                Ok(ScriptValue::Map(map))
+                Ok(ScriptValue::Array(arr))
             }
         }
         Value::Function(f) if func.is_some() => func.map_or(Ok(ScriptValue::Null), |g| g(f)),
@@ -170,7 +178,7 @@ fn script_to_lua_value_inner(
         ScriptValue::Array(items) => {
             let tbl = lua.create_table_with_capacity(items.len(), 0)?;
             for (i, item) in items.iter().enumerate() {
-                tbl.set(i + 1, script_to_lua_value_inner(lua, item, hook)?)?;
+                tbl.raw_set(i + 1, script_to_lua_value_inner(lua, item, hook)?)?;
             }
             Ok(Value::Table(tbl))
         }
@@ -182,7 +190,7 @@ fn script_to_lua_value_inner(
             }
             let tbl = lua.create_table_with_capacity(0, map.len())?;
             for (k, v) in map {
-                tbl.set(k.as_str(), script_to_lua_value_inner(lua, v, hook)?)?;
+                tbl.raw_set(k.as_str(), script_to_lua_value_inner(lua, v, hook)?)?;
             }
             Ok(Value::Table(tbl))
         }
@@ -246,4 +254,79 @@ pub fn parse_bag_target(spec: &str) -> Result<BagTarget, ScriptError> {
     Err(ScriptError::InvalidPayload(format!(
         "unknown state bag target '{spec}' (expected 'global', 'player:<id>', or 'entity:<id>')"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn skipped_key_with_function_value_converts_to_empty_map() {
+        let lua = Lua::new();
+        let val: Value = lua.load("return { [{}] = function() end }").eval().unwrap();
+        assert_eq!(
+            lua_to_script_value(val, 0).unwrap(),
+            ScriptValue::Map(BTreeMap::new())
+        );
+    }
+
+    #[test]
+    fn lua_to_script_value_with_does_not_invoke_func_on_skipped_key() {
+        let lua = Lua::new();
+        let val: Value = lua
+            .load("return { [{}] = function() end, keep = function() end }")
+            .eval()
+            .unwrap();
+        let calls = Cell::new(0usize);
+        let out = lua_to_script_value_with(val, &|_| {
+            calls.set(calls.get() + 1);
+            Ok(ScriptValue::Str("fn".to_owned()))
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        let mut expected = BTreeMap::new();
+        expected.insert("keep".to_owned(), ScriptValue::Str("fn".to_owned()));
+        assert_eq!(out, ScriptValue::Map(expected));
+    }
+
+    #[test]
+    fn skipped_keys_still_enforce_max_lua_convert_nodes() {
+        let lua = Lua::new();
+        let tbl = lua.create_table().unwrap();
+        for i in 0..=MAX_LUA_CONVERT_NODES {
+            let k = lua.create_table().unwrap();
+            tbl.raw_set(k, i).unwrap();
+        }
+        let err = lua_to_script_value(Value::Table(tbl), 0).unwrap_err();
+        assert!(err.to_string().contains("node limit"), "{err}");
+    }
+
+    #[test]
+    fn converts_arrays_mixed_and_empty_tables() {
+        let lua = Lua::new();
+        let empty: Value = lua.load("return {}").eval().unwrap();
+        assert_eq!(
+            lua_to_script_value(empty, 0).unwrap(),
+            ScriptValue::Map(BTreeMap::new())
+        );
+        let arr: Value = lua.load("return { 10, 20, 30 }").eval().unwrap();
+        assert_eq!(
+            lua_to_script_value(arr, 0).unwrap(),
+            ScriptValue::Array(vec![
+                ScriptValue::Int(10),
+                ScriptValue::Int(20),
+                ScriptValue::Int(30)
+            ])
+        );
+        let mixed: Value = lua.load("return { 10, a = 'x', [2] = 20 }").eval().unwrap();
+        let mut expected = BTreeMap::new();
+        expected.insert("1".to_owned(), ScriptValue::Int(10));
+        expected.insert("2".to_owned(), ScriptValue::Int(20));
+        expected.insert("a".to_owned(), ScriptValue::Str("x".to_owned()));
+        assert_eq!(
+            lua_to_script_value(mixed, 0).unwrap(),
+            ScriptValue::Map(expected)
+        );
+    }
 }

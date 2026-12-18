@@ -9,7 +9,10 @@ use std::sync::Arc;
 use crate::ResourceError;
 use crate::file_hash_cache::FileHashCache;
 use crate::graph::resolve_start_order;
-use crate::manifest::{ResourceManifest, parse_import_spec, resolve_confined_path};
+use crate::manifest::{
+    ResourceManifest, parse_import_spec, resolve_confined_path,
+    resolve_confined_path_with_canon_root,
+};
 
 /// Most files of one resource a client accepts (its manifest table keeps no more, so any file past
 /// it would silently be missing in game).
@@ -166,11 +169,15 @@ impl ResourceBundle {
         let mut manifest = ResourceManifest::load(&manifest_path)?;
         expand_script_globs(root_dir, &mut manifest)?;
         expand_stream_dirs(root_dir, &mut manifest)?;
+        let canon_root = fs::canonicalize(root_dir).map_err(|source| ResourceError::Io {
+            path: root_dir.display().to_string(),
+            source,
+        })?;
         let mut files: BTreeMap<String, IndexedFile> = BTreeMap::new();
 
         let mut index_group = |paths: &[String], kind: FileKind| -> Result<(), ResourceError> {
             for rel in paths {
-                let (norm, disk_path) = resolve_confined_path(root_dir, rel)?;
+                let (norm, disk_path) = resolve_confined_path_with_canon_root(&canon_root, rel)?;
                 if let Some(existing) = files.get(&norm)
                     && existing.kind != kind
                 {
@@ -384,8 +391,10 @@ impl ResourceBundle {
                     path: dep_file.disk_path.display().to_string(),
                     source,
                 })?;
-                let actual_hex = blake3::hash(&bytes).to_hex().to_string();
-                if actual_hex != dep_file.blake3_hex || bytes.len() as u64 != dep_file.size_bytes {
+                let actual_hex = blake3::hash(&bytes).to_hex();
+                if actual_hex.as_str() != dep_file.blake3_hex
+                    || bytes.len() as u64 != dep_file.size_bytes
+                {
                     return Err(ResourceError::InvalidImport {
                         resource: res_name,
                         import: spec.clone(),
@@ -422,8 +431,8 @@ impl ResourceBundle {
             path: entry.disk_path.display().to_string(),
             source,
         })?;
-        let actual = blake3::hash(&bytes).to_hex().to_string();
-        if actual != entry.blake3_hex || bytes.len() as u64 != entry.size_bytes {
+        let actual = blake3::hash(&bytes).to_hex();
+        if actual.as_str() != entry.blake3_hex || bytes.len() as u64 != entry.size_bytes {
             return Err(ResourceError::InvalidImport {
                 resource: self.name().to_owned(),
                 import: label.to_owned(),
@@ -793,9 +802,26 @@ fn expand_stream_dirs(
         .chain(&manifest.nui.files)
         .map(|p| p.to_ascii_lowercase())
         .collect();
+    let Ok(canon_root) = fs::canonicalize(root_dir) else {
+        return Ok(());
+    };
     let mut found: Vec<String> = Vec::new();
-    for dir in manifest.stream.dirs.clone() {
-        let mut stack = vec![(root_dir.join(&dir), dir.clone(), 0usize)];
+    for raw_dir in manifest.stream.dirs.clone() {
+        let dir = crate::manifest::validate_relative_path(&raw_dir)?;
+        let start = root_dir.join(&dir);
+        let Ok(meta) = fs::symlink_metadata(&start) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) || !meta.is_dir() {
+            continue;
+        }
+        let Ok(canon_start) = fs::canonicalize(&start) else {
+            continue;
+        };
+        if !canon_start.starts_with(&canon_root) {
+            continue;
+        }
+        let mut stack = vec![(start, dir, 0usize)];
         while let Some((abs, rel, depth)) = stack.pop() {
             let Ok(entries) = fs::read_dir(&abs) else {
                 continue;
@@ -838,9 +864,11 @@ fn expand_stream_dirs(
         }
     }
     found.sort();
+    let mut existing: std::collections::HashSet<String> =
+        manifest.stream.assets.iter().cloned().collect();
     for rel in found {
         let norm = crate::manifest::validate_relative_path(&rel)?;
-        if !manifest.stream.assets.contains(&norm) {
+        if existing.insert(norm.clone()) {
             manifest.stream.assets.push(norm);
         }
     }
@@ -985,6 +1013,8 @@ impl ResourceCatalog {
         let mut errors = Vec::new();
         let mut dirs = Vec::new();
         collect_resource_dirs(&self.resources_dir, 0, &mut dirs);
+
+        let mut candidates: Vec<(PathBuf, String)> = Vec::with_capacity(dirs.len());
         for (path, dir_name) in dirs {
             let manifest_path = path.join("resource.toml");
             let has_toml = match fs::symlink_metadata(&manifest_path) {
@@ -1013,7 +1043,82 @@ impl ResourceCatalog {
                     continue;
                 }
             }
-            match ResourceBundle::load_from_dir_cached(&path, self.hash_cache.as_deref()) {
+            candidates.push((path, dir_name));
+        }
+
+        let hash_cache = self.hash_cache.as_deref();
+        let loaded: Vec<(String, Result<ResourceBundle, ResourceError>)> = if candidates.len() >= 4 {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 8)
+                .min(candidates.len());
+            if workers <= 1 {
+                candidates
+                    .into_iter()
+                    .map(|(path, dir_name)| {
+                        let res = ResourceBundle::load_from_dir_cached(&path, hash_cache);
+                        (dir_name, res)
+                    })
+                    .collect()
+            } else {
+                let chunk_size = candidates.len().div_ceil(workers);
+                let mut results: Vec<Vec<(String, Result<ResourceBundle, ResourceError>)>> =
+                    Vec::with_capacity(workers);
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = candidates
+                        .chunks(chunk_size)
+                        .map(|chunk| {
+                            s.spawn(move || {
+                                chunk
+                                    .iter()
+                                    .map(|(path, dir_name)| {
+                                        let res =
+                                            ResourceBundle::load_from_dir_cached(path, hash_cache);
+                                        (dir_name.clone(), res)
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    for (h, chunk) in handles.into_iter().zip(candidates.chunks(chunk_size)) {
+                        match h.join() {
+                            Ok(part) => results.push(part),
+                            Err(_) => {
+                                results.push(
+                                    chunk
+                                        .iter()
+                                        .map(|(path, dir_name)| {
+                                            (
+                                                dir_name.clone(),
+                                                Err(ResourceError::Io {
+                                                    path: path.display().to_string(),
+                                                    source: std::io::Error::other(format!(
+                                                        "resource discovery worker panicked while loading '{dir_name}'"
+                                                    )),
+                                                }),
+                                            )
+                                        })
+                                        .collect(),
+                                );
+                            }
+                        }
+                    }
+                });
+                results.into_iter().flatten().collect()
+            }
+        } else {
+            candidates
+                .into_iter()
+                .map(|(path, dir_name)| {
+                    let res = ResourceBundle::load_from_dir_cached(&path, hash_cache);
+                    (dir_name, res)
+                })
+                .collect()
+        };
+
+        for (dir_name, result) in loaded {
+            match result {
                 Ok(bundle) => {
                     // A second folder declaring an already discovered name must not silently
                     // replace it (it could impersonate e.g. a trusted dependency).
@@ -1282,21 +1387,28 @@ impl ResourceCatalog {
 }
 
 fn hash_file_streaming(path: &Path) -> std::io::Result<(String, u64)> {
+    use std::cell::RefCell;
     use std::io::Read;
+    thread_local! {
+        static BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 64 * 1024]);
+    }
     let mut file = fs::File::open(path)?;
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        hasher.update(&buf[..n]);
-        total += n as u64;
-    }
+    let total = BUF.with(|cell| -> std::io::Result<u64> {
+        let mut buf = cell.borrow_mut();
+        let mut total = 0u64;
+        loop {
+            let n = match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            hasher.update(&buf[..n]);
+            total += n as u64;
+        }
+        Ok(total)
+    })?;
     Ok((hasher.finalize().to_hex().to_string(), total))
 }
 
@@ -1323,4 +1435,118 @@ pub(crate) fn is_windows_reparse_point(meta: &fs::Metadata) -> bool {
 #[cfg(not(windows))]
 pub(crate) fn is_windows_reparse_point(_meta: &fs::Metadata) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link_dir(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy(),
+                    &target.to_string_lossy(),
+                ])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    #[test]
+    fn expand_stream_dirs_skips_final_and_intermediate_linked_dirs() {
+        let tmp = std::env::temp_dir().join(format!(
+            "americasm_stream_link_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let root = tmp.join("res");
+        let outside = tmp.join("outside");
+        fs::create_dir_all(root.join("local")).unwrap();
+        fs::create_dir_all(outside.join("stream")).unwrap();
+        fs::write(root.join("local/ok.bin"), b"ok").unwrap();
+        fs::write(outside.join("secret.bin"), b"no").unwrap();
+        fs::write(outside.join("stream/nested_secret.bin"), b"no").unwrap();
+        assert!(link_dir(&root.join("final_link"), &outside));
+        assert!(link_dir(&root.join("sub"), &outside));
+
+        let manifest_toml = r#"
+[resource]
+name = "link_test"
+[stream]
+dirs = ["local", "final_link", "sub/stream"]
+"#;
+        let manifest_path = root.join("resource.toml");
+        fs::write(&manifest_path, manifest_toml).unwrap();
+        let mut manifest = ResourceManifest::load(&manifest_path).unwrap();
+        expand_stream_dirs(&root, &mut manifest).unwrap();
+        assert_eq!(manifest.stream.assets, vec!["local/ok.bin".to_owned()]);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn collect_bundle_tree_hashes_matches_in_memory_blake3() {
+        let tmp = std::env::temp_dir().join(format!(
+            "americasm_bundle_hash_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("sub")).unwrap();
+        let manifest = b"[resource]\nname = \"h\"\n";
+        let payload: Vec<u8> = (0..(256 * 1024 + 17)).map(|i| (i % 251) as u8).collect();
+        fs::write(tmp.join("resource.toml"), manifest).unwrap();
+        fs::write(tmp.join("sub/blob.bin"), &payload).unwrap();
+        fs::write(tmp.join("resource.toml.sig.json"), b"{}").unwrap();
+
+        let mut entries = std::collections::BTreeMap::new();
+        crate::bundle_tree::collect_bundle_tree_hashes(&tmp, &tmp, &mut entries).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries.get("resource.toml").copied(),
+            Some(*blake3::hash(manifest).as_bytes())
+        );
+        assert_eq!(
+            entries.get("sub/blob.bin").copied(),
+            Some(*blake3::hash(&payload).as_bytes())
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parallel_catalog_refresh_loads_all_resources_deterministically() {
+        let tmp = std::env::temp_dir().join(format!(
+            "americasm_parallel_refresh_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let names = ["delta", "alpha", "charlie", "bravo", "echo", "foxtrot"];
+        for name in names {
+            let dir = tmp.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("resource.toml"),
+                format!("[resource]\nname = \"{name}\"\n[scripts]\nserver = [\"main.lua\"]\n"),
+            )
+            .unwrap();
+            fs::write(dir.join("main.lua"), format!("print('{name}')\n")).unwrap();
+        }
+        let mut catalog = ResourceCatalog::new(tmp.clone());
+        let (count, errs) = catalog.refresh();
+        assert_eq!(count, names.len());
+        assert!(errs.is_empty(), "unexpected refresh errors: {errs:?}");
+        let mut expected: Vec<String> = names.iter().map(|s| (*s).to_owned()).collect();
+        expected.sort();
+        let actual: Vec<String> = catalog.discovered().keys().cloned().collect();
+        assert_eq!(actual, expected);
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

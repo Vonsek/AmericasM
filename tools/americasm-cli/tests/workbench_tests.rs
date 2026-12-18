@@ -354,10 +354,21 @@ fn http_api_covers_viewports_focus_input_mocks_latency_timeout_and_console() {
     );
     assert_eq!(st, 200);
     assert!(body.contains(r#""status":"pending""#));
-    thread::sleep(Duration::from_millis(80));
-    let (st, _, state_body) = http_request(addr, "GET", "/api/state", None);
-    assert_eq!(st, 200);
-    assert!(state_body.contains(r#""status":"timed_out""#));
+    let timeout_deadline = Instant::now() + Duration::from_secs(2);
+    let mut timed_out = false;
+    while Instant::now() < timeout_deadline {
+        let (st, _, state_body) = http_request(addr, "GET", "/api/state", None);
+        assert_eq!(st, 200);
+        if state_body.contains(r#""status":"timed_out""#) {
+            timed_out = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        timed_out,
+        "forced timeout callback should settle to timed_out within 2s"
+    );
 
     // Delete mock and verify unmocked status.
     let (st, _, body) = http_request(addr, "DELETE", "/api/mocks/ui%3Asave", None);

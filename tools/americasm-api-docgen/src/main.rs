@@ -62,6 +62,25 @@ const SDK_FILES: &[&str] = &[
     "americasm.d.ts",
 ];
 
+fn normalize_newlines(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            out.push(b'\n');
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn read_normalized(path: &std::path::Path) -> Vec<u8> {
+    normalize_newlines(&std::fs::read(path).unwrap_or_default())
+}
+
 fn main() -> io::Result<()> {
     let cli = Cli::parse();
     let default_resources = PathBuf::from("resources");
@@ -80,11 +99,12 @@ fn main() -> io::Result<()> {
 
     if let Some(out_dir) = emit_out_dir {
         if cli.check {
-            let tmp = std::env::temp_dir().join(format!("americasm-docgen-check-{}", std::process::id()));
+            let tmp =
+                std::env::temp_dir().join(format!("americasm-docgen-check-{}", std::process::id()));
             generate_docs(&tmp, resources_dir.as_deref())?;
             let mut stale = Vec::new();
             for name in CHECKED_FILES {
-                let fresh = std::fs::read(tmp.join(name)).unwrap_or_default();
+                let fresh = read_normalized(&tmp.join(name));
                 let mut targets = vec![out_dir.join(name)];
                 if let Some(sdk) = &cli.sdk_dir
                     && SDK_FILES.contains(name)
@@ -92,7 +112,7 @@ fn main() -> io::Result<()> {
                     targets.push(sdk.join(name));
                 }
                 for t in targets {
-                    if std::fs::read(&t).unwrap_or_default() != fresh {
+                    if read_normalized(&t) != fresh {
                         stale.push(t.display().to_string());
                     }
                 }
@@ -101,7 +121,9 @@ fn main() -> io::Result<()> {
                 for entry in std::fs::read_dir(tmp.join(TYPESCRIPT_DIR))? {
                     let entry = entry?;
                     let committed = sdk.join(TYPESCRIPT_DIR).join(entry.file_name());
-                    if std::fs::read(&committed).unwrap_or_default() != std::fs::read(entry.path())? {
+                    if read_normalized(&committed)
+                        != normalize_newlines(&std::fs::read(entry.path())?)
+                    {
                         stale.push(committed.display().to_string());
                     }
                 }
@@ -166,4 +188,16 @@ fn main() -> io::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_newlines;
+
+    #[test]
+    fn normalize_newlines_converts_crlf_to_lf_and_preserves_content() {
+        assert_eq!(normalize_newlines(b"a\r\nb\nc\r\n"), b"a\nb\nc\n");
+        assert_eq!(normalize_newlines(b"a\rb"), b"a\rb");
+        assert_eq!(normalize_newlines(b""), b"");
+    }
 }

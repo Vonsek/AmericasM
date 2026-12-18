@@ -331,6 +331,9 @@ fn decode_chunked(mut data: &[u8]) -> Result<Option<Vec<u8>>, String> {
         };
         let size_txt = String::from_utf8_lossy(&data[..eol]);
         let size_hex = size_txt.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("malformed chunked response".to_owned());
+        }
         let size = usize::from_str_radix(size_hex, 16)
             .map_err(|_| "malformed chunked response".to_owned())?;
         data = &data[eol + 2..];
@@ -344,6 +347,9 @@ fn decode_chunked(mut data: &[u8]) -> Result<Option<Vec<u8>>, String> {
         }
         if data.len() < size + 2 {
             return Ok(None);
+        }
+        if &data[size..size + 2] != b"\r\n" {
+            return Err("malformed chunked response: missing chunk CRLF".to_owned());
         }
         out.extend_from_slice(&data[..size]);
         data = &data[size + 2..];
@@ -528,5 +534,15 @@ mod tests {
         }
         assert!(f.request("rp", "https://api.example.com/", "GET", "", &[], Box::new(|_| {})).is_err());
         assert!(f.request("other", "https://api.example.com/", "GET", "", &[], Box::new(|_| {})).is_ok());
+    }
+
+    #[test]
+    fn decode_chunked_rejects_signed_sizes_and_missing_crlf() {
+        assert_eq!(decode_chunked(b"4\r\nwiki\r\n0\r\n\r\n").unwrap(), Some(b"wiki".to_vec()));
+        assert!(decode_chunked(b"+4\r\nwiki\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked(b"-4\r\nwiki\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked(b"\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked(b"4\r\nwikixx0\r\n\r\n").is_err());
+        assert!(decode_chunked(b"4\r\nwiki\n\n0\r\n\r\n").is_err());
     }
 }

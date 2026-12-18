@@ -188,10 +188,19 @@ impl ResourceCompiler {
 
     /// The Lua file for one script, what the compiler said, and whether both were already here.
     fn one(&self, input: &Input) -> Result<(PathBuf, Output, bool), String> {
-        let json = serde_json::to_string(input).map_err(|e| e.to_string())?;
+        struct Blake3Writer<'a>(&'a mut blake3::Hasher);
+        impl io::Write for Blake3Writer<'_> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.update(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
         let mut key = blake3::Hasher::new();
         key.update(crate::compiler_fingerprint().as_bytes());
-        key.update(json.as_bytes());
+        serde_json::to_writer(Blake3Writer(&mut key), input).map_err(|e| e.to_string())?;
         let key = key.finalize().to_hex();
         let path = self.dir.join(format!("{}.lua", &key[..32]));
         let notes = self.dir.join(format!("{}.json", &key[..32]));
@@ -269,6 +278,16 @@ fn read_sources(root: &Path) -> Result<BTreeMap<String, String>, String> {
             if name.starts_with('.') || name == "node_modules" || kind.is_symlink() {
                 continue;
             }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if let Ok(meta) = fs::symlink_metadata(entry.path())
+                    && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    continue;
+                }
+            }
             let rel = format!("{prefix}{name}");
             let path = entry.path();
             if kind.is_dir() {
@@ -310,4 +329,81 @@ fn read_sources(root: &Path) -> Result<BTreeMap<String, String>, String> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_cache_key_matches_buffered_json_hash() {
+        struct Blake3Writer<'a>(&'a mut blake3::Hasher);
+        impl io::Write for Blake3Writer<'_> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.update(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut files = BTreeMap::new();
+        files.insert("main.ts".to_owned(), "export const x: number = 1;\n".to_owned());
+        files.insert("helper.ts".to_owned(), "export function f(a: string) { return a; }\n".to_owned());
+        let input = Input {
+            files,
+            types: BTreeMap::new(),
+            entry: "main.ts".to_owned(),
+            strict: true,
+            check: false,
+            jsx_factory: "h".to_owned(),
+            blocked: vec![],
+            visible: vec![],
+            scope: "res".to_owned(),
+            whole_library: false,
+        };
+        let fp = crate::compiler_fingerprint();
+        let mut stream = blake3::Hasher::new();
+        stream.update(fp.as_bytes());
+        serde_json::to_writer(Blake3Writer(&mut stream), &input).unwrap();
+        let mut buf = blake3::Hasher::new();
+        buf.update(fp.as_bytes());
+        buf.update(&serde_json::to_vec(&input).unwrap());
+        assert_eq!(stream.finalize(), buf.finalize());
+    }
+
+    #[test]
+    fn read_sources_skips_linked_directories() {
+        let tmp = std::env::temp_dir().join(format!(
+            "americasm_ts_reparse_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let root = tmp.join("res");
+        let outside = tmp.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("ok.ts"), "export const ok = 1;\n").unwrap();
+        fs::write(outside.join("secret.ts"), "export const secret = 2;\n").unwrap();
+        let link = root.join("ext");
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        assert!(linked, "failed to create test directory link");
+
+        let found = read_sources(&root).unwrap();
+        assert!(found.contains_key("ok.ts"));
+        assert!(!found.keys().any(|k| k.contains("secret")));
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

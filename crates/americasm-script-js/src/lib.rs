@@ -233,48 +233,86 @@ impl JsScriptRuntime {
             None
         };
 
+        // Fast exit before converting arguments when no targeted VM listens to this event.
+        let is_net = ev.source.is_some();
+        let any_handler = match target {
+            Some(resource) => self.vms.get(resource).is_some_and(|vm| {
+                if is_net {
+                    vm.net_events.get(&ev.name).is_some_and(|h| !h.is_empty())
+                        || vm.typed_net_events.get(&ev.name).is_some_and(|h| !h.is_empty())
+                } else {
+                    vm.local_events.get(&ev.name).is_some_and(|h| !h.is_empty())
+                        || vm.net_events.get(&ev.name).is_some_and(|h| !h.is_empty())
+                }
+            }),
+            None => self.vms.values().any(|vm| {
+                if is_net {
+                    vm.net_events.get(&ev.name).is_some_and(|h| !h.is_empty())
+                        || vm.typed_net_events.get(&ev.name).is_some_and(|h| !h.is_empty())
+                } else {
+                    vm.local_events.get(&ev.name).is_some_and(|h| !h.is_empty())
+                        || vm.net_events.get(&ev.name).is_some_and(|h| !h.is_empty())
+                }
+            }),
+        };
+        if !any_handler {
+            return Ok(());
+        }
+
         // Only local server-originated (`ev.source.is_none()`) `playerConnecting` events receive
         // deferral callbacks so untrusted remote clients can NEVER spoof `playerConnecting` (`SEC-25`).
-        let js_args: Vec<JsValue> = if self.side == ScriptSide::Server
-            && ev.source.is_none()
-            && ev.name == "playerConnecting"
-            && ev.args.len() == 3
-            && let (
-                ScriptValue::Str(player_name),
-                ScriptValue::Str(cta_id),
-                ScriptValue::Int(token_i64),
-            ) = (&ev.args[0], &ev.args[1], &ev.args[2])
-            && let Ok(token) = u64::try_from(*token_i64)
-        {
-            build_connecting_deferral_js_args(player_name, cta_id, token)
-        } else if let Some(ref v) = validated {
-            v.positional_args.iter().map(script_to_js_value).collect()
-        } else {
-            ev.args.iter().map(script_to_js_value).collect()
-        };
-        let typed_js_args: Vec<JsValue> = if let Some(ref v) = validated {
-            let mut args = vec![script_to_js_value(&ScriptValue::Map(
-                v.named_fields.clone(),
-            ))];
-            if let Some(src) = ev.source {
-                args.push(JsValue::Int(i64::from(src.0)));
-            }
-            args
-        } else {
-            js_args.clone()
-        };
-        let res_names: Vec<String> = match target {
-            Some(resource) => vec![resource.to_owned()],
-            None => self.vms.keys().cloned().collect(),
-        };
+        let mut js_args_opt: Option<Vec<JsValue>> = None;
+        let mut typed_js_args_opt: Option<Vec<JsValue>> = None;
         // A failing VM must not stop delivery to the remaining VMs; report the first error.
         let mut first_err: Option<ScriptError> = None;
+        let mut canceled_any = self.canceled_any;
+        let side = self.side;
+        let metrics = &mut self.metrics;
 
-        for rname in res_names {
-            let Some(vm) = self.vms.get_mut(&rname) else {
-                continue;
-            };
-            let handlers = if ev.source.is_some() {
+        let mut dispatch_one = |rname: &str, vm: &mut JsResourceVm| {
+            let has_local = !is_net && vm.local_events.get(&ev.name).is_some_and(|h| !h.is_empty());
+            let has_net = vm.net_events.get(&ev.name).is_some_and(|h| !h.is_empty());
+            let has_typed = is_net && vm.typed_net_events.get(&ev.name).is_some_and(|h| !h.is_empty());
+            if !has_local && !has_net && !has_typed {
+                return;
+            }
+
+            if (has_local || has_net) && js_args_opt.is_none() {
+                js_args_opt = Some(if side == ScriptSide::Server
+                    && !is_net
+                    && ev.name == "playerConnecting"
+                    && ev.args.len() == 3
+                    && let (
+                        ScriptValue::Str(player_name),
+                        ScriptValue::Str(cta_id),
+                        ScriptValue::Int(token_i64),
+                    ) = (&ev.args[0], &ev.args[1], &ev.args[2])
+                    && let Ok(token) = u64::try_from(*token_i64)
+                {
+                    build_connecting_deferral_js_args(player_name, cta_id, token)
+                } else if let Some(ref v) = validated {
+                    v.positional_args.iter().map(script_to_js_value).collect()
+                } else {
+                    ev.args.iter().map(script_to_js_value).collect()
+                });
+            }
+            if has_typed && typed_js_args_opt.is_none() {
+                typed_js_args_opt = Some(if let Some(ref v) = validated {
+                    let mut args = vec![script_to_js_value(&ScriptValue::Map(
+                        v.named_fields.clone(),
+                    ))];
+                    if let Some(src) = ev.source {
+                        args.push(JsValue::Int(i64::from(src.0)));
+                    }
+                    args
+                } else if let Some(ref ja) = js_args_opt {
+                    ja.clone()
+                } else {
+                    ev.args.iter().map(script_to_js_value).collect()
+                });
+            }
+
+            let handlers = if is_net {
                 vm.net_events.get(&ev.name).cloned().unwrap_or_default()
             } else {
                 let mut h = vm.local_events.get(&ev.name).cloned().unwrap_or_default();
@@ -283,7 +321,7 @@ impl JsScriptRuntime {
                 }
                 h
             };
-            let typed_handlers = if ev.source.is_some() {
+            let typed_handlers = if has_typed {
                 vm.typed_net_events
                     .get(&ev.name)
                     .cloned()
@@ -294,27 +332,42 @@ impl JsScriptRuntime {
 
             let start = Instant::now();
             vm.event_canceled = false;
-            for func in handlers {
-                if let Err(e) = vm.call_func(&func, js_args.clone(), host, &mut bridge) {
-                    first_err.get_or_insert(e);
-                    break;
+            if let Some(ref js_args) = js_args_opt {
+                for func in handlers {
+                    if let Err(e) = vm.call_func(&func, js_args.clone(), host, &mut bridge) {
+                        first_err.get_or_insert(e);
+                        break;
+                    }
                 }
             }
-            for func in typed_handlers {
-                if let Err(e) = vm.call_func(&func, typed_js_args.clone(), host, &mut bridge) {
-                    first_err.get_or_insert(e);
-                    break;
+            if let Some(ref typed_js_args) = typed_js_args_opt {
+                for func in typed_handlers {
+                    if let Err(e) = vm.call_func(&func, typed_js_args.clone(), host, &mut bridge) {
+                        first_err.get_or_insert(e);
+                        break;
+                    }
                 }
             }
             if vm.event_canceled {
-                self.canceled_any = true;
+                canceled_any = true;
             }
+            vm.event_canceled = false;
             let elapsed_us = start.elapsed().as_micros() as u64;
-            if let Some(m) = self.metrics.get_mut(&rname) {
+            if let Some(m) = metrics.get_mut(rname) {
                 m.last_tick_us = elapsed_us;
                 m.memory_bytes = vm.estimated_memory_bytes();
             }
+        };
+        if let Some(only) = target {
+            if let Some(vm) = self.vms.get_mut(only) {
+                dispatch_one(only, vm);
+            }
+        } else {
+            for (rname, vm) in self.vms.iter_mut() {
+                dispatch_one(rname.as_str(), vm);
+            }
         }
+        self.canceled_any = canceled_any;
         first_err.map_or(Ok(()), Err)
     }
 
@@ -1413,6 +1466,90 @@ exports("hits", function() {
             .call_export("typed_sec", "emitUndeclaredServer", vec![], &host)
             .expect_err("strict mode must reject undeclared server event");
         assert!(matches!(err_s, ScriptError::InvalidPayload(_)));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn event_canceled_does_not_leak_to_later_export_and_target_dispatch_isolates_vm() {
+        let host = InMemoryHostApi::new();
+        let root = std::env::temp_dir().join(format!(
+            "americasm_js_cancel_target_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let mk_res = |name: &str, script: &str| {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("resource.toml"),
+                format!("[resource]\nname = \"{name}\"\n[scripts]\nserver = [\"main.js\"]\n"),
+            )
+            .unwrap();
+            fs::write(dir.join("main.js"), script).unwrap();
+            ResourceBundle::load_from_dir(&dir).unwrap()
+        };
+
+        let a = mk_res(
+            "res_a",
+            r#"
+            let hits = 0;
+            AddEventHandler("ev:cancel", () => { CancelEvent(); });
+            AddEventHandler("ev:hit", () => { hits += 1; });
+            exports("wasCanceled", () => WasEventCanceled());
+            exports("hits", () => hits);
+            "#,
+        );
+        let b = mk_res(
+            "res_b",
+            r#"
+            let hits = 0;
+            AddEventHandler("ev:hit", () => { hits += 1; });
+            exports("hits", () => hits);
+            "#,
+        );
+
+        let mut rt = JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default());
+        rt.load_resource(&a, &host).unwrap();
+        rt.load_resource(&b, &host).unwrap();
+
+        let canceled = rt
+            .dispatch_event_cancellable(
+                &ScriptEvent {
+                    name: "ev:cancel".to_owned(),
+                    source: None,
+                    args: vec![],
+                },
+                &host,
+                None,
+            )
+            .unwrap();
+        assert!(canceled);
+        assert_eq!(
+            rt.call_export("res_a", "wasCanceled", vec![], &host).unwrap(),
+            ScriptValue::Bool(false),
+            "WasEventCanceled must not stay true after event dispatch finishes"
+        );
+
+        rt.dispatch_event_to_resource(
+            "res_a",
+            &ScriptEvent {
+                name: "ev:hit".to_owned(),
+                source: None,
+                args: vec![],
+            },
+            &host,
+        )
+        .unwrap();
+        assert_eq!(
+            rt.call_export("res_a", "hits", vec![], &host).unwrap(),
+            ScriptValue::Int(1)
+        );
+        assert_eq!(
+            rt.call_export("res_b", "hits", vec![], &host).unwrap(),
+            ScriptValue::Int(0),
+            "targeted dispatch must only invoke the named resource"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

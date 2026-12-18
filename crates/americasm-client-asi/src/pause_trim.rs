@@ -205,6 +205,11 @@ pub(crate) fn panel_called(id: u64, this: usize) {
 
 /// Before each call on an input prompt: the Photo Studio's is emptied.
 extern "system" fn on_prompt_call(slot: u32, this: usize) {
+    // The game calls this on its UI thread: a panic must never unwind into it.
+    americasm_hook::ffi_guard("asi::on_prompt_call", (), || prompt_called(slot, this));
+}
+
+fn prompt_called(slot: u32, this: usize) {
     if slot == 0 || !heap(this) {
         return;
     }

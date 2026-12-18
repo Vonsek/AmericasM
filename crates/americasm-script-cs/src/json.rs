@@ -260,13 +260,21 @@ impl Parser<'_> {
                         b't' => out.push('\t'),
                         b'u' => {
                             let hi = self.hex4()?;
-                            let code = if (0xD800..0xDC00).contains(&hi) && self.eat("\\u") {
+                            let code = if (0xD800..0xDC00).contains(&hi) {
+                                if !self.eat("\\u") {
+                                    return Err("unpaired high surrogate in \\u escape".into());
+                                }
                                 let lo = self.hex4()?;
-                                0x10000 + ((hi - 0xD800) << 10) + (lo.wrapping_sub(0xDC00) & 0x3FF)
+                                if !(0xDC00..0xE000).contains(&lo) {
+                                    return Err("invalid low surrogate in \\u escape".into());
+                                }
+                                0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                            } else if (0xDC00..0xE000).contains(&hi) {
+                                return Err("unpaired low surrogate in \\u escape".into());
                             } else {
                                 hi
                             };
-                            out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                            out.push(char::from_u32(code).ok_or("invalid unicode scalar")?);
                         }
                         _ => return Err(format!("bad escape at {}", self.i)),
                     }
@@ -278,6 +286,9 @@ impl Parser<'_> {
     fn hex4(&mut self) -> Result<u32, String> {
         let t = self.s.get(self.i..self.i + 4).ok_or("short \\u escape")?;
         self.i += 4;
+        if !t.iter().all(u8::is_ascii_hexdigit) {
+            return Err("bad \\u escape".into());
+        }
         u32::from_str_radix(std::str::from_utf8(t).map_err(|e| e.to_string())?, 16)
             .map_err(|_| "bad \\u escape".into())
     }
@@ -303,10 +314,34 @@ mod tests {
 
     #[test]
     fn bad_text_is_refused() {
-        for bad in ["", "[1,", "{\"a\" 1}", "tru", "[1] 2", "\"abc", "01x"] {
+        for bad in [
+            "",
+            "[1,",
+            "{\"a\" 1}",
+            "tru",
+            "[1] 2",
+            "\"abc",
+            "01x",
+            r#""\u+041""#,
+            r#""\u-041""#,
+            r#""\u 041""#,
+        ] {
             assert!(J::parse(bad).is_err(), "{bad}");
         }
         let deep = "[".repeat(MAX_DEPTH + 2) + &"]".repeat(MAX_DEPTH + 2);
         assert!(J::parse(&deep).is_err());
+    }
+
+    #[test]
+    fn invalid_surrogates_are_refused() {
+        for bad in [
+            r#""\uD800\u0041""#,
+            r#""\uD800""#,
+            r#""\uDC00""#,
+            r#""\uD83D\uD83D""#,
+        ] {
+            assert!(J::parse(bad).is_err(), "expected error for {bad}");
+        }
+        assert_eq!(J::parse(r#""\uD83D\uDE00""#).unwrap(), J::Str("😀".into()));
     }
 }

@@ -2537,6 +2537,205 @@ function DoesNativeExist(hash) end
 ---@return integer
 function GetNativeCount() end
 
+--- [shared] Registers a handler for a typed network event. Never triggered by local TriggerEvent.
+---@param name string Event name (reserved system prefixes are rejected).
+---@param handler function Callback invoked when the network event arrives: `(payload, src)` on the server, `(payload)` on the client.
+function RegisterTypedNetEvent(name, handler) end
+
+--- [shared] Validates a payload table against the resource manifest [events] schema (when declared) and sends a typed event to the server.
+---@param name string Typed event name.
+---@param payload table Field map matching the event schema.
+function TriggerTypedServerEvent(name, payload) end
+
+--- [shared] Validates a payload table against the resource manifest [events] schema (when declared) and sends a typed event to one player or all players (-1).
+---@param name string Typed event name.
+---@param target integer Target player server ID, or -1 to broadcast to all players.
+---@param payload table Field map matching the event schema.
+function TriggerTypedClientEvent(name, target, payload) end
+
+--- [server] Creates or updates a restart-safe persistent scheduled task backed by the server database.
+---@param jobName string Unique job name within this resource.
+---@param schedule table Schedule specification (interval, cron, or run-at table).
+---@param handlerExport string Export name in this resource called when the job fires.
+---@param payload any? Optional JSON-compatible payload passed to the handler.
+---@param options table? Optional retry, timeout, or misfire options.
+---@return table
+function SchedulePersistentTask(jobName, schedule, handlerExport, payload, options) end
+
+--- [server] Acknowledges an active persistent task dispatch by positive dispatch ID or job name.
+---@param target integer|string Positive dispatch ID or job name.
+---@param ok boolean? Whether the dispatch succeeded (defaults to true).
+---@param err string? Optional error message when ok is false.
+---@return boolean
+function AckPersistentTask(target, ok, err) end
+
+--- [server] Cancels a persistent scheduled task belonging to this resource.
+---@param jobName string Job name to cancel.
+---@param reason string? Optional cancellation reason.
+---@return boolean
+function CancelPersistentTask(jobName, reason) end
+
+--- [server] Returns the inspection view table for a persistent scheduled task, or nil if not found.
+---@param jobName string Job name to inspect.
+---@return table?
+function GetPersistentTask(jobName) end
+
+--- [server] Returns an array of inspection view tables for all persistent tasks owned by this resource.
+---@return table
+function ListPersistentTasks() end
+
+--- [server] Overrides the weather for a routing bucket (instance).
+---@param bucket integer Routing bucket ID.
+---@param weather string Canonical weather name (e.g. 'CLEAR', 'RAIN').
+---@param transitionSecs number? Optional blend duration in seconds (clamped to 0..3600).
+---@return boolean
+function SetInstanceWeather(bucket, weather, transitionSecs) end
+
+--- [server] Clears the weather override for a routing bucket so it inherits the world default.
+---@param bucket integer Routing bucket ID.
+---@return boolean
+function ClearInstanceWeather(bucket) end
+
+--- [server] Overrides the clock time for a routing bucket (instance).
+---@param bucket integer Routing bucket ID.
+---@param hour integer Hour (0..23).
+---@param minute integer Minute (0..59).
+---@param second integer? Optional second (0..59, defaults to 0).
+---@return boolean
+function SetInstanceTime(bucket, hour, minute, second) end
+
+--- [server] Clears the clock time override for a routing bucket.
+---@param bucket integer Routing bucket ID.
+---@return boolean
+function ClearInstanceTime(bucket) end
+
+--- [server] Freezes or unfreezes time progression for a routing bucket.
+---@param bucket integer Routing bucket ID.
+---@param frozen boolean True to freeze the clock, false to resume.
+---@return boolean
+function SetInstanceClockFrozen(bucket, frozen) end
+
+--- [server] Clears the clock-freeze override for a routing bucket.
+---@param bucket integer Routing bucket ID.
+---@return boolean
+function ClearInstanceClockFrozen(bucket) end
+
+--- [server] Sets the clock speed multiplier for a routing bucket (finite 0.0..=60.0).
+---@param bucket integer Routing bucket ID.
+---@param scale number Clock multiplier in 0.0..=60.0.
+---@return boolean
+function SetInstanceTimeScale(bucket, scale) end
+
+--- [server] Resets weather, time, clock freeze, and time scale overrides for a routing bucket.
+---@param bucket integer Routing bucket ID.
+---@return boolean
+function ResetInstanceEnvironment(bucket) end
+
+--- [server] Queues destruction of a routing bucket and clears its environment overrides.
+---@param bucket integer Routing bucket ID.
+---@return boolean
+function DestroyInstance(bucket) end
+
+--- [server] Reads a replicated instance variable from a routing bucket's local cache, or nil if unset.
+---@param bucket integer Routing bucket ID.
+---@param key string Variable key.
+---@return any
+function GetInstanceVar(bucket, key) end
+
+--- [server] Sets a replicated instance variable for a routing bucket (nil removes it).
+---@param bucket integer Routing bucket ID.
+---@param key string Variable key.
+---@param value any Bag-compatible value (nil deletes the key).
+---@return boolean
+function SetInstanceVar(bucket, key, value) end
+
+--- [server] Removes a single replicated variable from a routing bucket.
+---@param bucket integer Routing bucket ID.
+---@param key string Variable key to remove.
+---@return boolean
+function RemoveInstanceVar(bucket, key) end
+
+--- [server] Clears all replicated variables stored on a routing bucket.
+---@param bucket integer Routing bucket ID.
+---@return boolean
+function ClearInstanceVars(bucket) end
+
+--- [server] Schedules a synchronized cinematic/presentation cue across all players or a single routing bucket and returns its event ID.
+---@param cueId string Cue identifier tag sent to clients.
+---@param durationMs integer Cue duration in milliseconds.
+---@param startDelayMs integer? Optional start delay in milliseconds (defaults to 0).
+---@param bucket integer? Optional routing bucket ID (nil targets all players).
+---@return integer
+function SchedulePresentationEvent(cueId, durationMs, startDelayMs, bucket) end
+
+--- [server] Pauses a running presentation event owned by this resource.
+---@param eventId integer Event ID returned by SchedulePresentationEvent.
+---@return boolean
+function PausePresentationEvent(eventId) end
+
+--- [server] Resumes a paused presentation event owned by this resource.
+---@param eventId integer Event ID returned by SchedulePresentationEvent.
+---@param startDelayMs integer? Optional resume delay in milliseconds (defaults to 0).
+---@return boolean
+function ResumePresentationEvent(eventId, startDelayMs) end
+
+--- [server] Seeks a presentation event owned by this resource to a target playback offset in milliseconds.
+---@param eventId integer Event ID returned by SchedulePresentationEvent.
+---@param targetMediaMs integer Target playback offset in milliseconds.
+---@return boolean
+function SeekPresentationEvent(eventId, targetMediaMs) end
+
+--- [server] Cancels a presentation event owned by this resource.
+---@param eventId integer Event ID returned by SchedulePresentationEvent.
+---@return boolean
+function CancelPresentationEvent(eventId) end
+
+--- [server] Returns true if listener has blocked voice chat from speaker.
+---@param listener integer Listening player's server ID.
+---@param speaker integer Speaking player's server ID.
+---@return boolean
+function IsPlayerVoiceBlocked(listener, speaker) end
+
+--- [server] Returns true if listener has blocked text chat from sender.
+---@param listener integer Receiving player's server ID.
+---@param sender integer Sending player's server ID.
+---@return boolean
+function IsPlayerTextBlocked(listener, sender) end
+
+--- [shared] Hashes a model name string or parses a numeric model key into its 64-bit game model key (returns 0 if invalid).
+---@param model integer|string Model name or numeric hash.
+---@return integer
+function GetModelKey(model) end
+
+--- [server] Returns { pos = { x, y, z }, bucket, seats } for a server-spawned vehicle owned by this resource, or nil if absent/not owned. Requires the entity_spawn capability.
+---@param id integer Network entity ID of the spawned vehicle.
+---@return table?
+function GetSpawnedVehicleState(id) end
+
+--- [server] Returns the monotonic seat-change revision counter for vehicles owned by this resource. Requires the entity_spawn capability.
+---@return integer
+function GetVehicleSeatRevision() end
+
+--- [server] Executes up to 64 parameterized SQL statements inside a single atomic transaction on this resource's tables. Requires the db capability. Returns an array of affected row counts.
+---@param statements table Array of { sql, params? } statement tuples (max 64).
+---@return table
+function DbTransaction(statements) end
+
+--- [server] Splits a FiveM-style MySQL .sql dump string into safe, re-runnable SQL statements and returns (statements, notes).
+---@param text string Raw contents of the .sql dump file.
+---@return string[], string[]
+function MySqlPrepareDump(text) end
+
+--- [server] Returns true if a player's identity has an explicit ACE deny rule for the given permission object (always false for server source 0).
+---@param source integer|string Player server ID.
+---@param object string ACE permission object name.
+---@return boolean
+function IsPlayerAceDenied(source, object) end
+
+--- [client] Returns true if any NUI page currently holds input focus or cursor control (including pending SetNuiFocus calls in the current callback).
+---@return boolean
+function IsNuiFocused() end
+
 --- Events the engine raises. See AddEventHandler.
 ---@alias AmericasmBuiltinEvent
 ---| "onResourceStart" # [shared] A resource started (this one included).

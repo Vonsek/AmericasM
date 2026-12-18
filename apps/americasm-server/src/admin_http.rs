@@ -4134,7 +4134,22 @@ pub fn validate_upload_path(raw: &str) -> Result<String, String> {
     if norm.split('/').count() > MAX_UPLOAD_PATH_DEPTH {
         return Err(format!("path too deep: '{}'", raw.escape_debug()));
     }
-    let file_name = norm.rsplit('/').next().unwrap_or("");
+    if norm.contains(':') {
+        return Err(format!(
+            "unsafe path '{}': colons are not allowed",
+            raw.escape_debug()
+        ));
+    }
+    for seg in norm.split('/') {
+        if seg.trim_end_matches(['.', ' ']).is_empty() {
+            return Err(format!("unsafe path '{}'", raw.escape_debug()));
+        }
+    }
+    let file_name = norm
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(['.', ' ']);
     if let Some((_, ext)) = file_name.rsplit_once('.') {
         let ext = ext.to_ascii_lowercase();
         if BLOCKED_UPLOAD_EXTENSIONS.contains(&ext.as_str()) {
@@ -6172,6 +6187,9 @@ mod tests {
             upload_body("r", &[m, ("C:/x.lua", b"x")]),
             upload_body("r", &[m, ("a\\b.lua", b"x")]),
             upload_body("r", &[m, ("x.DLL", b"x")]),
+            upload_body("r", &[m, ("x.exe.", b"x")]),
+            upload_body("r", &[m, ("x.dll ", b"x")]),
+            upload_body("r", &[m, ("x.lua::$DATA", b"x")]),
             upload_body("r", &[m, ("x.lua", b"MZ\x90")]),
             upload_body("r", &[m, ("FXMANIFEST.lua", b"x")]),
             upload_body("../r", &[m]),
@@ -6821,5 +6839,24 @@ mod tests {
         // Preserve strict CSP & Flat Design #2 invariants.
         assert!(!BUILTIN_PANEL_JS.contains("innerHTML"));
         assert!(!BUILTIN_PANEL_JS.to_ascii_lowercase().contains("gradient("));
+    }
+
+    #[test]
+    fn validate_upload_path_rejects_empty_after_trim_and_extension_bypasses() {
+        for bad in [
+            "...",
+            "a/ . /b.lua",
+            "a/.. /b.lua",
+            "a/   /b.lua",
+            "evil.exe.",
+            "evil.exe ",
+            "a:stream.lua",
+        ] {
+            assert!(
+                validate_upload_path(bad).is_err(),
+                "expected upload path '{bad}' to be rejected"
+            );
+        }
+        assert_eq!(validate_upload_path("client/main.lua").unwrap(), "client/main.lua");
     }
 }

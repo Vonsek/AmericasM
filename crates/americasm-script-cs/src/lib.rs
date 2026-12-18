@@ -354,14 +354,23 @@ impl CsResource {
     /// Loads an assembly and starts the scripts in it, confining transitive reference `.dll`
     /// resolution to the resource's canonical `root_dir` (closes PR53-03).
     pub fn load_in_root(&self, root_dir: &Path, dll: &Path) -> Result<(), String> {
+        let canon_root = std::fs::canonicalize(root_dir).map_err(|e| format!("resource root: {e}"))?;
+        let canon_dll = std::fs::canonicalize(dll).map_err(|e| format!("assembly path: {e}"))?;
+        if !canon_dll.starts_with(&canon_root) {
+            return Err(format!(
+                "assembly '{}' is outside resource root '{}'",
+                dll.display(),
+                root_dir.display()
+            ));
+        }
         let m = runtime()?;
-        let canon_root = std::fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
-        let canon_dll = std::fs::canonicalize(dll).unwrap_or_else(|_| dll.to_path_buf());
         let strip_verbatim = |p: &Path| {
             let s = p.to_string_lossy();
             s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
         };
         let payload = format!("{}\0{}", strip_verbatim(&canon_root), strip_verbatim(&canon_dll));
+        let payload_len = i32::try_from(payload.len())
+            .map_err(|_| "assembly payload exceeds maximum FFI length".to_owned())?;
         let mut out = std::ptr::null_mut();
         let mut len = 0;
         // SAFETY: the managed entry point with its documented arguments.
@@ -369,7 +378,7 @@ impl CsResource {
             (m.load)(
                 self.handle,
                 payload.as_ptr(),
-                payload.len() as i32,
+                payload_len,
                 &mut out,
                 &mut len,
             )
@@ -423,9 +432,13 @@ fn take_managed(m: &Managed, p: *mut u8, len: i32) -> String {
     if p.is_null() {
         return String::new();
     }
-    // SAFETY: `len` bytes the managed side allocated; freed by it after.
-    let text = unsafe {
-        String::from_utf8_lossy(std::slice::from_raw_parts(p, len.max(0) as usize)).into_owned()
+    let text = if len > 0 {
+        // SAFETY: `len` bytes the managed side allocated; freed by it after.
+        unsafe {
+            String::from_utf8_lossy(std::slice::from_raw_parts(p, len as usize)).into_owned()
+        }
+    } else {
+        String::new()
     };
     // SAFETY: its own buffer, freed once.
     unsafe { (m.free)(p) };
@@ -434,22 +447,32 @@ fn take_managed(m: &Managed, p: *mut u8, len: i32) -> String {
 
 /// A buffer for the managed side; it gives it back with [`free_native`].
 fn give(text: String, out: *mut *mut u8, out_len: *mut i32) {
+    if out.is_null() || out_len.is_null() {
+        return;
+    }
+    let Ok(len) = i32::try_from(text.len()) else {
+        // SAFETY: verified non-null out pointers.
+        unsafe {
+            *out = std::ptr::null_mut();
+            *out_len = 0;
+        }
+        return;
+    };
     let b = text.into_bytes().into_boxed_slice();
-    let len = b.len();
     let p = Box::into_raw(b) as *mut u8;
-    // SAFETY: the caller's out pointers.
+    // SAFETY: the caller's verified non-null out pointers.
     unsafe {
         *out = p;
-        *out_len = len as i32;
+        *out_len = len;
     }
 }
 
 extern "C" fn free_native(p: *mut u8, len: i32) {
-    if p.is_null() {
+    if p.is_null() || len < 0 {
         return;
     }
-    // SAFETY: a buffer `give` made, of that length.
-    drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, len.max(0) as usize)) });
+    // SAFETY: a buffer `give` made, of that non-negative length.
+    drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, len as usize)) });
 }
 
 fn text_at(p: *const u8, len: i32) -> String {
@@ -462,6 +485,9 @@ fn text_at(p: *const u8, len: i32) -> String {
 
 /// Runs `f`, answering the managed side with its JSON or its error.
 fn answer(out: *mut *mut u8, out_len: *mut i32, f: impl FnOnce() -> Result<J, String>) -> i32 {
+    if out.is_null() || out_len.is_null() {
+        return 1;
+    }
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         .unwrap_or_else(|_| Err("the server failed in this call".into()));
     match r {
@@ -486,9 +512,9 @@ extern "C" fn invoke(
     out: *mut *mut u8,
     out_len: *mut i32,
 ) -> i32 {
-    let name = text_at(name, name_len);
-    let json = text_at(json, json_len);
     answer(out, out_len, || {
+        let name = text_at(name, name_len);
+        let json = text_at(json, json_len);
         from_managed(|| {
             let lua = lua_of(handle).ok_or("the resource is gone")?;
             let (f, this) = callable(&lua, &name)
@@ -527,8 +553,8 @@ extern "C" fn call_ref(
     out: *mut *mut u8,
     out_len: *mut i32,
 ) -> i32 {
-    let json = text_at(json, json_len);
     answer(out, out_len, || {
+        let json = text_at(json, json_len);
         from_managed(|| {
             let (lua, f) = with_states(|s| {
                 let st = s.get(&handle)?;
@@ -651,6 +677,8 @@ fn csharp_function(lua: &Lua, handle: u64, id: i64) -> mlua::Result<mlua::Functi
             ),
         ])
         .write();
+        let call_len = i32::try_from(call.len())
+            .map_err(|_| runtime_error("dispatch payload exceeds maximum FFI length"))?;
         let mut out = std::ptr::null_mut();
         let mut len = 0;
         // SAFETY: the managed entry point with its documented arguments.
@@ -659,7 +687,7 @@ fn csharp_function(lua: &Lua, handle: u64, id: i64) -> mlua::Result<mlua::Functi
                 handle,
                 id,
                 call.as_ptr(),
-                call.len() as i32,
+                call_len,
                 &mut out,
                 &mut len,
             )
@@ -739,4 +767,61 @@ fn to_json(handle: u64, v: &Value, depth: usize) -> mlua::Result<J> {
             )));
         }
     })
+}
+
+#[cfg(test)]
+mod ffi_tests {
+    use super::*;
+
+    #[test]
+    fn answer_rejects_null_out_pointers_and_catches_panics() {
+        let mut out = std::ptr::null_mut();
+        let mut len = 0i32;
+        assert_eq!(
+            answer(std::ptr::null_mut(), &mut len, || Ok(J::Null)),
+            1
+        );
+        assert_eq!(
+            answer(&mut out, std::ptr::null_mut(), || Ok(J::Null)),
+            1
+        );
+        let rc = answer(&mut out, &mut len, || panic!("boom"));
+        assert_eq!(rc, 1);
+        assert!(!out.is_null() && len > 0);
+        // SAFETY: `answer` populated `out`/`len` via `give`.
+        let msg = text_at(out, len);
+        assert!(msg.contains("failed"));
+        free_native(out, len);
+    }
+
+    #[test]
+    fn free_native_and_give_ignore_invalid_arguments() {
+        free_native(std::ptr::null_mut(), 16);
+        free_native(std::ptr::NonNull::<u8>::dangling().as_ptr(), -1);
+        let mut len = 99i32;
+        give("x".to_owned(), std::ptr::null_mut(), &mut len);
+        assert_eq!(len, 99);
+    }
+
+    #[test]
+    fn load_in_root_rejects_assembly_outside_root_dir() {
+        let tmp = std::env::temp_dir().join(format!(
+            "americasm_cs_root_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("res");
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let dll = outside.join("evil.dll");
+        std::fs::write(&dll, b"mz").unwrap();
+
+        let cs = CsResource { handle: 0 };
+        let err = cs.load_in_root(&root, &dll).unwrap_err();
+        assert!(err.contains("outside resource root"), "{err}");
+        // Prevent Drop from calling into an uninitialized managed runtime.
+        std::mem::forget(cs);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

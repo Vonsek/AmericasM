@@ -284,6 +284,25 @@ pub fn upstream_http_request_with_headers_and_timeout(
         format!("{base_path}{path}")
     };
 
+    if method.is_empty()
+        || method.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || full_path.is_empty()
+        || full_path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid characters in upstream request line",
+        ));
+    }
+    if let Some(tok) = bearer_token
+        && tok.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid characters in upstream Authorization token",
+        ));
+    }
+
     let started = Instant::now();
     let addr = resolve_first_addr(&host_port)?;
     let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
@@ -823,5 +842,29 @@ mod tests {
         assert!(parse_http_url("http://\u{e5}\u{e5}\u{e5}", 80).is_ok());
         assert!(parse_http_url("a\u{e5}\u{e5}\u{e5}\u{e5}", 80).is_ok());
         assert!(parse_http_url("https://x", 80).is_err());
+    }
+
+    #[test]
+    fn upstream_request_rejects_crlf_injection_in_request_line_and_bearer() {
+        let cases = [
+            ("GET\r\nX-Inj: 1", "/", None),
+            ("GET", "/a\r\nX-Inj: 1", None),
+            ("GET", "/", Some("tok\r\nX-Inj: 1")),
+            ("GET /", "/", None),
+            ("GET", "/has space", None),
+            ("GET", "/del\x7f", None),
+            ("GET", "/nul\0", None),
+            ("GET", "/", Some("tok\x7f")),
+            ("GET", "/", Some("tok\0")),
+        ];
+        for (method, path, bearer) in cases {
+            let err = upstream_http_request("http://127.0.0.1:9", 9, method, path, bearer, None)
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "expected InvalidInput for ({method:?}, {path:?}, {bearer:?}), got {err:?}"
+            );
+        }
     }
 }

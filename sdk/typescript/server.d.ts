@@ -841,6 +841,210 @@ declare function StopPlayerSound(this: void, source: number, soundId: number): b
  */
 declare function StopAllPlayerSounds(this: void, source: number): void;
 
+/**
+ * Creates or updates a restart-safe persistent scheduled task backed by the server database.
+ * @param jobName - Unique job name within this resource.
+ * @param schedule - Schedule specification (interval, cron, or run-at table).
+ * @param handlerExport - Export name in this resource called when the job fires.
+ * @param payload - Optional JSON-compatible payload passed to the handler.
+ * @param options - Optional retry, timeout, or misfire options.
+ */
+declare function SchedulePersistentTask(this: void, jobName: string, schedule: Record<string, any>, handlerExport: string, payload?: any, options?: Record<string, any>): Record<string, any>;
+
+/**
+ * Acknowledges an active persistent task dispatch by positive dispatch ID or job name.
+ * @param target - Positive dispatch ID or job name.
+ * @param ok - Whether the dispatch succeeded (defaults to true).
+ * @param err - Optional error message when ok is false.
+ */
+declare function AckPersistentTask(this: void, target: number | string, ok?: boolean, err?: string): boolean;
+
+/**
+ * Cancels a persistent scheduled task belonging to this resource.
+ * @param jobName - Job name to cancel.
+ * @param reason - Optional cancellation reason.
+ */
+declare function CancelPersistentTask(this: void, jobName: string, reason?: string): boolean;
+
+/**
+ * Returns the inspection view table for a persistent scheduled task, or nil if not found.
+ * @param jobName - Job name to inspect.
+ */
+declare function GetPersistentTask(this: void, jobName: string): Record<string, any> | undefined;
+
+/**
+ * Returns an array of inspection view tables for all persistent tasks owned by this resource.
+ */
+declare function ListPersistentTasks(this: void): Record<string, any>;
+
+/**
+ * Overrides the weather for a routing bucket (instance).
+ * @param bucket - Routing bucket ID.
+ * @param weather - Canonical weather name (e.g. 'CLEAR', 'RAIN').
+ * @param transitionSecs - Optional blend duration in seconds (clamped to 0..3600).
+ */
+declare function SetInstanceWeather(this: void, bucket: number, weather: string, transitionSecs?: number): boolean;
+
+/**
+ * Clears the weather override for a routing bucket so it inherits the world default.
+ * @param bucket - Routing bucket ID.
+ */
+declare function ClearInstanceWeather(this: void, bucket: number): boolean;
+
+/**
+ * Overrides the clock time for a routing bucket (instance).
+ * @param bucket - Routing bucket ID.
+ * @param hour - Hour (0..23).
+ * @param minute - Minute (0..59).
+ * @param second - Optional second (0..59, defaults to 0).
+ */
+declare function SetInstanceTime(this: void, bucket: number, hour: number, minute: number, second?: number): boolean;
+
+/**
+ * Clears the clock time override for a routing bucket.
+ * @param bucket - Routing bucket ID.
+ */
+declare function ClearInstanceTime(this: void, bucket: number): boolean;
+
+/**
+ * Freezes or unfreezes time progression for a routing bucket.
+ * @param bucket - Routing bucket ID.
+ * @param frozen - True to freeze the clock, false to resume.
+ */
+declare function SetInstanceClockFrozen(this: void, bucket: number, frozen: boolean): boolean;
+
+/**
+ * Clears the clock-freeze override for a routing bucket.
+ * @param bucket - Routing bucket ID.
+ */
+declare function ClearInstanceClockFrozen(this: void, bucket: number): boolean;
+
+/**
+ * Sets the clock speed multiplier for a routing bucket (finite 0.0..=60.0).
+ * @param bucket - Routing bucket ID.
+ * @param scale - Clock multiplier in 0.0..=60.0.
+ */
+declare function SetInstanceTimeScale(this: void, bucket: number, scale: number): boolean;
+
+/**
+ * Resets weather, time, clock freeze, and time scale overrides for a routing bucket.
+ * @param bucket - Routing bucket ID.
+ */
+declare function ResetInstanceEnvironment(this: void, bucket: number): boolean;
+
+/**
+ * Queues destruction of a routing bucket and clears its environment overrides.
+ * @param bucket - Routing bucket ID.
+ */
+declare function DestroyInstance(this: void, bucket: number): boolean;
+
+/**
+ * Reads a replicated instance variable from a routing bucket's local cache, or nil if unset.
+ * @param bucket - Routing bucket ID.
+ * @param key - Variable key.
+ */
+declare function GetInstanceVar(this: void, bucket: number, key: string): any;
+
+/**
+ * Sets a replicated instance variable for a routing bucket (nil removes it).
+ * @param bucket - Routing bucket ID.
+ * @param key - Variable key.
+ * @param value - Bag-compatible value (nil deletes the key).
+ */
+declare function SetInstanceVar(this: void, bucket: number, key: string, value: any): boolean;
+
+/**
+ * Removes a single replicated variable from a routing bucket.
+ * @param bucket - Routing bucket ID.
+ * @param key - Variable key to remove.
+ */
+declare function RemoveInstanceVar(this: void, bucket: number, key: string): boolean;
+
+/**
+ * Clears all replicated variables stored on a routing bucket.
+ * @param bucket - Routing bucket ID.
+ */
+declare function ClearInstanceVars(this: void, bucket: number): boolean;
+
+/**
+ * Schedules a synchronized cinematic/presentation cue across all players or a single routing bucket and returns its event ID.
+ * @param cueId - Cue identifier tag sent to clients.
+ * @param durationMs - Cue duration in milliseconds.
+ * @param startDelayMs - Optional start delay in milliseconds (defaults to 0).
+ * @param bucket - Optional routing bucket ID (nil targets all players).
+ */
+declare function SchedulePresentationEvent(this: void, cueId: string, durationMs: number, startDelayMs?: number, bucket?: number): number;
+
+/**
+ * Pauses a running presentation event owned by this resource.
+ * @param eventId - Event ID returned by SchedulePresentationEvent.
+ */
+declare function PausePresentationEvent(this: void, eventId: number): boolean;
+
+/**
+ * Resumes a paused presentation event owned by this resource.
+ * @param eventId - Event ID returned by SchedulePresentationEvent.
+ * @param startDelayMs - Optional resume delay in milliseconds (defaults to 0).
+ */
+declare function ResumePresentationEvent(this: void, eventId: number, startDelayMs?: number): boolean;
+
+/**
+ * Seeks a presentation event owned by this resource to a target playback offset in milliseconds.
+ * @param eventId - Event ID returned by SchedulePresentationEvent.
+ * @param targetMediaMs - Target playback offset in milliseconds.
+ */
+declare function SeekPresentationEvent(this: void, eventId: number, targetMediaMs: number): boolean;
+
+/**
+ * Cancels a presentation event owned by this resource.
+ * @param eventId - Event ID returned by SchedulePresentationEvent.
+ */
+declare function CancelPresentationEvent(this: void, eventId: number): boolean;
+
+/**
+ * Returns true if listener has blocked voice chat from speaker.
+ * @param listener - Listening player's server ID.
+ * @param speaker - Speaking player's server ID.
+ */
+declare function IsPlayerVoiceBlocked(this: void, listener: number, speaker: number): boolean;
+
+/**
+ * Returns true if listener has blocked text chat from sender.
+ * @param listener - Receiving player's server ID.
+ * @param sender - Sending player's server ID.
+ */
+declare function IsPlayerTextBlocked(this: void, listener: number, sender: number): boolean;
+
+/**
+ * Returns { pos = { x, y, z }, bucket, seats } for a server-spawned vehicle owned by this resource, or nil if absent/not owned. Requires the entity_spawn capability.
+ * @param id - Network entity ID of the spawned vehicle.
+ */
+declare function GetSpawnedVehicleState(this: void, id: number): Record<string, any> | undefined;
+
+/**
+ * Returns the monotonic seat-change revision counter for vehicles owned by this resource. Requires the entity_spawn capability.
+ */
+declare function GetVehicleSeatRevision(this: void): number;
+
+/**
+ * Executes up to 64 parameterized SQL statements inside a single atomic transaction on this resource's tables. Requires the db capability. Returns an array of affected row counts.
+ * @param statements - Array of { sql, params? } statement tuples (max 64).
+ */
+declare function DbTransaction(this: void, statements: Record<string, any>): Record<string, any>;
+
+/**
+ * Splits a FiveM-style MySQL .sql dump string into safe, re-runnable SQL statements and returns (statements, notes).
+ * @param text - Raw contents of the .sql dump file.
+ */
+declare function MySqlPrepareDump(this: void, text: string): LuaMultiReturn<[string[], string[]]>;
+
+/**
+ * Returns true if a player's identity has an explicit ACE deny rule for the given permission object (always false for server source 0).
+ * @param source - Player server ID.
+ * @param object - ACE permission object name.
+ */
+declare function IsPlayerAceDenied(this: void, source: number | string, object: string): boolean;
+
 interface AmericasmBuiltinEvents {
   /** The player is in the world, on the server's spawn, as their saved character with no swap left. Once per connection; release a SetPlayerSpawnHold here. */
   'americasm:playerReady': (this: void, source: number) => void;

@@ -10,3 +10,14 @@ failure-output = "immediate-final"
 slow-timeout = { period = "120s", terminate-after = 5 }
 # The three WAN soak tests run in release mode in nightly.yml (docs/GATE.md).
 default-filter = 'not test(/^v3_(128|256)_bot_wan_impaired_soak_exit_gates$/) and not test(/^soak_32_clients_wan_3pct_loss_100ms_rtt_jitter_reordering_and_nat_rebind$/)'
+
+# Timing-sensitive tests. They measure wall-clock budgets (watchdog trips, fade times, transfer
+# deadlines), so the CPU load of other tests on the same runner changes their result. They run one
+# at a time among themselves. Found on macOS 2026-12-18: chunked_script_events back_to_back,
+# pure_busy_loop_still_trips_watchdog_after_io_credit_fix, compat_entity_natives fade test.
+[test-groups.timing]
+max-threads = 1
+
+[[profile.ci.overrides]]
+filter = 'test(/^back_to_back_large_events_arrive_intact_and_in_order$/) or test(/^pure_busy_loop_still_trips_watchdog_after_io_credit_fix$/) or test(/^client_session_latent_event_nui_string_and_screen_fades$/)'
+test-group = "timing"

@@ -207,11 +207,11 @@ impl FuncRefScope {
         let (owner, id) = id;
         // Only references this runtime minted are callable; the rest fail when called.
         let known = match self.refs.lock_recover().entries.get_mut(&id) {
-            Some(e) => {
-                e.proxies += 1;
+            Some(e) if *e.resource == owner => {
+                e.proxies = e.proxies.saturating_add(1);
                 true
             }
-            None => false,
+            _ => false,
         };
         let release = known.then(|| Release {
             refs: Arc::clone(&self.refs),
@@ -243,6 +243,7 @@ impl FuncRefScope {
             .lock_recover()
             .entries
             .get(&id)
+            .filter(|e| &*e.resource == owner)
             .cloned()
             .ok_or_else(|| {
                 mlua::Error::RuntimeError(format!(
@@ -294,4 +295,64 @@ fn parse_ref(map: &BTreeMap<String, ScriptValue>) -> Option<(String, u64)> {
     let (res, hex) = s.rsplit_once(':')?;
     let id = u64::from_str_radix(hex, 16).ok()?;
     Some((res.to_owned(), id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_for_rejects_mismatched_owner_without_bumping_refcount() {
+        let refs: SharedFuncRefs = Arc::new(Mutex::new(FuncRefs::default()));
+        let lua_a = Lua::new();
+        let lua_b = Lua::new();
+        let scope_a = FuncRefScope {
+            refs: Arc::clone(&refs),
+            resource: Arc::from("owner_a"),
+            watchdog: Arc::new(WatchdogState::new(100_000, 1_000_000)),
+            regs: Arc::new(Mutex::new(LocalReg::default())),
+            depth: Arc::new(AtomicUsize::new(0)),
+        };
+        let scope_b = FuncRefScope {
+            refs: Arc::clone(&refs),
+            resource: Arc::from("caller_b"),
+            watchdog: Arc::new(WatchdogState::new(100_000, 1_000_000)),
+            regs: Arc::new(Mutex::new(LocalReg::default())),
+            depth: Arc::new(AtomicUsize::new(0)),
+        };
+        let f = lua_a.create_function(|_, ()| Ok(42i64)).unwrap();
+        let minted = scope_a.mint(&lua_a, f).unwrap();
+        let ScriptValue::Map(ref m) = minted else {
+            panic!("expected func ref map");
+        };
+        let raw = match m.get(FUNC_REF_KEY).unwrap() {
+            ScriptValue::Str(s) => s.clone(),
+            _ => panic!("expected string ref"),
+        };
+        let (_, hex) = raw.rsplit_once(':').unwrap();
+        let id = u64::from_str_radix(hex, 16).unwrap();
+
+        let mut forged = BTreeMap::new();
+        forged.insert(
+            FUNC_REF_KEY.to_owned(),
+            ScriptValue::Str(format!("impostor:{hex}")),
+        );
+        let proxy = scope_b
+            .to_lua(&lua_b, &ScriptValue::Map(forged))
+            .unwrap();
+        let Value::Function(func) = proxy else {
+            panic!("expected proxy function");
+        };
+        assert_eq!(refs.lock_recover().entries.get(&id).unwrap().proxies, 0);
+        let err = func.call::<()>(()).unwrap_err();
+        assert!(err.to_string().contains("not valid here"), "{err}");
+
+        // Valid owner still works and releases cleanly.
+        let good = scope_b.to_lua(&lua_b, &minted).unwrap();
+        let Value::Function(good_fn) = good else {
+            panic!("expected good proxy function");
+        };
+        assert_eq!(refs.lock_recover().entries.get(&id).unwrap().proxies, 1);
+        assert_eq!(good_fn.call::<i64>(()).unwrap(), 42);
+    }
 }

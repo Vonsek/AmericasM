@@ -110,7 +110,13 @@ function dec(v) {
     if (keys[0] === '__vec') return v.__vec;
   }
   const o = {};
-  for (const k of keys) o[k] = dec(v[k]);
+  for (const k of keys) {
+    if (k === '__proto__') {
+      Object.defineProperty(o, k, { value: dec(v[k]), enumerable: true, writable: true, configurable: true });
+    } else {
+      o[k] = dec(v[k]);
+    }
+  }
   return o;
 }
 

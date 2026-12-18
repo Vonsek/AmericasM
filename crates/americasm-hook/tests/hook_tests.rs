@@ -250,6 +250,39 @@ fn entry_detour_rejects_tiny_returning_function_under_5_bytes() {
 }
 
 #[test]
+fn ffi_guard_else_computes_the_fallback_only_after_a_panic() {
+    use std::cell::Cell;
+    let fallback_runs = Cell::new(0u32);
+    let ok = americasm_hook::ffi_guard_else(
+        "unit_test_else_ok",
+        || {
+            fallback_runs.set(fallback_runs.get() + 1);
+            0u32
+        },
+        || 5u32,
+    );
+    assert_eq!(ok, 5);
+    assert_eq!(
+        fallback_runs.get(),
+        0,
+        "happy path must not pay for the fallback"
+    );
+
+    let before = americasm_hook::caught_panics_count();
+    let caught = americasm_hook::ffi_guard_else(
+        "unit_test_else_panic",
+        || {
+            fallback_runs.set(fallback_runs.get() + 1);
+            9u32
+        },
+        || -> u32 { panic!("synthetic panic in a hooked call") },
+    );
+    assert_eq!(caught, 9);
+    assert_eq!(fallback_runs.get(), 1);
+    assert!(americasm_hook::caught_panics_count() > before);
+}
+
+#[test]
 fn live_safe_call_site_and_entry_detour_catch_panics_without_unwinding() {
     let before_panics = americasm_hook::caught_panics_count();
 

@@ -1079,8 +1079,8 @@ mod win_impl {
     use std::thread;
 
     use windows_sys::Win32::Foundation::{
-        E_NOINTERFACE, ERROR_INSUFFICIENT_BUFFER, FreeLibrary, GetLastError, HMODULE, HWND,
-        LPARAM, LRESULT, RECT, S_OK, WPARAM,
+        E_FAIL, E_NOINTERFACE, ERROR_INSUFFICIENT_BUFFER, FreeLibrary, GetLastError, HMODULE,
+        HWND, LPARAM, LRESULT, RECT, S_OK, WPARAM,
     };
     use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -1897,7 +1897,10 @@ mod win_impl {
 
         unsafe extern "system" fn invoke(this: *mut c_void, a: A, b: B) -> HResult {
             let me = unsafe { &mut *(this as *mut Self) };
-            (me.func)(a, b)
+            // WebView2 calls this from native code: a panic in the handler must never unwind
+            // into it. Report failure to the runtime instead.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (me.func)(a, b)))
+                .unwrap_or(E_FAIL)
         }
     }
 
@@ -2630,6 +2633,7 @@ mod win_impl {
                     for leftover in batch.iter().skip(processed).cloned().rev() {
                         q.push_front_unchecked(leftover);
                     }
+                    CMD_DRAIN_DEFERRED.set(false);
                     if !self.child_hwnd.is_null() {
                         unsafe {
                             let _ = PostMessageW(self.child_hwnd, WM_APP_NUI_CMD, 0, 0);
@@ -2638,7 +2642,8 @@ mod win_impl {
                     return true;
                 }
             }
-            if has_more && !self.child_hwnd.is_null() {
+            let deferred = CMD_DRAIN_DEFERRED.replace(false);
+            if (has_more || deferred) && !self.child_hwnd.is_null() {
                 unsafe {
                     let _ = PostMessageW(self.child_hwnd, WM_APP_NUI_CMD, 0, 0);
                 }
@@ -2678,6 +2683,9 @@ mod win_impl {
 
     thread_local! {
         static TLS_STA: RefCell<Option<Rc<RefCell<StaRuntime>>>> = const { RefCell::new(None) };
+        /// Set when `WM_APP_NUI_CMD` re-enters while `TLS_STA` is mutably borrowed, avoiding a
+        /// busy-spin `PostMessageW` loop inside nested COM/Win32 message pumps.
+        static CMD_DRAIN_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     const FOLLOW_TIMER_ID: usize = 0x4E55;
@@ -2698,17 +2706,51 @@ mod win_impl {
         pt
     }
 
+    /// Runs `f` on the runtime unless it is already mutably borrowed (a nested message pump
+    /// delivered a message while a call into the runtime was still on the stack). Returns `None`
+    /// when busy so the caller can retry instead of panicking inside a window procedure.
+    fn with_runtime_if_idle<T, R>(cell: &RefCell<T>, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        cell.try_borrow_mut().ok().map(|mut rt| f(&mut rt))
+    }
+
+    /// The STA window procedure. A panic must never unwind into `DispatchMessageW`/the OS, so
+    /// anything that panics falls back to the default window procedure.
     unsafe extern "system" fn sta_wndproc(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        std::panic::catch_unwind(|| sta_wndproc_inner(hwnd, msg, wparam, lparam))
+            // SAFETY: plain default handling of the message this procedure received.
+            .unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
+    }
+
+    /// Runs `f` on the runtime if idle; otherwise marks `deferred` so the outer call (or the
+    /// bounded-rate follow timer) drains pending commands once the borrow ends.
+    fn dispatch_cmd_or_defer<T>(
+        cell: &RefCell<T>,
+        deferred: &std::cell::Cell<bool>,
+        f: impl FnOnce(&mut T),
+    ) -> bool {
+        if with_runtime_if_idle(cell, f).is_some() {
+            true
+        } else {
+            deferred.set(true);
+            false
+        }
+    }
+
+    fn sta_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match msg {
             WM_APP_NUI_CMD => {
                 TLS_STA.with(|cell| {
                     if let Some(rt) = cell.borrow().as_ref() {
-                        let _ = rt.borrow_mut().drain_commands();
+                        CMD_DRAIN_DEFERRED.with(|deferred| {
+                            let _ = dispatch_cmd_or_defer(rt, deferred, |rt| {
+                                let _ = rt.drain_commands();
+                            });
+                        });
                     }
                 });
                 0
@@ -2720,6 +2762,9 @@ mod win_impl {
                     {
                         rt.follow_game_window();
                         rt.poll_readiness_timeout();
+                        if CMD_DRAIN_DEFERRED.replace(false) {
+                            let _ = rt.drain_commands();
+                        }
                     }
                 });
                 0
@@ -3684,6 +3729,57 @@ mod win_impl {
         }
         unsafe { com_release(obj) };
     }
+
+        #[test]
+        fn a_panicking_handler_fails_the_call_instead_of_unwinding_into_com() {
+            use windows_sys::Win32::Foundation::E_FAIL;
+            let obj = CallbackHandler::<i32, i32>::into_com_ptr(IID_TEST_HANDLER, |a, _b| {
+                if a == 1 {
+                    panic!("synthetic handler panic");
+                }
+                S_OK
+            });
+            let invoke = |a: i32| unsafe {
+                let vtbl = *(obj as *const *const super::CallbackHandlerVtbl<i32, i32>);
+                ((*vtbl).invoke)(obj, a, 0)
+            };
+            assert_eq!(invoke(1), E_FAIL);
+            // The handler stays usable after a failed call.
+            assert_eq!(invoke(0), S_OK);
+            unsafe { com_release(obj) };
+        }
+
+        #[test]
+        fn the_runtime_is_skipped_not_double_borrowed_when_a_nested_pump_re_enters() {
+            use std::cell::RefCell;
+            let cell = RefCell::new(0u32);
+            assert_eq!(super::with_runtime_if_idle(&cell, |v| { *v += 1; *v }), Some(1));
+            let held = cell.borrow_mut();
+            assert_eq!(super::with_runtime_if_idle(&cell, |v| { *v += 1; *v }), None);
+            drop(held);
+            assert_eq!(super::with_runtime_if_idle(&cell, |v| { *v += 1; *v }), Some(2));
+        }
+
+        #[test]
+        fn deferred_cmd_drain_sets_flag_without_looping_and_drains_after_borrow_drops() {
+            use std::cell::{Cell, RefCell};
+            let cell = RefCell::new(0u32);
+            let deferred = Cell::new(false);
+
+            let held = cell.borrow_mut();
+            assert!(!super::dispatch_cmd_or_defer(&cell, &deferred, |v| *v += 1));
+            assert!(deferred.get(), "re-entrant dispatch must set deferred flag");
+            // Repeated re-entrant notifications while still borrowed stay idempotent.
+            assert!(!super::dispatch_cmd_or_defer(&cell, &deferred, |v| *v += 1));
+            assert_eq!(*held, 0, "must not run while outer borrow is held");
+            drop(held);
+
+            if deferred.replace(false) {
+                assert!(super::dispatch_cmd_or_defer(&cell, &deferred, |v| *v += 1));
+            }
+            assert!(!deferred.get());
+            assert_eq!(*cell.borrow(), 1);
+        }
     }
 }
 

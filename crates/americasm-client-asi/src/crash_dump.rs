@@ -176,10 +176,22 @@ mod win {
         input: *const u8,
         output: *mut u32,
     ) -> i32 {
+        // dbghelp calls this from native code: a panic must not unwind through it (and no
+        // logging or allocation here, the process is already dying). 1 = carry on dumping.
+        std::panic::catch_unwind(|| {
+            // SAFETY: dbghelp passes a valid MINIDUMP_CALLBACK_INPUT / OUTPUT for the call.
+            unsafe { filter_thread_flags(input, output) }
+        })
+        .unwrap_or(1)
+    }
+
+    /// # Safety
+    /// `input` / `output` are null or the `MINIDUMP_CALLBACK_INPUT` / `OUTPUT` dbghelp passed.
+    unsafe fn filter_thread_flags(input: *const u8, output: *mut u32) -> i32 {
         if input.is_null() || output.is_null() {
             return 1;
         }
-        // SAFETY: dbghelp passes a valid MINIDUMP_CALLBACK_INPUT / OUTPUT for the call.
+        // SAFETY: per this function's contract.
         unsafe {
             let kind = core::ptr::read_unaligned(input.add(CALLBACK_TYPE_OFF) as *const u32);
             if is_thread_callback(kind) {

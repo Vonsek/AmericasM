@@ -507,16 +507,9 @@ fn on_guarded_native(regs: &mut americasm_hook::HookRegs, index: usize) {
         note_story_death_step();
     }
     // One line per different call, and not many per native: some come every frame.
-    let key = crate::ability_probe::trace_key(index, running, &cells[..n], false);
-    {
-        let Ok(mut seen) = SEEN.lock() else {
-            return;
-        };
-        if !seen.get_or_insert_with(Default::default).insert(key) {
-            return;
-        }
-    }
-    if LINES[index].fetch_add(1, Ordering::Relaxed) >= MAX_LINES {
+    if !crate::ability_probe::claim_trace_line(&SEEN, &LINES[index], MAX_LINES, || {
+        crate::ability_probe::trace_key(index, running, &cells[..n], false)
+    }) {
         return;
     }
     let shown: Vec<String> = cells[..n].iter().map(|c| format!("{c:#x}")).collect();
