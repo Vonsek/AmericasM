@@ -11,6 +11,16 @@ do
     else
         DeathRespawnConfig.rpDownedStateEnabled = IsRoleplayPreset()
     end
+    -- Downed on disconnect: "auto" is on for the roleplay preset only.
+    local persist = string.lower(tostring(GetConvar("amdeath_persist_downed",
+        tostring(DeathRespawnConfig.persistDownedOnDisconnect))))
+    if persist == "true" or persist == "on" or persist == "yes" then
+        DeathRespawnConfig.persistDownedOnDisconnect = true
+    elseif persist == "false" or persist == "off" or persist == "no" then
+        DeathRespawnConfig.persistDownedOnDisconnect = false
+    else
+        DeathRespawnConfig.persistDownedOnDisconnect = IsRoleplayPreset()
+    end
     -- Roleplay waits for EMS; on the other presets the downed player is back in play quickly.
     if not IsRoleplayPreset() then
         DeathRespawnConfig.respawnTimerSecs =
@@ -287,7 +297,10 @@ local function respawnPlayerAtHospital(playerId, forceInstant)
     return true, hospital
 end
 
-local function markPlayerDowned(playerId, x, y, z)
+local persistKey -- defined with the disconnect handling below
+
+-- `resume` (optional): { respawnSecsLeft, bleedoutSecsLeft } carried over from a disconnect.
+local function markPlayerDowned(playerId, x, y, z, resume)
     local pid = parsePlayerId(playerId)
     if pid == nil then
         return false, "invalid player id"
@@ -321,20 +334,29 @@ local function markPlayerDowned(playerId, x, y, z)
         return true, hospital
     end
     local now = os.time()
+    local respawnSecs = DeathRespawnConfig.respawnTimerSecs
+    local bleedoutSecs = DeathRespawnConfig.bleedoutTimerSecs
+    if type(resume) == "table" then
+        respawnSecs = math.max(0, math.min(respawnSecs, math.floor(tonumber(resume.respawnSecsLeft) or respawnSecs)))
+        bleedoutSecs = math.max(1, math.min(bleedoutSecs, math.floor(tonumber(resume.bleedoutSecsLeft) or bleedoutSecs)))
+    end
     local entry = {
         downedAt = now,
-        canRespawnAt = now + DeathRespawnConfig.respawnTimerSecs,
-        bleedoutAt = now + DeathRespawnConfig.bleedoutTimerSecs,
+        canRespawnAt = now + respawnSecs,
+        bleedoutAt = now + bleedoutSecs,
         hospital = hospital,
         generation = gen,
     }
+    if DeathRespawnConfig.persistDownedOnDisconnect then
+        entry.persistKey = persistKey(pid)
+    end
     downedPlayers[pid] = entry
     SetStateBag("player:" .. tostring(pid), "player:recoveryPending", true, true)
     SetStateBag("player:" .. tostring(pid), "player:recoveryGen", gen, true)
     SetStateBag("player:" .. tostring(pid), "player:downed", true, true)
     TriggerClientEvent("cta:death:downed", pid, {
-        respawnTimerSecs = DeathRespawnConfig.respawnTimerSecs,
-        bleedoutTimerSecs = DeathRespawnConfig.bleedoutTimerSecs,
+        respawnTimerSecs = respawnSecs,
+        bleedoutTimerSecs = bleedoutSecs,
         canRespawnAt = entry.canRespawnAt,
         bleedoutAt = entry.bleedoutAt,
         serverNow = now,
@@ -367,7 +389,7 @@ local function markPlayerDowned(playerId, x, y, z)
         pid,
         "Medical",
         "You are incapacitated. Wait for EMS (/revive) or use /respawn in "
-            .. tostring(DeathRespawnConfig.respawnTimerSecs)
+            .. tostring(respawnSecs)
             .. "s."
     )
     return true, entry
@@ -547,9 +569,96 @@ AddEventHandler("onResourceStop", function(resName)
     pendingClears = {}
 end)
 
+-- Downed on disconnect (combat-log escape): remember the timers per identity and put the
+-- player back on the floor after their next `americasm:playerReady`.
+local PERSIST_KVP_PREFIX = "downed:"
+local PERSIST_MAX_AGE_SECS = 24 * 60 * 60
+
+function persistKey(pid)
+    if type(GetPlayerIdentifier) ~= "function" then
+        return nil
+    end
+    local ok, id = pcall(GetPlayerIdentifier, pid)
+    if not ok or type(id) ~= "string" or id == "" or #id > 128 then
+        return nil
+    end
+    return PERSIST_KVP_PREFIX .. id
+end
+
+local function persistDowned(pid, entry)
+    if not DeathRespawnConfig.persistDownedOnDisconnect or entry == nil or entry.downedAt == nil
+        or type(SetResourceKvp) ~= "function" then
+        return
+    end
+    -- Read while the player was still connected (see markPlayerDowned).
+    local key = entry.persistKey or persistKey(pid)
+    if key == nil then
+        return
+    end
+    local now = os.time()
+    SetResourceKvp(key, string.format("%d,%d,%d",
+        now,
+        math.max(0, (entry.canRespawnAt or now) - now),
+        math.max(1, (entry.bleedoutAt or now) - now)))
+end
+
+local function takePersistedDowned(pid)
+    if type(GetResourceKvpString) ~= "function" then
+        return nil
+    end
+    local key = persistKey(pid)
+    if key == nil then
+        return nil
+    end
+    local raw = GetResourceKvpString(key)
+    if raw == nil then
+        return nil
+    end
+    if type(DeleteResourceKvp) == "function" then
+        DeleteResourceKvp(key)
+    end
+    local savedAt, respawnLeft, bleedoutLeft = string.match(tostring(raw), "^(%d+),(%d+),(%d+)$")
+    savedAt, respawnLeft, bleedoutLeft = tonumber(savedAt), tonumber(respawnLeft), tonumber(bleedoutLeft)
+    if savedAt == nil or os.time() - savedAt > PERSIST_MAX_AGE_SECS then
+        return nil
+    end
+    return { respawnSecsLeft = respawnLeft, bleedoutSecsLeft = bleedoutLeft }
+end
+
+AddEventHandler("americasm:playerReady", function(playerId)
+    local pid = parsePlayerId(playerId) or parsePlayerId(source)
+    if pid == nil then
+        return
+    end
+    local resume = takePersistedDowned(pid)
+    if resume == nil or not DeathRespawnConfig.persistDownedOnDisconnect
+        or not DeathRespawnConfig.enabled or not DeathRespawnConfig.rpDownedStateEnabled
+        or downedPlayers[pid] ~= nil then
+        return
+    end
+    local x, y, z
+    if type(GetPlayerCoords) == "function" then
+        x, y, z = GetPlayerCoords(pid)
+    end
+    -- Flags first: the game death that follows is then already owned by this resource.
+    markPlayerDowned(pid, x, y, z, resume)
+    SetStateBag("player:" .. tostring(pid), "spawn:alive", false, true)
+    if type(SetPlayerHealth) == "function" then
+        SetPlayerHealth(pid, 0)
+    end
+    TriggerClientEvent("cta:ui:chatMessage", pid, "Medical", "You left while incapacitated: you are still down.")
+end)
+
 AddEventHandler("playerDropped", function(playerId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
     if pid ~= nil then
+        -- The server may already have retired the player's bags (nil): only an explicit
+        -- `false` means someone revived them without telling this resource.
+        local entry = downedPlayers[pid]
+        if entry ~= nil and (type(GetStateBag) ~= "function"
+            or GetStateBag("player:" .. tostring(pid), "player:downed") ~= false) then
+            persistDowned(pid, entry)
+        end
         pendingDistress[pid] = nil
         activeDistress[pid] = nil
         pendingClears[pid] = nil

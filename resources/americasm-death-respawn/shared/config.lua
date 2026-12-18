@@ -7,6 +7,10 @@ DeathRespawnConfig = {
     -- preset; false respawns at the hospital right after the death. The convar
     -- `amdeath_downed_state` (auto | on | off) overrides this without editing the file.
     rpDownedStateEnabled = true,
+    -- A player who disconnects while downed is downed again (same timers) after their next
+    -- join. "auto" is on for the roleplay preset only; the convar `amdeath_persist_downed`
+    -- (auto | on | off) overrides this.
+    persistDownedOnDisconnect = "auto",
     -- Other resources allowed to call the RevivePlayer export with src = 0 (trusted console),
     -- i.e. resources that do their own permission check first.
     trustedExportCallers = { "americasm-admin-menu" },
