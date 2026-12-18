@@ -620,3 +620,38 @@ fn dot_slash_ui_page_and_loadscreen_convert_and_validate() {
     let mut m = conv.manifest.clone();
     m.validate().unwrap();
 }
+
+#[test]
+fn unedited_generated_toml_follows_fxmanifest_and_new_build_files() {
+    let res = unique_temp_dir("regen");
+    write(
+        &res,
+        "fxmanifest.lua",
+        "fx_version 'cerulean'\ngame 'gta5'\nui_page 'web/index.html'\nfiles { 'web/**' }\nclient_script 'client.lua'\n",
+    );
+    write(&res, "client.lua", "print('c')");
+    write(&res, "web/index.html", "<!doctype html><html></html>");
+    write(&res, "web/assets/index-AAA.js", "console.log(1)");
+    let root = res.parent().unwrap().to_path_buf();
+    let name = res.file_name().unwrap().to_string_lossy().to_string();
+    let mut catalog = americasm_resources::ResourceCatalog::new(&root);
+    catalog.refresh();
+    assert!(catalog.discovered().contains_key(&name), "first import");
+
+    // A web rebuild renames the hashed bundle: the generated toml follows.
+    std::fs::remove_file(res.join("web/assets/index-AAA.js")).unwrap();
+    write(&res, "web/assets/index-BBB.js", "console.log(2)");
+    let mut catalog = americasm_resources::ResourceCatalog::new(&root);
+    catalog.refresh();
+    let files = &catalog.discovered()[&name].files;
+    assert!(files.contains_key("web/assets/index-BBB.js"));
+    assert!(!files.contains_key("web/assets/index-AAA.js"));
+
+    // An owner edit is never overwritten.
+    let edited = std::fs::read_to_string(res.join("resource.toml")).unwrap() + "\n# mine\n";
+    std::fs::write(res.join("resource.toml"), &edited).unwrap();
+    write(&res, "web/assets/index-CCC.js", "console.log(3)");
+    let mut catalog = americasm_resources::ResourceCatalog::new(&root);
+    catalog.refresh();
+    assert_eq!(std::fs::read_to_string(res.join("resource.toml")).unwrap(), edited);
+}
