@@ -14,7 +14,8 @@
 
 mod audio_lua;
 mod blip_lua;
-mod hash_literals;
+pub mod cfx_syntax;
+pub mod hash_literals;
 mod natives_lua;
 mod discord_lua;
 mod gearbox_lua;
@@ -1476,7 +1477,10 @@ impl ResourceVm {
     }
     /// Records one execution timing sample with **zero heap allocations** and zero per-tick sort.
     #[inline]
-    fn record_sample(&mut self, elapsed_us: u64, warned: bool, tripped: bool) {
+    fn record_sample(&mut self, what: &str, elapsed_us: u64, warned: bool, tripped: bool) {
+        if americasm_scripting::profiler::is_recording() {
+            americasm_scripting::profiler::record(&self.name, what, elapsed_us);
+        }
         self.metrics.last_tick_us = elapsed_us;
         if self.metrics.tick_ema_us == 0.0 {
             self.metrics.tick_ema_us = elapsed_us as f64;
@@ -1583,7 +1587,7 @@ impl ResourceVm {
         let elapsed = self.watchdog.last_elapsed_us();
         let warned = self.watchdog.warned();
         let tripped = self.watchdog.tripped();
-        self.record_sample(elapsed, warned, tripped);
+        self.record_sample("export", elapsed, warned, tripped);
 
         // A failed export names itself, so the caller (any runtime) sees which call failed.
         let failed = |message: String| ScriptError::Runtime {
@@ -1678,9 +1682,28 @@ pub trait AssemblyLoader: Send + Sync {
     ) -> Result<Box<dyn std::any::Any + Send>, String>;
 }
 
+/// Runs a resource's client JavaScript files (given as `(path, text)`, in order) over its Lua
+/// state; what it returns is kept until the resource stops.
+pub trait ScriptSourceLoader: Send + Sync {
+    fn load_sources(
+        &self,
+        resource: &str,
+        lua: &Lua,
+        sources: &[(String, String)],
+    ) -> Result<Box<dyn std::any::Any + Send>, String>;
+}
+
+/// A client script that is JavaScript (`.js`, `.mjs`, `.cjs`).
+pub fn is_client_js_script(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    [".js", ".mjs", ".cjs"].iter().any(|e| lower.ends_with(e))
+}
+
 pub struct LuaScriptRuntime {
     side: ScriptSide,
     assembly_loader: Option<Arc<dyn AssemblyLoader>>,
+    /// Runs client JavaScript files over the resource's Lua state (QuickJS on game clients).
+    client_js_loader: Option<Arc<dyn ScriptSourceLoader>>,
     /// Runs a server resource's JavaScript files with Node.js (same trait, `.js` paths).
     node_loader: Option<Arc<dyn AssemblyLoader>>,
     config: LuaSandboxConfig,
@@ -1776,6 +1799,7 @@ impl LuaScriptRuntime {
         Self {
             side,
             assembly_loader: None,
+            client_js_loader: None,
             node_loader: None,
             config,
             vms: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1878,6 +1902,11 @@ impl LuaScriptRuntime {
     /// (the default) refuses such resources.
     pub fn set_assembly_loader(&mut self, loader: Option<Arc<dyn AssemblyLoader>>) {
         self.assembly_loader = loader;
+    }
+
+    /// Sets what runs client JavaScript files (client side only).
+    pub fn set_client_js_loader(&mut self, loader: Option<Arc<dyn ScriptSourceLoader>>) {
+        self.client_js_loader = loader;
     }
 
     /// Lets server resources list JavaScript files (`.js`, `.mjs`, `.cjs`) among their server
@@ -2660,7 +2689,7 @@ impl LuaScriptRuntime {
             let elapsed = vm.watchdog.last_elapsed_us();
             let warned = vm.watchdog.warned();
             let tripped = vm.watchdog.tripped();
-            vm.record_sample(elapsed, warned, tripped);
+            vm.record_sample("command", elapsed, warned, tripped);
             handled = true;
             if let Err(e) = res {
                 let name = vm.name.clone();
@@ -4073,6 +4102,53 @@ impl LuaScriptRuntime {
                     r.tick_handlers.push(key);
                     Ok(())
                 })?,
+            )?;
+        }
+
+        // 9a. Run-time helpers for CfxLua syntax (`?.` and `in` unpacking), see `cfx_syntax`.
+        lua.load(crate::cfx_syntax::HELPERS_LUA)
+            .set_name("=@cfx_syntax_helpers")
+            .set_mode(mlua::chunk::ChunkMode::Text)
+            .exec()?;
+
+        // 9a2. FiveM's script profiler scopes: `ProfilerEnterScope(name)`, `ProfilerExitScope()`,
+        //      `ProfilerIsRecording()`. Scopes show inside the resource's row of a recording.
+        {
+            let stack: Arc<Mutex<Vec<(String, Instant)>>> = Arc::new(Mutex::new(Vec::new()));
+            let enter_stack = stack.clone();
+            globals.set(
+                "ProfilerEnterScope",
+                lua.create_function(move |_, name: Option<String>| {
+                    let mut st = enter_stack.lock_recover();
+                    // Unbalanced scopes must not grow without end.
+                    if st.len() < 64 {
+                        let mut name = name.unwrap_or_default();
+                        name.truncate(128);
+                        st.push((name, Instant::now()));
+                    }
+                    Ok(())
+                })?,
+            )?;
+            let exit_res = res_arc.clone();
+            globals.set(
+                "ProfilerExitScope",
+                lua.create_function(move |_, ()| {
+                    if let Some((name, at)) = stack.lock_recover().pop()
+                        && americasm_scripting::profiler::is_recording()
+                    {
+                        americasm_scripting::profiler::record_span(
+                            &exit_res,
+                            &format!("scope:{name}"),
+                            at,
+                            at.elapsed().as_micros() as u64,
+                        );
+                    }
+                    Ok(())
+                })?,
+            )?;
+            globals.set(
+                "ProfilerIsRecording",
+                lua.create_function(|_, ()| Ok(americasm_scripting::profiler::is_recording()))?,
             )?;
         }
 
@@ -8602,7 +8678,7 @@ impl LuaScriptRuntime {
             let elapsed = vm.watchdog.last_elapsed_us();
             let warned = vm.watchdog.warned();
             let tripped = vm.watchdog.tripped();
-            vm.record_sample(elapsed, warned, tripped);
+            vm.record_sample("http handler", elapsed, warned, tripped);
             match res {
                 Ok(()) => true,
                 Err(e) => {
@@ -8714,7 +8790,7 @@ impl LuaScriptRuntime {
             let elapsed = vm.watchdog.last_elapsed_us();
             let warned = vm.watchdog.warned();
             let tripped = vm.watchdog.tripped();
-            vm.record_sample(elapsed, warned, tripped);
+            vm.record_sample("callback", elapsed, warned, tripped);
             match res {
                 Ok(v) => match lua_to_script_value(v, 0) {
                     Ok(sv) => (true, sv),
@@ -8903,7 +8979,7 @@ impl LuaScriptRuntime {
             let elapsed = vm.watchdog.last_elapsed_us();
             let warned = vm.watchdog.warned();
             let tripped = vm.watchdog.tripped();
-            vm.record_sample(elapsed, warned, tripped);
+            vm.record_sample("nui callback", elapsed, warned, tripped);
 
             match res {
                 Ok(ret_val) => {
@@ -9009,7 +9085,7 @@ impl LuaScriptRuntime {
                     let elapsed = vm.watchdog.last_elapsed_us();
                     let warned = vm.watchdog.warned();
                     let tripped = vm.watchdog.tripped();
-                    vm.record_sample(elapsed, warned, tripped);
+                    vm.record_sample("callback reply", elapsed, warned, tripped);
                     if let Err(e) = res {
                         let err = if tripped {
                             let budget = vm.watchdog.hard_us();
@@ -9053,7 +9129,7 @@ impl LuaScriptRuntime {
                     let elapsed = vm.watchdog.last_elapsed_us();
                     let warned = vm.watchdog.warned();
                     let tripped = vm.watchdog.tripped();
-                    vm.record_sample(elapsed, warned, tripped);
+                    vm.record_sample("callback reply", elapsed, warned, tripped);
                     if tripped {
                         let _ = vm.lua.remove_registry_value(pending.key);
                         let budget = vm.watchdog.hard_us();
@@ -9216,7 +9292,7 @@ impl LuaScriptRuntime {
                 let elapsed = vm.watchdog.last_elapsed_us();
                 let warned = vm.watchdog.warned();
                 let tripped = vm.watchdog.tripped();
-                vm.record_sample(elapsed, warned, tripped);
+                vm.record_sample("state bag handler", elapsed, warned, tripped);
                 if let Err(e) = res {
                     let err = if tripped {
                         let budget = vm.watchdog.hard_us();
@@ -9518,7 +9594,7 @@ impl LuaScriptRuntime {
                 let elapsed = vm.watchdog.last_elapsed_us();
                 let warned = vm.watchdog.warned();
                 let tripped = vm.watchdog.tripped();
-                vm.record_sample(elapsed, warned, tripped);
+                vm.record_sample(&ev.name, elapsed, warned, tripped);
                 if let Err(e) = res {
                     if tripped {
                         return Err(ScriptError::WatchdogTimeout {
@@ -9556,7 +9632,7 @@ impl LuaScriptRuntime {
                 let elapsed = vm.watchdog.last_elapsed_us();
                 let warned = vm.watchdog.warned();
                 let tripped = vm.watchdog.tripped();
-                vm.record_sample(elapsed, warned, tripped);
+                vm.record_sample(&ev.name, elapsed, warned, tripped);
                 if let Err(e) = res {
                     if tripped {
                         return Err(ScriptError::WatchdogTimeout {
@@ -9788,6 +9864,15 @@ impl ScriptRuntime for LuaScriptRuntime {
             ScriptSide::Server => res.load_server_script_sources()?,
             ScriptSide::Client => res.load_client_script_sources()?,
         };
+        // Client `.js` scripts go to the JavaScript loader after the Lua ones.
+        let (js_sources, sources): (Vec<(String, String)>, Vec<(String, String)>) =
+            if self.side == ScriptSide::Client {
+                sources
+                    .into_iter()
+                    .partition(|(rel, _)| is_client_js_script(rel))
+            } else {
+                (Vec::new(), sources)
+            };
         self.typed_events
             .register_resource(&name, &res.manifest.events)?;
 
@@ -9844,6 +9929,8 @@ impl ScriptRuntime for LuaScriptRuntime {
         for (rel_path, src) in sources {
             // Many mod scripts write model and weapon hashes as `` `name` `` literals.
             let src = crate::hash_literals::rewrite_backtick_hashes(&src);
+            // CfxLua additions (`+=`, `?.`, `in` unpacking, `{ .a }`, `/* */`) become plain Lua.
+            let src = crate::cfx_syntax::rewrite_cfx_syntax(&src).into_owned();
             let exec_res = if let Err(message) = crate::sandbox::reject_to_be_closed_syntax(&src) {
                 Err(mlua::Error::RuntimeError(format!(
                     "{name}/{rel_path}: {message}"
@@ -9889,8 +9976,9 @@ impl ScriptRuntime for LuaScriptRuntime {
         // Compiled assemblies (C#), then JavaScript for Node.js, run after the Lua scripts, over
         // the same state.
         let mut assemblies = None;
+        let mut kept_all: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
+        let mut failure: Option<String> = None;
         if self.side == ScriptSide::Server {
-            let mut kept_all: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
             let hosted = [
                 (
                     res.server_assemblies()?,
@@ -9918,40 +10006,61 @@ impl ScriptRuntime for LuaScriptRuntime {
                 match loaded {
                     Ok(kept) => kept_all.push(kept),
                     Err(message) => {
-                        // What already started (C#) stops first.
-                        drop(std::mem::take(&mut kept_all));
-                        // Roll back every command, event, export, callback, ACE rule, and queued
-                        // side effect registered by `server/main.lua` before the `.dll`/`.js` failed
-                        // (matching `5657575` transactional rollback; closes PR53-04).
-                        {
-                            let mut reg = local_reg.lock_recover();
-                            reg.net_events.clear();
-                            reg.event_handlers.clear();
-                            reg.total_event_handlers = 0;
-                            reg.command_handlers.clear();
-                            reg.exports.clear();
-                            reg.server_callbacks.clear();
-                            reg.http_handler = None;
-                            reg.nui_callbacks.clear();
-                            reg.tick_handlers.clear();
-                            reg.threads.clear();
-                        }
-                        {
-                            let mut br = self.bridge.lock_recover();
-                            br.purge_resource_pending_ops(&name);
-                            let _ = br.flush_to_host(host);
-                        }
-                        let _ = host.dispose_resource(&name);
-                        return Err(ScriptError::Runtime {
-                            resource: name,
-                            message,
-                        });
+                        failure = Some(message);
+                        break;
                     }
                 }
             }
-            if !kept_all.is_empty() {
-                assemblies = Some(Box::new(kept_all) as Box<dyn std::any::Any + Send>);
+        } else if !js_sources.is_empty() {
+            // Client JavaScript runs after the Lua scripts, over the same state, so a resource
+            // may mix both like on FiveM.
+            let loaded = match &self.client_js_loader {
+                Some(loader) => {
+                    let _guard = watchdog.arm(Some(load_budget));
+                    loader.load_sources(&name, &lua, &js_sources)
+                }
+                None => Err(format!(
+                    "{} client JavaScript file(s), which this client does not run",
+                    js_sources.len()
+                )),
+            };
+            match loaded {
+                Ok(kept) => kept_all.push(kept),
+                Err(message) => failure = Some(message),
             }
+        }
+        if let Some(message) = failure {
+            // What already started (C#) stops first.
+            drop(std::mem::take(&mut kept_all));
+            // Roll back every command, event, export, callback, ACE rule, and queued
+            // side effect registered by the Lua scripts before the `.dll`/`.js` failed
+            // (matching `5657575` transactional rollback; closes PR53-04).
+            {
+                let mut reg = local_reg.lock_recover();
+                reg.net_events.clear();
+                reg.event_handlers.clear();
+                reg.total_event_handlers = 0;
+                reg.command_handlers.clear();
+                reg.exports.clear();
+                reg.server_callbacks.clear();
+                reg.http_handler = None;
+                reg.nui_callbacks.clear();
+                reg.tick_handlers.clear();
+                reg.threads.clear();
+            }
+            {
+                let mut br = self.bridge.lock_recover();
+                br.purge_resource_pending_ops(&name);
+                let _ = br.flush_to_host(host);
+            }
+            let _ = host.dispose_resource(&name);
+            return Err(ScriptError::Runtime {
+                resource: name,
+                message,
+            });
+        }
+        if !kept_all.is_empty() {
+            assemblies = Some(Box::new(kept_all) as Box<dyn std::any::Any + Send>);
         }
 
         let memory_bytes = lua.used_memory();
@@ -10124,7 +10233,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                     let hook_tripped = vm.watchdog.tripped();
                     let budget_exceeded = *spent >= hard_budget_us;
                     let tripped = hook_tripped || budget_exceeded;
-                    vm.record_sample(elapsed, warned, tripped);
+                    vm.record_sample("tick", elapsed, warned, tripped);
                     if warned {
                         tracing::warn!(
                             resource = %vm.name,
@@ -10273,7 +10382,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                         spent_us = spent_us.saturating_add(elapsed);
                         let warned = vm.watchdog.warned();
                         let tripped = vm.watchdog.tripped() || spent_us >= hard_budget_us;
-                        vm.record_sample(elapsed, warned, tripped);
+                        vm.record_sample("rpc timeout", elapsed, warned, tripped);
                         if tripped {
                             if let Some(history) = vm.record_watchdog_strike(
                                 &format!("rpc_timeout_callback:{req_id}"),
@@ -10320,7 +10429,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                             spent_us = spent_us.saturating_add(elapsed);
                             let warned = vm.watchdog.warned();
                             let tripped = vm.watchdog.tripped() || spent_us >= hard_budget_us;
-                            vm.record_sample(elapsed, warned, tripped);
+                            vm.record_sample("rpc timeout", elapsed, warned, tripped);
                             if tripped {
                                 let _ = vm.lua.remove_registry_value(pending.key);
                                 if let Some(history) = vm.record_watchdog_strike(
@@ -10441,7 +10550,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                         let hook_tripped = vm.watchdog.tripped();
                         let over = spent_us >= hard_budget_us;
                         let tripped = hook_tripped || over;
-                        vm.record_sample(elapsed, warned, tripped);
+                        vm.record_sample("thread", elapsed, warned, tripped);
                         if warned {
                             tracing::warn!(
                                 resource = %vm.name,
@@ -10552,7 +10661,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                     if vm.watchdog.tripped() {
                         let elapsed = vm.watchdog.last_elapsed_us();
                         let warned = vm.watchdog.warned();
-                        vm.record_sample(elapsed, warned, true);
+                        vm.record_sample("thread", elapsed, warned, true);
                         if let Some(history) =
                             vm.record_watchdog_strike("gc_step", elapsed, gc_budget, tick_now)
                         {
