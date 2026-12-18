@@ -55,6 +55,7 @@ for _, shop in ipairs(ASXShopsConfig.locations) do
 end
 
 RegisterNUICallback("buy", function(data, cb)
+    data = type(data) == "table" and data or {}
     CreateThread(function()
         local res = current and lib.callback.await("asx:shops:buy", current, data.item, data.count, data.account)
         if type(res) ~= "table" then
@@ -71,6 +72,8 @@ RegisterNUICallback("close", function(_, cb)
 end)
 
 RegisterNetEvent("asx:playerLogout", close)
+-- Going down closes the window and hands the mouse back, as the weapon wheel does.
+RegisterNetEvent("cta:death:downed", close)
 
 AddEventHandler("onResourceStop", function(name)
     if name == GetCurrentResourceName() and isOpen then

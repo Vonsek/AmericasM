@@ -74,6 +74,8 @@ RegisterNetEvent("asx:garages:notice", function(text)
     lib.notify({ title = "Vehicle", description = tostring(text), type = "inform" })
 end)
 RegisterNetEvent("asx:playerLogout", close)
+-- Going down closes the window and hands the mouse back, as the weapon wheel does.
+RegisterNetEvent("cta:death:downed", close)
 AddEventHandler("onResourceStop", function(name)
     if name == GetCurrentResourceName() and isOpen then
         SetNuiFocus(false, false)

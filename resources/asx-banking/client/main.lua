@@ -78,6 +78,8 @@ end)
 RegisterNUICallback("close", function(_, cb) close(); cb({}) end)
 
 RegisterNetEvent("asx:playerLogout", close)
+-- Going down closes the window and hands the mouse back, as the weapon wheel does.
+RegisterNetEvent("cta:death:downed", close)
 AddEventHandler("onResourceStop", function(name)
     if name == GetCurrentResourceName() and isOpen then
         SetNuiFocus(false, false)
