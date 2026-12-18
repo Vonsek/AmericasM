@@ -1526,6 +1526,10 @@ function SetTextChatEnabled(enabled) end
 ---@param distance number Meters.
 function SetMpGamerTagsVisibleDistance(distance) end
 
+--- [client] List every resource's key binds under one Server section of the Key Binds settings tab instead of a section named after each resource. Off again at the next session.
+---@param hide boolean true to hide the resource names.
+function SetKeyMappingHideResources(hide) end
+
 --- [client] The camera position and the unit direction of the line through a screen point (0..1, top left is 0,0), for ray casts from the cursor. Two zero vectors before the game has a camera.
 ---@param screenX number 0..1 from the left.
 ---@param screenY number 0..1 from the top.

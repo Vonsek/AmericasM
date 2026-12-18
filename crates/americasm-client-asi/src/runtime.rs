@@ -3650,6 +3650,7 @@ impl AsiRuntime {
         set_script_server_endpoint("");
         crate::overlay_input::set_script_chat_enabled(true);
         crate::overlay_ui::reset_script_nametag_distance();
+        crate::settings_tabs::binds_page::set_hide_resources(false);
         SCRIPT_VOICE_REQUEST.store(0, Ordering::Relaxed);
         if SCRIPT_VOICE_OFF.swap(false, Ordering::Relaxed) && !USER_VOICE_OFF.load(Ordering::Relaxed)
         {

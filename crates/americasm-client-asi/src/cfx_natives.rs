@@ -31,6 +31,10 @@ impl CfxHost for GameCfx {
                 crate::overlay_input::set_script_chat_enabled(arg(0).flag());
                 Some(vec![ScriptValue::Bool(true)])
             }
+            "SetKeyMappingHideResources" => {
+                crate::settings_tabs::binds_page::set_hide_resources(arg(0).flag());
+                Some(vec![])
+            }
             "SetMpGamerTagsVisibleDistance" => {
                 crate::overlay_ui::set_script_nametag_distance(arg(0).num()? as f32);
                 Some(vec![])

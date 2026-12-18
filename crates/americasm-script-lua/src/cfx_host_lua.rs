@@ -130,6 +130,7 @@ pub const CFX_HOST_NATIVES: &[CfxNativeSpec] = &[
     ("SetTextChatEnabled", "-", CfxDefault::False),
     // Overhead names.
     ("SetMpGamerTagsVisibleDistance", "-", CfxDefault::Nil),
+    ("SetKeyMappingHideResources", "-", CfxDefault::Nil),
     // Screen and camera.
     ("GetWorldCoordFromScreenCoord", "", CfxDefault::ZeroVec2),
     // NUI.

@@ -16,17 +16,39 @@ pub const PAGE: &str = "binds";
 pub const RESTORE_DEFAULTS_ROW: &str = "restore_defaults";
 /// The resource of the built-in actions.
 const CORE: &str = "core";
+/// The one section the resources' binds share while their names are hidden.
+const SERVER: &str = "\u{0}server";
 
-fn owner_label<'a>(resource: &'a str, w: &'a Words) -> &'a str {
-    if resource == CORE {
-        w.get("binds.section.core")
+static HIDE_RESOURCES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `SetKeyMappingHideResources(hide)`: list every resource's binds under one "Server" section
+/// instead of a section named after each resource (the server's own choice; off by default and
+/// at each new session).
+pub fn set_hide_resources(hide: bool) {
+    HIDE_RESOURCES.store(hide, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The section a bind of `resource` goes in.
+fn section_of(resource: &str, hide: bool) -> &str {
+    if hide && resource != CORE {
+        SERVER
     } else {
         resource
     }
 }
 
-fn row_description(b: &KeyMapping, binds: &[KeyMapping], w: &Words) -> String {
-    let owner = owner_label(&b.resource, w);
+fn owner_label<'a>(resource: &'a str, w: &'a Words, hide: bool) -> &'a str {
+    if resource == CORE {
+        w.get("binds.section.core")
+    } else if hide {
+        w.get("binds.section.server")
+    } else {
+        resource
+    }
+}
+
+fn row_description(b: &KeyMapping, binds: &[KeyMapping], w: &Words, hide: bool) -> String {
+    let owner = owner_label(&b.resource, w, hide);
     let mut desc = if b.resource == CORE {
         format!("{} Owner: {owner}.", w.get("binds.row_about"))
     } else {
@@ -38,7 +60,13 @@ fn row_description(b: &KeyMapping, binds: &[KeyMapping], w: &Words) -> String {
     let conflicts: Vec<String> = binds
         .iter()
         .filter(|other| other.action != b.action && other.vk_code == b.vk_code)
-        .map(|other| format!("{} ({})", other.action, owner_label(&other.resource, w)))
+        .map(|other| {
+            format!(
+                "{} ({})",
+                other.action,
+                owner_label(&other.resource, w, hide)
+            )
+        })
         .collect();
     if !conflicts.is_empty() {
         desc.push_str(&format!(" Conflict with {}.", conflicts.join(", ")));
@@ -48,7 +76,19 @@ fn row_description(b: &KeyMapping, binds: &[KeyMapping], w: &Words) -> String {
 
 /// The binds page: the built-in actions, then a section per resource (in name order).
 pub fn page(binds: &[KeyMapping], w: &Words) -> Page {
-    let mut resources: Vec<&str> = binds.iter().map(|b| b.resource.as_str()).collect();
+    page_with(
+        binds,
+        w,
+        HIDE_RESOURCES.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// [`page`], with the resources' names hidden when `hide` is set.
+fn page_with(binds: &[KeyMapping], w: &Words, hide: bool) -> Page {
+    let mut resources: Vec<&str> = binds
+        .iter()
+        .map(|b| section_of(&b.resource, hide))
+        .collect();
     resources.sort_unstable_by_key(|r| (*r != CORE, *r));
     resources.dedup();
     let sections = resources
@@ -56,7 +96,7 @@ pub fn page(binds: &[KeyMapping], w: &Words) -> Page {
         .map(|res| {
             let mut rows: Vec<Row> = binds
                 .iter()
-                .filter(|b| b.resource == res)
+                .filter(|b| section_of(&b.resource, hide) == res)
                 .map(|b| Row {
                     id: b.action.clone(),
                     label: if b.description.trim().is_empty() {
@@ -64,7 +104,7 @@ pub fn page(binds: &[KeyMapping], w: &Words) -> Page {
                     } else {
                         b.description.clone()
                     },
-                    description: row_description(b, binds, w),
+                    description: row_description(b, binds, w, hide),
                     kind: Kind::Text(b.bound_key.clone()),
                     value: 0,
                 })
@@ -80,7 +120,7 @@ pub fn page(binds: &[KeyMapping], w: &Words) -> Page {
                 });
             }
             Section {
-                title: owner_label(res, w).to_owned(),
+                title: owner_label(res, w, hide).to_owned(),
                 rows,
             }
         })
@@ -291,6 +331,28 @@ mod tests {
         assert!(row("open_mdt").description.contains("open_mdt"));
         // No description: the action names the row.
         assert_eq!(row("handsup").label, "handsup");
+    }
+
+    #[test]
+    fn hidden_resource_names_put_every_resource_bind_in_one_section() {
+        let mut reg = KeybindRegistry::new();
+        reg.register_key_mapping("police", "open_mdt", "Open police MDT", "F7")
+            .unwrap();
+        reg.register_key_mapping("emotes", "handsup", "", "X")
+            .unwrap();
+        let w = Words::new(HashMap::new());
+        let p = page_with(&reg.list(), &w, true);
+        let titles: Vec<&str> = p.sections.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, ["AmericasM", "Server"]);
+        let rows: Vec<&str> = p.sections[1].rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains(&"open_mdt") && rows.contains(&"handsup"));
+        let text = format!("{p:?}");
+        assert!(
+            !text.contains("Owner: police") && !text.contains("Owner: emotes"),
+            "{text}"
+        );
+        assert!(text.contains("Owner: Server."), "{text}");
     }
 
     #[test]

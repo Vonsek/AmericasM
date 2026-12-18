@@ -725,6 +725,18 @@ SetMapName('Vice City')
 
 ## Controls
 
+### `SetKeyMappingHideResources(hide: boolean) -> nil` (`client`)
+
+List every resource's key binds under one Server section of the Key Binds settings tab instead of a section named after each resource. Off again at the next session.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `hide` | `boolean` | true to hide the resource names. |
+
+```lua
+SetKeyMappingHideResources(true)
+```
+
 ### `IsControlJustPressed(groupOrKeyName: integer|string, control: integer?) -> boolean` (`client`)
 
 `IsControlJustPressed(group, control)`: true on the script tick after the control (an `INPUT_*` index) went down, once per press, even for a tap shorter than a tick; false while disabled. The older form `IsControlJustPressed(keyName)` (`'E'`, `'G'`, `'Tab'`, `'Alt'`, letters, digits, `'F1'`..`'F12'`) still works. Both are suppressed whenever chat, the F8 console or a focused NUI is active.

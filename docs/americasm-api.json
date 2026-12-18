@@ -1,7 +1,7 @@
 {
   "counts": {
     "events": 29,
-    "functions": 324,
+    "functions": 325,
     "natives": 2124,
     "resources": 46,
     "types": 21
@@ -5429,6 +5429,25 @@
       "returns": "nil",
       "side": "client",
       "summary": "How far other players' overhead names show, in meters (0 to 250; default 25). Back to the default when the session ends."
+    },
+    {
+      "aliases": [],
+      "category": "Controls",
+      "example": "SetKeyMappingHideResources(true)",
+      "name": "SetKeyMappingHideResources",
+      "overloads": [],
+      "params": [
+        {
+          "description": "true to hide the resource names.",
+          "name": "hide",
+          "optional": false,
+          "type": "boolean"
+        }
+      ],
+      "returnValues": [],
+      "returns": "nil",
+      "side": "client",
+      "summary": "List every resource's key binds under one Server section of the Key Binds settings tab instead of a section named after each resource. Off again at the next session."
     },
     {
       "aliases": [],

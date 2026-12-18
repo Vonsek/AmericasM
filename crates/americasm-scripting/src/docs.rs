@@ -2785,6 +2785,21 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "SetMpGamerTagsVisibleDistance(50.0)",
     },
     ApiDocEntry {
+        name: "SetKeyMappingHideResources",
+        category: "Controls",
+        side: "client",
+        summary: "List every resource's key binds under one Server section of the Key Binds settings tab instead of a section named after each resource. Off again at the next session.",
+        params: &[
+            ApiParamDoc {
+                name: "hide",
+                lua_type: "boolean",
+                description: "true to hide the resource names.",
+            },
+        ],
+        returns: "nil",
+        example: "SetKeyMappingHideResources(true)",
+    },
+    ApiDocEntry {
         name: "GetWorldCoordFromScreenCoord",
         category: "Screen",
         side: "client",

@@ -53,6 +53,7 @@ binds.press = Pulsa cualquier tecla
 binds.row_about = Intro (A): asigna una tecla nueva y luego púlsala.
 binds.section.anywhere = En cualquier lugar
 binds.section.core = AmericasM
+binds.section.server = Servidor
 binds.section.flying = Vuelo
 binds.section.menus = Menús
 binds.section.on_foot = A pie
