@@ -402,11 +402,12 @@ pub unsafe extern "system" fn DllMain(
     reserved: *mut core::ffi::c_void,
 ) -> i32 {
     // A panic must never unwind into the OS loader (it would abort the host under the loader
-    // lock): swallow it and report success so the host keeps running without the mod's start.
-    americasm_hook::ffi_guard("asi::DllMain", 1, || {
+    // lock). Use raw `catch_unwind` with zero allocation or stderr locking under the loader lock.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: same contract as `DllMain` itself.
         unsafe { dll_main_impl(hinst, reason, reserved) }
-    })
+    }))
+    .unwrap_or(1)
 }
 
 /// The body of [`DllMain`], run under its panic guard.

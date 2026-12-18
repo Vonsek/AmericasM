@@ -289,30 +289,21 @@ unsafe extern "system" fn get_raw_input_data_hook(
     }
     // SAFETY: `orig` is the import-table target this hook replaced, same signature.
     let f: GetRawInputDataFn = unsafe { std::mem::transmute::<usize, GetRawInputDataFn>(orig) };
+    // Call the original once outside `ffi_guard` so a panic in scaling returns `ret` directly.
+    // SAFETY: forwards the caller's own arguments to the original.
+    let ret = unsafe { f(raw, command, data, size, header_size) };
     // A panic must never unwind into the game's input loop: hand the game the unscaled report.
-    americasm_hook::ffi_guard_else(
-        "asi::get_raw_input_data",
-        // SAFETY: forwards the caller's own arguments to the original.
-        || unsafe { f(raw, command, data, size, header_size) },
-        // SAFETY: forwards the caller's own arguments; `data`/`ret` as `GetRawInputData` set them.
-        || unsafe { scale_raw_input(f, raw, command, data, size, header_size) },
-    )
+    americasm_hook::ffi_guard("asi::get_raw_input_data", ret, || {
+        // SAFETY: `data`/`ret` are as `GetRawInputData` just set them.
+        unsafe { scale_raw_input(ret, command, data) }
+    })
 }
 
 /// The scaling body of [`get_raw_input_data_hook`], run under its panic guard.
 ///
 /// # Safety
-/// The arguments are the ones the game passed to `GetRawInputData`, and `f` is that function.
-unsafe fn scale_raw_input(
-    f: GetRawInputDataFn,
-    raw: *mut c_void,
-    command: u32,
-    data: *mut c_void,
-    size: *mut u32,
-    header_size: u32,
-) -> u32 {
-    // SAFETY: forwards the caller's own arguments.
-    let ret = unsafe { f(raw, command, data, size, header_size) };
+/// `data` and `ret` are as `GetRawInputData` returned them for `command`.
+unsafe fn scale_raw_input(ret: u32, command: u32, data: *mut c_void) -> u32 {
     if command != RID_INPUT
         || data.is_null()
         || ret == u32::MAX
