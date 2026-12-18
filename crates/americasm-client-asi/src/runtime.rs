@@ -10711,7 +10711,7 @@ fn run_script_tick_inner(paused: bool) {
                     world_ready: rt.world_ready,
                     entered_world: rt.entered_world_notified,
                     session_reset_pending: rt.pending_local_session_reset,
-                    resources_syncing: rt.resources.is_syncing(),
+                    resources_unapplied: rt.resources.sync_downloaded(),
                     landing_pending: rt.landing_guard.is_some(),
                     creator_pending: creator_holds_player_ready(
                         creator_open,
@@ -14067,8 +14067,10 @@ struct PlayerReadyInputs {
     /// The local session reset after a disconnect has not run yet (a reconnect without a game
     /// restart: the ped still carries the old server's state).
     session_reset_pending: bool,
-    /// The server's client resources are still downloading or not started yet.
-    resources_syncing: bool,
+    /// The server's client resources are downloaded and wait for the next in-world tick to
+    /// start (their handlers would miss the event). A download still running does not count:
+    /// a player who joined past a stalled download ("join anyway") is not held for it.
+    resources_unapplied: bool,
     /// The landing guard still holds the player on the spawn spot.
     landing_pending: bool,
     /// The Creator is open or about to open.
@@ -14089,7 +14091,7 @@ fn player_ready_now(i: &PlayerReadyInputs) -> bool {
     i.world_ready
         && i.entered_world
         && !i.session_reset_pending
-        && !i.resources_syncing
+        && !i.resources_unapplied
         && !i.landing_pending
         && !i.creator_pending
         && !i.swap_pending
@@ -18114,7 +18116,7 @@ mod f06_production_wiring_tests {
             world_ready: true,
             entered_world: true,
             session_reset_pending: false,
-            resources_syncing: false,
+            resources_unapplied: false,
             landing_pending: false,
             creator_pending: false,
             swap_pending: false,
@@ -18141,7 +18143,13 @@ mod f06_production_wiring_tests {
             ..ready
         }));
         assert!(!player_ready_now(&PlayerReadyInputs {
-            resources_syncing: true,
+            resources_unapplied: true,
+            ..ready
+        }));
+        // Joined past a stalled download: the download still runs, but nothing waits to start,
+        // so the player is ready (the inputs above with everything else in).
+        assert!(player_ready_now(&PlayerReadyInputs {
+            resources_unapplied: false,
             ..ready
         }));
         assert!(!player_ready_now(&PlayerReadyInputs {
