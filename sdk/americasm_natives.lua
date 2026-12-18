@@ -1535,6 +1535,10 @@ function SetKeyMappingHideResources(hide) end
 ---@return string
 function GetStreetNameFromHashKey(hash) end
 
+--- [client] Show or hide the minimap. Hidden stays hidden until a script shows it again or the session ends.
+---@param show boolean false hides the minimap.
+function DisplayRadar(show) end
+
 --- [client] The camera position and the unit direction of the line through a screen point (0..1, top left is 0,0), for ray casts from the cursor. Two zero vectors before the game has a camera.
 ---@param screenX number 0..1 from the left.
 ---@param screenY number 0..1 from the top.

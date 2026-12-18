@@ -1,7 +1,7 @@
 {
   "counts": {
     "events": 29,
-    "functions": 329,
+    "functions": 330,
     "natives": 2124,
     "resources": 46,
     "types": 21
@@ -5475,6 +5475,25 @@
       "returns": "string",
       "side": "client",
       "summary": "The game's own name for a street hash that GetStreetNameAtCoord gives (an empty string when the game has no text for it)."
+    },
+    {
+      "aliases": [],
+      "category": "HUD",
+      "example": "DisplayRadar(false)",
+      "name": "DisplayRadar",
+      "overloads": [],
+      "params": [
+        {
+          "description": "false hides the minimap.",
+          "name": "show",
+          "optional": false,
+          "type": "boolean"
+        }
+      ],
+      "returnValues": [],
+      "returns": "nil",
+      "side": "client",
+      "summary": "Show or hide the minimap. Hidden stays hidden until a script shows it again or the session ends."
     },
     {
       "aliases": [],

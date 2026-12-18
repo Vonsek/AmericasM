@@ -2815,6 +2815,21 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "local s = GetStreetNameFromHashKey(streetHash)",
     },
     ApiDocEntry {
+        name: "DisplayRadar",
+        category: "HUD",
+        side: "client",
+        summary: "Show or hide the minimap. Hidden stays hidden until a script shows it again or the session ends.",
+        params: &[
+            ApiParamDoc {
+                name: "show",
+                lua_type: "boolean",
+                description: "false hides the minimap.",
+            },
+        ],
+        returns: "nil",
+        example: "DisplayRadar(false)",
+    },
+    ApiDocEntry {
         name: "GetWorldCoordFromScreenCoord",
         category: "Screen",
         side: "client",

@@ -3651,6 +3651,7 @@ impl AsiRuntime {
         crate::overlay_input::set_script_chat_enabled(true);
         crate::overlay_ui::reset_script_nametag_distance();
         crate::settings_tabs::binds_page::set_hide_resources(false);
+        crate::minimap::set_script_radar(true);
         SCRIPT_VOICE_REQUEST.store(0, Ordering::Relaxed);
         if SCRIPT_VOICE_OFF.swap(false, Ordering::Relaxed) && !USER_VOICE_OFF.load(Ordering::Relaxed)
         {
@@ -8891,7 +8892,8 @@ fn run_script_tick_inner(paused: bool) {
         }
         // Minimap always on (the game's "dynamic" setting keeps it hidden on foot in MP), unless
         // the server owner keeps the game's own choice with `minimap_dynamic`.
-        if !minimap_dynamic
+        // A script's DisplayRadar(false) hides it whatever the convar says.
+        if (!minimap_dynamic || crate::minimap::script_radar_off())
             && rt.minimap_force.due(now)
             && let Some(old) =
                 unsafe { crate::minimap::force_on(title.base, &title.combat_veh_sync) }

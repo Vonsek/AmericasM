@@ -1997,6 +1997,18 @@ How far other players' overhead names show, in meters (0 to 250; default 25). Ba
 SetMpGamerTagsVisibleDistance(50.0)
 ```
 
+### `DisplayRadar(show: boolean) -> nil` (`client`)
+
+Show or hide the minimap. Hidden stays hidden until a script shows it again or the session ends.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `show` | `boolean` | false hides the minimap. |
+
+```lua
+DisplayRadar(false)
+```
+
 ## KVP
 
 ### `GetResourceKvpString(key: string) -> string|nil` (`shared`)

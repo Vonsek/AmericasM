@@ -38,6 +38,10 @@ impl CfxHost for GameCfx {
                     crate::settings_tabs::game_text::game_text(key).unwrap_or_default(),
                 )])
             }
+            "DisplayRadar" => {
+                crate::minimap::set_script_radar(arg(0).flag());
+                Some(vec![])
+            }
             "SetKeyMappingHideResources" => {
                 crate::settings_tabs::binds_page::set_hide_resources(arg(0).flag());
                 Some(vec![])

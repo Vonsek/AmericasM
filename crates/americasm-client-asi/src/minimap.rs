@@ -16,6 +16,30 @@ const SETTINGS_OBJ_OFF: usize = 8;
 const SETTINGS_BLOCK_VFUNC_OFF: usize = 0x48;
 /// The value that keeps the minimap shown.
 pub const MINIMAP_ALWAYS_ON: u32 = 0;
+/// The value that keeps the minimap hidden.
+pub const MINIMAP_OFF: u32 = 2;
+
+static SCRIPT_RADAR_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `DisplayRadar(show)` from a client script: hides the minimap (the game's "off" setting) until
+/// a script shows it again or the session ends.
+pub fn set_script_radar(show: bool) {
+    SCRIPT_RADAR_OFF.store(!show, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a script hid the minimap.
+pub fn script_radar_off() -> bool {
+    SCRIPT_RADAR_OFF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The minimap setting to keep: off while a script hides it, else always on.
+pub fn wanted_setting(script_off: bool) -> u32 {
+    if script_off {
+        MINIMAP_OFF
+    } else {
+        MINIMAP_ALWAYS_ON
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct MinimapForce {
@@ -45,7 +69,7 @@ fn read_ptr(addr: usize) -> Option<usize> {
     (v >= 0x10000).then_some(v)
 }
 
-/// Writes the minimap setting to always on. Returns the old value when it changed it.
+/// Writes the minimap setting to [`wanted_setting`]. Returns the old value when it changed it.
 ///
 /// # Safety
 /// Main thread only, inside the script tick.
@@ -67,11 +91,12 @@ pub unsafe fn force_on(base: usize, cv: &ResolvedCombatVehicleSync) -> Option<u3
     }
     // SAFETY: a u32 field of the live settings block, checked writable just above.
     let old = unsafe { (at as *const u32).read_volatile() };
-    if old == MINIMAP_ALWAYS_ON {
+    let want = wanted_setting(script_radar_off());
+    if old == want {
         return None;
     }
     // SAFETY: same field as the read above.
-    unsafe { (at as *mut u32).write_volatile(MINIMAP_ALWAYS_ON) };
+    unsafe { (at as *mut u32).write_volatile(want) };
     Some(old)
 }
 
@@ -87,5 +112,11 @@ mod tests {
         assert!(!m.due(t0 + Duration::from_millis(500)));
         assert!(m.due(t0 + REFRESH));
         assert_eq!(MINIMAP_SETTING_OFF, 0x330);
+    }
+
+    #[test]
+    fn a_script_hides_the_minimap_with_the_off_setting() {
+        assert_eq!(wanted_setting(false), MINIMAP_ALWAYS_ON);
+        assert_eq!(wanted_setting(true), 2);
     }
 }

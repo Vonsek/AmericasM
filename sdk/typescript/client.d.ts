@@ -729,6 +729,12 @@ declare function SetKeyMappingHideResources(this: void, hide: boolean): void;
 declare function GetStreetNameFromHashKey(this: void, hash: number): string;
 
 /**
+ * Show or hide the minimap. Hidden stays hidden until a script shows it again or the session ends.
+ * @param show - false hides the minimap.
+ */
+declare function DisplayRadar(this: void, show: boolean): void;
+
+/**
  * The camera position and the unit direction of the line through a screen point (0..1, top left is 0,0), for ray casts from the cursor. Two zero vectors before the game has a camera.
  * @param screenX - 0..1 from the left.
  * @param screenY - 0..1 from the top.
