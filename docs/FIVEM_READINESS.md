@@ -204,6 +204,18 @@ add_ace group.vip americasm.appearance allow   # these players may always change
 
 `auto` keeps roleplay servers (where looks change at clothing and barber shops) as they are, and lets freeroam servers use FiveM clothing menus.
 
+## Revives from client scripts
+
+FiveM ambulance jobs revive on the client: the server checks the medic, then the patient's client calls `NetworkResurrectLocalPlayer(x, y, z, heading)`. On AmericasM the server owns the downed state, so the call asks the server to revive the player in place (only a player it holds downed), and the client then places the player at `x, y, z` facing `heading` itself. The server never moves a player to coordinates a client sent.
+
+```cfg
+set amcompat_client_revive "true"    # default: client scripts may revive their own downed player, as on FiveM
+set amcompat_client_revive "false"   # only server revives count (RevivePlayer, /revive, americasm-death-respawn)
+add_ace group.ems americasm.revive allow   # these players' client scripts may always revive them
+```
+
+The trade-off: with `true` a modified client can get itself up while downed, exactly as on FiveM. Servers that only use AmericasM's own revives (americasm-death-respawn, asx-ems) can set `false`; FiveM ambulance resources then stop working.
+
 ## Blips
 
 Client scripts make blips the FiveM way, and they show on the pause map and the minimap as the game's own blips: `AddBlipForCoord`, `AddBlipForEntity` (player peds and vehicles; it follows them, see [Vehicles in client scripts](#vehicles-in-client-scripts)), `AddBlipForRadius`, `RemoveBlip` (takes the id, as Lua has no references), `DoesBlipExist`, `SetBlipSprite`, `SetBlipColour`, `SetBlipScale`, `SetBlipAlpha`, `SetBlipAsShortRange`, `SetBlipDisplay`, `SetBlipCoords`, `GetBlipCoords`, and the name text command (`BeginTextCommandSetBlipName("STRING")`, `AddTextComponentString` / `AddTextComponentSubstringPlayerName`, `EndTextCommandSetBlipName`).
