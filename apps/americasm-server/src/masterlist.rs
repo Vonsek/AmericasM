@@ -175,7 +175,11 @@ fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
 /// Reads a top-level string field from a JSON object (full escape decoding, never matches
 /// inside another value).
 fn json_string_field(body: &str, key: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    // First JSON value only: a stray byte after the object must not hide the answer.
+    let value: serde_json::Value = serde_json::Deserializer::from_str(body.trim())
+        .into_iter::<serde_json::Value>()
+        .next()?
+        .ok()?;
     value.as_object()?.get(key)?.as_str().map(str::to_owned)
 }
 
