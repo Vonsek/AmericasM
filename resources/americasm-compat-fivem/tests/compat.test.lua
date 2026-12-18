@@ -272,6 +272,7 @@ do
     Test.assertEq(m[1][1], 0x100005, "a seated character's vehicle moves")
     Test.assertEq(m[1][4], 3.0, "to the given coordinates")
     Test.assertEq(m[2][1], 8, "a character on foot moves alone")
+    Test.assertEq(m[3][1], 9, "a -1 vehicle handle counts as on foot")
 end
 
 -- GiveWeaponToPed / RemoveWeaponFromPed on the server go through the player's loadout.
@@ -290,3 +291,14 @@ do
     Test.assertEq(r.full, 100.0, "a fraction above 1 fills it")
     Test.assertEq(r.none, 0.0, "a ped with no stamina reads 0")
 end
+
+-- IsThisModelA* and the class checks take a name, its hash in either sign, or a model key.
+do
+    local r = Test.callClientExport("americasm-compat-fivem", "CallCompat", "ModelKeyProbe")
+    Test.assertEq(r.name, 0x17E47FD641C94862, "a model name gives the game's key")
+    Test.assertEq(r.signed, 0x17E47FD641C94862, "a signed GetHashKey hash gives the key")
+    Test.assertEq(r.unsigned, 0x17E47FD641C94862, "an unsigned hash gives the key")
+    Test.assertEq(r.raw, 12345, "a number with no known name is used as a key")
+end
+Test.assertEq(Test.callServerExport("americasm-compat-fivem", "RemoveWeaponFromPed", 99, 0x1b06d571), false,
+    "RemoveWeaponFromPed: unknown player")

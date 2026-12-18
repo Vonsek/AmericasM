@@ -662,6 +662,16 @@ function Compat.VehicleClassFromText(text)
     return VEHICLE_CLASSES[t]
 end
 
+--- Scripts pass a model name or its GetHashKey hash (signed or unsigned); the game's checks take
+--- its model key, which `getKey(name)` gives. A number with no known name is taken as a key.
+function Compat.ModelKeyOf(model, getKey)
+    local name = type(model) == "string" and model:lower() or Compat.NameForHash(model)
+    if name ~= nil and getKey ~= nil then
+        return math.tointeger(getKey(name))
+    end
+    return math.tointeger(tonumber(model))
+end
+
 -- `n` holds modelKey(name) -> the game's model key, and check[kind](key) for each kind.
 function Compat.MakeVehicleClass(n)
     local function kindOf(key)
@@ -757,13 +767,8 @@ Compat._registerSideInstaller(function(installIfMissing)
         "IsPedInAnyPlane", "IsPedInAnyBoat", "IsPedInAnyTrain", "IsPedOnAnyBike" }) do
         add(name, s[name])
     end
-    -- Scripts pass a model name or its GetHashKey hash; the game's checks take its model key.
     local function keyOf(model)
-        local name = type(model) == "string" and model:lower() or Compat.NameForHash(model)
-        if name ~= nil and type(GetModelKey) == "function" then
-            return math.tointeger(GetModelKey(name))
-        end
-        return math.tointeger(tonumber(model))
+        return Compat.ModelKeyOf(model, type(GetModelKey) == "function" and GetModelKey or nil)
     end
     for _, k in ipairs(Compat.VEHICLE_KINDS) do
         if k.name then
@@ -844,7 +849,7 @@ end
 function Compat.MakeSetPedCoordsKeepVehicle(n)
     return function(ped, x, y, z)
         local veh = n.vehicleOf(ped)
-        local target = (veh ~= nil and veh ~= 0 and veh ~= false) and veh or ped
+        local target = (veh ~= nil and veh ~= 0 and veh ~= -1 and veh ~= false) and veh or ped
         return n.setCoords(target, x, y, z)
     end
 end
@@ -873,7 +878,22 @@ function Compat.KeepVehicleProbe()
     })
     set(7, 1.0, 2.0, 3.0)
     set(8, 4.0, 5.0, 6.0)
+    seats[9] = -1
+    set(9, 7.0, 8.0, 9.0)
     return moved
+end
+
+--- Test hook: a name, its signed and unsigned hash and an unnamed number to model keys.
+function Compat.ModelKeyProbe()
+    local getKey = function(name) return ({ sultan = 0x17E47FD641C94862 })[name] or 0 end
+    local h = Compat.GetHashKey("Sultan")
+    local unsigned = h < 0 and h + 0x100000000 or h
+    return {
+        name = Compat.ModelKeyOf("SULTAN", getKey),
+        signed = Compat.ModelKeyOf(h, getKey),
+        unsigned = Compat.ModelKeyOf(unsigned, getKey),
+        raw = Compat.ModelKeyOf(12345, getKey),
+    }
 end
 
 --- Test hook: classes and kinds with fake game checks.
