@@ -407,10 +407,16 @@ fn contains_attr_assignment(lower: &str, attr: &str) -> bool {
 
 /// Detects protocol-relative `//host/...` URLs inside HTML attributes, CSS `url()`, or JS `fetch`/`import`.
 /// W3C XML namespace identifiers that SVG/XHTML must declare. They are names, never fetched.
+/// W3C namespace names (lowercased) that scripts and markup pass around as plain identifiers
+/// (`createElementNS`, `setAttributeNS`, `xmlns=`): React DOM ships all of them. A browser never
+/// fetches them, and the frame CSP header blocks real requests to `www.w3.org` anyway.
 const XML_NAMESPACE_IDENTIFIERS: &[&str] = &[
     "http://www.w3.org/2000/svg",
     "http://www.w3.org/1999/xlink",
     "http://www.w3.org/1999/xhtml",
+    "http://www.w3.org/1998/math/mathml",
+    "http://www.w3.org/xml/1998/namespace",
+    "http://www.w3.org/2000/xmlns/",
 ];
 
 /// Length of the namespace identifier `lower` starts with, if it ends right after it (a quote,
@@ -419,10 +425,23 @@ fn xml_namespace_identifier_len(lower: &str) -> Option<usize> {
     XML_NAMESPACE_IDENTIFIERS.iter().find_map(|ns| {
         let tail = lower.strip_prefix(ns)?;
         let ends = tail.is_empty()
-            || tail.starts_with(['"', '\'', ' ', '>', '\t', '\r', '\n'])
+            || tail.starts_with(['"', '\'', '`', ' ', '>', '\t', '\r', '\n'])
             || tail.starts_with("%22")
             || tail.starts_with("%27");
         ends.then_some(ns.len())
+    })
+}
+
+/// Error-page links that UI libraries build into their production error messages (React's
+/// `formatProdErrorMessage` builds `"https://react.dev/errors/" + code`). They are only text
+/// shown to a developer; the frame CSP header would block any load of them anyway.
+const LIBRARY_ERROR_LINKS: &[&str] = &["https://react.dev/errors/"];
+
+/// Length of the error link `lower` starts with, if a string quote ends it right after.
+fn library_error_link_len(lower: &str) -> Option<usize> {
+    LIBRARY_ERROR_LINKS.iter().find_map(|link| {
+        let tail = lower.strip_prefix(link)?;
+        tail.starts_with(['"', '\'', '`']).then_some(link.len())
     })
 }
 
@@ -563,6 +582,10 @@ pub fn audit_nui_asset_csp_for(
                 continue;
             }
             if let Some(len) = xml_namespace_identifier_len(after) {
+                rest = &after[len..];
+                continue;
+            }
+            if let Some(len) = library_error_link_len(after) {
                 rest = &after[len..];
                 continue;
             }

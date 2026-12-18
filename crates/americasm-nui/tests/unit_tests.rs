@@ -1666,3 +1666,25 @@ fn nui_urls_with_at_spaces_and_unicode_reach_their_files() {
         );
     }
 }
+
+#[test]
+fn issue_318_react_dom_namespace_names_are_not_urls() {
+    // React DOM 19 ships these as createElementNS / setAttributeNS identifiers (issue #318).
+    let js = r#"var a="http://www.w3.org/1999/xlink",b="http://www.w3.org/2000/svg",c="http://www.w3.org/1998/Math/MathML",d="http://www.w3.org/XML/1998/namespace",e=`http://www.w3.org/2000/xmlns/`;document.createElementNS(b,"svg");"#;
+    assert!(audit_nui_asset_csp("ui/assets/index.js", js).is_ok());
+    assert!(audit_nui_asset_csp_for(Some("myres"), "dist/ui/assets/index-x.js", js).is_ok());
+    // React's production error messages link to react.dev/errors/<code>.
+    let err = r#"function f(e){var t="https://react.dev/errors/"+e;return"Minified React error #"+e+"; visit "+t}"#;
+    assert!(audit_nui_asset_csp("ui/assets/index.js", err).is_ok());
+    // Anything else on www.w3.org, or a namespace name used as a path prefix, is still a URL.
+    for bad in [
+        "fetch('http://www.w3.org/1998/Math/MathML/x')",
+        "fetch('http://www.w3.org/XML/1998/namespace.evil')",
+        "fetch(`http://www.w3.org/2000/xmlns/x`)",
+        "fetch('http://evil.example/')",
+        "fetch('https://react.dev/errors/x')",
+        "fetch('https://react.dev/')",
+    ] {
+        assert!(audit_nui_asset_csp("ui/app.js", bad).is_err(), "{bad}");
+    }
+}
