@@ -53,7 +53,7 @@ The numbers below are measured by a test in CI (`tools/americasm-cli/tests/parit
 | &nbsp;&nbsp;client | 146 of 522 | |
 | &nbsp;&nbsp;server | 101 of 207 | |
 | &nbsp;&nbsp;shared | 77 of 97 | |
-| Game natives called by 41 popular resources, mapped | 57.0% | 56.5% |
+| Game natives called by 41 popular resources, mapped | 57.3% | 56.5% |
 
 Names come from FiveM's public declaration folder at `7ed0acb0`; 31 names tagged for other games and 32 marked "no such system in this game" are left out. "Present" means the name exists in this repository's runtime, resources or SDK; a few are documented stubs.
 <!-- parity:end -->

@@ -131,6 +131,7 @@ pub const CFX_HOST_NATIVES: &[CfxNativeSpec] = &[
     // Overhead names.
     ("SetMpGamerTagsVisibleDistance", "-", CfxDefault::Nil),
     ("SetKeyMappingHideResources", "-", CfxDefault::Nil),
+    ("GetStreetNameFromHashKey", "-", CfxDefault::Empty),
     // Screen and camera.
     ("GetWorldCoordFromScreenCoord", "", CfxDefault::ZeroVec2),
     // NUI.

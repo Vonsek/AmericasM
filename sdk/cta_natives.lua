@@ -1530,6 +1530,11 @@ function SetMpGamerTagsVisibleDistance(distance) end
 ---@param hide boolean true to hide the resource names.
 function SetKeyMappingHideResources(hide) end
 
+--- [client] The game's own name for a street hash that GetStreetNameAtCoord gives (an empty string when the game has no text for it).
+---@param hash integer A street name hash.
+---@return string
+function GetStreetNameFromHashKey(hash) end
+
 --- [client] The camera position and the unit direction of the line through a screen point (0..1, top left is 0,0), for ray casts from the cursor. Two zero vectors before the game has a camera.
 ---@param screenX number 0..1 from the left.
 ---@param screenY number 0..1 from the top.

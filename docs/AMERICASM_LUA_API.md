@@ -3876,6 +3876,18 @@ Whether the game's pause menu, map or settings screen is up (for example to hide
 if IsPauseMenuActive() then return end
 ```
 
+### `GetStreetNameFromHashKey(hash: integer) -> string` (`client`)
+
+The game's own name for a street hash that GetStreetNameAtCoord gives (an empty string when the game has no text for it).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `hash` | `integer` | A street name hash. |
+
+```lua
+local s = GetStreetNameFromHashKey(streetHash)
+```
+
 ### `GetStreetNameAtCoord(x: number, y: number, z: number) -> integer, integer` (`client`)
 
 The street at a position. Gives two integers, the street name hash and the crossing street hash (0 for none). This build has no native that turns a hash into text, so match the hashes against a table of your own street names; zone names are not available yet.

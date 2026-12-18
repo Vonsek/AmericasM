@@ -128,7 +128,10 @@ fn table_at(mem: &impl Memory, at: usize, image: (usize, usize)) -> Option<(u32,
 }
 
 /// The game's main text table: the largest one in memory, with its entries' vtable and entry count.
-pub fn find_table_with_count(mem: &impl Memory, image: (usize, usize)) -> Option<(usize, usize, u32)> {
+pub fn find_table_with_count(
+    mem: &impl Memory,
+    image: (usize, usize),
+) -> Option<(usize, usize, u32)> {
     let mut best: Option<(u32, usize, usize)> = None;
     let mut buf = vec![0u8; 1 << 20];
     let magic = MAGIC.to_le_bytes();
@@ -285,6 +288,46 @@ pub fn set(name: &str, text: &str) -> u32 {
         unsafe { insert(table, key, entry as *const Entry as usize) };
     }
     key
+}
+
+/// Longest game text read back (street and zone names are short).
+const MAX_TEXT: usize = 512;
+
+/// The text under `key` in the table at `table`: the entry's NUL-terminated UTF-8 string.
+pub fn text_in(mem: &impl Memory, table: usize, key: u32) -> Option<String> {
+    let e = entry(mem, table, key)?;
+    let at = read_usize(mem, e + 8)?;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 64];
+    while out.len() < MAX_TEXT {
+        // A string can end near the end of its page: read byte by byte when a chunk fails.
+        let n = if mem.read(at + out.len(), &mut chunk) {
+            chunk.len()
+        } else if mem.read(at + out.len(), &mut chunk[..1]) {
+            1
+        } else {
+            return None;
+        };
+        if let Some(end) = chunk[..n].iter().position(|b| *b == 0) {
+            out.extend_from_slice(&chunk[..end]);
+            return Some(String::from_utf8_lossy(&out).into_owned());
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    None
+}
+
+/// The game's own text under `key` (a street name hash, for example), once [`keep`] has found
+/// the game's text table.
+#[cfg(windows)]
+pub fn game_text(key: u32) -> Option<String> {
+    let table = TABLE.load(Ordering::Acquire);
+    (table != 0).then(|| text_in(&SelfProcess, table, key))?
+}
+
+#[cfg(not(windows))]
+pub fn game_text(_key: u32) -> Option<String> {
+    None
 }
 
 #[cfg(windows)]
@@ -484,6 +527,20 @@ mod tests {
         m.put(group + 16 + 3 * 16 + 8, &(e as u64).to_le_bytes());
         assert_eq!(entry(&m, base + 0x200, key), Some(e));
         assert_eq!(entry(&m, base + 0x200, key ^ 1), None);
+        // The entry's text.
+        let text = base + 0x8000;
+        m.put(e + 8, &(text as u64).to_le_bytes());
+        m.put(text, b"Vespucci Blvd\0");
+        assert_eq!(
+            text_in(&m, base + 0x200, key).as_deref(),
+            Some("Vespucci Blvd")
+        );
+        assert_eq!(text_in(&m, base + 0x200, key ^ 1), None);
+        // A text with no end within reach is not read.
+        let long = base + 0x9000;
+        m.put(e + 8, &(long as u64).to_le_bytes());
+        m.put(long, &[b'a'; 600]);
+        assert_eq!(text_in(&m, base + 0x200, key), None);
     }
 
     #[test]

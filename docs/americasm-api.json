@@ -1,7 +1,7 @@
 {
   "counts": {
     "events": 29,
-    "functions": 328,
+    "functions": 329,
     "natives": 2124,
     "resources": 46,
     "types": 21
@@ -5448,6 +5448,33 @@
       "returns": "nil",
       "side": "client",
       "summary": "List every resource's key binds under one Server section of the Key Binds settings tab instead of a section named after each resource. Off again at the next session."
+    },
+    {
+      "aliases": [],
+      "category": "World",
+      "example": "local s = GetStreetNameFromHashKey(streetHash)",
+      "name": "GetStreetNameFromHashKey",
+      "overloads": [],
+      "params": [
+        {
+          "description": "A street name hash.",
+          "name": "hash",
+          "optional": false,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "string",
+          "variadic": false
+        }
+      ],
+      "returns": "string",
+      "side": "client",
+      "summary": "The game's own name for a street hash that GetStreetNameAtCoord gives (an empty string when the game has no text for it)."
     },
     {
       "aliases": [],

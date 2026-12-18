@@ -31,6 +31,13 @@ impl CfxHost for GameCfx {
                 crate::overlay_input::set_script_chat_enabled(arg(0).flag());
                 Some(vec![ScriptValue::Bool(true)])
             }
+            "GetStreetNameFromHashKey" => {
+                // Street name hashes (GetStreetNameAtCoord) are keys of the game's text table.
+                let key = arg(0).num()? as i64 as u32;
+                Some(vec![ScriptValue::Str(
+                    crate::settings_tabs::game_text::game_text(key).unwrap_or_default(),
+                )])
+            }
             "SetKeyMappingHideResources" => {
                 crate::settings_tabs::binds_page::set_hide_resources(arg(0).flag());
                 Some(vec![])

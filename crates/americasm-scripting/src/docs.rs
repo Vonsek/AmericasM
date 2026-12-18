@@ -2800,6 +2800,21 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "SetKeyMappingHideResources(true)",
     },
     ApiDocEntry {
+        name: "GetStreetNameFromHashKey",
+        category: "World",
+        side: "client",
+        summary: "The game's own name for a street hash that GetStreetNameAtCoord gives (an empty string when the game has no text for it).",
+        params: &[
+            ApiParamDoc {
+                name: "hash",
+                lua_type: "integer",
+                description: "A street name hash.",
+            },
+        ],
+        returns: "string",
+        example: "local s = GetStreetNameFromHashKey(streetHash)",
+    },
+    ApiDocEntry {
         name: "GetWorldCoordFromScreenCoord",
         category: "Screen",
         side: "client",

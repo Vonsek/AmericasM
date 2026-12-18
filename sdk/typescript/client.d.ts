@@ -723,6 +723,12 @@ declare function SetMpGamerTagsVisibleDistance(this: void, distance: number): vo
 declare function SetKeyMappingHideResources(this: void, hide: boolean): void;
 
 /**
+ * The game's own name for a street hash that GetStreetNameAtCoord gives (an empty string when the game has no text for it).
+ * @param hash - A street name hash.
+ */
+declare function GetStreetNameFromHashKey(this: void, hash: number): string;
+
+/**
  * The camera position and the unit direction of the line through a screen point (0..1, top left is 0,0), for ray casts from the cursor. Two zero vectors before the game has a camera.
  * @param screenX - 0..1 from the left.
  * @param screenY - 0..1 from the top.
