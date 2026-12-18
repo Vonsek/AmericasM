@@ -155,6 +155,59 @@ RegisterNetEvent("cta:spawn:requestRespawn", function(requestedSpawnId)
     end
 end)
 
+local function isRecoveryPendingInDeathResource(pid)
+    if exports["americasm-death-respawn"] == nil then
+        return false
+    end
+    local ok, pending = pcall(function()
+        return exports["americasm-death-respawn"]:IsRecoveryPending(pid)
+    end)
+    return ok and pending == true
+end
+
+-- FiveM `exports.spawnmanager:spawnPlayer` from a client. The server picks the place: a
+-- configured spawn id, never client coordinates. A dead player is respawned there; a living
+-- player stays where the server put them and the client only hears that the spawn is done.
+RegisterNetEvent("cta:spawn:fivemSpawn", function(requestedSpawnId)
+    local pid = parsePlayerId(source)
+    if pid == nil then
+        return
+    end
+    if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("spawn:fivem", pid, 3, 0.5) then
+        return
+    end
+    if type(requestedSpawnId) ~= "string" or #requestedSpawnId > 64 then
+        requestedSpawnId = nil
+    end
+    local bag = "player:" .. tostring(pid)
+    if GetStateBag(bag, "spawn:alive") == false then
+        -- americasm-death-respawn owns this death (downed timer or hospital respawn): its
+        -- respawn fires playerSpawned on the client, which also answers this request.
+        if isDownedByDeathResource(pid) or isRecoveryPendingInDeathResource(pid) then
+            return
+        end
+        local now = os.time()
+        if now - (lastClientRespawnAt[pid] or 0) < CLIENT_RESPAWN_COOLDOWN_SECS then
+            TriggerClientEvent("cta:ui:chatMessage", pid, "SpawnManager", "[DENIED] Respawn cooldown active.")
+            return
+        end
+        lastClientRespawnAt[pid] = now
+        issueRespawn(pid, requestedSpawnId, "spawnPlayer")
+        return
+    end
+    if isDownedByDeathResource(pid) then
+        return
+    end
+    local x, y, z = GetPlayerCoords(pid)
+    TriggerClientEvent("cta:spawn:fivemSpawnDone", pid, {
+        x = isFiniteNumber(x) and x or 0.0,
+        y = isFiniteNumber(y) and y or 0.0,
+        z = isFiniteNumber(z) and z or 0.0,
+        heading = tonumber(GetPlayerHeading(pid)) or 0.0,
+        reason = "spawnPlayer",
+    })
+end)
+
 -- `true` when americasm-death-respawn runs with its downed state off: it respawns the player at
 -- once inside its own playerDied handler, so marking the player dead here (handlers run in
 -- resource order) would leave a respawned player flagged dead.

@@ -224,6 +224,8 @@ RegisterNetEvent("cta:death:revived", function(info)
         lib.hideTextUI()
     end
     notifyMed("You were revived by EMS.", "success")
+    -- FiveM scripts (and spawnPlayer callbacks) expect this after every revive or respawn.
+    TriggerEvent("playerSpawned", {})
 end)
 
 RegisterNetEvent("cta:death:respawnAt", function(hosp)
@@ -239,6 +241,12 @@ RegisterNetEvent("cta:death:respawnAt", function(hosp)
         lastHospital = hosp
         notifyMed("Respawned at " .. tostring(hosp.label or "Hospital"), "info")
     end
+    TriggerEvent("playerSpawned", type(hosp) == "table" and {
+        x = hosp.x,
+        y = hosp.y,
+        z = hosp.z,
+        heading = hosp.heading,
+    } or {})
 end)
 
 exports("IsLocalDowned", function()

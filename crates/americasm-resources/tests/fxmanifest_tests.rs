@@ -698,3 +698,11 @@ server_script 'Shop.Server.net.dll'
     assert_eq!(m.scripts.server, vec!["Shop.Server.net.dll".to_owned()]);
     assert!(conv.notes.iter().any(|n| n.contains("C# client script")), "{:?}", conv.notes);
 }
+
+#[test]
+fn spawnmanager_dependency_maps_to_americasm_spawnmanager() {
+    assert_eq!(
+        americasm_resources::fxmanifest::alias_for_dependency("spawnmanager"),
+        Some("americasm-spawnmanager")
+    );
+}
