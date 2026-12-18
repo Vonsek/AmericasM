@@ -1210,6 +1210,11 @@ pub fn run_once(
                 let _ = fs::remove_file(&p);
                 out.sent += 1;
             }
+            Err(e) if is_permanent_rejection(&e) => {
+                // Refused for good: drop this report and carry on with the next.
+                let _ = fs::remove_file(&p);
+                out.error = Some(e);
+            }
             Err(e) => {
                 out.error = Some(e);
                 break;
@@ -1315,6 +1320,16 @@ pub fn send_crash_now(
     send(&json)
 }
 
+/// True when the server answered with a permanent client error (4xx except 408 and 429): the
+/// same report would be refused again, so it must not block the rest of the queue.
+fn is_permanent_rejection(err: &str) -> bool {
+    let Some(rest) = err.split("answered HTTP ").nth(1) else {
+        return false;
+    };
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    matches!(digits.parse::<u16>(), Ok(400..=499)) && !matches!(digits.as_str(), "408" | "429")
+}
+
 /// Sends one report to [`BUG_REPORT_URL`].
 pub fn send_report(json: &str) -> Result<(), String> {
     crate::winhttp::https_post_json(
@@ -1339,6 +1354,32 @@ pub fn newest_mtime(paths: &[PathBuf]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permanent_rejections_are_4xx_except_408_and_429() {
+        assert!(is_permanent_rejection("x.example answered HTTP 400"));
+        assert!(is_permanent_rejection("x.example answered HTTP 413"));
+        assert!(!is_permanent_rejection("x.example answered HTTP 408"));
+        assert!(!is_permanent_rejection("x.example answered HTTP 429"));
+        assert!(!is_permanent_rejection("x.example answered HTTP 503"));
+        assert!(!is_permanent_rejection("couldn't connect to x.example"));
+    }
+
+    #[test]
+    fn permanent_rejection_drops_report_and_continues_queue() {
+        let d = tmp("perm");
+        let app = d.join("app");
+        let log = d.join("americasm.log");
+        fs::write(&log, "[2026-12-17T12:00:01.000Z] [v3.5.0 proto=7] [script] [shop] ERROR: boom\n").unwrap();
+        let mut s = BugReportSettings::default();
+        s.set_consent(true, "2026-12-17T11:00:00.000Z", 0);
+        s.save(&app).unwrap();
+        let r = run_once(&app, std::slice::from_ref(&log), &[], &|_| {
+            Err("x.example answered HTTP 400".into())
+        });
+        assert_eq!((r.sent, r.still_queued), (0, 0));
+        let _ = fs::remove_dir_all(d);
+    }
 
     #[test]
     fn replace_ci_is_char_boundary_safe_when_lowercase_changes_length() {
