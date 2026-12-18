@@ -301,9 +301,10 @@ pub fn text_in(mem: &impl Memory, table: usize, key: u32) -> Option<String> {
     let mut chunk = [0u8; 64];
     while out.len() < MAX_TEXT {
         // A string can end near the end of its page: read byte by byte when a chunk fails.
-        let n = if mem.read(at + out.len(), &mut chunk) {
+        let from = at.checked_add(out.len())?;
+        let n = if mem.read(from, &mut chunk) {
             chunk.len()
-        } else if mem.read(at + out.len(), &mut chunk[..1]) {
+        } else if mem.read(from, &mut chunk[..1]) {
             1
         } else {
             return None;

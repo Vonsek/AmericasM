@@ -8893,10 +8893,12 @@ fn run_script_tick_inner(paused: bool) {
         // Minimap always on (the game's "dynamic" setting keeps it hidden on foot in MP), unless
         // the server owner keeps the game's own choice with `minimap_dynamic`.
         // A script's DisplayRadar(false) hides it whatever the convar says.
-        if (!minimap_dynamic || crate::minimap::script_radar_off())
+        if (!minimap_dynamic
+            || crate::minimap::script_radar_off()
+            || crate::minimap::restore_pending())
             && rt.minimap_force.due(now)
             && let Some(old) =
-                unsafe { crate::minimap::force_on(title.base, &title.combat_veh_sync) }
+                unsafe { crate::minimap::force_on(title.base, &title.combat_veh_sync, minimap_dynamic) }
         {
             crate::diag_log::log("minimap_forced_on", &format!("old_setting={old}"));
         }

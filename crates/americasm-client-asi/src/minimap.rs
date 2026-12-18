@@ -32,13 +32,33 @@ pub fn script_radar_off() -> bool {
     SCRIPT_RADAR_OFF.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The minimap setting to keep: off while a script hides it, else always on.
-pub fn wanted_setting(script_off: bool) -> u32 {
+/// The setting the minimap had before a script hid it (`u32::MAX` while none is kept).
+static SAVED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Whether a setting saved by a script hide still has to be written back.
+pub fn restore_pending() -> bool {
+    SAVED.load(std::sync::atomic::Ordering::Relaxed) != u32::MAX
+}
+
+/// What to write over the setting `old`: `(value to write, setting to keep saved)`. A script hide
+/// writes off and keeps the old setting; showing again writes the kept one back once. Without
+/// either, the minimap is kept always on unless the server keeps the game's choice (`dynamic`).
+pub fn decide(
+    old: u32,
+    script_off: bool,
+    saved: Option<u32>,
+    dynamic: bool,
+) -> (Option<u32>, Option<u32>) {
     if script_off {
-        MINIMAP_OFF
-    } else {
-        MINIMAP_ALWAYS_ON
+        let keep = saved.or((old != MINIMAP_OFF).then_some(old));
+        return ((old != MINIMAP_OFF).then_some(MINIMAP_OFF), keep);
     }
+    let want = match saved {
+        Some(v) if dynamic => v,
+        _ if dynamic => return (None, None),
+        _ => MINIMAP_ALWAYS_ON,
+    };
+    ((old != want).then_some(want), None)
 }
 
 #[derive(Debug, Default)]
@@ -69,11 +89,11 @@ fn read_ptr(addr: usize) -> Option<usize> {
     (v >= 0x10000).then_some(v)
 }
 
-/// Writes the minimap setting to [`wanted_setting`]. Returns the old value when it changed it.
+/// Writes the minimap setting as [`decide`] says. Returns the old value when it changed it.
 ///
 /// # Safety
 /// Main thread only, inside the script tick.
-pub unsafe fn force_on(base: usize, cv: &ResolvedCombatVehicleSync) -> Option<u32> {
+pub unsafe fn force_on(base: usize, cv: &ResolvedCombatVehicleSync, dynamic: bool) -> Option<u32> {
     let global = read_ptr(base + cv.game_settings_global?)?;
     let obj = read_ptr(global + SETTINGS_OBJ_OFF)?;
     let get = read_ptr(read_ptr(obj)? + SETTINGS_BLOCK_VFUNC_OFF)?;
@@ -91,10 +111,18 @@ pub unsafe fn force_on(base: usize, cv: &ResolvedCombatVehicleSync) -> Option<u3
     }
     // SAFETY: a u32 field of the live settings block, checked writable just above.
     let old = unsafe { (at as *const u32).read_volatile() };
-    let want = wanted_setting(script_radar_off());
-    if old == want {
-        return None;
-    }
+    let saved = SAVED.load(std::sync::atomic::Ordering::Relaxed);
+    let (write, keep) = decide(
+        old,
+        script_radar_off(),
+        (saved != u32::MAX).then_some(saved),
+        dynamic,
+    );
+    SAVED.store(
+        keep.unwrap_or(u32::MAX),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    let want = write?;
     // SAFETY: same field as the read above.
     unsafe { (at as *mut u32).write_volatile(want) };
     Some(old)
@@ -116,7 +144,16 @@ mod tests {
 
     #[test]
     fn a_script_hides_the_minimap_with_the_off_setting() {
-        assert_eq!(wanted_setting(false), MINIMAP_ALWAYS_ON);
-        assert_eq!(wanted_setting(true), 2);
+        // Always-on server: hide writes off and keeps 0; showing writes 0 back.
+        assert_eq!(decide(0, true, None, false), (Some(MINIMAP_OFF), Some(0)));
+        assert_eq!(decide(MINIMAP_OFF, true, Some(0), false), (None, Some(0)));
+        assert_eq!(decide(MINIMAP_OFF, false, Some(0), false), (Some(0), None));
+        // Dynamic server: the game's own 1 comes back once, then is left alone.
+        assert_eq!(decide(1, true, None, true), (Some(MINIMAP_OFF), Some(1)));
+        assert_eq!(decide(MINIMAP_OFF, false, Some(1), true), (Some(1), None));
+        assert_eq!(decide(1, false, None, true), (None, None));
+        assert_eq!(decide(2, false, None, true), (None, None));
+        // Always-on server with no script: a menu change is put back.
+        assert_eq!(decide(1, false, None, false), (Some(0), None));
     }
 }
