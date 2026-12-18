@@ -78,6 +78,15 @@ static PROCESS_CRASHED: AtomicBool = AtomicBool::new(false);
 /// `GetTickCount64` of the last fatal-class exception the VEH saw (0 = none).
 static LAST_FATAL_EXCEPTION_MS: AtomicU64 = AtomicU64::new(0);
 
+/// `GetTickCount64`, or 0 off Windows.
+pub fn tick_ms() -> u64 {
+    #[cfg(windows)]
+    // SAFETY: plain tick query.
+    return unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    #[cfg(not(windows))]
+    0
+}
+
 /// Whether a process exit now is a normal one: nothing reached the final filter and no
 /// fatal-class exception was seen in the last 5 s (another crash handler may have ended the
 /// process first). `now_ms` is `GetTickCount64`.

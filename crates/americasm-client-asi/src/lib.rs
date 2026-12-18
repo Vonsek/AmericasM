@@ -443,12 +443,8 @@ pub unsafe extern "system" fn DllMain(
             runtime::mark_detaching();
             // Process exit (`reserved != null`) with no crash before it, e.g. the window's close
             // button: tell the launcher the session ended normally. Lock- and allocation-free.
-            if !reserved.is_null() {
-                // SAFETY: plain tick query.
-                let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
-                if crate::crash::exit_looks_clean(now) {
-                    crate::crash_dump::write_exit_mark();
-                }
+            if !reserved.is_null() && crate::crash::exit_looks_clean(crate::crash::tick_ms()) {
+                crate::crash_dump::write_exit_mark();
             }
         }
         _ => {}
