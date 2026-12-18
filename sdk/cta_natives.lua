@@ -361,7 +361,7 @@ lib = {}
 ---@field pickSpawnPoint fun(requestedId?: string): table Selects a requested or round-robin spawn point.
 ---@field requestRespawn fun(playerId: integer, requestedSpawnId?: string): table? Authoritatively respawns a player at the chosen spawn point.
 ---@field setAutoSpawn fun(enabled: boolean): nil FiveM spawnmanager compatibility. Remembered only: the server (and americasm-death-respawn) always decides when a dead player respawns.
----@field setAutoSpawnCallback fun(cb: function): nil FiveM spawnmanager compatibility. Remembered only, never called: the server owns respawns.
+---@field setAutoSpawnCallback fun(cb: function): nil FiveM spawnmanager compatibility. Accepted and ignored: the callback is never called, the server owns respawns.
 ---@field spawnPlayer fun(spawn?: integer|string|table, cb?: function): nil FiveM spawnmanager compatibility. A dead player is respawned by the server at a configured spawn point (a spawn id string or a table with an id picks one; coordinates from the client are never used). A living player stays where the server placed them. `cb(spawn)` runs and `playerSpawned` fires once the server answers.
 
 ---@class AmericasmExports_americasm_target

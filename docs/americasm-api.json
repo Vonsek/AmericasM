@@ -74027,7 +74027,7 @@
           "returns": "nil"
         },
         {
-          "description": "FiveM spawnmanager compatibility. Remembered only, never called: the server owns respawns.",
+          "description": "FiveM spawnmanager compatibility. Accepted and ignored: the callback is never called, the server owns respawns.",
           "name": "setAutoSpawnCallback",
           "parameters": [
             {

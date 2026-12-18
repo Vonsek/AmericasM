@@ -4803,7 +4803,7 @@ Authoritative Harbor/Westside spawn point & ServerRespawn coordinator with RPC s
 |---|---|---|---|
 | `exports["americasm-spawnmanager"].getLastSpawn` | `()` | `table?` | Returns the most recent ServerRespawn directive received by the client. |
 | `exports["americasm-spawnmanager"].setAutoSpawn` | `(enabled: boolean)` | `nil` | FiveM spawnmanager compatibility. Remembered only: the server (and americasm-death-respawn) always decides when a dead player respawns. |
-| `exports["americasm-spawnmanager"].setAutoSpawnCallback` | `(cb: function)` | `nil` | FiveM spawnmanager compatibility. Remembered only, never called: the server owns respawns. |
+| `exports["americasm-spawnmanager"].setAutoSpawnCallback` | `(cb: function)` | `nil` | FiveM spawnmanager compatibility. Accepted and ignored: the callback is never called, the server owns respawns. |
 | `exports["americasm-spawnmanager"].spawnPlayer` | `(spawn?: integer|string|table, cb?: function)` | `nil` | FiveM spawnmanager compatibility. A dead player is respawned by the server at a configured spawn point (a spawn id string or a table with an id picks one; coordinates from the client are never used). A living player stays where the server placed them. `cb(spawn)` runs and `playerSpawned` fires once the server answers. |
 | `exports["americasm-spawnmanager"].isAutoSpawnEnabled` | `()` | `boolean` | The last value given to setAutoSpawn (true by default). |
 | `exports["americasm-spawnmanager"].forceRespawn` | `()` | `nil` | FiveM spawnmanager compatibility. Asks the server to respawn the dead local player at a configured spawn point (same rules as cta:spawn:requestRespawn). |

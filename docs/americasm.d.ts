@@ -659,7 +659,7 @@ interface AmericasmExports_americasm_spawnmanager {
   requestRespawn(playerId: number, requestedSpawnId?: string): Record<string, any> | null;
   /** FiveM spawnmanager compatibility. Remembered only: the server (and americasm-death-respawn) always decides when a dead player respawns. */
   setAutoSpawn(enabled: boolean): void;
-  /** FiveM spawnmanager compatibility. Remembered only, never called: the server owns respawns. */
+  /** FiveM spawnmanager compatibility. Accepted and ignored: the callback is never called, the server owns respawns. */
   setAutoSpawnCallback(cb: (...args: any[]) => any): void;
   /** FiveM spawnmanager compatibility. A dead player is respawned by the server at a configured spawn point (a spawn id string or a table with an id picks one; coordinates from the client are never used). A living player stays where the server placed them. `cb(spawn)` runs and `playerSpawned` fires once the server answers. */
   spawnPlayer(spawn?: number | string | Record<string, any>, cb?: (...args: any[]) => any): void;
