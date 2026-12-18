@@ -359,20 +359,44 @@ pub fn anonymise(line: &str, own_names: &[String]) -> String {
     s
 }
 
+/// Case-insensitive replace that matches on the original string. Each original char is folded
+/// with `to_lowercase` on the fly, so offsets are always original char boundaries even when the
+/// fold changes the byte length (`İ`, U+212A Kelvin, U+212B Angstrom).
 fn replace_ci(s: &str, needle: &str, with: &str) -> String {
-    let lower = s.to_lowercase();
-    let n = needle.to_lowercase();
-    if n.is_empty() || lower.len() != s.len() {
+    let n: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if n.is_empty() {
         return s.to_owned();
     }
+    // Byte end of a match starting at `start`, if the folded text there equals the folded needle.
+    let match_end = |start: usize| -> Option<usize> {
+        let mut k = 0;
+        for (off, ch) in s[start..].char_indices() {
+            for f in ch.to_lowercase() {
+                if n.get(k) != Some(&f) {
+                    return None;
+                }
+                k += 1;
+            }
+            if k == n.len() {
+                return Some(start + off + ch.len_utf8());
+            }
+        }
+        None
+    };
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
-    while let Some(pos) = lower[i..].find(&n) {
-        out.push_str(&s[i..i + pos]);
-        out.push_str(with);
-        i += pos + n.len();
+    for (pos, ch) in s.char_indices() {
+        if pos < i {
+            continue;
+        }
+        if let Some(end) = match_end(pos) {
+            out.push_str(with);
+            i = end;
+        } else {
+            out.push(ch);
+            i = pos + ch.len_utf8();
+        }
     }
-    out.push_str(&s[i..]);
     out
 }
 
@@ -1315,6 +1339,19 @@ pub fn newest_mtime(paths: &[PathBuf]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replace_ci_is_char_boundary_safe_when_lowercase_changes_length() {
+        assert_eq!(replace_ci("C:\\Users\\Alice\\x ALICE", "alice", "<user>"), "C:\\Users\\<user>\\x <user>");
+        // U+0130 lowercases to two chars and is longer in bytes after folding.
+        assert_eq!(replace_ci("path \u{130}stvan end", "\u{130}stvan", "<user>"), "path <user> end");
+        assert_eq!(replace_ci("\u{130} alice", "alice", "<user>"), "\u{130} <user>");
+        // Kelvin sign and Angstrom sign fold to ASCII k and a-ring.
+        assert_eq!(replace_ci("\u{212A}im home", "kim", "<user>"), "<user> home");
+        assert_eq!(replace_ci("x \u{212B}ke y", "\u{e5}ke", "<user>"), "x <user> y");
+        assert_eq!(replace_ci("nothing here", "", "<user>"), "nothing here");
+        assert_eq!(replace_ci("aaa", "aa", "X"), "Xa");
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("am-bugrep-{name}-{}", new_report_id()));
