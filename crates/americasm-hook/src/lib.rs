@@ -68,6 +68,18 @@ pub fn caught_panics_count() -> u64 {
 /// Logs any caught panic to `stderr`, increments [`caught_panics_count`], and returns `default`.
 #[inline]
 pub fn ffi_guard<R, F: FnOnce() -> R>(hook_name: &'static str, default: R, f: F) -> R {
+    ffi_guard_else(hook_name, move || default, f)
+}
+
+/// Like [`ffi_guard`], but the fallback is computed only when `f` panics. Use it where the safe
+/// fallback is itself work (for example forwarding a hooked API call to the original function),
+/// so the happy path pays nothing for it.
+#[inline]
+pub fn ffi_guard_else<R, F: FnOnce() -> R, D: FnOnce() -> R>(
+    hook_name: &'static str,
+    on_panic: D,
+    f: F,
+) -> R {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(v) => v,
         Err(payload) => {
@@ -83,7 +95,7 @@ pub fn ffi_guard<R, F: FnOnce() -> R>(hook_name: &'static str, default: R, f: F)
                 format!("[americasm-hook] PANIC caught at FFI boundary '{hook_name}' (#{count}): {msg}\n")
                     .as_bytes(),
             );
-            default
+            on_panic()
         }
     }
 }
