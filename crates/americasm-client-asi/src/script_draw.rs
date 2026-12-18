@@ -9,7 +9,8 @@
 //!
 //! Script font ids map onto the overlay's fonts: 0 Chalet London -> Segoe UI, 1 House Script ->
 //! Outfit, 2 monospace -> Consolas, 4 Chalet Comprime -> Segoe UI semibold, 7 Pricedown -> Outfit
-//! extra bold; any other id -> Segoe UI.
+//! extra bold; an id from `RegisterFontId` draws with the `.gfx` font a resource registered
+//! (`OverlayFont::Custom`); any other id -> Segoe UI.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -63,6 +64,16 @@ fn project(cam: &CameraProjectionSnapshot, world: [f32; 3]) -> Option<(f32, f32)
 
 /// The overlay font and weight for a script font id.
 pub fn font_face(font: i32) -> (OverlayFont, u16) {
+    use americasm_scripting::gfx_font::{FIRST_CUSTOM_FONT_ID, font_bytes};
+    // A FiveM .gfx font a resource registered and that loaded; else the default face.
+    if font >= FIRST_CUSTOM_FONT_ID {
+        if font_bytes(font).is_some()
+            && let Ok(n) = u16::try_from(font - FIRST_CUSTOM_FONT_ID)
+        {
+            return (OverlayFont::Custom(n), 400);
+        }
+        return (OverlayFont::SegoeUi, 500);
+    }
     match font {
         1 => (OverlayFont::Outfit, 400),
         2 => (OverlayFont::Consolas, 500),
@@ -332,6 +343,39 @@ mod tests {
         parse_colour_codes(t, [255, 255, 255, 255])
     }
 
+    /// A FiveM .gfx font registered from a resource draws on the overlay with its own glyphs
+    /// and advances (with `GFX_SAMPLE=<file.gfx>` and `OVERLAY_SHOTS=<dir>`, a real font is
+    /// drawn to `gfx-font.png` as well).
+    #[test]
+    fn registered_gfx_font_draws_with_its_own_glyphs() {
+        use americasm_scripting::gfx_font;
+        let font = gfx_font::gfx_to_ttf(&gfx_font::test_support::sample(false)).unwrap();
+        gfx_font::register_font(&[&font.name], font.ttf);
+        let id = gfx_font::font_id(&font.name).unwrap();
+        let (face, _) = font_face(id);
+        assert!(matches!(face, OverlayFont::Custom(_)));
+        // A = 1200, O = 1100 units of 2048, kerned -80: about 43 px at 40 px.
+        let (w, _) = OverlayCanvas::measure_text("AO", face, 40, 400);
+        assert!((41..=46).contains(&w), "width {w}");
+        let mut canvas = OverlayCanvas::new(200, 80);
+        canvas.draw_text_clipped(10, 10, 180, "AO", face, 40, 400, [255, 255, 255, 255]);
+        let lit = canvas.pixels.chunks(4).filter(|p| p[3] > 128).count();
+        assert!(lit > 300, "only {lit} pixels drawn");
+        if let (Ok(path), Ok(dir)) = (std::env::var("GFX_SAMPLE"), std::env::var("OVERLAY_SHOTS")) {
+            let real = gfx_font::gfx_to_ttf(&std::fs::read(path).unwrap()).unwrap();
+            gfx_font::register_font(&[&real.name], real.ttf);
+            let (face, _) = font_face(gfx_font::font_id(&real.name).unwrap());
+            let mut canvas = OverlayCanvas::new(900, 140);
+            canvas.draw_text_clipped(10, 10, 880, "Hello FiveM .gfx font! 0123", face, 48, 400, [255, 255, 255, 255]);
+            canvas.draw_text_clipped(10, 75, 880, "Hello default font", OverlayFont::SegoeUi, 48, 500, [255, 255, 255, 255]);
+            let file = std::fs::File::create(std::path::Path::new(&dir).join("gfx-font.png")).unwrap();
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), canvas.phys_width, canvas.phys_height);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&canvas.pixels).unwrap();
+        }
+    }
+
     #[test]
     fn words_wrap_and_colours_join() {
         let m = |s: &str| s.chars().count() as i32 * 10;
@@ -357,6 +401,11 @@ mod tests {
         assert_eq!(font_face(4), (OverlayFont::SegoeUi, 600));
         assert_eq!(font_face(7), (OverlayFont::Outfit, 800));
         assert_eq!(font_face(99).0, OverlayFont::SegoeUi);
+        // A registered .gfx font draws with its own face; an id without a font falls back.
+        let id = americasm_scripting::gfx_font::font_id("script-draw-test-font").unwrap();
+        assert_eq!(font_face(id).0, OverlayFont::SegoeUi);
+        americasm_scripting::gfx_font::register_font(&["script-draw-test-font"], vec![0; 4]);
+        assert!(matches!(font_face(id).0, OverlayFont::Custom(_)));
     }
 
     fn camera() -> CameraProjectionSnapshot {

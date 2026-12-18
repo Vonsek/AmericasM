@@ -14,7 +14,7 @@ use swash::shape::ShapeContext;
 use swash::zeno::{Format, Vector};
 use swash::{FontRef, GlyphId};
 
-use super::CachedGlyph;
+use super::{CachedGlyph, OverlayFont};
 
 /// Embedded Outfit static faces (SIL OFL, Latin subset): Regular, Medium, SemiBold.
 pub(super) static UI_TTF_FACES: [&[u8]; 3] = [
@@ -44,9 +44,12 @@ fn contrast(cov: u8, px: u16) -> u8 {
 }
 
 /// Index of the embedded face used for `weight` (400, 500 or 600, so bold is never faked);
-/// [`DISPLAY_FACE`] for the display face, which has one weight.
-pub(super) const fn face_index(weight: u16, display: bool) -> usize {
-    if display {
+/// [`DISPLAY_FACE`] for the display face, which has one weight; [`CUSTOM_FACE_BASE`] + n for
+/// script font n (`RegisterFontFile`).
+pub(super) const fn face_index(weight: u16, font: OverlayFont) -> usize {
+    if let OverlayFont::Custom(n) = font {
+        CUSTOM_FACE_BASE + n as usize
+    } else if matches!(font, OverlayFont::Display) {
         DISPLAY_FACE
     } else if weight < 450 {
         0
@@ -59,8 +62,15 @@ pub(super) const fn face_index(weight: u16, display: bool) -> usize {
 
 /// [`face_index`] of the display face.
 const DISPLAY_FACE: usize = 3;
+/// [`face_index`] of script font 0 (`RegisterFontFile` fonts follow).
+const CUSTOM_FACE_BASE: usize = 16;
 
 fn face(index: usize) -> Option<FontRef<'static>> {
+    if index >= CUSTOM_FACE_BASE {
+        let id = americasm_scripting::gfx_font::FIRST_CUSTOM_FONT_ID
+            + i32::try_from(index - CUSTOM_FACE_BASE).ok()?;
+        return FontRef::from_index(americasm_scripting::gfx_font::font_bytes(id)?, 0);
+    }
     if index == DISPLAY_FACE {
         return FontRef::from_index(DISPLAY_TTF_FACE, 0);
     }
@@ -116,8 +126,8 @@ fn units_per_em(font: FontRef<'_>) -> f32 {
 
 /// Cell `(ascent, height)` in pixels at `px`, matching what GDI used for the same font size
 /// (`CreateFontW(-px)`: rounded Windows ascent plus rounded descent) so layouts don't move.
-pub(super) fn cell_metrics(px: u16, display: bool) -> (i32, i32) {
-    let Some(font) = face(face_index(400, display)) else {
+pub(super) fn cell_metrics(px: u16, font: OverlayFont) -> (i32, i32) {
+    let Some(font) = face(face_index(400, font)) else {
         return (i32::from(px), i32::from(px));
     };
     let m = font.metrics(&[]);
@@ -128,23 +138,23 @@ pub(super) fn cell_metrics(px: u16, display: bool) -> (i32, i32) {
 }
 
 /// Glyph for `ch`, or `None` when the font has no glyph for it (the caller falls back).
-pub(super) fn glyph_id(weight: u16, display: bool, ch: char) -> Option<GlyphId> {
-    let font = face(face_index(weight, display))?;
+pub(super) fn glyph_id(weight: u16, font: OverlayFont, ch: char) -> Option<GlyphId> {
+    let font = face(face_index(weight, font))?;
     let id = font.charmap().map(ch);
     (id != 0).then_some(id)
 }
 
 /// Advance of `id` in pixels at `px`, unrounded.
-pub(super) fn advance(weight: u16, display: bool, px: u16, id: GlyphId) -> f32 {
-    let Some(font) = face(face_index(weight, display)) else {
+pub(super) fn advance(weight: u16, font: OverlayFont, px: u16, id: GlyphId) -> f32 {
+    let Some(font) = face(face_index(weight, font)) else {
         return 0.0;
     };
     font.glyph_metrics(&[]).advance_width(id) * f32::from(px) / units_per_em(font)
 }
 
 /// Kerning in pixels at `px` between the glyphs of `a` and `b` (usually negative).
-pub(super) fn kerning(weight: u16, display: bool, px: u16, a: char, b: char) -> f32 {
-    let index = face_index(weight, display);
+pub(super) fn kerning(weight: u16, font: OverlayFont, px: u16, a: char, b: char) -> f32 {
+    let index = face_index(weight, font);
     let Some(font) = face(index) else {
         return 0.0;
     };
@@ -190,14 +200,14 @@ pub(super) fn kerning(weight: u16, display: bool, px: u16, a: char, b: char) -> 
 /// cell whose top is the line top and whose `left` is the bitmap's offset from the pen.
 pub(super) fn rasterize(
     weight: u16,
-    display: bool,
+    font: OverlayFont,
     px: u16,
     id: GlyphId,
     subpx: u8,
 ) -> Option<CachedGlyph> {
-    let font = face(face_index(weight, display))?;
-    let (ascent, cell_h) = cell_metrics(px, display);
-    let adv = advance(weight, display, px, id);
+    let (ascent, cell_h) = cell_metrics(px, font);
+    let adv = advance(weight, font, px, id);
+    let font = face(face_index(weight, font))?;
     with_engine(|engine| {
         let mut scaler = engine.scale.builder(font).size(f32::from(px)).hint(false).build();
         let offset = f32::from(subpx) / f32::from(SUBPIXEL_STEPS);

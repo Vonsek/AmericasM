@@ -5424,6 +5424,10 @@ fn is_vfs_stream_path(rel_path: &str) -> bool {
     if !lower.starts_with("stream/") {
         return false;
     }
+    // FiveM `.gfx` fonts are read by `RegisterFontFile`, never by the engine.
+    if lower.ends_with(".gfx") {
+        return false;
+    }
     let is_sound = [".ogg", ".wav", ".mp3", ".m4a", ".aac"]
         .iter()
         .any(|ext| lower.ends_with(ext));
@@ -5442,6 +5446,7 @@ mod vfs_stream_path_tests {
         assert!(!is_vfs_stream_path("sounds/loop.ogg"));
         assert!(!is_vfs_stream_path("stream/sounds/ding.wav"));
         assert!(!is_vfs_stream_path("stream/music/song.mp3"));
+        assert!(!is_vfs_stream_path("stream/comic.gfx"));
     }
 }
 

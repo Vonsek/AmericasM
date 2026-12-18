@@ -267,6 +267,7 @@ version = "3.6.0"
 dependencies = [
  "americasm-proto",
  "americasm-resources",
+ "flate2",
  "serde_json",
  "thiserror",
  "tracing",

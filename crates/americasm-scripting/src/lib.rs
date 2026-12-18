@@ -14,6 +14,7 @@ pub mod convars;
 pub mod db;
 pub mod docs;
 pub mod draw;
+pub mod gfx_font;
 pub mod error_hint;
 pub mod event_fragments;
 pub mod host;

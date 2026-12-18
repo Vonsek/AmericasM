@@ -38,6 +38,7 @@ mod draw_lua;
 pub mod language_tag;
 pub mod sandbox;
 mod dui_lua;
+mod font_lua;
 mod func_ref;
 mod settings_tab_lua;
 mod world_env_lua;
@@ -10119,6 +10120,16 @@ impl ScriptRuntime for LuaScriptRuntime {
                 manifest_events,
             )
             .and_then(|()| controls_lua::install(&lua, self.side, &self.controls))
+        {
+            self.typed_events.unregister_resource(&name);
+            return Err(ScriptError::Runtime {
+                resource: name.clone(),
+                message: e.to_string(),
+            });
+        }
+
+        if self.side == ScriptSide::Client
+            && let Err(e) = font_lua::install(&lua, res)
         {
             self.typed_events.unregister_resource(&name);
             return Err(ScriptError::Runtime {

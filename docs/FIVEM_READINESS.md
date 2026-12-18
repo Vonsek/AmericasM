@@ -315,6 +315,8 @@ Put files in the resource's `stream/` folder, as on FiveM. The server sends them
 - A file that replaces one already registered needs a game restart on the player's side.
 - `data_file` lines: vehicles named in a `VEHICLE_METADATA_FILE` (`vehicles.meta`) become known to the server. `/veh <model>` spawns them, `exports['americasm-compat-fivem']:GetDataVehicles()` lists them for menus, and `GetDisplayNameFromVehicleModel` returns their `gameName`. `HANDLING_FILE`, `CARCOLS_FILE`, `VEHICLE_VARIATION_FILE` and `WEAPONINFO_FILE` files are parsed (entry names only) and reported by the converter and `americasm-cli doctor` (`1 handling entries parsed (MYCAR); applied: no, ...`), but none are applied in game: this repo has no handling, carcols or weapon-stat natives or loader. The other types (layouts, audio, ...) are listed in the server log as not loaded yet.
 - `AddTextEntry` and `GetLabelText` work for labels your scripts add (as in `vehicle_names.lua` files).
+- Custom fonts: a `.gfx` font in `stream/` works as on FiveM: `RegisterFontFile('comic')`, then `SetTextFont(RegisterFontId('Comic Sans MS'))` (the font's own name). Fonts exported with Scaleform font compaction can't be read; their text shows in the default font.
+- `AddReplaceTexture` (swapping a texture of the game's own models) is not available yet: draw your image with `CreateRuntimeTextureFromImage` and `DrawSprite` instead.
 
 Players can check that custom content loading works on their machine with F8 `streamproof`.
 
