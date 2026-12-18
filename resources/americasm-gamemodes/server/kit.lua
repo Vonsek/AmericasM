@@ -842,17 +842,16 @@ function Kit.leave(pid, dropped)
         return true
     end
     if lobby.state == "running" then
-        local teamGone = false
-        if mode.teams then
-            local alive = {}
-            for p in pairs(lobby.players) do
-                if lobby.teams[p] then
-                    alive[lobby.teams[p]] = true
-                end
+        -- Only players in the round world play it: late joiners wait for the next round.
+        local playing, alive = 0, {}
+        for p in pairs(lobby.inWorld) do
+            playing = playing + 1
+            if lobby.teams[p] then
+                alive[lobby.teams[p]] = true
             end
-            teamGone = not (alive.red and alive.blue)
         end
-        if (left < 2 and mode.minPlayers >= 2) or teamGone then
+        local teamGone = mode.teams and not (alive.red and alive.blue)
+        if playing == 0 or (playing < 2 and mode.minPlayers >= 2) or teamGone then
             Kit.endRound(lobby)
             return true
         end
