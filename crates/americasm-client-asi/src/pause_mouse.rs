@@ -56,6 +56,31 @@ pub fn to_layout(x: f32, y: f32, w: f32, h: f32) -> Option<(f32, f32)> {
     Some(((x - ox) / scale, (y - oy) / scale))
 }
 
+/// Our "Report a bug" button on the pause menu's first screen, in layout pixels (x, y, w, h):
+/// bottom of the left rail, under the game's own entries. The overlay draws it
+/// ([`bug_button_rect`]) and a left click on it closes the menu and opens the `F8` console on a
+/// `bug ` line.
+pub const BUG_BUTTON: (f32, f32, f32, f32) = (64.0, 1890.0, 960.0, 110.0);
+
+/// [`BUG_BUTTON`] in a `w` x `h` surface (window or overlay canvas), letter-boxed like the menu.
+pub fn bug_button_rect(w: f32, h: f32) -> Option<(f32, f32, f32, f32)> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let scale = (w / LAYOUT_W).min(h / LAYOUT_H);
+    let (ox, oy) = ((w - LAYOUT_W * scale) / 2.0, (h - LAYOUT_H * scale) / 2.0);
+    let (x, y, bw, bh) = BUG_BUTTON;
+    Some((ox + x * scale, oy + y * scale, bw * scale, bh * scale))
+}
+
+/// The pointer is on the "Report a bug" button.
+pub fn on_bug_button(p: &Pointer) -> bool {
+    to_layout(p.x, p.y, p.w, p.h).is_some_and(|(lx, ly)| {
+        let (x, y, w, h) = BUG_BUTTON;
+        lx >= x && lx < x + w && ly >= y && ly < y + h
+    })
+}
+
 /// The entry row under a layout point, out of `rows`. The gap between two rows counts for the
 /// nearer one.
 pub fn row_at(lx: f32, ly: f32, rows: usize) -> Option<usize> {
@@ -250,6 +275,25 @@ impl PauseMouse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bug_button_is_below_the_entries_and_hit_in_window_pixels() {
+        // 1920x1080: layout scale 0.5, no letter-box.
+        let (x, y, w, h) = bug_button_rect(1920.0, 1080.0).unwrap();
+        assert_eq!((x, y, w, h), (32.0, 945.0, 480.0, 55.0));
+        let p = |px: f32, py: f32| Pointer {
+            x: px,
+            y: py,
+            w: 1920.0,
+            h: 1080.0,
+            ..Pointer::default()
+        };
+        assert!(on_bug_button(&p(100.0, 970.0)));
+        assert!(!on_bug_button(&p(100.0, 900.0)));
+        assert!(!on_bug_button(&p(600.0, 970.0)));
+        // Never over an entry row.
+        assert!(BUG_BUTTON.1 > ROW_Y + ROW_PITCH * (DEFAULT_ROWS as f32) + ROW_H);
+    }
 
     /// A 1920 x 1080 pointer at layout point (`lx`, `ly`).
     fn at(lx: f32, ly: f32, left: bool, right: bool) -> Option<Pointer> {

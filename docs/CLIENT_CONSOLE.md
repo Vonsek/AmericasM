@@ -51,7 +51,7 @@ Developer mode is on when either is true:
 | `cmdlist [filter]` | Commands, resource commands and variables. |
 | `clear` | Empties the console. |
 | `openlog` | Opens the client log in Notepad. |
-| `bug <what happened>` | Reports a bug to the developers: your line, a screenshot of the game (taken after the console closes), the server's name and the last 20 minutes of your game logs, anonymised (no name, IP or player ID). It becomes a GitHub issue. The "Report bug" button in the console's prompt bar starts the line for you. Sent in the background by `AmericasM.exe --send-bug-reports`; when that can't reach the internet, the launcher sends it on its next start. |
+| `bug <what happened>` | Reports a bug to the developers: your line, a screenshot of the game (taken after the console closes), the server's name and the last 20 minutes of your game logs, anonymised (no name, IP or player ID). It becomes a GitHub issue. The "Report bug" button in the console's prompt bar starts the line for you. So does "Report a bug" at the bottom of the pause menu's first screen (it closes the menu and opens the console). Sent in the background by `AmericasM.exe --send-bug-reports`; when that can't reach the internet, the launcher sends it on its next start. |
 | `connect <host>` | Joins a server (`host` or `host:port`). |
 | `disconnect` | Leaves the server and goes back to the server list. |
 | `quit [reason]` | Closes the game, telling the server the reason when you give one. |

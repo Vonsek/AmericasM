@@ -339,6 +339,36 @@ pub fn photo_mode_state() -> (bool, bool) {
 }
 
 /// Returns `true` while the game's native frontend / pause menu is active.
+/// When the `F8` console should open on a `bug ` line ("Report a bug" on the pause menu). It
+/// waits a moment, so the menu's B press goes through before the console takes the input.
+static BUG_PROMPT_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// "Report a bug" was clicked on the pause menu.
+pub fn request_bug_prompt() {
+    if let Ok(mut at) = BUG_PROMPT_AT.lock() {
+        *at = Some(std::time::Instant::now() + std::time::Duration::from_millis(400));
+    }
+}
+
+/// True once, when the console should open for a bug report.
+fn take_bug_prompt() -> bool {
+    let Ok(mut at) = BUG_PROMPT_AT.try_lock() else {
+        return false;
+    };
+    match *at {
+        Some(t) if std::time::Instant::now() >= t && !is_game_paused() => {
+            *at = None;
+            true
+        }
+        // The menu didn't close (the press was lost): give up after a few seconds.
+        Some(t) if t.elapsed() > std::time::Duration::from_secs(4) => {
+            *at = None;
+            false
+        }
+        _ => false,
+    }
+}
+
 pub fn is_game_paused() -> bool {
     GAME_PAUSED.load(Ordering::Acquire)
 }
@@ -2326,6 +2356,9 @@ mod d3d12_backend {
                     return true;
                 };
                 st.drain_messages();
+                if super::take_bug_prompt() {
+                    st.ui.open_bug_prompt();
+                }
                 st.ui.poll_directory_results();
                 // F8 console: sequences whose `wait` ended and commands binds produced.
                 let console_cmds = st.ui.tick_dev_console(std::time::Instant::now());
