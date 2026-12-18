@@ -9804,7 +9804,9 @@ impl Server {
         let mut affected = BTreeSet::new();
         let removed = if let Ok(ip) = target.parse::<IpAddr>() {
             for ban in self.bans.entries() {
-                if ban.ip.map(canonicalize_ip) == Some(canonicalize_ip(ip))
+                if ban
+                    .ip
+                    .is_some_and(|banned| crate::bans::same_ban_net(banned, ip))
                     && let Some(id) = &ban.identity_id
                 {
                     affected.insert(id.clone());
@@ -11909,6 +11911,10 @@ impl Server {
             return;
         }
 
+        // Scripts see the cleaned nickname. It can still change at join: `finalize_client_join`
+        // gives it a numeric suffix when it is reserved or already in use.
+        let nickname = sanitize_nickname(&nickname);
+
         // Dispatch `playerConnecting` deferral hook before finalizing join!
         let token = self.next_connecting_token;
         self.next_connecting_token = self.next_connecting_token.wrapping_add(1).max(1);
@@ -12260,21 +12266,48 @@ impl Server {
             return;
         };
 
-        let nickname = if nickname.trim().is_empty() {
+        let nickname = sanitize_nickname(&nickname);
+        let nickname = if nickname.is_empty() {
             format!("Player-{player_id}")
         } else {
             nickname
         };
+        let nickname = unique_nickname(nickname, |name| {
+            let name = nickname_key(name);
+            self.clients
+                .values()
+                .map(|c| c.nickname.as_str())
+                .chain(self.bots.values().map(|b| b.nickname.as_str()))
+                .any(|n| nickname_key(n) == name)
+        });
 
         let identity_id = pending.identity_id;
         let persisted_char = self
             .character_store
             .get(identity_id.as_str())
             .map(|r| r.appearance.clone());
+        // The Hello model goes through the same policy as character creation. The player is not
+        // in `clients` yet, so group permissions cannot be checked here: a locked group model is
+        // refused at join and can still be picked in the Creator. A refused model becomes 0
+        // (no model yet), the same as a client that sent none.
+        let hello_ped_model = if ped_model != 0
+            && let Some(reason) = self.character_model_refusal(player_id, ped_model)
+        {
+            tracing::warn!(
+                security_event = "hello_model_refused",
+                %player_id,
+                ped_model = format_args!("0x{ped_model:016x}"),
+                %reason,
+                "ignored Hello ped_model refused by the character model policy"
+            );
+            0
+        } else {
+            ped_model
+        };
         let effective_ped_model = persisted_char
             .as_ref()
             .filter(|a| a.ped_model != 0)
-            .map_or(ped_model, |a| a.ped_model);
+            .map_or(hello_ped_model, |a| a.ped_model);
 
         let initial_bucket =
             if self.config.isolate_character_creator_bucket && persisted_char.is_none() {
@@ -14453,6 +14486,19 @@ impl Server {
                     );
                     return;
                 }
+                // Same model policy as character creation: a refused model is neither stored
+                // nor broadcast, so the player keeps the current model. Server scripts change
+                // models through `apply_script_appearance`, not through this message.
+                if let Some(reason) = self.character_model_refusal(client_id, ped_model) {
+                    tracing::warn!(
+                        security_event = "set_model_refused",
+                        %client_id,
+                        ped_model = format_args!("0x{ped_model:016x}"),
+                        %reason,
+                        "rejected SetModel by the character model policy"
+                    );
+                    return;
+                }
                 if let Some(client) = self.clients.get_mut(&client_id) {
                     client.ped_model = ped_model;
                     client.latest_state.ped_model = ped_model;
@@ -14529,8 +14575,18 @@ impl Server {
                     self.apply_client_strike_action(client_id, "chat flood", action);
                     return;
                 }
-                let trimmed = message.trim();
-                if let Some(rest) = trimmed.strip_prefix('/') {
+                // Escapes and hidden characters never reach the log or other players, and an
+                // empty message is dropped.
+                let cleaned = strip_hidden_text(&message);
+                let trimmed = cleaned.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                // A command name must follow the slash directly: "/ foo" is chat, not `foo`.
+                if let Some(rest) = trimmed
+                    .strip_prefix('/')
+                    .filter(|rest| !rest.starts_with(char::is_whitespace))
+                {
                     let mut parts = rest.split_whitespace();
                     if let Some(cmd) = parts.next() {
                         let args: Vec<String> = parts.map(str::to_owned).collect();
@@ -14567,6 +14623,7 @@ impl Server {
                         return;
                     }
                 }
+                let message = trimmed.to_owned();
                 tracing::info!(%client_id, %sender_name, %message, "[Chat]");
                 let mut recipients: Vec<PlayerId> = self.clients.keys().collect();
                 self.player_blocks.filter_text_recipients(
@@ -19544,6 +19601,7 @@ impl Server {
         if !self.discover_global_bucket.allow(1.0, now) {
             return false;
         }
+        let ip = crate::security::ip_limit_key(ip);
         if self.discover_ip_buckets.len() >= 1024 && !self.discover_ip_buckets.contains_key(&ip) {
             self.discover_ip_buckets.retain(|_, (_, last)| {
                 now.saturating_duration_since(*last) < Duration::from_secs(60)
@@ -22000,6 +22058,137 @@ fn script_appearance_model_change(prev_model: u64, next_model: u64) -> Option<u6
     (next_model != prev_model).then_some(next_model)
 }
 
+/// Longest player nickname the server keeps, in characters.
+const MAX_NICKNAME_CHARS: usize = 32;
+
+/// Names the server itself speaks as; a player who asks for one gets a numbered variant.
+const RESERVED_NICKNAMES: [&str; 4] = ["System", "Server", "Console", "Admin"];
+
+/// Whether `c` is invisible or changes how the text around it reads: control characters, bidi
+/// embeddings, overrides, isolates and marks, zero-width characters and joiners, line and
+/// paragraph separators, the soft hyphen, interlinear annotation and tag characters.
+/// [`strip_hidden_text`] still keeps a joiner that sits between two visible characters.
+fn is_hidden_text_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
+/// `raw` without terminal escape sequences (CSI and OSC, whole) and without hidden characters
+/// ([`is_hidden_text_char`]), so player text cannot restyle a console or log, or read
+/// differently from what it is.
+fn strip_hidden_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        let csi = match c {
+            '\u{1B}' => match chars.next() {
+                Some('[') => true,
+                Some(']') => {
+                    // OSC runs to BEL or to ESC '\'.
+                    loop {
+                        match chars.next() {
+                            None | Some('\u{7}') => break,
+                            Some('\u{1B}') => {
+                                let _ = chars.next();
+                                break;
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            },
+            '\u{9B}' => true,
+            // Line breaks and tabs separate words: they become a space, not nothing.
+            '\n' | '\r' | '\t' => {
+                out.push(' ');
+                continue;
+            }
+            _ => false,
+        };
+        if csi {
+            // Parameters and intermediates up to the final byte (0x40..=0x7E).
+            for n in chars.by_ref() {
+                if ('\u{40}'..='\u{7E}').contains(&n) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if is_joiner(c) {
+            // ZWNJ and ZWJ shape some scripts (Persian names) and join emoji sequences: keep one
+            // only between two visible characters.
+            let visible = |ch: char| !ch.is_whitespace() && !is_hidden_text_char(ch);
+            if out.chars().next_back().is_some_and(visible)
+                && chars.clone().next().is_some_and(visible)
+            {
+                out.push(c);
+            }
+            continue;
+        }
+        if !is_hidden_text_char(c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Zero-width non-joiner and zero-width joiner.
+fn is_joiner(c: char) -> bool {
+    matches!(c, '\u{200C}' | '\u{200D}')
+}
+
+/// How two nicknames are compared for reserved names and duplicates: lower case, joiners
+/// ignored, so a joiner cannot make a lookalike of a taken name.
+fn nickname_key(name: &str) -> String {
+    name.chars().filter(|c| !is_joiner(*c)).collect::<String>().to_lowercase()
+}
+
+/// A client nickname as the server keeps it: hidden characters and escapes removed, trimmed and
+/// cut to [`MAX_NICKNAME_CHARS`]. May be empty; the caller picks the fallback.
+fn sanitize_nickname(raw: &str) -> String {
+    let cleaned = strip_hidden_text(raw);
+    let cut: String = cleaned.trim().chars().take(MAX_NICKNAME_CHARS).collect();
+    cut.trim_end().to_owned()
+}
+
+/// `base`, or `base-2`, `base-3`, ... (still within [`MAX_NICKNAME_CHARS`]) when `base` is a
+/// [`RESERVED_NICKNAMES`] entry or `taken` by a connected player. The reserved check uses
+/// [`nickname_key`]; `taken` should compare the same way.
+fn unique_nickname(base: String, taken: impl Fn(&str) -> bool) -> String {
+    let free = |name: &str| {
+        let key = nickname_key(name);
+        !RESERVED_NICKNAMES
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(&key))
+            && !taken(name)
+    };
+    if free(&base) {
+        return base;
+    }
+    (2u32..)
+        .map(|n| {
+            let suffix = format!("-{n}");
+            let keep = MAX_NICKNAME_CHARS.saturating_sub(suffix.len());
+            let head: String = base.chars().take(keep).collect();
+            format!("{}{suffix}", head.trim_end())
+        })
+        .find(|name| free(name))
+        .unwrap_or(base)
+}
+
 /// Sanitizes a client-reported `PlayerDied` event before bucket broadcast and Lua dispatch:
 /// enforces the sender's `player_id`, substitutes the server's last known position (falling back
 /// to finite client coords or `[0, 0, 0]`), and strips client-supplied `killer_id` / `weapon_hash`
@@ -23032,6 +23221,51 @@ fn format_resource_config_convar_value(val: &americasm_resources::ConfigValue) -
         clean.push(ch);
     }
     clean
+}
+
+#[cfg(test)]
+mod nickname_tests {
+    use super::{sanitize_nickname, strip_hidden_text, unique_nickname};
+
+    #[test]
+    fn nickname_drops_escapes_bidi_and_zero_width() {
+        assert_eq!(sanitize_nickname("  \u{1B}[31mRed\u{1B}[0m  "), "Red");
+        assert_eq!(sanitize_nickname("Bob\u{202E}nimdA"), "BobnimdA");
+        assert_eq!(sanitize_nickname("Ad\u{200B}m\u{FEFF}in"), "Admin");
+        // Joiners stay between visible characters only.
+        assert_eq!(sanitize_nickname("\u{645}\u{200C}\u{6CC}"), "\u{645}\u{200C}\u{6CC}");
+        assert_eq!(
+            strip_hidden_text("\u{1F468}\u{200D}\u{1F4BB}"),
+            "\u{1F468}\u{200D}\u{1F4BB}"
+        );
+        assert_eq!(sanitize_nickname("\u{200D}Neo\u{200C}"), "Neo");
+        assert_eq!(strip_hidden_text("a\u{200D} b"), "a b");
+        assert_eq!(strip_hidden_text("a\u{200D}\u{200D}b"), "a\u{200D}b");
+        assert_eq!(sanitize_nickname("a\nb\tc\u{7}"), "a b c");
+        assert_eq!(strip_hidden_text("one\r\ntwo"), "one  two");
+        assert_eq!(sanitize_nickname("\u{1B}]0;title\u{7}Neo"), "Neo");
+        assert_eq!(sanitize_nickname(" \u{2066}\u{200B} "), "");
+        assert_eq!(sanitize_nickname("Ana María"), "Ana María");
+        let long = "x".repeat(100);
+        assert_eq!(sanitize_nickname(&long).chars().count(), 32);
+        assert_eq!(strip_hidden_text("\u{9B}2Jok"), "ok");
+    }
+
+    #[test]
+    fn nickname_reserved_and_taken_names_get_a_suffix() {
+        let none = |_: &str| false;
+        assert_eq!(unique_nickname("Rosa".to_owned(), none), "Rosa");
+        assert_eq!(unique_nickname("admin".to_owned(), none), "admin-2");
+        assert_eq!(unique_nickname("SYSTEM".to_owned(), none), "SYSTEM-2");
+        assert_eq!(unique_nickname("Ad\u{200D}min".to_owned(), none), "Ad\u{200D}min-2");
+        let taken = |n: &str| ["rosa", "rosa-2"].contains(&n.to_lowercase().as_str());
+        assert_eq!(unique_nickname("Rosa".to_owned(), taken), "Rosa-3");
+        let long = "y".repeat(32);
+        let long_taken = |n: &str| n == long;
+        let renamed = unique_nickname(long.clone(), long_taken);
+        assert_eq!(renamed.chars().count(), 32);
+        assert!(renamed.ends_with("-2"));
+    }
 }
 
 #[cfg(test)]
@@ -26002,6 +26236,37 @@ mod tests {
     }
 
     #[test]
+    fn set_model_refused_by_character_policy_is_not_stored() {
+        use americasm_proto::ped_catalog::CREATOR_BODIES;
+        let mut server = review_server();
+        let (pid, _c1) = review_connect(&mut server);
+        // The Hello model 1 is not a player body, so the join keeps no model.
+        assert_eq!(server.clients.get(&pid).unwrap().ped_model, 0);
+        let now = server.started_at + Duration::from_secs(1);
+        server.handle_client_reliable(
+            pid,
+            ReliableMsg::SetModel {
+                player_id: pid,
+                ped_model: 0xdead_beef_cafe_babe,
+            },
+            now,
+        );
+        assert_eq!(server.clients.get(&pid).unwrap().ped_model, 0);
+        server.handle_client_reliable(
+            pid,
+            ReliableMsg::SetModel {
+                player_id: pid,
+                ped_model: CREATOR_BODIES[2],
+            },
+            now + Duration::from_secs(1),
+        );
+        let c = server.clients.get(&pid).unwrap();
+        assert_eq!(c.ped_model, CREATOR_BODIES[2]);
+        assert_eq!(c.latest_state.ped_model, CREATOR_BODIES[2]);
+        server.shutdown();
+    }
+
+    #[test]
     fn b09_stale_player_died_after_revive_is_rejected_by_life_generation() {
         let mut server = review_server();
         server.sp_switches.server_controls_respawn = false;
@@ -28578,6 +28843,48 @@ mod tests {
         assert!(server.scratch_resends.is_empty(), "poll refilled the budget");
         server.step(server.next_broadcast_at());
         assert_eq!(server.scratch_resends.len(), 3);
+    }
+
+    #[test]
+    fn servernet_chat_is_cleaned_and_empty_or_spaced_slash_is_not_a_command() {
+        use americasm_proto::ClientEvent;
+        let mut server = review_server();
+        let (sender, mut sender_cli) = review_connect(&mut server);
+        let (_peer, mut peer_cli) = review_connect(&mut server);
+        servernet_pump(&mut server, &mut [&mut sender_cli, &mut peer_cli]);
+        let _ = peer_cli.poll();
+        for (i, text) in ["  \u{1B}[31mhi\u{202E}  ", " \u{200B}\t ", "/ foo"]
+            .into_iter()
+            .enumerate()
+        {
+            server.handle_client_reliable(
+                sender,
+                ReliableMsg::Chat {
+                    sender_id: sender,
+                    sender_name: String::new(),
+                    message: text.to_owned(),
+                },
+                Instant::now() + Duration::from_secs(5 * i as u64),
+            );
+        }
+        let mut seen = Vec::new();
+        let until = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < until {
+            server.step(Instant::now());
+            let _ = sender_cli.poll();
+            for ev in peer_cli.poll().events {
+                if let ClientEvent::Chat {
+                    sender_id, message, ..
+                } = ev
+                    && sender_id == sender
+                {
+                    seen.push(message);
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(seen, vec!["hi".to_owned(), "/ foo".to_owned()]);
+        server.shutdown();
     }
 
     #[test]
