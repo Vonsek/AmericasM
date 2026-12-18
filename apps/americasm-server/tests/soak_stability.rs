@@ -2353,7 +2353,7 @@ fn soak_wan_5pct_loss_jitter_and_reordering() {
         c.connect(
             &proxy.client_endpoint(i),
             format!("WanPlayer{i:02}"),
-            PED_MODEL_BASE + i as u64,
+            americasm_proto::ped_catalog::CREATOR_BODIES[i % 4],
         )
         .expect("start WAN LMP2 connect");
     }
@@ -2594,8 +2594,12 @@ fn soak_32_clients_wan_3pct_loss_100ms_rtt_jitter_reordering_and_nat_rebind() {
             .expect("generate identity");
         c.set_identity(ident);
         let ep = proxy.client_endpoint(i).expect("proxy endpoint");
-        c.connect(&ep, format!("W32_{i:02}"), PED_MODEL_BASE + i as u64)
-            .expect("start 32p WAN LMP2 connect");
+        c.connect(
+            &ep,
+            format!("W32_{i:02}"),
+            americasm_proto::ped_catalog::CREATOR_BODIES[i % 4],
+        )
+        .expect("start 32p WAN LMP2 connect");
     }
 
     // Phase 1: Establish all 32 LMP2 AEAD sessions through 3% loss + 100ms RTT + ±20ms jitter.
