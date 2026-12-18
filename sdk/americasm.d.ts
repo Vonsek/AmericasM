@@ -1271,6 +1271,34 @@ declare function GetResourceMetadata(resource: string, key: string, index?: numb
 declare function GetNumResourceMetadata(resource: string, key: string): number;
 
 /**
+ * [shared] Every command loaded resources registered with `RegisterCommand`, as `{ resource = ..., name = ... }` rows.
+ */
+declare function GetRegisteredCommands(): Record<string, any>;
+
+/**
+ * [shared] The command names one resource registered with `RegisterCommand` (empty list when none).
+ * @param resource Resource name.
+ */
+declare function GetResourceCommands(resource: string): string[];
+
+/**
+ * [shared] The keys a state bag holds right now, sorted. `bagName` is `global`, `player:<id>` or `entity:<netId>`, as `GetStateBag` takes it.
+ * @param bagName State bag name.
+ */
+declare function GetStateBagKeys(bagName: string): string[];
+
+/**
+ * [shared] How many resources are loaded on this side, the calling resource included.
+ */
+declare function GetNumResources(): number;
+
+/**
+ * [shared] The name of the loaded resource at `index` (from 0, sorted by name), or nil past the end.
+ * @param index Position from 0 to `GetNumResources() - 1`.
+ */
+declare function GetResourceByFindIndex(index: number): string | null;
+
+/**
  * [server] Returns one identifier of a connected player, or nil. Without `index` it is the verified persistent Ed25519 `cta:<hex>` identity; with it, entry `index` (from 0) of `GetPlayerIdentifiers`.
  * @param playerId Connected player ID (`1..=65535`); a numeric string is accepted.
  * @param index Optional 0-based index into the player's identifiers.

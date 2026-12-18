@@ -491,3 +491,75 @@ assert(GetResourceMetadata("mylib", "version", 1) == nil, "index past the end")
     let _ = fs::remove_dir_all(d1);
     let _ = fs::remove_dir_all(d2);
 }
+
+#[test]
+fn resources_can_be_listed_by_index() {
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, config());
+    let (d1, lib) = make("list", "alpha", "", &[]);
+    rt.load_resource(&lib, &host).unwrap();
+    let (d2, user) = make(
+        "list",
+        "beta",
+        r#"
+assert(GetNumResources() == 2, "count " .. tostring(GetNumResources()))
+assert(GetResourceByFindIndex(0) == "alpha", "first")
+assert(GetResourceByFindIndex(1) == "beta", "own, second")
+assert(GetResourceByFindIndex(2) == nil, "past the end")
+assert(GetResourceByFindIndex(-1) == nil, "negative")
+"#,
+        &[],
+    );
+    rt.load_resource(&user, &host).unwrap();
+    let _ = fs::remove_dir_all(d1);
+    let _ = fs::remove_dir_all(d2);
+}
+
+#[test]
+fn registered_commands_are_listed_per_resource() {
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, config());
+    let (d1, a) = make("cmds", "alpha", r#"RegisterCommand("hello", function() end, false)"#, &[]);
+    rt.load_resource(&a, &host).unwrap();
+    let (d2, b) = make(
+        "cmds",
+        "beta",
+        r#"
+RegisterCommand("zap", function() end, false)
+local mine = GetResourceCommands("beta")
+assert(#mine == 1 and mine[1] == "zap", "own commands")
+assert(GetResourceCommands("alpha")[1] == "hello", "other resource")
+assert(#GetResourceCommands("nope") == 0, "unknown resource")
+local seen = {}
+for _, c in ipairs(GetRegisteredCommands()) do seen[c.resource .. ":" .. c.name] = true end
+assert(seen["alpha:hello"] and seen["beta:zap"], "listed with resource")
+"#,
+        &[],
+    );
+    rt.load_resource(&b, &host).unwrap();
+    rt.unload_resource("alpha").unwrap();
+    let _ = fs::remove_dir_all(d1);
+    let _ = fs::remove_dir_all(d2);
+}
+
+#[test]
+fn state_bag_keys_list_what_a_bag_holds() {
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, config());
+    let (d, r) = make(
+        "bagkeys",
+        "bags",
+        r#"
+assert(#GetStateBagKeys("global") == 0, "empty bag")
+SetStateBag("global", "zeta", 1, true)
+SetStateBag("global", "alpha", "x", true)
+local keys = GetStateBagKeys("global")
+assert(#keys == 2 and keys[1] == "alpha" and keys[2] == "zeta", "sorted keys")
+SetStateBag("global", "alpha", nil, true)
+assert(#GetStateBagKeys("global") == 1, "removed key is gone")
+"#,
+        &[],
+    );
+    rt.load_resource(&r, &host).unwrap();
+    let _ = fs::remove_dir_all(d);
+}
