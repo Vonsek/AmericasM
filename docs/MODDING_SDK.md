@@ -281,7 +281,7 @@ setTick(async () => { await Wait(1000); });
 - TypeScript: see [TypeScript on Node](#typescript-on-node) below.
 - `console.log` writes to the server console with the resource name. Uncaught errors are logged and do not stop the server.
 - Calls into the server from a timer, an HTTP reply or a promise are answered on the resource's next tick, so a burst of calls costs one tick. Calls inside an event handler or export are answered at once.
-- To use `exports.oxmysql` from JavaScript, add `server = ["@americasm-mysql/lib/MySQL.lua"]` under `[imports]` and `db = true` under `[capabilities]`, then use the callback forms (`exports.oxmysql.query(sql, params, cb)`).
+- To use `exports.oxmysql` from JavaScript, add `server = ["@americasm-mysql/lib/MySQL.lua"]` under `[imports]` and `db = true` under `[capabilities]`, then use the callback form (`exports.oxmysql.query(sql, params, cb)`) or the result form (`exports.oxmysql.querySync(sql, params)` or `query_async`), which returns the rows at once; a function with two results, such as `getState`, gives an array. `exports['mysql-async']` (`mysql_fetch_all`, ...) and `exports.ghmattimysql` (`execute`, `executeSync`, ...) work the same way. These live on the `exports` table of the importing resource: they are not registered exports, so another resource cannot reach them through it. `sdk.json` lists them under `importExports`, the `lib` and `MySQL` imports under `imports`, and the functions that `americasm-compat-fivem` adds (and the engine's function list does not already have) under `compat`.
 - Only the resource's script files are checked against the manifest's hashes. Node loads the rest (npm packages, files it `require`s) from disk as they are.
 
 ### TypeScript on Node

@@ -484,3 +484,76 @@ exports('missingResource', () => message(() => exports.ghost.fn()));
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Issue #312: a Node resource that imports `MySQL.lua` can use the `oxmysql`, `mysql-async` and
+/// `ghmattimysql` exports it adds. The callback forms answer on a later tick; the `Sync` and
+/// `_async` forms give the result at once, and a function with two results gives an array.
+#[test]
+fn node_resource_uses_the_mysql_exports_that_mysql_lua_adds() {
+    let Some(node) = node_or_skip() else { return };
+    let root = std::env::temp_dir().join(format!("americasm_node_mysqlx_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let mysql = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../resources/americasm-mysql/lib/MySQL.lua"
+    );
+    let mysql = fs::read_to_string(mysql).unwrap();
+    let items = make_resource(
+        &root.join("items"),
+        "items",
+        &[
+            ("lib/MySQL.lua", &mysql),
+            (
+                "server/main.js",
+                r#"
+let later = null;
+exports('sync', () => exports.oxmysql.querySync('SELECT name FROM items'));
+exports('asyncName', () => exports.oxmysql.query_async('SELECT name FROM items'));
+exports('ghmatti', () => exports.ghmattimysql.executeSync('SELECT name FROM items'));
+exports('state', () => exports.oxmysql.getState());
+exports('startCallback', () => {
+  exports['mysql-async'].mysql_fetch_all('SELECT name FROM items', [], (rows) => { later = rows; });
+  return later;
+});
+exports('later', () => later);
+"#,
+            ),
+        ],
+        &["lib/MySQL.lua", "server/main.js"],
+    );
+    let host = InMemoryHostApi::new();
+    host.set_db_bridge(Some(Arc::new(OneRowDb)));
+    let config = LuaSandboxConfig {
+        hard_budget_us: 200_000,
+        ..LuaSandboxConfig::default()
+    };
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, config);
+    rt.set_node_loader(Some(Arc::new(NodeLoader { node })));
+    rt.load_resource(&items, &host)
+        .unwrap_or_else(|e| panic!("load: {e}"));
+    let want = ScriptValue::Array(vec![map(&[("name", s("Medkit"))])]);
+    for name in ["sync", "asyncName", "ghmatti"] {
+        assert_eq!(
+            rt.call_export("items", name, vec![], &host)
+                .unwrap_or_else(|e| panic!("{name}: {e}")),
+            want,
+            "{name}"
+        );
+    }
+    // `getState` has two results (state, message): Node gets an array.
+    let state = rt.call_export("items", "state", vec![], &host).unwrap();
+    assert!(matches!(state, ScriptValue::Array(_)), "{state:?}");
+    assert_eq!(
+        rt.call_export("items", "startCallback", vec![], &host).unwrap(),
+        ScriptValue::Null
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut got = ScriptValue::Null;
+    while Instant::now() < deadline && got == ScriptValue::Null {
+        rt.tick(16, &host).unwrap();
+        got = rt.call_export("items", "later", vec![], &host).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(got, want);
+    let _ = fs::remove_dir_all(&root);
+}

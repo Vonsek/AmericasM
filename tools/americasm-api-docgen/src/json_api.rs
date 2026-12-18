@@ -21,7 +21,8 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// `schemaRevision` counts these additions.
 /// Revision 3: `runtimes` on each function and the `nodeGlobals` list. Revision 4: the
 /// `pageMessages` and `pageGlobals` lists. Revision 5: `scope`, `otherSide`, `resultCount` and
-/// `callerReceives` on each resource export, and the `scriptGlobals` list.
+/// `callerReceives` on each resource export; the `scriptGlobals`, `imports`, `importExports`
+/// and `compat` sections.
 pub const SCHEMA_REVISION: u32 = 5;
 
 /// `returnValues` entries for a `returns` string, with names and table types where known.
@@ -262,6 +263,7 @@ pub fn render_json(
             })
         })
         .collect();
+    let natives_ref = natives;
     let natives: Vec<Value> = natives
         .iter()
         .map(|n| {
@@ -325,6 +327,9 @@ pub fn render_json(
         })
         .collect();
     let script_globals = crate::script_api::script_globals();
+    let imports = crate::script_api::imports();
+    let import_exports = crate::script_api::import_exports();
+    let compat = crate::script_api::compat(entries, natives_ref);
     let sdk: serde_json::Map<String, Value> = SDK_FILES
         .iter()
         .map(|(key, path)| {
@@ -351,6 +356,9 @@ pub fn render_json(
             "pageMessages": page_messages.len(),
             "pageGlobals": page_globals.len(),
             "scriptGlobals": script_globals.len(),
+            "imports": imports.len(),
+            "importExports": import_exports.len(),
+            "compatFunctions": compat["functions"].as_array().map_or(0, Vec::len),
         },
         "sdk": sdk,
         "types": types_json(),
@@ -362,6 +370,9 @@ pub fn render_json(
         "pageMessages": page_messages,
         "pageGlobals": page_globals,
         "scriptGlobals": script_globals,
+        "imports": imports,
+        "importExports": import_exports,
+        "compat": compat,
     });
     let mut out = serde_json::to_string_pretty(&doc).expect("JSON values always serialize");
     out.push('\n');
@@ -614,9 +625,15 @@ mod tests {
         assert_eq!(by("server", "Same")["callerReceives"]["node"]["kind"], "value");
         assert_eq!(by("server", "Nothing")["callerReceives"]["lua"]["kind"], "none");
         assert_eq!(by("server", "Nothing")["resultCount"], 0);
+        // The new sections.
         let globals = v["scriptGlobals"].as_array().unwrap();
         assert_eq!(v["counts"]["scriptGlobals"], globals.len());
         assert!(globals.iter().any(|g| g["name"] == "exports"));
+        assert_eq!(v["imports"][0]["name"], "lib");
+        assert_eq!(v["imports"][1]["name"], "MySQL");
+        assert_eq!(v["importExports"].as_array().unwrap().len(), 3);
+        assert_eq!(v["compat"]["resource"], "americasm-compat-fivem");
+        assert!(!v["compat"]["functions"].as_array().unwrap().is_empty());
     }
 
     #[test]
