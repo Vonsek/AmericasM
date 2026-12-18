@@ -8,11 +8,17 @@ const js = source.split('pub const BUILTIN_PANEL_JS: &str = r#"')[1].split('"#;'
 function actions(calls) {
   const part = js.slice(js.indexOf("  function stoppedResources("), js.indexOf("  // #290:"));
   assert.ok(part.includes("function stoppedResources("));
-  return vm.runInNewContext(part + "\n({stoppedResources,resourceAction})", {
+  return vm.runInNewContext(part + "\n({stoppedResources,resourceAction,packageLabel})", {
     api: async (method, path, body) => { calls.push([method, path, body.resource]); return {ok:true}; },
     appendLog: text => calls.push(text), refresh() {}
   });
 }
+test("display names stay compatible with old servers and retain dependency constraints", () => {
+  const {packageLabel} = actions([]);
+  assert.equal(packageLabel("bank", {}), "bank");
+  assert.equal(packageLabel("bank", {bank:{version:"1.5.0",dependencies:["core >=1.0.0","db"]}}),
+    "bank · 1.5.0 · Requires core >=1.0.0, db");
+});
 test("only stopped resources have a start action, including those absent from live metrics", () => {
   const {stoppedResources} = actions([]);
   const data = {running:["running","new"], discovered:["stopped","running","old","new","old","",null]};

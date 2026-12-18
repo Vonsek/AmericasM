@@ -7012,6 +7012,13 @@ impl Server {
                     .keys()
                     .map(|k| format!(r#""{}""#, escape_json_str(k)))
                     .collect();
+                let packages: serde_json::Map<_, _> = self
+                    .resource_mgr
+                    .catalog()
+                    .discovered()
+                    .iter()
+                    .map(|(name, bundle)| (name.clone(), admin_package_details(&bundle.manifest)))
+                    .collect();
                 let metrics: Vec<String> = running_names
                     .iter()
                     .filter_map(|k| {
@@ -7029,10 +7036,11 @@ impl Server {
                 (
                     200,
                     format!(
-                        r#"{{"running":[{}],"discovered":[{}],"metrics":[{}]}}"#,
+                        r#"{{"running":[{}],"discovered":[{}],"metrics":[{}],"packages":{}}}"#,
                         running.join(","),
                         discovered.join(","),
                         metrics.join(","),
+                        serde_json::Value::Object(packages),
                     ),
                 )
             }
@@ -22987,6 +22995,12 @@ fn send_resends_and_acks_chunk(
     sent
 }
 
+fn admin_package_details(manifest: &americasm_resources::ResourceManifest) -> serde_json::Value {
+    let resource = &manifest.resource;
+    let dependencies: Vec<_> = resource.dependencies.iter().map(ToString::to_string).collect();
+    serde_json::json!({"version": resource.version, "dependencies": dependencies})
+}
+
 fn escape_json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -23424,6 +23438,20 @@ mod chat_name_tests {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn admin_package_details_preserve_declared_dependency_constraints() {
+        let manifest = americasm_resources::parse_resource_toml(
+            r#"[resource]
+name = "bank"
+version = "1.5.0"
+dependencies = ["core >=1.0.0", "db"]
+"#,
+        ).unwrap();
+        let package = super::admin_package_details(&manifest);
+        assert_eq!(package["version"], "1.5.0");
+        assert_eq!(package["dependencies"], serde_json::json!(["core >=1.0.0", "db"]));
+    }
+
     #[test]
     fn hot_reload_notice_fits_the_event_encoder_at_the_payload_limit() {
         use super::{Server, EVENT_RESOURCE_HOT_RELOAD};

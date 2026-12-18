@@ -6295,6 +6295,13 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       name => typeof name === "string" && name.length > 0 && !active.has(name)
     ).sort();
   }
+  function packageLabel(name, packages) {
+    if (!packages || !Object.hasOwn(packages, name)) return name;
+    const info = packages[name];
+    if (!info || typeof info.version !== "string") return name;
+    const deps = Array.isArray(info.dependencies) ? info.dependencies : [];
+    return name + " · " + info.version + (deps.length ? " · Requires " + deps.join(", ") : "");
+  }
   async function resourceAction(action, name, btn) {
     btn.disabled = true;
     const r = await api("POST", "/v1/resource/" + action, { resource: name });
@@ -6392,11 +6399,12 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       el("k-tick").textContent = String(rm.data.tick_rate_hz || 25) + " Hz · " + Number(rm.data.tick_ema_us || 0).toFixed(1) + " us";
       const ent = Number(rm.data.active_vehicles || 0) + Number(rm.data.active_world_props || 0) + Number(rm.data.active_server_peds || 0);
       el("k-ent").textContent = String(ent);
+      const packages = catalog.ok && catalog.data ? catalog.data.packages : null;
       const tbody = el("resmon-rows");
       const rows = [];
       for (const r of (rm.data.resources || [])) {
         const tr = document.createElement("tr");
-        const cols = [r.name, Number(r.avg_us || 0).toFixed(1), String(r.peak_us || 0), Number(r.memory_kb || 0).toFixed(1), String(r.handles || 0), r.status || "running"];
+        const cols = [packageLabel(r.name, packages), Number(r.avg_us || 0).toFixed(1), String(r.peak_us || 0), Number(r.memory_kb || 0).toFixed(1), String(r.handles || 0), r.status || "running"];
         for (const c of cols) { const td = document.createElement("td"); td.textContent = String(c); tr.appendChild(td); }
         const tdA = document.createElement("td");
         tdA.className = "cell-actions";
@@ -6426,7 +6434,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       }
       for (const name of stoppedResources(catalog.ok && catalog.data, rm.data.resources || [])) {
         const tr = document.createElement("tr");
-        for (const value of [name, "—", "—", "—", "—", "stopped"]) {
+        for (const value of [packageLabel(name, packages), "—", "—", "—", "—", "stopped"]) {
           tr.insertCell().textContent = value;
         }
         const cell = tr.insertCell();
