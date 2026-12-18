@@ -302,6 +302,34 @@ struct FrameRuntime {
 /// load later: at most this many, the newest of each `type` / `action`.
 const MAX_BROADCAST_REPLAY: usize = 32;
 
+/// Logs once per 10 s per `what` that the oldest NUI messages were dropped because a queue is
+/// full, naming the limit (4.0 R3: never drop silently).
+fn warn_nui_drop(what: &'static str, limit: usize) {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static LAST: OnceLock<Mutex<HashMap<&'static str, (Instant, u32)>>> = OnceLock::new();
+    let mut map = LAST
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let entry = map.entry(what).or_insert((now - Duration::from_secs(60), 0));
+    if now.duration_since(entry.0) < Duration::from_secs(10) {
+        entry.1 = entry.1.saturating_add(1);
+        return;
+    }
+    let more = std::mem::take(&mut entry.1);
+    entry.0 = now;
+    tracing::warn!(
+        what,
+        limit,
+        more_since_last_warning = more,
+        "SCRIPT DROP: the oldest {what} were dropped because {limit} are already waiting; slow down or send fewer"
+    );
+}
+
+
 /// Callback handler signature for `RegisterNuiCallback`.
 pub type NuiCallbackFn = Arc<dyn Fn(&str) -> Result<String, NuiError> + Send + Sync>;
 
@@ -1373,6 +1401,9 @@ impl NuiManager {
     /// Enqueues an outbound JSON message (`SendNUIMessage`) delivered to the NUI page.
     pub fn send_nui_message(&mut self, json_payload: &str) -> Result<(), NuiError> {
         validate_nui_json_payload(json_payload)?;
+        if self.outbound_messages.len() >= MAX_OUTBOUND_QUEUE {
+            warn_nui_drop("NUI messages to the page", MAX_OUTBOUND_QUEUE);
+        }
         while self.outbound_messages.len() >= MAX_OUTBOUND_QUEUE {
             self.outbound_messages.pop_front();
         }
@@ -1533,10 +1564,16 @@ impl NuiManager {
         json_payload: &str,
     ) -> Result<(), NuiError> {
         validate_nui_json_payload(json_payload)?;
+        if self.outbound_messages.len() >= MAX_OUTBOUND_QUEUE {
+            warn_nui_drop("NUI messages to the page", MAX_OUTBOUND_QUEUE);
+        }
         while self.outbound_messages.len() >= MAX_OUTBOUND_QUEUE {
             self.outbound_messages.pop_front();
         }
         self.outbound_messages.push_back(json_payload.to_owned());
+        if self.outbound_resource_messages.len() >= MAX_OUTBOUND_QUEUE {
+            warn_nui_drop("NUI messages to the page", MAX_OUTBOUND_QUEUE);
+        }
         while self.outbound_resource_messages.len() >= MAX_OUTBOUND_QUEUE {
             self.outbound_resource_messages.pop_front();
         }
@@ -1574,6 +1611,9 @@ impl NuiManager {
             return Err(NuiError::InvalidPayload(
                 "rejected potential XSS/script injection in NUI callback payload".to_owned(),
             ));
+        }
+        if self.inbound_queue.len() >= MAX_INBOUND_QUEUE {
+            warn_nui_drop("NUI callbacks from the page", MAX_INBOUND_QUEUE);
         }
         while self.inbound_queue.len() >= MAX_INBOUND_QUEUE {
             self.inbound_queue.pop_front();

@@ -269,6 +269,7 @@ dependencies = [
  "americasm-resources",
  "serde_json",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]

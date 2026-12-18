@@ -47,7 +47,7 @@ pub use index::{
 };
 pub use manifest::{
     CURRENT_API_VERSION, CapabilitiesManifest, DEFAULT_API_VERSION, DependencySpec,
-    ExportSignatureDoc, ExportsManifest, ImportsManifest, NuiLayer, NuiManifest,
+    ExportSignatureDoc, ExportsManifest, ImportsManifest, NuiLayer, NuiManifest, PlatformConstraint,
     ResourceCapability, ResourceManifest, ResourceMeta, ScriptsManifest, Semver, SemverComparator,
     SemverOp, SemverReq, StreamManifest, TypeCheck, TypeScriptManifest, parse_import_spec,
     parse_resource_toml, resolve_confined_path, validate_relative_path, validate_resource_name,

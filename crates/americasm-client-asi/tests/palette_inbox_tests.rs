@@ -818,6 +818,7 @@ fn f01_client_lua_palette_bridge_loads_and_tracks_lifecycle_in_real_lua_vm() {
                 description: "Command Palette Lua Bridge test".to_owned(),
                 dependencies: vec![],
                 provides: vec![],
+                platform: vec![],
             },
             capabilities: CapabilitiesManifest::default(),
             scripts: ScriptsManifest {

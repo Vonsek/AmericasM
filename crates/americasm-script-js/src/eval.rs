@@ -50,16 +50,16 @@ pub struct JsSandboxConfig {
     pub step_budget: u64,
     /// Soft time budget in microseconds reported in watchdog errors.
     pub hard_budget_us: u64,
-    /// Hard memory ceiling per VM in bytes (default `16 MiB`).
+    /// Hard memory ceiling per VM in bytes (default `256 MiB`).
     pub max_memory_bytes: usize,
 }
 
 impl Default for JsSandboxConfig {
     fn default() -> Self {
         Self {
-            step_budget: 100_000,
-            hard_budget_us: 2_000,
-            max_memory_bytes: 16 * 1024 * 1024,
+            step_budget: 20_000_000,
+            hard_budget_us: 5_000_000,
+            max_memory_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -277,6 +277,8 @@ pub struct JsResourceVm {
     pub net_events: BTreeMap<String, Vec<JsFunc>>,
     pub typed_net_events: BTreeMap<String, Vec<JsFunc>>,
     pub local_events: BTreeMap<String, Vec<JsFunc>>,
+    /// Set by `CancelEvent()`; the runtime clears it before each event and reads it after.
+    pub event_canceled: bool,
     pub exports: BTreeMap<String, JsFunc>,
     pub typed_events: TypedEventsManifest,
     steps_used: u64,
@@ -320,6 +322,7 @@ impl JsResourceVm {
             net_events: BTreeMap::new(),
             typed_net_events: BTreeMap::new(),
             local_events: BTreeMap::new(),
+            event_canceled: false,
             exports: BTreeMap::new(),
             typed_events: TypedEventsManifest::default(),
             steps_used: 0,
@@ -1420,6 +1423,11 @@ impl JsResourceVm {
                     return Ok(self.builtin_clear_timer(&args));
                 }
                 "GetCurrentResourceName" => return Ok(JsValue::Str(self.resource.as_str().into())),
+                "CancelEvent" => {
+                    self.event_canceled = true;
+                    return Ok(JsValue::Null);
+                }
+                "WasEventCanceled" => return Ok(JsValue::Bool(self.event_canceled)),
                 "RegisterNetEvent" => return self.builtin_register_event(args, true),
                 "SetNetEventRateLimit" => {
                     return self.builtin_set_net_event_rate_limit(args, host);

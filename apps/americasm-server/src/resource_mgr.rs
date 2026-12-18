@@ -280,8 +280,20 @@ impl americasm_script_lua::AssemblyLoader for NodeAllowList {
 }
 
 /// Manages discovered/running server resources and their sandboxed Lua 5.4, JS, and WASM VMs.
+/// Where a resource is in its lifecycle (4.0 E7). `Starting` and `Stopping` are only seen while a
+/// start or stop is running, for example from a script event handler.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ResourceLifecycle {
+    Stopped,
+    Starting,
+    Started,
+    Stopping,
+}
+
 pub struct ResourceManager {
     catalog: ResourceCatalog,
+    /// Resources that are not simply Started or Stopped right now.
+    lifecycle: HashMap<String, ResourceLifecycle>,
     runtime: LuaScriptRuntime,
     /// Fraction of a millisecond left after the last tick, in units of 1 / tick_rate_hz.
     script_ms_remainder: u32,
@@ -347,6 +359,7 @@ impl ResourceManager {
             resource_runtimes: HashMap::new(),
             host,
             require_signed_resources: false,
+            lifecycle: HashMap::new(),
             trusted_signing_pubkeys: Vec::new(),
             signed_version_floor: BTreeMap::new(),
             signed_version_floor_path: None,
@@ -765,6 +778,20 @@ impl ResourceManager {
     }
 
     /// Validate without advancing the floor for a group that may still fail to start.
+    /// Refuses a resource whose `/server:<min>` dependency this server does not meet.
+    fn check_platform_constraints(&self, bundle: &ResourceBundle) -> Result<(), ScriptError> {
+        let Ok(server) = Semver::parse(env!("CARGO_PKG_VERSION")) else {
+            return Ok(());
+        };
+        match bundle.manifest.resource.platform_mismatch(server, None) {
+            Some(message) => Err(ScriptError::Runtime {
+                resource: bundle.name().to_owned(),
+                message,
+            }),
+            None => Ok(()),
+        }
+    }
+
     fn check_version_floor(&self, name: &str, version: &str) -> Result<(), ScriptError> {
         if !self.require_signed_resources {
             return Ok(());
@@ -1059,6 +1086,23 @@ impl ResourceManager {
 
     /// Starts missing dependencies in topological order, publishing only a successful group.
     pub fn start(&mut self, name: &str) -> Result<Vec<String>, ScriptError> {
+        let result = self.start_inner(name);
+        // A failed start leaves nothing in `Starting`; a successful one is Started.
+        self.lifecycle
+            .retain(|_, state| *state != ResourceLifecycle::Starting);
+        result
+    }
+
+    /// The lifecycle state of `name`.
+    pub fn lifecycle(&self, name: &str) -> ResourceLifecycle {
+        match self.lifecycle.get(name) {
+            Some(state) => *state,
+            None if self.catalog.is_running(name) => ResourceLifecycle::Started,
+            None => ResourceLifecycle::Stopped,
+        }
+    }
+
+    fn start_inner(&mut self, name: &str) -> Result<Vec<String>, ScriptError> {
         if !self.catalog.discovered().contains_key(name) {
             let _ = self.catalog.refresh();
         }
@@ -1068,10 +1112,40 @@ impl ResourceManager {
             self.check_db_namespace_unique(rname)?;
             self.verify_bundle_signature(bundle, rname)?;
             self.check_version_floor(rname, &bundle.manifest.resource.version)?;
+            self.check_platform_constraints(bundle)?;
             detect_resource_runtime(bundle, &self.node_resources)?;
         }
 
         let mut started_names = Vec::with_capacity(staged.bundles().len());
+        for bundle in staged.bundles() {
+            let rname = bundle.name().to_owned();
+            self.lifecycle
+                .insert(rname.clone(), ResourceLifecycle::Starting);
+            // Any running Lua resource may veto the start with CancelEvent() (FiveM parity).
+            let starting_ev = ScriptEvent {
+                name: "onResourceStarting".to_owned(),
+                source: None,
+                args: vec![ScriptValue::Str(rname.clone())],
+            };
+            let lua_vetoed = matches!(
+                self.runtime
+                    .dispatch_event_cancellable_detailed(&starting_ev, &self.host),
+                Ok((true, _))
+            );
+            let js_vetoed = matches!(
+                self.js_runtime
+                    .dispatch_event_cancellable(&starting_ev, &self.host, None),
+                Ok(true)
+            );
+            let vetoed = lua_vetoed || js_vetoed;
+            if vetoed {
+                return Err(ScriptError::Runtime {
+                    resource: rname,
+                    message: "start was cancelled by CancelEvent() in an onResourceStarting handler"
+                        .to_owned(),
+                });
+            }
+        }
         for bundle in staged.bundles() {
             let rname = bundle.name().to_owned();
             self.host.register_resource_capabilities(
@@ -1118,6 +1192,13 @@ impl ResourceManager {
         if !self.catalog.is_running(name) {
             return Ok(false);
         }
+        self.lifecycle
+            .insert(name.to_owned(), ResourceLifecycle::Stopping);
+        let _ = self.dispatch_event_all(&ScriptEvent {
+            name: "onResourceStopping".to_owned(),
+            source: None,
+            args: vec![ScriptValue::Str(name.to_owned())],
+        });
         let _ = self.dispatch_event_all(&ScriptEvent {
             name: "onResourceStop".to_owned(),
             source: None,
@@ -1125,6 +1206,7 @@ impl ResourceManager {
         });
         self.unload_from_runtime(name);
         self.catalog.stop(name);
+        self.lifecycle.remove(name);
         Ok(true)
     }
 
@@ -2253,6 +2335,56 @@ end)
                 (PlayerId(2), "death:respawnPending")
             ]
         );
+    }
+
+    #[test]
+    fn lifecycle_states_follow_start_and_stop_and_a_failed_start_leaves_none() {
+        let root = std::env::temp_dir().join(format!("americasm_lifecycle_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        write_test_resource(&root, "life", &[], "print('hi')\n", None);
+        // Needs a newer server than this one, so its start must fail cleanly.
+        let new_dir = write_test_resource(&root, "toonew", &[], "print('hi')\n", None);
+        std::fs::write(
+            new_dir.join("resource.toml"),
+            "[resource]\nname = \"toonew\"\nversion = \"1.0.0\"\ndependencies = [\"/server:99.0.0\"]\n[scripts]\nserver = [\"server/main.lua\"]\n",
+        )
+        .unwrap();
+        let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        let _ = mgr.refresh();
+        assert_eq!(mgr.lifecycle("life"), ResourceLifecycle::Stopped);
+        mgr.start("life").unwrap();
+        assert_eq!(mgr.lifecycle("life"), ResourceLifecycle::Started);
+        let err = mgr.start("toonew").expect_err("needs server 99");
+        assert!(err.to_string().contains("needs server version 99.0.0"), "{err}");
+        assert_eq!(mgr.lifecycle("toonew"), ResourceLifecycle::Stopped);
+        assert!(mgr.stop("life").unwrap());
+        assert_eq!(mgr.lifecycle("life"), ResourceLifecycle::Stopped);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn on_resource_starting_can_veto_a_start_with_cancel_event() {
+        let root = std::env::temp_dir().join(format!("americasm_veto_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        write_test_resource(
+            &root,
+            "guard",
+            &[],
+            "AddEventHandler('onResourceStarting', function(name) if name == 'blocked' then CancelEvent() end end)\n",
+            None,
+        );
+        write_test_resource(&root, "blocked", &[], "print('hi')\n", None);
+        write_test_resource(&root, "fine", &[], "print('hi')\n", None);
+        let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        let _ = mgr.refresh();
+        mgr.start("guard").unwrap();
+        let err = mgr.start("blocked").expect_err("guard vetoes blocked");
+        assert!(err.to_string().contains("CancelEvent"), "{err}");
+        assert_eq!(mgr.lifecycle("blocked"), ResourceLifecycle::Stopped);
+        mgr.start("fine").expect("other resources still start");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

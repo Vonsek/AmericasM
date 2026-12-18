@@ -1417,6 +1417,11 @@ function TransferPlayerMoney(from, to, account, amount) end
 ---@return string
 function GetCurrentResourceName() end
 
+--- [shared] Returns the value of a script limit by name (for example `event_payload`, `runaway_server`, `memory_hard`), or nil for an unknown name. The full list is docs/LIMITS.md.
+---@param name string Limit name from docs/LIMITS.md.
+---@return integer?
+function GetLimit(name) end
+
 --- [shared] Returns the name of the resource that called the currently running export, or nil when no other resource invoked it (engine/host calls, events, ticks).
 ---@return string?
 function GetInvokingResource() end

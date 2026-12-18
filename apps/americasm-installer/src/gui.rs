@@ -689,12 +689,54 @@ pub fn spawn_game_silent_with_appdata(
     let child = cmd
         .spawn()
         .with_context(|| format!("launch '{}'", spec.larp_exe.display()))?;
+    // Session health: the next launcher start tells whether this session ended cleanly.
+    if let (Some(app), Some(mp)) = (
+        AppDataLayout::resolve(),
+        spec.env.get("AMERICASM_DATA_DIR").map(PathBuf::from),
+    ) {
+        use americasm_installer::session_health as sh;
+        sh::begin(
+            &app.app_dir,
+            &sh::SessionStart {
+                started_utc: americasm_installer::bug_report::utc_ts(started),
+                started_unix: sh::unix_secs(started),
+                pid: child.id(),
+                client_version: env!("CARGO_PKG_VERSION").to_owned(),
+                host: americasm_installer::host::detect_host(target_dir)
+                    .map(|h| h.name)
+                    .unwrap_or_default(),
+                os: std::env::consts::OS.to_owned(),
+                data_mp_dir: mp,
+            },
+            &process_running,
+        );
+    }
     Ok(LaunchedGame {
         child,
         data_dir: spec.env.get("AMERICASM_DATA_DIR").map(PathBuf::from),
         log_file: spec.log_file,
         started,
     })
+}
+
+/// `true` while process `pid` runs (session health: a session is settled once its game ended).
+pub fn process_running(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE: u32 = 259;
+    // SAFETY: plain process queries on a handle we close.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        CloseHandle(h);
+        ok && code == STILL_ACTIVE
+    }
 }
 
 // -----------------------------------------------------------------------------

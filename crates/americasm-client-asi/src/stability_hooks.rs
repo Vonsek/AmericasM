@@ -45,6 +45,7 @@ static FWTIMER_SCALES_ADDR: AtomicUsize = AtomicUsize::new(0);
 static EFFECTIVE_TIMESCALE_ADDR: AtomicUsize = AtomicUsize::new(0);
 static STALE_SLOTS_COMPACTED: AtomicU64 = AtomicU64::new(0);
 static STALE_PED_PTRS_COMPACTED: AtomicU64 = AtomicU64::new(0);
+static DEAD_LISTENERS_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// `CPed*` array pointer inside the container scanned at `ped_ptr_array_scan_site`.
 pub const PED_PTR_ARRAY_DATA_OFF: usize = 0x78;
@@ -315,6 +316,7 @@ pub struct StabilityHooks {
     _prune_ped_hook: Option<CallSiteHook>,
     _prune_ent2_hook: Option<CallSiteHook>,
     _ped_ptr_array_hook: Option<CallSiteHook>,
+    _listener_hooks: [Option<CallSiteHook>; 2],
     _fwtimer_lock_hook: Option<CallSiteHook>,
     _pause_menu_live_hook: Option<CallSiteHook>,
     _sys_pause_bit1_hook: Option<CallSiteHook>,
@@ -343,6 +345,7 @@ impl StabilityHooks {
                 _prune_ped_hook: None,
                 _prune_ent2_hook: None,
                 _ped_ptr_array_hook: None,
+                _listener_hooks: [None, None],
                 _fwtimer_lock_hook: None,
                 _pause_menu_live_hook: None,
                 _sys_pause_bit1_hook: None,
@@ -414,6 +417,28 @@ impl StabilityHooks {
                     crate::diag_log::log(
                         "stability_hooks",
                         &format!("ped_ptr_array_scan_site hook skipped: {err}"),
+                    );
+                    None
+                }
+            }
+        });
+
+        // #258: dead listeners in the component-37 ped event relay (crash_fixes::listener_list).
+        let listener_hooks = [
+            stab.comp37_relay_broadcast_site,
+            stab.comp37_relay_deferred_site,
+        ]
+        .map(|site| {
+            let site = title_base.wrapping_add(site?);
+            match unsafe { CallSiteHook::install_before(site, on_before_listener_broadcast, 0) } {
+                Ok(h) => {
+                    installed += 1;
+                    Some(h)
+                }
+                Err(err) => {
+                    crate::diag_log::log(
+                        "stability_hooks",
+                        &format!("listener broadcast hook skipped: {err}"),
                     );
                     None
                 }
@@ -531,10 +556,11 @@ impl StabilityHooks {
         crate::diag_log::log(
             "stability_hooks",
             &format!(
-                "installed={installed} ped_prune={} ent2_prune={} ped_ptr_array={} fwtimer_lock={} pause_live={} sys_pause_live={} focus_live={} script_pause_live={} ctrl_popup_kill={}",
+                "installed={installed} ped_prune={} ent2_prune={} ped_ptr_array={} listener_lists={} fwtimer_lock={} pause_live={} sys_pause_live={} focus_live={} script_pause_live={} ctrl_popup_kill={}",
                 prune_ped_hook.is_some(),
                 prune_ent2_hook.is_some(),
                 ped_ptr_array_hook.is_some(),
+                listener_hooks.iter().flatten().count(),
                 fwtimer_lock_hook.is_some(),
                 pause_menu_live_hook.is_some(),
                 sys_pause_bit1_hook.is_some(),
@@ -548,6 +574,7 @@ impl StabilityHooks {
             _prune_ped_hook: prune_ped_hook,
             _prune_ent2_hook: prune_ent2_hook,
             _ped_ptr_array_hook: ped_ptr_array_hook,
+            _listener_hooks: listener_hooks,
             _fwtimer_lock_hook: fwtimer_lock_hook,
             _pause_menu_live_hook: pause_menu_live_hook,
             _sys_pause_bit1_hook: sys_pause_bit1_hook,
@@ -623,6 +650,37 @@ extern "C" fn on_before_ped_ptr_array_scan(regs: *mut HookRegs, _user: usize) {
                 crate::diag_log::log(
                     "stale_ped_ptr_compacted",
                     &format!("container=0x{container:x} removed={removed} total={total}"),
+                );
+            }
+        }
+    });
+}
+
+extern "C" fn on_before_listener_broadcast(regs: *mut HookRegs, _user: usize) {
+    ffi_guard("asi::on_before_listener_broadcast", (), || {
+        if !STABILITY_MP_ACTIVE.load(Ordering::Relaxed) || regs.is_null() {
+            return;
+        }
+        let Some(image) = crate::crash::title_span() else {
+            return;
+        };
+        let list = unsafe { (*regs).rcx as usize };
+        // SAFETY: the range checks only say yes for committed, accessible memory.
+        let removed = unsafe {
+            crate::crash_fixes::listener_list::compact(
+                list,
+                image,
+                &|p, n| is_readable_range(p, n),
+                &|p, n| is_writable_range(p, n),
+            )
+        };
+        if removed > 0 {
+            let total = DEAD_LISTENERS_DROPPED.fetch_add(removed as u64, Ordering::Relaxed)
+                + removed as u64;
+            if total <= 32 {
+                crate::diag_log::log(
+                    "dead_listener_dropped",
+                    &format!("list=0x{list:x} removed={removed} total={total}"),
                 );
             }
         }

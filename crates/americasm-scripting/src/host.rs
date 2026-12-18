@@ -1133,6 +1133,50 @@ impl CoalescedBagQueue {
     }
 }
 
+/// Most world operations (spawns, deletes, ...) that wait for the next server step.
+const WORLD_OP_QUEUE_CAP: usize = 512;
+
+/// Logs once per 10 s per `what` that something was dropped, naming the limit (R3).
+pub fn warn_dropped(what: &'static str, limit: usize, hint: &'static str) {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static LAST: OnceLock<Mutex<HashMap<&'static str, (Instant, u32)>>> = OnceLock::new();
+    let mut map = LAST
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let entry = map.entry(what).or_insert((now - Duration::from_secs(60), 0));
+    if now.duration_since(entry.0) < Duration::from_secs(10) {
+        entry.1 = entry.1.saturating_add(1);
+        return;
+    }
+    let more = std::mem::take(&mut entry.1);
+    entry.0 = now;
+    tracing::warn!(
+        what,
+        limit,
+        more_since_last_warning = more,
+        "SCRIPT DROP: {what} dropped, the limit is {limit} ({hint}); see docs/LIMITS.md"
+    );
+}
+
+impl HostState {
+    /// `true` when another world operation fits; otherwise warns (rate-limited) that it is dropped.
+    fn world_ops_room(&self) -> bool {
+        if self.world_ops.len() < WORLD_OP_QUEUE_CAP {
+            return true;
+        }
+        warn_dropped(
+            "world operation",
+            WORLD_OP_QUEUE_CAP,
+            "too many spawns or deletes in one server step",
+        );
+        false
+    }
+}
+
 struct HostState {
     outbound_events: Vec<OutboundEvent>,
     commands: BTreeMap<String, ScriptCommand>,
@@ -1220,7 +1264,7 @@ impl InMemoryHostApi {
     /// Queues a server world op, refusing once 512 are pending this tick.
     fn push_world_op(&self, op: ServerWorldOp) -> Result<bool, ScriptError> {
         let mut st = self.inner.lock().expect("host lock");
-        if st.world_ops.len() >= 512 {
+        if !st.world_ops_room() {
             return Ok(false);
         }
         st.world_ops.push(op);
@@ -1240,7 +1284,7 @@ impl InMemoryHostApi {
             .handles_for(resource)
             .iter()
             .any(|(_, k)| matches!(k, OwnedKind::ServerPed(id) if *id == net_id));
-        if !owns || st.world_ops.len() >= 512 {
+        if !owns || !st.world_ops_room() {
             return Ok(false);
         }
         st.world_ops.push(op);
@@ -2091,7 +2135,7 @@ impl ScriptHostApi for InMemoryHostApi {
             return Ok(false);
         }
         let mut st = self.inner.lock().expect("host lock");
-        if st.world_ops.len() < 512 {
+        if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::SetWorldEnv(patch));
             return Ok(true);
         }
@@ -2670,7 +2714,7 @@ impl ScriptHostApi for InMemoryHostApi {
         }
         let clamped = health.clamp(1.0, 200.0);
         let mut st = self.inner.lock().expect("host lock");
-        if st.world_ops.len() < 512 {
+        if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::RevivePlayer {
                 target_id,
                 health: clamped,
@@ -2690,7 +2734,7 @@ impl ScriptHostApi for InMemoryHostApi {
             return Ok(false);
         }
         let mut st = self.inner.lock().expect("host lock");
-        if st.world_ops.len() < 512 {
+        if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::TeleportPlayer {
                 target_id,
                 pos,
@@ -2720,7 +2764,7 @@ impl ScriptHostApi for InMemoryHostApi {
             clean.trim().to_owned()
         };
         let mut st = self.inner.lock().expect("host lock");
-        if st.world_ops.len() < 512 {
+        if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::DropPlayer {
                 target_id,
                 reason: final_reason,
@@ -2771,7 +2815,7 @@ impl ScriptHostApi for InMemoryHostApi {
             clean.trim().to_owned()
         };
         let mut st = self.inner.lock().expect("host lock");
-        if st.world_ops.len() < 512 {
+        if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::BanPlayer {
                 target_id,
                 reason: final_reason,
@@ -2792,7 +2836,7 @@ impl ScriptHostApi for InMemoryHostApi {
         let clamped = health.clamp(0.0, 200.0);
         let mut st = self.inner.lock().expect("host lock");
         st.player_healths.insert(target_id, clamped);
-        if st.world_ops.len() < 512 {
+        if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::SetPlayerHealth {
                 target_id,
                 health: clamped,
@@ -2812,7 +2856,7 @@ impl ScriptHostApi for InMemoryHostApi {
             return Ok(false);
         }
         let mut st = self.inner.lock().expect("host lock");
-        if st.world_ops.len() < 512 {
+        if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::GivePlayerWeapon {
                 target_id,
                 weapon_hash,
@@ -2832,7 +2876,7 @@ impl ScriptHostApi for InMemoryHostApi {
             return Ok(false);
         }
         let mut st = self.inner.lock().expect("host lock");
-        if st.world_ops.len() < 512 {
+        if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::RemovePlayerWeapon {
                 target_id,
                 weapon_hash,
@@ -2902,7 +2946,7 @@ impl ScriptHostApi for InMemoryHostApi {
             st.ownership
                 .register(resource, OwnedKind::EphemeralVehicle(assigned));
         }
-        if st.world_ops.len() < 512 {
+        if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::SpawnServerVehicle {
                 resource: resource.to_owned(),
                 net_id: assigned,
@@ -2933,7 +2977,7 @@ impl ScriptHostApi for InMemoryHostApi {
             resource,
             |k| matches!(k, OwnedKind::EphemeralVehicle(id) if *id == net_id),
         );
-        if st.world_ops.len() < 512 {
+        if st.world_ops_room() {
             st.world_ops
                 .push(ServerWorldOp::DeleteServerVehicle { net_id });
         }
@@ -2950,7 +2994,7 @@ impl ScriptHostApi for InMemoryHostApi {
             return Ok(false);
         }
         let mut st = self.inner.lock().expect("host lock");
-        if st.world_ops.len() < 512 {
+        if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::SetVehicleDirt {
                 net_id,
                 level: level.clamp(0.0, 15.0),
@@ -2975,7 +3019,7 @@ impl ScriptHostApi for InMemoryHostApi {
             0.0
         };
         let mut st = self.inner.lock().expect("host lock");
-        if st.world_ops.len() < 512 {
+        if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::SetDoorState {
                 door_hash,
                 locked,
@@ -3028,7 +3072,7 @@ impl ScriptHostApi for InMemoryHostApi {
             st.ownership
                 .register(resource, OwnedKind::WorldProp(assigned));
         }
-        if st.world_ops.len() < 512 {
+        if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::SpawnWorldProp {
                 resource: resource.to_owned(),
                 net_id: assigned,
@@ -3051,7 +3095,7 @@ impl ScriptHostApi for InMemoryHostApi {
             resource,
             |k| matches!(k, OwnedKind::WorldProp(id) if *id == net_id),
         );
-        if st.world_ops.len() < 512 {
+        if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::DeleteWorldProp { net_id });
         }
         Ok(true)
@@ -3102,7 +3146,7 @@ impl ScriptHostApi for InMemoryHostApi {
         );
         st.ownership
             .register(resource, OwnedKind::ServerPed(assigned));
-        if st.world_ops.len() < 512 {
+        if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::SpawnServerPed {
                 resource: resource.to_owned(),
                 net_id: assigned,
@@ -3125,7 +3169,7 @@ impl ScriptHostApi for InMemoryHostApi {
             resource,
             |k| matches!(k, OwnedKind::ServerPed(id) if *id == net_id),
         );
-        if st.world_ops.len() < 512 {
+        if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::DeleteServerPed { net_id });
         }
         Ok(true)
@@ -3300,7 +3344,7 @@ impl ScriptHostApi for InMemoryHostApi {
             return Ok(());
         }
         let mut st = self.inner.lock().expect("host lock");
-        if st.world_ops.len() < 512 {
+        if st.world_ops_room() {
             st.world_ops
                 .push(ServerWorldOp::SetEntityOrphanMode { net_id, mode });
         }
@@ -3317,7 +3361,7 @@ impl ScriptHostApi for InMemoryHostApi {
             return Ok(false);
         }
         let mut st = self.inner.lock().expect("host lock");
-        if st.world_ops.len() >= 512 {
+        if !st.world_ops_room() {
             return Ok(false);
         }
         st.world_ops
@@ -3975,15 +4019,15 @@ impl ScriptHostApi for InMemoryHostApi {
         let _ = st.ace.lock().expect("ace lock").revoke_resource(resource);
         for (_, kind) in &report.disposed {
             match kind {
-                OwnedKind::EphemeralVehicle(net_id) if st.world_ops.len() < 512 => {
+                OwnedKind::EphemeralVehicle(net_id) if st.world_ops_room() => {
                     st.world_ops
                         .push(ServerWorldOp::DeleteServerVehicle { net_id: *net_id });
                 }
-                OwnedKind::WorldProp(net_id) if st.world_ops.len() < 512 => {
+                OwnedKind::WorldProp(net_id) if st.world_ops_room() => {
                     st.world_ops
                         .push(ServerWorldOp::DeleteWorldProp { net_id: *net_id });
                 }
-                OwnedKind::ServerPed(net_id) if st.world_ops.len() < 512 => {
+                OwnedKind::ServerPed(net_id) if st.world_ops_room() => {
                     st.world_ops
                         .push(ServerWorldOp::DeleteServerPed { net_id: *net_id });
                 }
@@ -4007,6 +4051,8 @@ impl ScriptHostApi for InMemoryHostApi {
     fn log(&self, resource: &str, message: &str) {
         let mut st = self.inner.lock().expect("host lock");
         if st.logs.len() >= MAX_LOGS_PER_TICK {
+            drop(st);
+            warn_dropped("script print/log line", MAX_LOGS_PER_TICK, "too many prints in one tick");
             return;
         }
         let clean = truncate_utf8(message, MAX_LOG_LINE_BYTES).to_owned();

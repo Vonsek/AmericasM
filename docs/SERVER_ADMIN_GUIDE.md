@@ -394,7 +394,7 @@ AddEventHandler('playerJoining', function()
 end)
 ```
 
-Set `[scripting] watchdog_hard_us` in `server.toml` (default `2000`, valid range `2000..=20000` microseconds) to adjust the per-call Lua CPU watchdog hard abort budget; a resource is quarantined only after 3 trips within 60 s.
+Set `[scripting] watchdog_hard_us` in `server.toml` (default `5000000`, valid range `2000..=60000000` microseconds) to adjust the runaway limit: a call that runs this long is aborted, and a resource is quarantined after 3 runaways within 60 s. Slow calls below it only log a rate-limited `SCRIPT HITCH` warning and are never stopped. All limits scripts can hit are listed in `docs/LIMITS.md`.
 
 ## 7. Discord and other webhooks
 

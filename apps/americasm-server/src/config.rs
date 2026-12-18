@@ -1475,10 +1475,10 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 /// Minimum allowed `[scripting] watchdog_hard_us` value in `server.toml` (2 ms).
-pub const MIN_WATCHDOG_HARD_US: u64 = americasm_script_lua::sandbox::DEFAULT_HARD_BUDGET_US;
+pub const MIN_WATCHDOG_HARD_US: u64 = americasm_script_lua::sandbox::MIN_HARD_BUDGET_US;
 
-/// Maximum allowed `[scripting] watchdog_hard_us` value in `server.toml` (20 ms).
-pub const MAX_WATCHDOG_HARD_US: u64 = 20_000;
+/// Maximum allowed `[scripting] watchdog_hard_us` value in `server.toml` (60 s).
+pub const MAX_WATCHDOG_HARD_US: u64 = 60_000_000;
 
 pub(crate) const KNOWN_CHARACTERS_KEYS: &[&str] = &["game_characters", "locked_groups"];
 
@@ -2887,8 +2887,8 @@ pub struct ServerConfig {
     /// `character.group.<name>` (default none).
     pub locked_character_groups: Vec<americasm_proto::ped_catalog::PedGroup>,
     /// Lua sandbox limits (memory, CPU watchdog) for every server resource. `[scripting]
-    /// watchdog_hard_us` in `server.toml` sets `hard_budget_us` (default 2000, valid range
-    /// 2000..=20000); embedders and behaviour tests on shared CI machines may still override
+    /// watchdog_hard_us` in `server.toml` sets `hard_budget_us` (default 5000000, valid range
+    /// 2000..=60000000); embedders and behaviour tests on shared CI machines may still override
     /// `lua_sandbox` directly.
     pub lua_sandbox: americasm_script_lua::sandbox::LuaSandboxConfig,
 }

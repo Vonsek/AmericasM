@@ -453,3 +453,47 @@ fn typescript_syntax_errors_name_the_file_and_line() {
     assert!(err.contains(&want), "no {want:?} in:\n{err}");
     assert!(err.contains("SyntaxError"), "{err}");
 }
+
+#[test]
+fn node_handlers_can_cancel_an_event() {
+    let node = americasm_script_node::node_command(
+        &std::env::var("AMERICASM_NODE").unwrap_or_default(),
+    );
+    if americasm_script_node::check_node(&node).is_err() {
+        assert!(
+            std::env::var_os("AMERICASM_NODE_TESTS").is_none(),
+            "Node.js 22+ is missing"
+        );
+        eprintln!("skipped: no Node.js 22+");
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("americasm_node_cancel_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let js = make_resource(
+        &root.join("guard"),
+        "guard",
+        &[(
+            "server/main.js",
+            "on('onResourceStarting', (name) => { if (name === 'blocked') CancelEvent(); });",
+        )],
+        &["server/main.js"],
+    );
+    let host = InMemoryHostApi::new();
+    let config = LuaSandboxConfig {
+        hard_budget_us: 2_000_000,
+        ..LuaSandboxConfig::default()
+    };
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, config);
+    rt.set_node_loader(Some(Arc::new(NodeLoader { node })));
+    rt.load_resource(&js, &host).unwrap();
+    let ev = |n: &str| ScriptEvent {
+        name: "onResourceStarting".to_owned(),
+        source: None,
+        args: vec![ScriptValue::Str(n.to_owned())],
+    };
+    let (blocked, _) = rt.dispatch_event_cancellable_detailed(&ev("blocked"), &host).unwrap();
+    let (fine, _) = rt.dispatch_event_cancellable_detailed(&ev("fine"), &host).unwrap();
+    assert!(blocked, "a Node handler's CancelEvent() must veto");
+    assert!(!fine);
+    let _ = fs::remove_dir_all(&root);
+}

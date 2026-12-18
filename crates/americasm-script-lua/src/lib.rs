@@ -16,6 +16,7 @@ mod audio_lua;
 mod blip_lua;
 pub mod cfx_syntax;
 pub mod hash_literals;
+pub mod limits;
 mod natives_lua;
 mod discord_lua;
 mod gearbox_lua;
@@ -671,6 +672,12 @@ impl BridgeState {
         } else if self.pending_bag_changes.len() < MAX_PENDING_OPS {
             self.pending_bag_changes
                 .push((target, key.to_owned(), val, rep));
+        } else {
+            americasm_scripting::warn_dropped(
+                "state bag change",
+                MAX_PENDING_OPS,
+                "too many different state bag keys changed in one tick; the change was not sent",
+            );
         }
     }
 
@@ -1435,6 +1442,9 @@ struct ResourceVm {
     recent_head: usize,
     last_source: Option<i64>,
     last_gc_mem: usize,
+    last_hitch_warn: Option<Instant>,
+    hitch_suppressed: u32,
+    memory_warned: bool,
     ticks_since_gc: u32,
     consecutive_watchdog_strikes: u32,
     watchdog_strikes: WatchdogStrikeWindow,
@@ -1443,7 +1453,57 @@ struct ResourceVm {
     last_hitch_log: Option<Instant>,
 }
 
+/// Minimum time between two `SCRIPT HITCH` warnings for one resource.
+const HITCH_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl ResourceVm {
+    /// Logs a rate-limited `SCRIPT HITCH` warning (slow call, never a stop). Suppressed repeats
+    /// are counted and reported with the next line, so nothing is dropped silently (R3/R4).
+    fn warn_hitch(&mut self, entry_point: &str, elapsed_us: u64, cumulative_us: u64) {
+        let now = Instant::now();
+        if let Some(last) = self.last_hitch_warn
+            && now.duration_since(last) < HITCH_WARN_INTERVAL
+        {
+            self.hitch_suppressed = self.hitch_suppressed.saturating_add(1);
+            return;
+        }
+        let suppressed = std::mem::take(&mut self.hitch_suppressed);
+        self.last_hitch_warn = Some(now);
+        tracing::warn!(
+            resource = %self.name,
+            entry_point,
+            elapsed_us,
+            cumulative_us,
+            suppressed,
+            "SCRIPT HITCH: @{} {entry_point} took {:.2} ms (warn limit {} us, runaway limit {} s); \
+             slow scripts are not stopped, see docs/LIMITS.md ({suppressed} more since the last warning)",
+            self.name,
+            elapsed_us as f64 / 1000.0,
+            DEFAULT_WARN_BUDGET_US,
+            DEFAULT_HARD_BUDGET_US / 1_000_000,
+        );
+    }
+
+    /// One warning (per VM) when the Lua heap passes the warn size; the hard stop is the VM limit.
+    fn check_memory_warn(&mut self) {
+        let used = self.lua.used_memory();
+        if used >= crate::sandbox::DEFAULT_MEMORY_WARN_BYTES && !self.memory_warned {
+            self.memory_warned = true;
+            tracing::warn!(
+                resource = %self.name,
+                used_bytes = used,
+                warn_bytes = crate::sandbox::DEFAULT_MEMORY_WARN_BYTES,
+                hard_limit_bytes = DEFAULT_MEMORY_LIMIT_BYTES,
+                "SCRIPT MEMORY: @{} uses {} MiB of Lua memory (hard limit {} MiB); see docs/LIMITS.md",
+                self.name,
+                used / (1024 * 1024),
+                DEFAULT_MEMORY_LIMIT_BYTES / (1024 * 1024),
+            );
+        } else if used < crate::sandbox::DEFAULT_MEMORY_WARN_BYTES / 2 {
+            self.memory_warned = false;
+        }
+    }
+
     /// Records a single-call hard-watchdog trip in this resource's rolling 60 s strike window.
     ///
     /// Always logs a `WARN` with resource name, entry point, elapsed us, budget us, and strike
@@ -3786,6 +3846,12 @@ impl LuaScriptRuntime {
             )?;
         }
 
+        // 0a. `GetLimit(name)` -> value from the single limits table (docs/LIMITS.md).
+        globals.set(
+            "GetLimit",
+            lua.create_function(|_, name: String| Ok(crate::limits::get(&name)))?,
+        )?;
+
         // 0b. `GetInvokingResource()` -> name of the resource whose export call is running
         //     in this VM, or `nil` outside a cross-resource export call.
         {
@@ -3809,6 +3875,12 @@ impl LuaScriptRuntime {
                     let mut br = bridge.lock_recover();
                     if br.logs.len() < MAX_PENDING_OPS {
                         br.logs.push((Arc::clone(&res), parts.join("\t")));
+                    } else {
+                        americasm_scripting::warn_dropped(
+                            "print line",
+                            MAX_PENDING_OPS,
+                            "too many prints in one tick",
+                        );
                     }
                     Ok(())
                 })?,
@@ -10076,6 +10148,9 @@ impl ScriptRuntime for LuaScriptRuntime {
             recent_head: 0,
             last_source: None,
             last_gc_mem: memory_bytes,
+            last_hitch_warn: None,
+            hitch_suppressed: 0,
+            memory_warned: false,
             ticks_since_gc: 0,
             consecutive_watchdog_strikes: 0,
             watchdog_strikes: WatchdogStrikeWindow::default(),
@@ -10235,12 +10310,8 @@ impl ScriptRuntime for LuaScriptRuntime {
                     let tripped = hook_tripped || budget_exceeded;
                     vm.record_sample("tick", elapsed, warned, tripped);
                     if warned {
-                        tracing::warn!(
-                            resource = %vm.name,
-                            elapsed_us = elapsed,
-                            cumulative_us = *spent,
-                            "Lua resource exceeded 0.5 ms tick warning budget"
-                        );
+                        let cumulative = *spent;
+                        vm.warn_hitch("tick", elapsed, cumulative);
                     }
                     if let Err(e) = res {
                         let err = if tripped {
@@ -10552,12 +10623,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                         let tripped = hook_tripped || over;
                         vm.record_sample("thread", elapsed, warned, tripped);
                         if warned {
-                            tracing::warn!(
-                                resource = %vm.name,
-                                elapsed_us = elapsed,
-                                cumulative_us = spent_us,
-                                "Lua coroutine thread exceeded 0.5 ms tick warning budget"
-                            );
+                            vm.warn_hitch("coroutine", elapsed, spent_us);
                         }
 
                         let mut stop = hook_tripped;
@@ -10650,6 +10716,7 @@ impl ScriptRuntime for LuaScriptRuntime {
             // >=4 KiB allocation growth or every `GC_MAX_IDLE_TICKS` ticks (skipped if quarantined).
             if !vm_quarantined {
                 vm.ticks_since_gc = vm.ticks_since_gc.saturating_add(1);
+                vm.check_memory_warn();
                 let used = vm.lua.used_memory();
                 if used >= vm.last_gc_mem.saturating_add(GC_MEM_GROWTH_THRESHOLD)
                     || vm.ticks_since_gc >= GC_MAX_IDLE_TICKS
@@ -11737,7 +11804,11 @@ mod watchdog_strike_tests {
         ] {
             std::fs::write(dir.join("main.lua"), script).unwrap();
             let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
-            let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+            let cfg = LuaSandboxConfig {
+                hard_budget_us: 10_000,
+                ..LuaSandboxConfig::default()
+            };
+            let mut rt = LuaScriptRuntime::new(ScriptSide::Server, cfg);
             rt.load_resource(&bundle, &host).unwrap();
             {
                 let vm = rt.vms.lock_recover()["slow-step"].clone();

@@ -12,6 +12,12 @@
 //!    `<app_dir>/bug-reports/queue/` first and then sent over HTTPS; a report that can't be sent
 //!    stays queued and goes out on a later start. At most [`MAX_QUEUED`] reports are kept.
 //!
+//! 4. A crash also carries its signature and three-word crash ID ([`crate::crash_id`]) and, when
+//!    the launcher settled the session, how it ended ([`crate::session_health`]). Session counts
+//!    per version, host and title build go out as a separate `americasm.sessions/1` report.
+//! 5. "Send this crash" on the launcher's crash notice sends one report on the player's say-so,
+//!    even with automatic reports off ([`send_crash_now`]).
+//!
 //! Nothing here touches singleplayer `data/`.
 
 use std::fs;
@@ -67,6 +73,9 @@ pub struct BugReportSettings {
     pub last_log_ts: String,
     /// Modified time (unix seconds) of the newest crash log already looked at.
     pub last_crash_mtime: u64,
+    /// Short hash of the newest crash report line already sent. A crash log gets newer when a
+    /// later session appends stall lines to it; the same old crash must not go out again.
+    pub last_crash_key: String,
 }
 
 impl Default for BugReportSettings {
@@ -75,6 +84,7 @@ impl Default for BugReportSettings {
             consent: Consent::Ask,
             last_log_ts: String::new(),
             last_crash_mtime: 0,
+            last_crash_key: String::new(),
         }
     }
 }
@@ -97,6 +107,9 @@ impl BugReportSettings {
                 }
                 "last_log_ts" if is_log_ts(v) => s.last_log_ts = v.to_owned(),
                 "last_crash_mtime" => s.last_crash_mtime = v.parse().unwrap_or(0),
+                "last_crash_key" if v.len() <= 32 && v.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    s.last_crash_key = v.to_owned()
+                }
                 _ => {}
             }
         }
@@ -110,8 +123,8 @@ impl BugReportSettings {
             Consent::No => "no",
         };
         format!(
-            "# AmericasM anonymous bug reports (change it in the launcher: Settings > Help)\nconsent={consent}\nlast_log_ts={}\nlast_crash_mtime={}\n",
-            self.last_log_ts, self.last_crash_mtime
+            "# AmericasM anonymous bug reports (change it in the launcher: Settings > Help)\nconsent={consent}\nlast_log_ts={}\nlast_crash_mtime={}\nlast_crash_key={}\n",
+            self.last_log_ts, self.last_crash_mtime, self.last_crash_key
         )
     }
 
@@ -196,6 +209,22 @@ pub struct Scan {
     /// Resources loaded on the last server (`name@version`).
     pub resources: Vec<String>,
     pub newest_crash_mtime: u64,
+    /// Key of the newest crash report line seen (see `BugReportSettings::last_crash_key`).
+    pub newest_crash_key: String,
+    /// Signature and crash ID of the new crash log's deciding report.
+    pub crash: Option<crate::crash_id::CrashInfo>,
+    /// How the last game session ended, when the launcher settled one with a problem.
+    pub session: Option<SessionNote>,
+    /// `auto` (found on a launcher start) or `player` (the player pressed Send).
+    pub trigger: String,
+}
+
+/// The settled session a report belongs to.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SessionNote {
+    pub outcome: String,
+    pub stage: String,
+    pub crash_id: String,
 }
 
 /// `2026-12-17T14:00:00.123Z`.
@@ -558,6 +587,7 @@ pub fn scan(
     let mut out = Scan {
         newest_ts: settings.last_log_ts.clone(),
         newest_crash_mtime: settings.last_crash_mtime,
+        newest_crash_key: settings.last_crash_key.clone(),
         ..Scan::default()
     };
     // Read the one log with the newest line (the AppData copy and the install copy are the same
@@ -674,6 +704,17 @@ pub fn scan(
             continue;
         }
         if let Some(text) = read_tail(p, 256 * 1024) {
+            // Only stall lines appended since the last report: the crash in it was sent already.
+            let key = crash_key(&text);
+            if key.is_empty() || key == settings.last_crash_key {
+                continue;
+            }
+            out.newest_crash_key = key;
+            // Signature first, from the raw report: anonymising could touch its hex offsets.
+            out.crash = crate::crash_id::parse_crash_log(
+                &text,
+                out.client_version.as_deref().unwrap_or(""),
+            );
             let lines: Vec<&str> = text.lines().collect();
             let start = lines.len().saturating_sub(MAX_CRASH_LINES);
             let clean: Vec<String> = lines[start..].iter().map(|l| anonymise(l, own)).collect();
@@ -698,6 +739,16 @@ pub fn scan(
         }
     }
     out
+}
+
+/// Short hash of the newest crash report line (`[americasm-veh]` / `[americasm-panic]`, which
+/// carry rip and rsp), or empty when the log holds no crash report.
+fn crash_key(text: &str) -> String {
+    text.lines()
+        .rev()
+        .find(|l| l.starts_with("[americasm-panic]") || l.starts_with("[americasm-veh]"))
+        .map(|l| blake3::hash(l.trim_end().as_bytes()).to_hex()[..16].to_owned())
+        .unwrap_or_default()
 }
 
 /// PC facts that help reproduce a bug and identify no one: Windows build, memory, CPU threads,
@@ -928,7 +979,35 @@ pub fn build_report(
         j.push_str(&format!("{}:{}", json_str(k), json_str(v)));
     }
     j.push_str("},");
-    j.push_str("\"trigger\":\"auto\",");
+    let trigger = if scan.trigger.is_empty() {
+        "auto"
+    } else {
+        scan.trigger.as_str()
+    };
+    j.push_str(&format!("\"trigger\":{},", json_str(trigger)));
+    match &scan.crash {
+        Some(c) => j.push_str(&format!(
+            "\"crash\":{{\"signature\":{},\"crash_id\":{},\"kind\":{},\"fatal\":{},\"title_build\":{},\"asi_version\":{},\"last_resource\":{},\"last_native\":{}}},",
+            json_str(&c.signature),
+            json_str(&c.crash_id),
+            json_str(&c.kind),
+            c.fatal,
+            json_str(&c.title_build),
+            json_str(&c.asi_version),
+            json_str(&c.last_resource),
+            json_str(&c.last_native)
+        )),
+        None => j.push_str("\"crash\":null,"),
+    }
+    match &scan.session {
+        Some(n) => j.push_str(&format!(
+            "\"session\":{{\"outcome\":{},\"stage\":{},\"crash_id\":{}}},",
+            json_str(&n.outcome),
+            json_str(&n.stage),
+            json_str(&n.crash_id)
+        )),
+        None => j.push_str("\"session\":null,"),
+    }
     j.push_str(&format!(
         "\"kinds\":[{}],",
         kinds
@@ -1049,7 +1128,19 @@ pub fn run_once(
     if settings.consent != Consent::Yes {
         return out;
     }
-    let s = scan(&settings, log_files, crash_logs, &own_names());
+    let mut s = scan(&settings, log_files, crash_logs, &own_names());
+    // A crash notice waiting in the launcher goes out with this report: its Send button then
+    // says it was already sent.
+    if let Some(n) = crate::session_health::load_notice(app_dir).filter(|n| !n.sent) {
+        s.session = Some(SessionNote {
+            outcome: "abnormal".to_owned(),
+            stage: n.stage.clone(),
+            crash_id: n.crash_id.clone(),
+        });
+        if !s.problems.is_empty() {
+            crate::session_health::mark_notice_sent(app_dir);
+        }
+    }
     out.found = s.problems.len();
     let id = new_report_id();
     if let Some(json) = build_report(
@@ -1061,8 +1152,23 @@ pub fn run_once(
     {
         out.error = Some(format!("couldn't save the report: {e}"));
     }
+    // Session counts (crash-free rate per build) go out as their own small report.
+    let stats = crate::session_health::pending_stats(app_dir);
+    if !stats.is_empty() {
+        let sid = new_report_id();
+        let json = crate::session_health::stats_report(
+            &stats,
+            &sid,
+            env!("CARGO_PKG_VERSION"),
+            &utc_ts(SystemTime::now()),
+        );
+        if enqueue(app_dir, &sid, &json).is_ok() {
+            crate::session_health::clear_stats(app_dir);
+        }
+    }
     settings.last_log_ts = s.newest_ts;
     settings.last_crash_mtime = s.newest_crash_mtime;
+    settings.last_crash_key = s.newest_crash_key;
     // Another window may have changed the answer meanwhile: keep that answer.
     settings.consent = BugReportSettings::load(app_dir).consent;
     let _ = settings.save(app_dir);
@@ -1088,6 +1194,101 @@ pub fn run_once(
     }
     out.still_queued = queued(app_dir).len();
     out
+}
+
+/// Sends the crash on the launcher's notice now, because the player pressed Send. Works with
+/// automatic reports off: pressing Send is the player's consent for this one report. The log
+/// lines from the session's start are included, anonymised like every report.
+pub fn send_crash_now(
+    notice: &crate::session_health::CrashNotice,
+    log_files: &[PathBuf],
+    send: &dyn Fn(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    let settings = BugReportSettings {
+        last_log_ts: notice.when_utc.clone(),
+        // The crash log comes from the notice, not from disk.
+        last_crash_mtime: u64::MAX,
+        ..BugReportSettings::default()
+    };
+    let own = own_names();
+    let mut s = scan(&settings, log_files, &[], &own);
+    if !notice.crash_log.is_empty() {
+        s.crash = crate::crash_id::parse_crash_log(&notice.crash_log, &notice.client_version);
+        let clean: Vec<String> = notice
+            .crash_log
+            .lines()
+            .map(|l| anonymise(l, &own))
+            .collect();
+        let first = clean
+            .iter()
+            .rev()
+            .find(|l| l.contains("[americasm-panic]") || contains_ci(l, "[americasm-veh]"))
+            .cloned()
+            .unwrap_or_else(|| "The game crashed (see crash log).".to_owned());
+        s.problems.insert(
+            0,
+            Problem {
+                kind: ProblemKind::Crash,
+                ts: String::new(),
+                category: "asi-crash.log".to_owned(),
+                text: clip_chars(&first, MAX_PROBLEM_CHARS),
+                count: 1,
+            },
+        );
+        s.problems.truncate(MAX_PROBLEMS);
+        s.crash_log = Some(clean.join("\n"));
+    } else {
+        // No crash report (a hang, a kill or a client error): still one crash problem.
+        let what = if notice.error_text.is_empty() {
+            format!("The game closed unexpectedly {}.", notice.stage_words())
+        } else {
+            anonymise(&notice.error_text, &own)
+        };
+        s.problems.insert(
+            0,
+            Problem {
+                kind: ProblemKind::Crash,
+                ts: String::new(),
+                category: "session".to_owned(),
+                text: clip_chars(&what, MAX_PROBLEM_CHARS),
+                count: 1,
+            },
+        );
+    }
+    if s.client_version.is_none() && !notice.client_version.is_empty() {
+        s.client_version = Some(notice.client_version.clone());
+    }
+    s.session = Some(SessionNote {
+        outcome: "abnormal".to_owned(),
+        stage: notice.stage.clone(),
+        crash_id: notice.crash_id.clone(),
+    });
+    s.trigger = "player".to_owned();
+    let json = build_report(
+        &s,
+        &new_report_id(),
+        env!("CARGO_PKG_VERSION"),
+        &utc_ts(SystemTime::now()),
+    )
+    .ok_or_else(|| "nothing to send".to_owned())?;
+    // The small crash dump goes only with this report, and only when the report still fits.
+    let json = match crate::session_health::dump_to_send(notice) {
+        Some(dump) => {
+            let with = format!(
+                "{},\"dump\":{{\"format\":\"minidump\",\"bytes\":{},\"base64\":{}}}}}",
+                &json[..json.len() - 1],
+                dump.len(),
+                json_str(&crate::session_health::base64(&dump))
+            );
+            if with.len() <= MAX_REPORT_BYTES {
+                with
+            } else {
+                json
+            }
+        }
+        None => json,
+    };
+    send(&json)
 }
 
 /// Sends one report to [`BUG_REPORT_URL`].
@@ -1222,6 +1423,7 @@ mod tests {
             consent: Consent::Yes,
             last_log_ts: "2026-12-17T11:00:00.000Z".to_owned(),
             last_crash_mtime: 0,
+            last_crash_key: String::new(),
         };
         let s = scan(&st, std::slice::from_ref(&log), &[], &[]);
         assert_eq!(s.problems.len(), 3, "{:?}", s.problems);
@@ -1268,6 +1470,119 @@ mod tests {
     }
 
     #[test]
+    fn stall_lines_appended_later_dont_resend_the_old_crash() {
+        let d = tmp("crash-stall");
+        let c = d.join("asi-crash.log");
+        let old = "[americasm-veh] first-chance exception=0xc0000005 (ACCESS_VIOLATION) sha=9c614e34 rip=0x1 (title+0x02215c35) rsp=0xfe3c1ff840\n";
+        fs::write(&c, old).unwrap();
+        let st = BugReportSettings {
+            consent: Consent::Yes,
+            ..BugReportSettings::default()
+        };
+        let s = scan(&st, &[], std::slice::from_ref(&c), &[]);
+        assert_eq!(s.problems[0].kind, ProblemKind::Crash);
+        // A later session only appends stall snapshots; mtime is newer but the crash is the same.
+        let st2 = BugReportSettings {
+            last_crash_mtime: 0,
+            last_crash_key: s.newest_crash_key.clone(),
+            ..st.clone()
+        };
+        fs::write(
+            &c,
+            format!("{old}[americasm-stall] sha=62ff589b threads=9\n"),
+        )
+        .unwrap();
+        assert!(
+            scan(&st2, &[], std::slice::from_ref(&c), &[])
+                .problems
+                .is_empty()
+        );
+        // A real new crash still goes out.
+        fs::write(&c, format!("{old}[americasm-veh] first-chance exception=0xc0000005 rip=0x2 (title+0x04e98e1a) rsp=0x5daa3fecc0\n")).unwrap();
+        let s3 = scan(&st2, &[], &[c], &[]);
+        assert_eq!(s3.problems[0].kind, ProblemKind::Crash);
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn crash_report_carries_signature_id_and_session() {
+        let d = tmp("crashid");
+        let c = d.join("asi-crash.log");
+        fs::write(
+            &c,
+            "[americasm-veh] UNHANDLED process terminating exception=0xc0000005 (ACCESS_VIOLATION) sha=abc rip=0x1 (title+0x00613b56) rsp=0x1 fault_addr=n/a title_base=0x0 title_build=675b2000-9a3000\n  context: asi=4.0.0 title_build=675b2000-9a3000 last_resource=qb-core last_native=0x0000000000000001\n",
+        )
+        .unwrap();
+        let st = BugReportSettings {
+            consent: Consent::Yes,
+            ..BugReportSettings::default()
+        };
+        let s = scan(&st, &[], std::slice::from_ref(&c), &[]);
+        let crash = s.crash.clone().unwrap();
+        assert_eq!(crash.signature, "title-675b2000-9a3000+0x00613b56");
+        let j = build_report(&s, "abc", "4.0.0", "now").unwrap();
+        assert!(
+            j.contains("\"signature\":\"title-675b2000-9a3000+0x00613b56\""),
+            "{j}"
+        );
+        assert!(j.contains(&format!("\"crash_id\":\"{}\"", crash.crash_id)));
+        assert!(j.contains("\"trigger\":\"auto\""));
+        assert!(j.contains("\"session\":null"));
+
+        // The player presses Send on the notice: one report, even with reports off.
+        let notice = crate::session_health::CrashNotice {
+            when_utc: "2026-12-17T12:00:00.000Z".into(),
+            client_version: "4.0.0".into(),
+            stage: "in_world".into(),
+            crash_id: crash.crash_id.clone(),
+            signature: crash.signature.clone(),
+            kind: crash.kind.clone(),
+            crash_log: fs::read_to_string(&c).unwrap(),
+            ..Default::default()
+        };
+        let sent = std::cell::RefCell::new(String::new());
+        send_crash_now(&notice, &[], &|j| {
+            *sent.borrow_mut() = j.to_owned();
+            Ok(())
+        })
+        .unwrap();
+        assert!(sent.borrow().contains("\"dump\":null") || !sent.borrow().contains("\"dump\""));
+        // With a small local dump it goes along, base64, still valid JSON-shaped.
+        let dump = d.join("crash.dmp");
+        fs::write(&dump, b"MDMP1234").unwrap();
+        let with_dump = crate::session_health::CrashNotice {
+            dump_path: dump.to_string_lossy().into_owned(),
+            ..notice.clone()
+        };
+        send_crash_now(&with_dump, &[], &|j| {
+            assert!(
+                j.ends_with(
+                    ",\"dump\":{\"format\":\"minidump\",\"bytes\":8,\"base64\":\"TURNUDEyMzQ=\"}}"
+                ),
+                "{j}"
+            );
+            Ok(())
+        })
+        .unwrap();
+        let j = sent.borrow();
+        assert!(j.contains("\"trigger\":\"player\""));
+        assert!(j.contains("\"stage\":\"in_world\""));
+        assert!(j.contains("title-675b2000-9a3000+0x00613b56"));
+        // A hang without a crash report still makes one problem.
+        let hang = crate::session_health::CrashNotice {
+            when_utc: "2026-12-17T12:00:00.000Z".into(),
+            stage: "connected".into(),
+            ..Default::default()
+        };
+        send_crash_now(&hang, &[], &|j| {
+            assert!(j.contains("closed unexpectedly while downloading server resources"));
+            Ok(())
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
     fn run_once_queues_sends_and_respects_consent() {
         let d = tmp("run");
         let app = d.join("app");
@@ -1284,7 +1599,9 @@ mod tests {
         s.set_consent(true, "2026-12-17T11:00:00.000Z", 0);
         s.save(&app).unwrap();
         // Send fails: report stays queued.
-        let r = run_once(&app, std::slice::from_ref(&log), &[], &|_| Err("offline".into()));
+        let r = run_once(&app, std::slice::from_ref(&log), &[], &|_| {
+            Err("offline".into())
+        });
         assert_eq!((r.found, r.sent, r.still_queued), (1, 0, 1));
         // Next start sends it; the line isn't reported twice.
         let sent = std::cell::RefCell::new(Vec::new());
@@ -1312,6 +1629,7 @@ mod tests {
             consent: Consent::Yes,
             last_log_ts: "2026-12-17T11:00:00.000Z".to_owned(),
             last_crash_mtime: 0,
+            last_crash_key: String::new(),
         };
         let s = scan(&st, &[log], &[], &[]);
         assert_eq!(s.problems.len(), 1);

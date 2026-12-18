@@ -109,6 +109,7 @@ fn invoke_checked(
     }
     let handler = lookup(hash)
         .ok_or_else(|| format!("no game native with hash 0x{hash:016x}"))?;
+    crate::crash_context::note_native(hash);
     let (packed, ptr_slots) = pack_args(args);
     if packed.len() > ARG_SLOTS {
         return Err(format!("a native takes at most {ARG_SLOTS} argument slots"));
@@ -132,6 +133,15 @@ fn invoke_checked(
             });
         }
         crate::vehicle_gearbox::GearNativeVerdict::Refuse(e) => {
+            crate::diag_log::log("native_call_refused", &e);
+            return Err(e);
+        }
+    }
+    // Natives the engine crashes on with bad arguments (see `crash_fixes`).
+    if crate::crash_fixes::door::checks(hash) {
+        let mut ask =
+            |h: u64, a: &[NativeArg]| invoke_checked(h, a, false, 1).ok().map(|r| r.ret[0]);
+        if let Err(e) = crate::crash_fixes::door::check(hash, args, &mut ask) {
             crate::diag_log::log("native_call_refused", &e);
             return Err(e);
         }

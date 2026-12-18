@@ -31,21 +31,21 @@ fn server_bin() -> &'static str {
 }
 
 #[test]
-fn default_watchdog_hard_us_is_2000() {
-    assert_eq!(ServerConfig::default().lua_sandbox.hard_budget_us, 2_000);
+fn default_watchdog_hard_us_is_5_seconds() {
+    assert_eq!(ServerConfig::default().lua_sandbox.hard_budget_us, 5_000_000);
 
     let parsed = ServerConfig::parse_toml("[server]\nname = \"Watchdog Default\"\n");
-    assert_eq!(parsed.lua_sandbox.hard_budget_us, 2_000);
+    assert_eq!(parsed.lua_sandbox.hard_budget_us, 5_000_000);
 
     let validated = validate_server_toml("server.toml", "[server]\nname = \"Watchdog Default\"\n")
         .expect("config without [scripting] must validate");
-    assert_eq!(validated.lua_sandbox.hard_budget_us, 2_000);
+    assert_eq!(validated.lua_sandbox.hard_budget_us, 5_000_000);
 }
 
 #[test]
 fn valid_watchdog_hard_us_values_wire_into_lua_sandbox() {
     let dir = unique_tmp_dir("valid");
-    for budget in [2_000u64, 5_000, 20_000] {
+    for budget in [2_000u64, 5_000, 20_000, 60_000_000] {
         let toml = format!("[server]\nname = \"Budget {budget}\"\n\n[scripting]\nwatchdog_hard_us = {budget}\n");
 
         let validated = validate_server_toml("server.toml", &toml)
@@ -72,7 +72,7 @@ fn valid_watchdog_hard_us_values_wire_into_lua_sandbox() {
 
 #[test]
 fn out_of_range_and_malformed_watchdog_hard_us_produce_plain_english_errors() {
-    for bad in [0u64, 1_999, 20_001, 50_000] {
+    for bad in [0u64, 1_999, 60_000_001, 100_000_000] {
         let toml = format!("[scripting]\nwatchdog_hard_us = {bad}\n");
         let err = validate_server_toml("server.toml", &toml)
             .expect_err(&format!("watchdog_hard_us = {bad} must be rejected"));
@@ -84,8 +84,8 @@ fn out_of_range_and_malformed_watchdog_hard_us_produce_plain_english_errors() {
             "error must name key: {rendered}"
         );
         assert!(
-            rendered.contains("2000") && rendered.contains("20000"),
-            "error must state valid range 2000..=20000: {rendered}"
+            rendered.contains("2000") && rendered.contains("60000000"),
+            "error must state valid range 2000..=60000000: {rendered}"
         );
         assert!(
             rendered.contains("Fix:"),
@@ -101,12 +101,12 @@ fn out_of_range_and_malformed_watchdog_hard_us_produce_plain_english_errors() {
         assert_eq!(err.key.as_deref(), Some("watchdog_hard_us"));
         let rendered = err.to_string();
         assert!(
-            rendered.contains("2000") && rendered.contains("20000") && rendered.contains("Fix:"),
+            rendered.contains("2000") && rendered.contains("60000000") && rendered.contains("Fix:"),
             "malformed value error must be plain English with valid range and fix: {rendered}"
         );
     }
 
-    // Infallible parse_toml clamps numeric values to 2000..=20000 and keeps default 2000 on garbage.
+    // Infallible parse_toml clamps numeric values to 2000..=60000000 and keeps the 5 s default on garbage.
     assert_eq!(
         ServerConfig::parse_toml("[scripting]\nwatchdog_hard_us = 1999\n")
             .lua_sandbox
@@ -114,16 +114,16 @@ fn out_of_range_and_malformed_watchdog_hard_us_produce_plain_english_errors() {
         2_000
     );
     assert_eq!(
-        ServerConfig::parse_toml("[scripting]\nwatchdog_hard_us = 20001\n")
+        ServerConfig::parse_toml("[scripting]\nwatchdog_hard_us = 60000001\n")
             .lua_sandbox
             .hard_budget_us,
-        20_000
+        60_000_000
     );
     assert_eq!(
         ServerConfig::parse_toml("[scripting]\nwatchdog_hard_us = nope\n")
             .lua_sandbox
             .hard_budget_us,
-        2_000
+        5_000_000
     );
 
     // Unknown key typo under [scripting] suggests watchdog_hard_us.
@@ -140,7 +140,7 @@ fn out_of_range_and_malformed_watchdog_hard_us_produce_plain_english_errors() {
 #[test]
 fn server_binary_rejects_out_of_range_watchdog_hard_us_without_crashing() {
     let dir = unique_tmp_dir("bin_reject");
-    for bad in [1_999u64, 20_001] {
+    for bad in [1_999u64, 60_000_001] {
         let cfg_path = dir.join(format!("bad_{bad}.toml"));
         fs::write(
             &cfg_path,
@@ -185,7 +185,7 @@ fn server_binary_rejects_out_of_range_watchdog_hard_us_without_crashing() {
         assert!(
             stderr.contains("watchdog_hard_us")
                 && stderr.contains("2000")
-                && stderr.contains("20000")
+                && stderr.contains("60000000")
                 && stderr.contains("Fix:"),
             "stderr must explain valid range and fix:\n{stderr}"
         );
