@@ -162,9 +162,9 @@ const MAX_ASSET_BYTES: usize = 64 * 1024 * 1024;
 /// Same limits as the transport's manifest table (`americasm-proto` client.rs
 /// `MAX_MANIFEST_RESOURCES` / `MAX_MANIFEST_FILES_PER_RESOURCE`); `MAX_TOTAL_SYNC_BYTES` still
 /// bounds the work per job.
-const MAX_SYNC_RESOURCES: usize = 128;
+const MAX_SYNC_RESOURCES: usize = 1024;
 const MAX_FILES_PER_RESOURCE: usize = 1024;
-const MAX_TOTAL_SYNC_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_TOTAL_SYNC_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Disk budget of the client's resource cache (`<data-mp>\resource-cache`), shared by every
 /// server the player joins. Room for several full downloads (`MAX_TOTAL_SYNC_BYTES` each), so
