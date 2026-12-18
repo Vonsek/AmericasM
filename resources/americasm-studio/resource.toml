@@ -36,4 +36,6 @@ server = [
     { name = "GetScene", params = ["id: string"], returns = "table?", description = "A saved scene: { id, name, kind, objects = { {t, m, x, y, z, h} }, grid, checkpoints, published }." },
     { name = "PublishScene", params = ["id: string"], returns = "boolean, string?", description = "Shows a scene to everyone (and a race in game modes). Survives restarts." },
     { name = "UnpublishScene", params = ["id: string"], returns = "boolean", description = "Takes a published scene away again." },
+    { name = "SpawnSceneInWorld", params = ["id: string", "bucket: integer"], returns = "integer?, integer|string", description = "Puts a published scene's objects up in another world (routing bucket > 0), e.g. a race round. Returns a handle and how many objects could not be shown (or nil and why)." },
+    { name = "DespawnSceneInWorld", params = ["handle: integer"], returns = "boolean", description = "Removes the objects SpawnSceneInWorld put up." },
 ]

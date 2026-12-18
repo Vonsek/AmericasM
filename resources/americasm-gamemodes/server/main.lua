@@ -190,7 +190,8 @@ end)
 
 
 -- A race track built in Studio (or any script): becomes its own race mode `race_<id>` and joins
--- the vote. track = { label?, radius?, grid = { {x, y, z, heading}, ... }, checkpoints = { {x, y, z, label?}, ... } }
+-- the vote. track = { label?, radius?, grid = { {x, y, z, heading}, ... }, checkpoints = { {x, y, z, label?}, ... },
+-- scene? } where `scene` is a published Studio scene whose objects stand in each round's world.
 exports("RegisterRaceTrack", function(id, label, track)
     if type(id) ~= "string" or not id:match("^[%w_%-]+$") or #id > 24 or type(track) ~= "table" then
         return false, "id must be 1-24 letters, digits, _ or -, and track a table"
@@ -229,7 +230,15 @@ exports("RegisterRaceTrack", function(id, label, track)
     cps[#cps].label = "Finish"
     local trackId = "studio_" .. id
     local radius = math.max(4.0, math.min(40.0, tonumber(track.radius) or 14.0))
-    GameModesConfig.tracks[trackId] = { label = tostring(label or id):sub(1, 40), radius = radius, laps = 1, grid = grid, checkpoints = cps }
+    local scene = type(track.scene) == "string" and track.scene:match("^[%w_%-]+$") and #track.scene <= 24 and track.scene or nil
+    GameModesConfig.tracks[trackId] = {
+        label = tostring(label or id):sub(1, 40),
+        radius = radius,
+        laps = 1,
+        grid = grid,
+        checkpoints = cps,
+        scene = scene,
+    }
     local modeId = "race_" .. id
     local ok, err = Kit.registerMode(Modes.makeRace(modeId, tostring(label or id):sub(1, 40), trackId,
         "A race built in Studio: " .. #cps .. " checkpoints."))

@@ -32,7 +32,9 @@ everyone, without writing a script.
 On the **Race** tab, stand where a car should start and press **Add start spot here** (it faces
 the way you face), then drive the route and press **Add checkpoint here** at each point. The last
 one is the finish. When you publish, the race shows up in the game modes menu (Page Up) and in the
-vote as its own mode, if `americasm-gamemodes` runs.
+vote as its own mode, if `americasm-gamemodes` runs. Each round plays in its own world and gets
+its own copy of the scene's barriers and props, taken down when the round ends; these copies count
+toward the published object limit.
 
 ## Publishing
 

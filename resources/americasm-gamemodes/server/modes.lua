@@ -77,6 +77,27 @@ local function sendCheckpoint(lobby, pid)
     })
 end
 
+-- A Studio track's barriers and props: published objects stand in the open world only, so each
+-- round puts its own copy up in its world and takes it down at the end.
+local function showScene(lobby, sceneId)
+    local ok, handle = pcall(function()
+        return exports["americasm-studio"]:SpawnSceneInWorld(sceneId, lobby.bucket)
+    end)
+    if ok and type(handle) == "number" then
+        lobby.data.sceneCopy = handle
+    end
+end
+
+local function hideScene(lobby)
+    local handle = lobby.data.sceneCopy
+    lobby.data.sceneCopy = nil
+    if handle then
+        pcall(function()
+            exports["americasm-studio"]:DespawnSceneInWorld(handle)
+        end)
+    end
+end
+
 local function raceTime(ms)
     local secs = ms / 1000
     return string.format("%d:%04.1f", math.floor(secs / 60), secs % 60)
@@ -102,6 +123,9 @@ local function makeRace(id, label, trackId, description)
         lobby.data.car = cars[math.random(math.max(1, #cars))] or "0x17E47FD641C94862"
         lobby.data.cars, lobby.data.next, lobby.data.passedAt = {}, {}, {}
         lobby.data.finished, lobby.data.grid, lobby.data.finishCount = {}, {}, 0
+        if track.scene then
+            showScene(lobby, track.scene)
+        end
         local i = 0
         local list = {}
         for pid in pairs(lobby.players) do
@@ -255,6 +279,7 @@ local function makeRace(id, label, trackId, description)
         for pid in pairs(lobby.data.cars or {}) do
             deleteCar(lobby, pid)
         end
+        hideScene(lobby)
     end
 
     function race.onLeave(lobby, pid)

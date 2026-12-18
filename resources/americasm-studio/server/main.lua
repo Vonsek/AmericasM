@@ -6,6 +6,8 @@
 local cfg = StudioConfig
 local sessions = {} -- [playerId] = { scene, drafts = { [index] = { kind, id } }, bucket, returnTo, dirty }
 local live = {} -- [sceneId] = { { kind, id } } published objects
+local copies = {} -- [handle] = { { kind, id } } a published scene shown in another world (a race round)
+local nextCopy = 0
 local liveCount = 0
 
 local function pidOf(v)
@@ -317,7 +319,8 @@ local function trackOf(scene)
     for i, p in ipairs(scene.checkpoints) do
         cps[i] = { x = p.x, y = p.y, z = p.z }
     end
-    return { grid = grid, checkpoints = cps }
+    -- `scene`: game modes puts this scene's barriers and props up in each round's own world.
+    return { grid = grid, checkpoints = cps, scene = scene.id }
 end
 
 local function gamemodes()
@@ -861,6 +864,12 @@ AddEventHandler("onResourceStop", function(name)
     for _, id in ipairs(ids) do
         unpublishLive(id)
     end
+    for handle, refs in pairs(copies) do
+        for _, ref in ipairs(refs) do
+            despawn(ref)
+        end
+        copies[handle] = nil
+    end
 end)
 
 exports("ListScenes", function()
@@ -884,4 +893,44 @@ end)
 
 exports("UnpublishScene", function(id)
     return unpublish(tostring(id))
+end)
+
+-- A published scene's objects in another world (routing bucket), e.g. a race round: published
+-- objects stand in the open world (bucket 0) only. Returns a handle for DespawnSceneInWorld and
+-- how many objects could not be shown. They count toward maxPublishedObjects.
+exports("SpawnSceneInWorld", function(id, bucket)
+    bucket = tonumber(bucket)
+    if bucket == nil or bucket < 1 or bucket > 0x7FFFFFFF or math.floor(bucket) ~= bucket then
+        return nil, "bucket must be a whole number above 0"
+    end
+    local scene = Storage.load(tostring(id))
+    if scene == nil or not scene.published then
+        return nil, "no such published scene"
+    end
+    local refs, failed = {}, 0
+    for _, o in ipairs(scene.objects) do
+        local ref = liveCount < cfg.maxPublishedObjects and spawn(o, math.floor(bucket)) or nil
+        if ref then
+            refs[#refs + 1] = ref
+            liveCount = liveCount + 1
+        else
+            failed = failed + 1
+        end
+    end
+    nextCopy = nextCopy + 1
+    copies[nextCopy] = refs
+    return nextCopy, failed
+end)
+
+exports("DespawnSceneInWorld", function(handle)
+    local refs = copies[tonumber(handle) or -1]
+    if refs == nil then
+        return false
+    end
+    copies[tonumber(handle)] = nil
+    for _, ref in ipairs(refs) do
+        despawn(ref)
+        liveCount = liveCount - 1
+    end
+    return true
 end)

@@ -835,7 +835,7 @@ function Kit.leave(pid, dropped)
     fire("gamemodes:playerLeft", lobby.id, pid)
     local left = count(lobby.players)
     if left == 0 then
-        if lobby.state == "running" then
+        if lobby.state == "running" or lobby.state == "countdown" then
             hook(mode, "onEnd", lobby)
         end
         lobbies[lobby.id] = nil
@@ -857,6 +857,8 @@ function Kit.leave(pid, dropped)
             return true
         end
     elseif lobby.state == "countdown" and left < mode.minPlayers then
+        -- Cars, props and the like the mode set up for this round go away again.
+        hook(mode, "onEnd", lobby)
         for p in pairs(lobby.players) do
             leaveRoundWorld(lobby, p, true)
         end
