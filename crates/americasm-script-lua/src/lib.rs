@@ -1900,7 +1900,7 @@ impl LuaScriptRuntime {
     pub fn collect_garbage(&self) {
         let vms: Vec<_> = self.vms.lock_recover().values().cloned().collect();
         for vm in vms {
-            let vm = vm.lock().expect("vm lock");
+            let vm = vm.lock().unwrap_or_else(|e| e.into_inner());
             let _ = vm.lua.gc_collect();
             let _ = vm.lua.gc_collect();
         }
@@ -1930,7 +1930,7 @@ impl LuaScriptRuntime {
             .lock_recover()
             .get(resource)
             .map(|arc| {
-                let vm = arc.lock().expect("vm lock");
+                let vm = arc.lock().unwrap_or_else(|e| e.into_inner());
                 vm.watchdog_strikes.active_count(now)
             })
             .unwrap_or(0)
@@ -2129,7 +2129,7 @@ impl LuaScriptRuntime {
         self.command_names.lock_recover().remove(name);
         let final_metrics = removed
             .map(|arc| {
-                let mut vm = arc.lock().expect("vm lock");
+                let mut vm = arc.lock().unwrap_or_else(|e| e.into_inner());
                 drop(vm.assemblies.take());
                 // Stop GC before dropping a quarantined VM so unguarded finalizers can never hang (`SEC-04`).
                 vm.lua.gc_stop();
@@ -2218,7 +2218,7 @@ impl LuaScriptRuntime {
         self.metadata.lock_recover().remove(name);
         self.command_names.lock_recover().remove(name);
         if let Some(vm_arc) = removed {
-            let mut vm = vm_arc.lock().expect("vm lock");
+            let mut vm = vm_arc.lock().unwrap_or_else(|e| e.into_inner());
             // The resource's assemblies stop before its Lua state goes.
             drop(vm.assemblies.take());
             vm.lua.gc_stop();
@@ -2247,7 +2247,7 @@ impl LuaScriptRuntime {
         let vms = self.vms.lock_recover();
         vms.values()
             .map(|vm_arc| {
-                let vm = vm_arc.lock().expect("vm lock");
+                let vm = vm_arc.lock().unwrap_or_else(|e| e.into_inner());
                 let reg = vm.regs.lock_recover();
                 reg.pending_rpc_callbacks.len() + reg.pending_rpc_threads.len()
             })
@@ -2276,7 +2276,7 @@ impl LuaScriptRuntime {
     pub fn has_event_handler(&self, name: &str) -> bool {
         let vms: Vec<Arc<Mutex<ResourceVm>>> = self.vms.lock_recover().values().cloned().collect();
         vms.iter().any(|vm_arc| {
-            let vm = vm_arc.lock().expect("vm lock");
+            let vm = vm_arc.lock().unwrap_or_else(|e| e.into_inner());
             let reg = vm.regs.lock_recover();
             reg.event_handlers
                 .get(name)
@@ -2502,7 +2502,7 @@ impl LuaScriptRuntime {
 
     /// Updates the cached server-authoritative player health read by `GetPlayerHealth(id)`.
     pub fn sync_player_healths(&self, healths: HashMap<PlayerId, f32>) {
-        self.bridge.lock().expect("bridge lock").player_healths = healths;
+        self.bridge.lock().unwrap_or_else(|e| e.into_inner()).player_healths = healths;
     }
 
     /// Updates cached player routing buckets for synchronous `GetPlayerRoutingBucket` reads.
@@ -2707,7 +2707,7 @@ impl LuaScriptRuntime {
         let now = self.watchdog_now();
         for idx in 0..self.scratch_vms.len() {
             let vm_arc = self.scratch_vms[idx].clone();
-            let mut vm = vm_arc.lock().expect("vm lock");
+            let mut vm = vm_arc.lock().unwrap_or_else(|e| e.into_inner());
             let entry: Option<(Function, bool)> = {
                 let mut reg = vm.regs.lock_recover();
                 reg.refill_db_calls();
@@ -8618,7 +8618,7 @@ impl LuaScriptRuntime {
         let vm_arc = self
             .scratch_vms
             .iter()
-            .find(|vm| vm.lock().expect("vm lock").name == req.resource)
+            .find(|vm| vm.lock().unwrap_or_else(|e| e.into_inner()).name == req.resource)
             .cloned();
         self.scratch_vms.clear();
         let Some(vm_arc) = vm_arc else {
@@ -8628,7 +8628,7 @@ impl LuaScriptRuntime {
         let mut to_quarantine: Option<(String, String)> = None;
         let now = self.watchdog_now();
         let handled = {
-            let mut vm = vm_arc.lock().expect("vm lock");
+            let mut vm = vm_arc.lock().unwrap_or_else(|e| e.into_inner());
             let handler: Option<Function> = {
                 let reg = vm.regs.lock_recover();
                 reg.http_handler
@@ -8807,7 +8807,7 @@ impl LuaScriptRuntime {
         for idx in 0..self.scratch_vms.len() {
             let vm_arc = self.scratch_vms[idx].clone();
             let has_cb = {
-                let vm = vm_arc.lock().expect("vm lock");
+                let vm = vm_arc.lock().unwrap_or_else(|e| e.into_inner());
                 let reg = vm.regs.lock_recover();
                 reg.server_callbacks.contains_key(name)
             };
@@ -8828,7 +8828,7 @@ impl LuaScriptRuntime {
         let mut to_quarantine: Option<(String, String)> = None;
         let now = self.watchdog_now();
         let outcome: (bool, ScriptValue) = {
-            let mut vm = vm_arc.lock().expect("vm lock");
+            let mut vm = vm_arc.lock().unwrap_or_else(|e| e.into_inner());
             let func_opt: Option<Function> = {
                 let mut reg = vm.regs.lock_recover();
                 reg.refill_db_calls();
@@ -8976,7 +8976,7 @@ impl LuaScriptRuntime {
         for idx in 0..self.scratch_vms.len() {
             let vm_arc = self.scratch_vms[idx].clone();
             let matches = {
-                let vm = vm_arc.lock().expect("vm lock");
+                let vm = vm_arc.lock().unwrap_or_else(|e| e.into_inner());
                 let res_ok = resource.is_none_or(|r| r.is_empty() || vm.name == r);
                 if !res_ok {
                     false
@@ -9000,7 +9000,7 @@ impl LuaScriptRuntime {
         let mut deferred: Option<Arc<Mutex<NuiReplySlot>>> = None;
         let now = self.watchdog_now();
         let outcome: (bool, String) = {
-            let mut vm = vm_arc.lock().expect("vm lock");
+            let mut vm = vm_arc.lock().unwrap_or_else(|e| e.into_inner());
             let func_opt: Option<Function> = {
                 let reg = vm.regs.lock_recover();
                 reg.nui_callbacks
@@ -9136,7 +9136,7 @@ impl LuaScriptRuntime {
 
         for idx in 0..self.scratch_vms.len() {
             let vm_arc = self.scratch_vms[idx].clone();
-            let mut vm = vm_arc.lock().expect("vm lock");
+            let mut vm = vm_arc.lock().unwrap_or_else(|e| e.into_inner());
 
             // 1. Check callback-style waiters (`TriggerServerCallback`).
             let cb_entry = {
@@ -9286,7 +9286,7 @@ impl LuaScriptRuntime {
             let vms = self.vms.lock_recover();
             let mut ids = Vec::new();
             for vm_arc in vms.values() {
-                let vm = vm_arc.lock().expect("vm lock");
+                let vm = vm_arc.lock().unwrap_or_else(|e| e.into_inner());
                 let reg = vm.regs.lock_recover();
                 ids.extend(reg.pending_rpc_callbacks.keys().copied());
                 ids.extend(reg.pending_rpc_threads.keys().copied());
@@ -9327,7 +9327,7 @@ impl LuaScriptRuntime {
 
         for idx in 0..self.scratch_vms.len() {
             let vm_arc = self.scratch_vms[idx].clone();
-            let mut vm = vm_arc.lock().expect("vm lock");
+            let mut vm = vm_arc.lock().unwrap_or_else(|e| e.into_inner());
 
             let matching_calls: Vec<(Function, String, String, BagValue, bool)> = {
                 let mut reg = vm.regs.lock_recover();
@@ -9558,7 +9558,7 @@ impl LuaScriptRuntime {
         let only = self.event_target.clone();
         for idx in 0..self.scratch_vms.len() {
             let vm_arc = self.scratch_vms[idx].clone();
-            let mut vm = vm_arc.lock().expect("vm lock");
+            let mut vm = vm_arc.lock().unwrap_or_else(|e| e.into_inner());
             if only.as_deref().is_some_and(|r| vm.name != r) {
                 continue;
             }
@@ -9860,7 +9860,7 @@ impl LuaScriptRuntime {
         .ok_or_else(|| ScriptError::ResourceNotLoaded(resource.to_owned()))?;
         let now = self.watchdog_now();
         let (res, quarantine_history) = {
-            let mut vm = vm_arc.lock().expect("vm lock");
+            let mut vm = vm_arc.lock().unwrap_or_else(|e| e.into_inner());
             vm.regs.lock_recover().refill_db_calls();
             let res = vm.call_registered_export(invoker, export, &args);
             let quarantine_history = if let Err(ScriptError::WatchdogTimeout {
@@ -10185,7 +10185,7 @@ impl ScriptRuntime for LuaScriptRuntime {
             return Err(ScriptError::ResourceNotLoaded(name.to_owned()));
         };
         {
-            let mut vm = vm_arc.lock().expect("vm lock");
+            let mut vm = vm_arc.lock().unwrap_or_else(|e| e.into_inner());
             // The resource's assemblies stop before its Lua state goes.
             drop(vm.assemblies.take());
             // Stop GC before dropping the VM so unguarded finalizers can never hang host teardown (`SEC-04`).
@@ -10265,7 +10265,7 @@ impl ScriptRuntime for LuaScriptRuntime {
         let tick_now = self.watchdog_now();
         for idx in 0..self.scratch_vms.len() {
             let vm_arc = self.scratch_vms[idx].clone();
-            let mut vm = vm_arc.lock().expect("vm lock");
+            let mut vm = vm_arc.lock().unwrap_or_else(|e| e.into_inner());
 
             // Fast-path 0 or 1 tick handler without allocating a `Vec<Function>` per VM per tick!
             enum TickFuncs {
@@ -10759,7 +10759,7 @@ impl ScriptRuntime for LuaScriptRuntime {
 
     fn metrics(&self, resource: &str) -> Option<ResourceMetrics> {
         if let Some(vm_arc) = self.vms.lock_recover().get(resource).cloned() {
-            let m = vm_arc.lock().expect("vm lock").metrics_snapshot();
+            let m = vm_arc.lock().unwrap_or_else(|e| e.into_inner()).metrics_snapshot();
             return Some(m);
         }
         self.quarantined.lock_recover().get(resource).cloned()
