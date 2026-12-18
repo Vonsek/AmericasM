@@ -116,9 +116,8 @@ impl LoadScreen {
         self.shut = true;
     }
 
-    /// A script called `SetManualShutdownLoadingScreenNui(manual)`: from now on the page waits
-    /// for `ShutdownLoadingScreenNui()` (`true`, still at most [`MANUAL_LONGEST`] after the
-    /// player is in the world) or closes on its own (`false`), whatever the manifest says.
+    /// `SetManualShutdownLoadingScreenNui`: whether the page waits for a script's
+    /// [`Self::shutdown`] once the player is in the world (still at most `MANUAL_LONGEST`).
     pub(crate) fn set_manual(&mut self, manual: bool) {
         self.manual = manual;
     }
@@ -220,19 +219,14 @@ mod tests {
     }
 
     #[test]
-    fn a_script_overrides_the_manifests_manual_setting() {
+    fn a_script_can_switch_manual_shutdown_on_and_off() {
         let t0 = Instant::now();
-        let mut waits = LoadScreen::new("load", false, None, t0);
-        waits.set_manual(true);
-        assert!(!waits.should_close(true, t0));
-        assert!(!waits.should_close(true, t0 + LINGER * 2));
-        waits.shutdown();
-        assert!(waits.should_close(true, t0 + LINGER * 2));
-
-        let mut free = LoadScreen::new("load", true, None, t0);
-        free.set_manual(false);
-        assert!(!free.should_close(true, t0));
-        assert!(free.should_close(true, t0 + LINGER));
+        let mut ls = LoadScreen::new("load", false, None, t0);
+        ls.set_manual(true);
+        assert!(!ls.should_close(true, t0 + Duration::from_secs(1)));
+        assert!(!ls.should_close(true, t0 + Duration::from_secs(1) + LINGER));
+        ls.set_manual(false);
+        assert!(ls.should_close(true, t0 + Duration::from_secs(1) + LINGER));
     }
 
     #[test]
