@@ -90,6 +90,9 @@ pub struct InfoData {
     pub sync_mode: String,
     /// Client builds the server accepts; empty = any compatible build.
     pub enforced_game_builds: Vec<String>,
+    /// Owner-authored showcase (`sv_icon_url`, `sv_banner_url`, ...), so a launcher can brand a
+    /// server it reached by address; sanitized before it is shown.
+    pub showcase: americasm_proto::ServerMetadata,
 }
 
 /// One connected player.
@@ -429,6 +432,21 @@ fn info_json(data: &InfoData, icon_base64: Option<&str>) -> String {
         push_json_str(&mut rest, value);
     }
     rest.push('}');
+    let showcase = data.showcase.sanitized();
+    for (key, value) in [
+        ("banner_url", &showcase.banner_url),
+        ("description", &showcase.description),
+        ("discord", &showcase.discord),
+        ("icon_url", &showcase.icon_url),
+        ("website", &showcase.website),
+    ] {
+        if let Some(v) = value {
+            rest.push(',');
+            push_json_str(&mut rest, key);
+            rest.push(':');
+            push_json_str(&mut rest, v);
+        }
+    }
     let hash = blake3::hash(rest.as_bytes());
     let b = hash.as_bytes();
     let version = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
@@ -523,6 +541,11 @@ mod tests {
                 ],
                 sync_mode: "vehicles".to_owned(),
                 enforced_game_builds: vec!["retail-1.0".to_owned(), "steam-1.0".to_owned()],
+                showcase: americasm_proto::ServerMetadata {
+                    icon_url: Some("https://cdn.example.com/i.png".to_owned()),
+                    banner_url: Some("http://insecure.example.com/b.png".to_owned()),
+                    ..Default::default()
+                },
             }
         }
         fn web_api_players(&self) -> Vec<PlayerRow> {
@@ -579,6 +602,11 @@ mod tests {
         assert!(r.cors);
         let icon = crate::pg_wire::base64_encode(PNG);
         let body = r.body;
+        assert!(
+            body.contains(",\"icon_url\":\"https://cdn.example.com/i.png\""),
+            "{body}"
+        );
+        assert!(!body.contains("banner_url"), "{body}");
         assert!(
             body.starts_with(&format!(
                 "{{\"icon\":\"{icon}\",\"resources\":[\"chat\",\"map\\\"x\"],\"server\":\"AmericasM {}\",\"vars\":{{",

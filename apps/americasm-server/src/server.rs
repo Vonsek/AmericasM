@@ -21481,6 +21481,13 @@ impl crate::web_api::WebApiSource for Server {
             server_info: self.resource_mgr.server_info_convars(),
             sync_mode: self.config.onesync_population_mode.to_string(),
             enforced_game_builds: self.config.allowed_client_builds.clone(),
+            showcase: americasm_proto::ServerMetadata {
+                icon_url: self.config.icon_url.clone(),
+                banner_url: self.config.banner_url.clone(),
+                description: self.config.description.clone(),
+                website: self.config.website.clone(),
+                discord: self.config.discord.clone(),
+            },
         }
     }
 
