@@ -334,11 +334,24 @@ end
 
 local actions = {}
 
+-- A builder works in one scene at a time: opening another would lose track of the first.
+local function canEnter(pid)
+    if sessions[pid] then
+        tell(pid, "Close the scene you are building first.", "error")
+        sendState(pid)
+        return false
+    end
+    return true
+end
+
 function actions.home(pid)
     sendHome(pid)
 end
 
 function actions.create(pid, name, kind)
+    if not canEnter(pid) then
+        return
+    end
     name = Storage.cleanName(name)
     if name == "" then
         name = kind == "race" and "My race" or "My scene"
@@ -358,7 +371,7 @@ function actions.create(pid, name, kind)
 end
 
 function actions.edit(pid, id)
-    if type(id) ~= "string" then
+    if type(id) ~= "string" or not canEnter(pid) then
         return
     end
     local scene = Storage.load(id)
