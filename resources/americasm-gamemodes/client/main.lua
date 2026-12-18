@@ -170,6 +170,21 @@ RegisterNetEvent("gamemodes:results", function(data)
     end
 end)
 
+-- Entering a round: tell the server which weapons are ours already, so it hands back only the
+-- round's own weapons afterwards and keeps the ones we bought.
+RegisterNetEvent("gamemodes:ownedWeapons", function()
+    local hashes = {}
+    if type(GetOwnedWeapons) == "function" then
+        local ok, list = pcall(GetOwnedWeapons)
+        for _, w in ipairs(ok and type(list) == "table" and list or {}) do
+            if type(w) == "table" and type(w.hash) == "number" and #hashes < 64 then
+                hashes[#hashes + 1] = w.hash
+            end
+        end
+    end
+    TriggerServerEvent("gamemodes:ownedWeapons", hashes)
+end)
+
 RegisterNetEvent("gamemodes:checkpoint", function(cp)
     clearCheckpoint()
     if type(cp) ~= "table" then

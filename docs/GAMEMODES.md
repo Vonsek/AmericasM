@@ -29,6 +29,8 @@ the whole playlist; races published in Studio join the playlist.
   nobody voted goes back to the open world. `rewardCash = { 500, 250, 100 }` pays cash directly when
   `americasm-economy` runs (off unless you add it).
 - Admins with the ACE `gamemodes.admin` can end a round with `/endround`.
+- Shooting modes hand out the `loadout` weapons and take them back after the round. A weapon the
+  player already owned before the round (bought in a shop) stays theirs.
 - Race checkpoints are checked on the server, in order, with a speed check (70 m/s in a straight
   line between checkpoints) and only from the racer's own race car: a teleport to the finish or a
   run on foot does not count.

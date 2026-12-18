@@ -451,13 +451,48 @@ function Kit.giveLoadout(pid, list)
     end
 end
 
-function Kit.takeLoadout(pid)
+-- Weapons are kept on the player's account, so taking a round's loadout back must spare the
+-- ones the player already owned before the round (bought in a shop, say): `owned` is that set.
+local function hashKey(h)
+    h = tonumber(h)
+    if h == nil or h ~= h or math.floor(h) ~= h or h < -0x80000000 or h > 0xFFFFFFFF then
+        return nil
+    end
+    return math.floor(h) % 0x100000000
+end
+
+function Kit.takeLoadout(pid, owned)
     if type(RemovePlayerWeapon) ~= "function" then
         return
     end
     for hash in pairs(loadoutHashes) do
-        pcall(RemovePlayerWeapon, pid, hash)
+        if not (owned and owned[hashKey(hash)]) then
+            pcall(RemovePlayerWeapon, pid, hash)
+        end
     end
+end
+
+-- The client lists the weapons the player owns when they first enter the round world (the
+-- server has no list of its own). Only an answer to that one request is taken; the list is used
+-- only to keep weapons, never to hand any out.
+function Kit.setOwnedWeapons(pid, list)
+    local lobby = lobbies[playerLobby[pid] or -1]
+    if lobby == nil or not lobby.askedOwned[pid] or type(list) ~= "table" then
+        return false
+    end
+    lobby.askedOwned[pid] = nil
+    local set = {}
+    for i, h in ipairs(list) do
+        if i > 64 then
+            break
+        end
+        local k = hashKey(h)
+        if k then
+            set[k] = true
+        end
+    end
+    lobby.owned[pid] = set
+    return true
 end
 
 function Kit.place(pid, p)
@@ -501,6 +536,9 @@ local function enterRoundWorld(lobby, pid)
     lobby.inWorld[pid] = true
     SetPlayerRoutingBucket(pid, lobby.bucket)
     SetStateBag(bag(pid), "gamemode:round", lobby.id, true)
+    lobby.owned[pid] = nil
+    lobby.askedOwned[pid] = true
+    TriggerClientEvent("gamemodes:ownedWeapons", pid)
 end
 
 local function revive(pid)
@@ -518,7 +556,8 @@ local function leaveRoundWorld(lobby, pid, teleport)
     end
     lobby.inWorld[pid] = nil
     SetStateBag(bag(pid), "gamemode:round", false, true)
-    Kit.takeLoadout(pid)
+    Kit.takeLoadout(pid, lobby.owned[pid])
+    lobby.owned[pid], lobby.askedOwned[pid] = nil, nil
     local back = lobby.returnTo[pid]
     if teleport then
         SetPlayerRoutingBucket(pid, (back and back.bucket) or 0)
@@ -565,6 +604,8 @@ local function newLobby(modeId)
         stateEndsAt = nil,
         players = {},
         inWorld = {},
+        owned = {}, -- [pid] = { [weapon hash] = true } owned before the round
+        askedOwned = {},
         returnTo = {},
         scores = {},
         kills = {},
@@ -659,7 +700,7 @@ local function startRound(lobby)
     setState(lobby, "running", mode.durationSecs)
     hook(mode, "onStart", lobby)
     if mode.loadout ~= false and mode.usesWeapons then
-        for pid in pairs(lobby.players) do
+        for pid in pairs(lobby.inWorld) do
             Kit.giveLoadout(pid, mode.loadout)
         end
     end
@@ -738,7 +779,7 @@ function Kit.endRound(lobby)
     lobby.idle = not anyoneActive(lobby, mode)
     hook(mode, "onEnd", lobby)
     for pid in pairs(lobby.players) do
-        Kit.takeLoadout(pid)
+        Kit.takeLoadout(pid, lobby.owned[pid])
         lobby.respawnAt[pid] = nil
         if lobby.dead[pid] then
             revive(pid)
