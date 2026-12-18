@@ -2633,6 +2633,7 @@ mod win_impl {
                     for leftover in batch.iter().skip(processed).cloned().rev() {
                         q.push_front_unchecked(leftover);
                     }
+                    CMD_DRAIN_DEFERRED.set(false);
                     if !self.child_hwnd.is_null() {
                         unsafe {
                             let _ = PostMessageW(self.child_hwnd, WM_APP_NUI_CMD, 0, 0);
@@ -2641,7 +2642,8 @@ mod win_impl {
                     return true;
                 }
             }
-            if has_more && !self.child_hwnd.is_null() {
+            let deferred = CMD_DRAIN_DEFERRED.replace(false);
+            if (has_more || deferred) && !self.child_hwnd.is_null() {
                 unsafe {
                     let _ = PostMessageW(self.child_hwnd, WM_APP_NUI_CMD, 0, 0);
                 }
@@ -2681,6 +2683,9 @@ mod win_impl {
 
     thread_local! {
         static TLS_STA: RefCell<Option<Rc<RefCell<StaRuntime>>>> = const { RefCell::new(None) };
+        /// Set when `WM_APP_NUI_CMD` re-enters while `TLS_STA` is mutably borrowed, avoiding a
+        /// busy-spin `PostMessageW` loop inside nested COM/Win32 message pumps.
+        static CMD_DRAIN_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     const FOLLOW_TIMER_ID: usize = 0x4E55;
@@ -2721,25 +2726,33 @@ mod win_impl {
             .unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
     }
 
+    /// Runs `f` on the runtime if idle; otherwise marks `deferred` so the outer call (or the
+    /// bounded-rate follow timer) drains pending commands once the borrow ends.
+    fn dispatch_cmd_or_defer<T>(
+        cell: &RefCell<T>,
+        deferred: &std::cell::Cell<bool>,
+        f: impl FnOnce(&mut T),
+    ) -> bool {
+        if with_runtime_if_idle(cell, f).is_some() {
+            true
+        } else {
+            deferred.set(true);
+            false
+        }
+    }
+
     fn sta_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match msg {
             WM_APP_NUI_CMD => {
-                let busy = TLS_STA.with(|cell| {
-                    cell.borrow().as_ref().is_some_and(|rt| {
-                        with_runtime_if_idle(rt, |rt| {
-                            let _ = rt.drain_commands();
-                        })
-                        .is_none()
-                    })
-                });
-                if busy {
-                    // A nested pump re-entered while the runtime was mid-call: its commands
-                    // are still queued, so wake this window again once the call has returned.
-                    // SAFETY: posts to our own window.
-                    unsafe {
-                        let _ = PostMessageW(hwnd, WM_APP_NUI_CMD, 0, 0);
+                TLS_STA.with(|cell| {
+                    if let Some(rt) = cell.borrow().as_ref() {
+                        CMD_DRAIN_DEFERRED.with(|deferred| {
+                            let _ = dispatch_cmd_or_defer(rt, deferred, |rt| {
+                                let _ = rt.drain_commands();
+                            });
+                        });
                     }
-                }
+                });
                 0
             }
             WM_TIMER if wparam == FOLLOW_TIMER_ID => {
@@ -2749,6 +2762,9 @@ mod win_impl {
                     {
                         rt.follow_game_window();
                         rt.poll_readiness_timeout();
+                        if CMD_DRAIN_DEFERRED.replace(false) {
+                            let _ = rt.drain_commands();
+                        }
                     }
                 });
                 0
@@ -3742,6 +3758,27 @@ mod win_impl {
             assert_eq!(super::with_runtime_if_idle(&cell, |v| { *v += 1; *v }), None);
             drop(held);
             assert_eq!(super::with_runtime_if_idle(&cell, |v| { *v += 1; *v }), Some(2));
+        }
+
+        #[test]
+        fn deferred_cmd_drain_sets_flag_without_looping_and_drains_after_borrow_drops() {
+            use std::cell::{Cell, RefCell};
+            let cell = RefCell::new(0u32);
+            let deferred = Cell::new(false);
+
+            let held = cell.borrow_mut();
+            assert!(!super::dispatch_cmd_or_defer(&cell, &deferred, |v| *v += 1));
+            assert!(deferred.get(), "re-entrant dispatch must set deferred flag");
+            // Repeated re-entrant notifications while still borrowed stay idempotent.
+            assert!(!super::dispatch_cmd_or_defer(&cell, &deferred, |v| *v += 1));
+            assert_eq!(*held, 0, "must not run while outer borrow is held");
+            drop(held);
+
+            if deferred.replace(false) {
+                assert!(super::dispatch_cmd_or_defer(&cell, &deferred, |v| *v += 1));
+            }
+            assert!(!deferred.get());
+            assert_eq!(*cell.borrow(), 1);
         }
     }
 }
