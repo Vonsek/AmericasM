@@ -1234,6 +1234,17 @@ pub fn build_game_launch_spec_with_appdata(
         spec.env
             .insert(crate::AMERICASM_SERIES_S_ENV.to_owned(), "1".to_owned());
     }
+    // The player's launcher choices (Graphics and Performance pages) win over the host's own
+    // settings; the host's extra variables still come last.
+    let config_dir = match appdata_layout {
+        Some(layout) => layout.data_mp_dir.join("config"),
+        None => target_dir.join(DATA_MP_SUBDIR).join("config"),
+    };
+    crate::launch_settings::LaunchSettings::load(&config_dir).apply_env(
+        &mut spec.env,
+        &spec.env_prefix,
+        None,
+    );
     // Last, so the host's extra variables can only add to the final environment.
     host.apply_extra_env(&mut spec.env);
     Ok(spec)

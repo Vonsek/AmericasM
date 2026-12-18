@@ -306,6 +306,9 @@ pub fn paint(st: &mut State, g: &mut Gfx) {
         Page::Detail => detail(st, g, y0),
         Page::Direct => direct(st, g, y0),
         Page::Settings => settings(st, g, y0),
+        Page::Graphics => graphics(st, g, y0),
+        Page::Controls => controls(st, g, y0),
+        Page::Performance => performance(st, g, y0),
     };
     g.alpha = 1.0;
     st.content_h = height;
@@ -616,10 +619,13 @@ fn rail(st: &mut State, g: &mut Gfx, h: f32, rw: f32) {
         y += 24.0;
     }
 
-    let items: [(Page, &str, Icon); 4] = [
+    let items: [(Page, &str, Icon); 7] = [
         (Page::Home, "Home", Icon::Home),
         (Page::Servers, "Servers", Icon::Globe),
         (Page::Direct, "Direct Connect", Icon::Link),
+        (Page::Graphics, "Graphics", Icon::Display),
+        (Page::Controls, "Controls", Icon::Keyboard),
+        (Page::Performance, "Performance", Icon::Pulse),
         (Page::Settings, "Settings", Icon::Sliders),
     ];
     let active_page = if st.page == Page::Detail {
@@ -822,6 +828,9 @@ fn topbar(st: &mut State, g: &mut Gfx, main_x: f32, main_w: f32, solid: f32) {
             Page::Servers => "Server Browser",
             Page::Detail => "Server Details",
             Page::Direct => "Direct Connect",
+            Page::Graphics => "Graphics",
+            Page::Controls => "Controls",
+            Page::Performance => "Performance",
             Page::Settings => "Settings",
         };
         let title_t = T::new(15.5, Weight::Semi);
@@ -4784,4 +4793,307 @@ mod server_page_layout_tests {
             Some("Resource list not shared by this server.")
         );
     }
+}
+
+// ------------------------------------------------------------ graphics, controls, performance
+
+const OPT_PILL_H: f32 = 32.0;
+const OPT_PILL_GAP: f32 = 6.0;
+
+/// A flat pill: green when picked, otherwise a quiet inset that lights up on hover.
+fn pill(st: &mut State, g: &mut Gfx, id: Id, r: R, label: &str, picked: bool) {
+    hit(st, id.clone(), r);
+    let hv = hover(st, &id);
+    let (bg, border, fg) = if picked {
+        (GREEN_DEEP.a(0.55), GREEN_HI.a(0.8), WHITE)
+    } else {
+        (
+            BG_INSET_SOFT.mix(BG_SURFACE_HI, hv * 0.8),
+            BORDER.mix(TEXT_3, hv * 0.5),
+            TEXT_2.mix(TEXT, hv),
+        )
+    };
+    g.round(r, 8.0, bg);
+    g.round_stroke(r, 8.0, border, 1.0);
+    g.text(
+        label,
+        r,
+        T::new(13.0, if picked { Weight::Semi } else { Weight::Medium }).center(),
+        fg,
+    );
+    if focused(st, &id) {
+        g.round_stroke(r.inset(-2.5, -2.5), 10.0, ui::BLUE.a(0.9), 2.0);
+    }
+}
+
+/// Where pills flow: their positions inside a zone `w` wide, and the height they need.
+fn pill_layout(g: &mut Gfx, labels: &[String], w: f32) -> (Vec<R>, f32) {
+    let mut out = Vec::with_capacity(labels.len());
+    let (mut x, mut y) = (0.0_f32, 0.0_f32);
+    for l in labels {
+        let (tw, _) = g.measure(l, T::new(13.0, Weight::Semi), 400.0);
+        let pw = (tw + 26.0).min(w);
+        if x > 0.0 && x + pw > w {
+            x = 0.0;
+            y += OPT_PILL_H + OPT_PILL_GAP;
+        }
+        out.push(R::new(x, y, pw, OPT_PILL_H));
+        x += pw + OPT_PILL_GAP;
+    }
+    (out, y + OPT_PILL_H)
+}
+
+/// A setting with its choices as pills on the right. Returns the row's height.
+fn option_row(
+    st: &mut State,
+    g: &mut Gfx,
+    x: f32,
+    y: f32,
+    w: f32,
+    o: &americasm_installer::launch_settings::Opt,
+) -> f32 {
+    let zone_w = (w * 0.58).clamp(260.0, 560.0).min(w - 280.0).max(200.0);
+    let (rects, ph) = pill_layout(g, &o.choices, zone_w);
+    let h = (ph + 36.0).max(76.0);
+    let rr = R::new(x, y, w, h);
+    row_card(g, rr);
+    row_text(g, R::new(rr.x, rr.y, rr.w, h), o.title, o.sub, zone_w + 8.0);
+    let zx = rr.right() - 22.0 - zone_w;
+    let zy = rr.y + (h - ph) / 2.0;
+    // Right-align each pill row's start so short rows sit against the card's edge.
+    for (i, (r, label)) in rects.iter().zip(&o.choices).enumerate() {
+        let id = Id::Opt(o.id, i as u8);
+        pill(
+            st,
+            g,
+            id,
+            R::new(zx + r.x, zy + r.y, r.w, r.h),
+            label,
+            i == o.selected,
+        );
+    }
+    h
+}
+
+fn tuning_header(st: &mut State, g: &mut Gfx, title: &str, sub: &str, x: f32, y: f32, w: f32) -> f32 {
+    g.text(title, R::new(x, y, 400.0, 40.0), left(ts::H1), TEXT);
+    let (tw, _) = g.measure(title, ts::H1, 400.0);
+    if !st.installed() {
+        ui::chip(g, "Not set up yet", x + tw + 16.0, y + 10.0, WARN, WARN.a(0.14));
+    }
+    g.text(sub, R::new(x, y + 44.0, w, 22.0), left(ts::SMALL), TEXT_3);
+    y + 84.0
+}
+
+fn graphics(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
+    let (x, w) = content_column(st, 900.0);
+    let mut y = tuning_header(
+        st,
+        g,
+        "Graphics",
+        "Picture choices for multiplayer. They apply the next time the game starts and are saved on this PC.",
+        x,
+        y0 + 34.0,
+        w,
+    );
+    st.refresh_launch_prefs();
+    use americasm_installer::launch_settings::Preset;
+    y = group(g, "Preset", x, y, w);
+    let mut px = x;
+    for (i, p) in Preset::ALL.iter().enumerate() {
+        let (tw, _) = g.measure(p.label(), T::new(13.0, Weight::Semi), 300.0);
+        let pw = tw + 34.0;
+        pill(
+            st,
+            g,
+            Id::Preset(i as u8),
+            R::new(px, y, pw, 36.0),
+            p.label(),
+            st.launch.preset == *p,
+        );
+        px += pw + OPT_PILL_GAP;
+    }
+    let bl = button_rtl(
+        st,
+        g,
+        Id::GfxDefaults,
+        x + w,
+        y,
+        36.0,
+        "Restore defaults",
+        None,
+        BtnKind::Ghost,
+    );
+    let _ = bl;
+    y += 46.0;
+    g.text(
+        "Performance runs lightest, Quality the prettiest. Changing any single option below makes it Custom.",
+        R::new(x + 2.0, y, w, 20.0),
+        left(ts::SMALL),
+        TEXT_3,
+    );
+    y += 38.0;
+    let opts = st.launch.graphics_options();
+    y = group(g, "Display and picture", x, y, w);
+    for o in &opts {
+        y += option_row(st, g, x, y, w, o) + 10.0;
+    }
+    y += 12.0;
+    g.text(
+        "Choices marked Host default leave the game exactly as the host starts it.",
+        R::new(x + 2.0, y, w, 20.0),
+        left(ts::SMALL),
+        TEXT_3,
+    );
+    y + 60.0 - y0
+}
+
+fn performance(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
+    let (x, w) = content_column(st, 900.0);
+    let mut y = tuning_header(
+        st,
+        g,
+        "Performance",
+        "How the game uses memory and your processor. Saved on this PC and used the next time the game starts.",
+        x,
+        y0 + 34.0,
+        w,
+    );
+    st.refresh_launch_prefs();
+    y = group(g, "Memory and shaders", x, y, w);
+    let opts = st.launch.performance_options();
+    for o in &opts {
+        y += option_row(st, g, x, y, w, o) + 10.0;
+    }
+    y += 6.0;
+    // The older switch stays here, where people look for it.
+    y = group(g, "Console profile", x, y + 14.0, w);
+    let rr = R::new(x, y, w, 84.0);
+    row_card(g, rr);
+    row_text(
+        g,
+        rr,
+        "Series S mode",
+        "Starts the game as an Xbox Series S: uses less memory for smoother frame rates on modest PCs.",
+        100.0,
+    );
+    toggle(st, g, R::new(rr.right() - 66.0, rr.y, 44.0, rr.h));
+    y += rr.h + 24.0;
+    let bl = button_rtl(
+        st,
+        g,
+        Id::GfxDefaults,
+        x + w,
+        y,
+        36.0,
+        "Restore all defaults",
+        None,
+        BtnKind::Ghost,
+    );
+    let _ = bl;
+    y + 70.0 - y0
+}
+
+fn controls(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
+    let (x, w) = content_column(st, 900.0);
+    let mut y = tuning_header(
+        st,
+        g,
+        "Controls",
+        "Choose the keys for the game's own actions. Resources can add their own, which show here too.",
+        x,
+        y0 + 34.0,
+        w,
+    );
+    st.refresh_launch_prefs();
+    let any = st.keybinds.any_changed();
+    button_rtl(
+        st,
+        g,
+        Id::BindResetAll,
+        x + w,
+        y - 6.0,
+        36.0,
+        "Restore all defaults",
+        None,
+        if any { BtnKind::Secondary } else { BtnKind::Ghost },
+    );
+    g.text(
+        "Click a key, then press the new one. Esc cancels. Changes apply the next time the game starts.",
+        R::new(x + 2.0, y, w - 200.0, 20.0),
+        left(ts::SMALL),
+        TEXT_3,
+    );
+    y += 36.0;
+    if let Some(note) = st.bind_note.clone() {
+        g.text(&note, R::new(x + 2.0, y, w, 20.0), left(ts::SMALL_M), WARN);
+        y += 28.0;
+    }
+    y = group(g, "Game actions", x, y, w);
+    let binds = st.keybinds.binds().to_vec();
+    let mut shown_resources = false;
+    for (i, b) in binds.iter().enumerate() {
+        if b.resource != "core" && !shown_resources {
+            shown_resources = true;
+            y += 12.0;
+            y = group(g, "From resources", x, y, w);
+        }
+        let rr = R::new(x, y, w, 60.0);
+        row_card(g, rr);
+        row_text(g, rr, &b.description, "", 280.0);
+        if b.resource != "core" {
+            let (tw, _) = g.measure(&b.description, ts::BODY_M, 400.0);
+            ui::chip(
+                g,
+                &b.resource,
+                rr.x + 22.0 + tw + 12.0,
+                rr.cy() - 11.0,
+                SILVER,
+                BG_INSET_SOFT,
+            );
+        }
+        let capturing = st.bind_capture.as_deref() == Some(b.action.as_str());
+        let key_r = R::new(rr.right() - 22.0 - 128.0, rr.cy() - 18.0, 128.0, 36.0);
+        let label = if capturing { "Press a key…" } else { b.key.as_str() };
+        let id = Id::BindRow(i);
+        hit(st, id.clone(), key_r);
+        let hv = hover(st, &id);
+        let (bg, border) = if capturing {
+            (GREEN_DEEP.a(0.55), GREEN_HI)
+        } else if !b.is_default() {
+            (BG_INSET_SOFT.mix(BG_SURFACE_HI, hv), GREEN.a(0.75))
+        } else {
+            (BG_INSET_SOFT.mix(BG_SURFACE_HI, hv * 0.8), BORDER.mix(TEXT_3, hv * 0.5))
+        };
+        g.round(key_r, 8.0, bg);
+        g.round_stroke(key_r, 8.0, border, 1.0);
+        g.text(
+            label,
+            key_r,
+            T::new(13.5, Weight::Semi).mono().center(),
+            if capturing { WHITE } else { TEXT },
+        );
+        if focused(st, &id) {
+            g.round_stroke(key_r.inset(-2.5, -2.5), 10.0, ui::BLUE.a(0.9), 2.0);
+        }
+        if !b.is_default() {
+            button(
+                st,
+                g,
+                Id::BindReset(i),
+                R::new(key_r.x - 88.0, rr.cy() - 18.0, 80.0, 36.0),
+                "Reset",
+                None,
+                BtnKind::Ghost,
+            );
+            g.text(
+                &format!("Default {}", b.default_key),
+                R::new(key_r.x - 224.0, rr.cy() - 11.0, 130.0, 22.0),
+                T::new(12.0, Weight::Regular).right(),
+                TEXT_3,
+            );
+        }
+        y += rr.h + 8.0;
+    }
+    y + 60.0 - y0
 }
