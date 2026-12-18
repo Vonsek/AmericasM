@@ -34,6 +34,7 @@ server = [
     { name = "OnPlayerConnecting", params = ["handler: function"], returns = "boolean", description = "Registers a playerConnecting handler with normalized deferrals (defer/update/done)." },
     { name = "SafeExport", params = ["resourceName: string", "exportName: string", "...: any"], returns = "boolean, any", description = "Invokes another resource's export inside pcall and returns (ok, resultOrError)." },
     { name = "SelfTest", params = [], returns = "table", description = "Runs the json/vector/promise/helper self-checks and returns { ok, checks, failures }." },
+    { name = "TryCompat", params = ["name: string", "...: any"], returns = "table", description = "Calls the server compat function `name` with errors caught: { ok, value | err } (for tests)." },
     { name = "GetVehicleNumberPlateText", params = ["netId: integer"], returns = "string", description = "Plate text in the vehicle's veh:plate state bag, or an empty string." },
     { name = "SetVehicleNumberPlateText", params = ["netId: integer", "text: string"], returns = "boolean", description = "Stores a cleaned plate (8 of A-Z, 0-9, space, '-') in the vehicle's replicated veh:plate state bag." },
     { name = "SetVehicleDirtLevel", params = ["netId: integer", "level: number"], returns = "boolean", description = "Sets a server vehicle's dirt (0.0-15.0, clamped) and syncs it to all clients, including late joiners." },

@@ -5,6 +5,8 @@ Compat.IS_SERVER = true
 
 -- Captured before InstallGlobals can fill the global with a shim that calls back into Compat.
 local nativeGetPlayers = type(GetPlayers) == "function" and GetPlayers or nil
+local nativeGetPlayerIdentifiers = type(GetPlayerIdentifiers) == "function" and GetPlayerIdentifiers or nil
+local nativeGetPlayerIdentifier = type(GetPlayerIdentifier) == "function" and GetPlayerIdentifier or nil
 
 local activePlayers = {}
 local MAX_TRACKED_PLAYERS = 2048
@@ -80,13 +82,46 @@ function Compat.GetPlayerIdentifier(src)
     return nil
 end
 
---- Returns a 1-indexed array of verified identifiers for scripts expecting a list.
+--- Returns a 1-indexed array of verified identifiers for scripts expecting a list: the host's
+--- own list (`cta:` first) plus `license:` and `license2:` derived from the `cta:` identity the
+--- way `GetPlayerIdentifierByType` maps them, so FiveM loops that look for `license:` work.
 function Compat.GetPlayerIdentifiers(src)
-    local id = Compat.GetPlayerIdentifier(src)
-    if type(id) == "string" and id ~= "" then
-        return { id }
+    local out = {}
+    local seen = {}
+    local pid = tonumber(src)
+    if pid and pid > 0 and nativeGetPlayerIdentifiers ~= nil then
+        local native = nativeGetPlayerIdentifiers(math.floor(pid))
+        if type(native) == "table" then
+            for i = 1, #native do
+                local id = native[i]
+                if type(id) == "string" and id ~= "" and not seen[id] then
+                    seen[id] = true
+                    out[#out + 1] = id
+                end
+            end
+        end
     end
-    return {}
+    local cta = Compat.GetPlayerIdentifier(src)
+    if type(cta) ~= "string" or cta == "" then
+        return out
+    end
+    if not seen[cta] then
+        seen[cta] = true
+        table.insert(out, 1, cta)
+    end
+    local hex = cta:gsub("^cta:", "")
+    local hasLicense, hasLicense2 = false, false
+    for i = 1, #out do
+        hasLicense = hasLicense or out[i]:sub(1, 8) == "license:"
+        hasLicense2 = hasLicense2 or out[i]:sub(1, 9) == "license2:"
+    end
+    if not hasLicense then
+        out[#out + 1] = "license:" .. hex
+    end
+    if not hasLicense2 then
+        out[#out + 1] = "license2:" .. hex
+    end
+    return out
 end
 
 --- Evaluates whether `src` holds native AmericasM ACE permission `object`.
@@ -108,7 +143,13 @@ function Compat.TriggerClientEvent(eventName, target, ...)
     if type(eventName) ~= "string" or eventName == "" or type(TriggerClientEvent) ~= "function" then
         return false
     end
-    TriggerClientEvent(eventName, math.floor(tonumber(target) or -1), ...)
+    -- Only a literal -1 broadcasts; a missing or garbage target is a bug in the caller (as in FiveM),
+    -- never an event to everyone.
+    local to = math.tointeger(tonumber(target))
+    if to == nil then
+        error("TriggerClientEvent: target must be a player id or -1, got " .. tostring(target), 2)
+    end
+    TriggerClientEvent(eventName, to, ...)
     return true
 end
 
@@ -288,7 +329,7 @@ function Compat.GetPlayerIdentifierByType(src, idType)
     local wanted = idType:lower()
     local ids = {}
     if type(GetPlayerIdentifiers) == "function" then
-        ids = GetPlayerIdentifiers(pid) or {}
+        ids = Compat.GetPlayerIdentifiers(pid) or {}
     end
     for _, id in ipairs(ids) do
         if type(id) == "string" and id:sub(1, #wanted + 1):lower() == wanted .. ":" then
@@ -311,10 +352,10 @@ end
 --- server sets `script_player_ips = true`.
 function Compat.GetPlayerEndpoint(src)
     local pid = toPlayerId(src)
-    if pid == nil or type(GetPlayerIdentifierByType) ~= "function" then
+    if pid == nil then
         return nil
     end
-    local ip = GetPlayerIdentifierByType(pid, "ip")
+    local ip = Compat.GetPlayerIdentifierByType(pid, "ip")
     if type(ip) ~= "string" then
         return nil
     end
@@ -323,15 +364,20 @@ end
 
 function Compat.GetNumPlayerIdentifiers(src)
     local pid = toPlayerId(src)
-    if pid == nil or type(GetPlayerIdentifiers) ~= "function" then
+    if pid == nil then
         return 0
     end
-    return #(GetPlayerIdentifiers(pid) or {})
+    return #Compat.GetPlayerIdentifiers(pid)
 end
 
 -- Server-spawned entities created through the shims below: netId -> record.
 local entities = {}
 local entityBuckets = {}
+local liveVehicle -- defined below; `GetVehicleState` of a car, or nil
+
+-- A server-spawned car is queued and appears in the host state a tick or two later; one that
+-- never shows up within this long (ms) was refused, one that vanished was deleted.
+local SPAWN_GRACE_MS = 10000
 
 local function trackEntity(netId, kind, model, x, y, z, heading)
     local nid = math.tointeger(tonumber(netId))
@@ -344,8 +390,28 @@ local function trackEntity(netId, kind, model, x, y, z, heading)
         coords = Compat.vector3(x, y, z),
         heading = tonumber(heading) or 0.0,
         owner = GetInvokingResource and GetInvokingResource() or Compat.resource,
+        spawnedAt = Compat.GetGameTimer(),
     }
     return nid
+end
+
+--- The compat record of a server-spawned entity. A car whose host state is gone (deleted by
+--- anyone) loses its record, so stale handles stop existing.
+local function entityRecord(nid)
+    local rec = nid and entities[nid]
+    if rec == nil then
+        return nil
+    end
+    if rec.kind == "vehicle" and type(GetVehicleState) == "function" then
+        if liveVehicle(nid) then
+            rec.seen = true
+        elseif rec.seen or (Compat.GetGameTimer() - (rec.spawnedAt or 0)) > SPAWN_GRACE_MS then
+            entities[nid] = nil
+            entityBuckets[nid] = nil
+            return nil
+        end
+    end
+    return rec
 end
 
 --- `CreateVehicle(model, x, y, z, heading, isNetwork, netMissionEntity)` -> entity (= net ID).
@@ -382,8 +448,12 @@ end
 
 function Compat.DeleteEntity(entity)
     local nid = math.tointeger(tonumber(entity))
-    local rec = nid and entities[nid]
+    local rec = entityRecord(nid)
     if rec == nil then
+        -- A car the server knows (a player's, one from GetAllVehicles) but did not spawn here.
+        if nid and nid > 0 and liveVehicle(nid) and type(DeleteServerVehicle) == "function" then
+            return DeleteServerVehicle(nid) == true
+        end
         return false
     end
     local ok = false
@@ -416,22 +486,29 @@ function Compat.DoesEntityExist(entity)
     if nid == nil or nid <= 0 then
         return false
     end
-    return entities[nid] ~= nil or isOnlinePlayer(nid)
+    return entityRecord(nid) ~= nil or isOnlinePlayer(nid) or liveVehicle(nid) ~= nil
 end
 
 function Compat.GetEntityType(entity)
     local nid = math.tointeger(tonumber(entity))
-    local rec = nid and entities[nid]
+    local rec = entityRecord(nid)
     if rec then
         return ({ ped = 1, vehicle = 2, object = 3 })[rec.kind] or 0
     end
-    return isOnlinePlayer(nid) and 1 or 0
+    if isOnlinePlayer(nid) then
+        return 1
+    end
+    return (nid and nid > 0 and liveVehicle(nid)) and 2 or 0
 end
 
 function Compat.GetEntityModel(entity)
     local nid = math.tointeger(tonumber(entity))
-    local rec = nid and entities[nid]
-    return rec and rec.model or 0
+    local rec = entityRecord(nid)
+    if rec then
+        return rec.model or 0
+    end
+    local car = (not isOnlinePlayer(nid)) and nid and nid > 0 and liveVehicle(nid) or nil
+    return car and car.model or 0
 end
 
 --- `GetVehicleNumberPlateText(vehicle)`: the plate in the vehicle's `veh:plate` state bag.
@@ -466,7 +543,7 @@ function Compat.GetPlayerPedServer(src)
 end
 
 --- The server's live state of a car (`GetVehicleState`): its own cars and the ones players sit in.
-local function liveVehicle(nid)
+function liveVehicle(nid)
     if nid == nil or type(GetVehicleState) ~= "function" then
         return nil
     end
@@ -478,7 +555,7 @@ end
 --- other spawned entities: where they were spawned.
 function Compat.GetEntityCoordsServer(entity)
     local nid = math.tointeger(tonumber(entity))
-    local rec = nid and entities[nid]
+    local rec = entityRecord(nid)
     if rec then
         local car = rec.kind == "vehicle" and liveVehicle(nid)
         if car then
@@ -502,7 +579,7 @@ end
 --- Heading in degrees (0..360), FiveM convention.
 function Compat.GetEntityHeadingServer(entity)
     local nid = math.tointeger(tonumber(entity))
-    local rec = nid and entities[nid]
+    local rec = entityRecord(nid)
     local rad
     if rec then
         local car = rec.kind == "vehicle" and liveVehicle(nid)
@@ -523,15 +600,42 @@ end
 --- Teleports a player (`SetEntityCoords(GetPlayerPed(src), x, y, z)`).
 function Compat.SetEntityCoordsServer(entity, x, y, z, _alive, _deadFlag, _ragdoll, _clearArea)
     local pid = toPlayerId(entity)
+    -- A spawned entity wins over a player that happens to have the same number.
+    if pid and entityRecord(pid) then
+        pid = nil
+    end
     if pid and isOnlinePlayer(pid) and type(SetPlayerCoords) == "function" then
         return SetPlayerCoords(pid, tonumber(x) or 0.0, tonumber(y) or 0.0, tonumber(z) or 0.0)
     end
     return Compat.Unsupported("SetEntityCoords", "only player peds can be moved from the server")
 end
 
+--- `GiveWeaponToPed(ped, weaponHash, ammo, isHidden, forceInHand)`: the weapon goes into the
+--- player's server-side loadout (GivePlayerWeapon); the two display flags have no counterpart.
+function Compat.GiveWeaponToPedServer(ped, weaponHash, ammo, _isHidden, _forceInHand)
+    local pid = toPlayerId(ped)
+    if pid and isOnlinePlayer(pid) and weaponHash ~= nil and type(GivePlayerWeapon) == "function" then
+        local n = math.tointeger(math.floor(tonumber(ammo) or 0)) or 0
+        return GivePlayerWeapon(pid, weaponHash, math.max(0, math.min(n, 9999))) == true
+    end
+    return false
+end
+
+--- `RemoveWeaponFromPed(ped, weaponHash)`: takes the weapon out of the player's loadout.
+function Compat.RemoveWeaponFromPedServer(ped, weaponHash)
+    local pid = toPlayerId(ped)
+    if pid and isOnlinePlayer(pid) and weaponHash ~= nil and type(RemovePlayerWeapon) == "function" then
+        return RemovePlayerWeapon(pid, weaponHash) == true
+    end
+    return false
+end
+
 --- Sets a player's heading in degrees, keeping the current position.
 function Compat.SetEntityHeadingServer(entity, headingDeg)
     local pid = toPlayerId(entity)
+    if pid and entityRecord(pid) then
+        pid = nil
+    end
     if pid and isOnlinePlayer(pid) and type(SetPlayerCoords) == "function" and type(GetPlayerCoords) == "function" then
         local x, y, z = GetPlayerCoords(pid)
         if x ~= nil then
@@ -549,7 +653,7 @@ function Compat.GetEntityRoutingBucket(entity)
     if entityBuckets[nid] then
         return entityBuckets[nid]
     end
-    if isOnlinePlayer(nid) and type(GetPlayerRoutingBucket) == "function" then
+    if entityRecord(nid) == nil and isOnlinePlayer(nid) and type(GetPlayerRoutingBucket) == "function" then
         return GetPlayerRoutingBucket(nid)
     end
     return 0
@@ -562,7 +666,7 @@ function Compat.SetEntityRoutingBucketTracked(entity, bucket)
     if nid == nil then
         return
     end
-    if isOnlinePlayer(nid) and type(SetPlayerRoutingBucket) == "function" then
+    if entityRecord(nid) == nil and isOnlinePlayer(nid) and type(SetPlayerRoutingBucket) == "function" then
         SetPlayerRoutingBucket(nid, b)
         return
     end
@@ -576,13 +680,40 @@ end
 -- ExecuteCommand (server): ACE and convar console commands
 -- ============================================================================
 
+-- Console-style split: whitespace separates arguments, "double quotes" group words (so
+-- `set sv_hostname "My Server"` keeps its name whole), `\"` is a literal quote inside them.
 local function splitCommand(cmd)
     local out = {}
-    for token in tostring(cmd or ""):gmatch("%S+") do
-        out[#out + 1] = (token:gsub('^"(.*)"$', "%1"))
+    local s = tostring(cmd or "")
+    local i, n = 1, #s
+    while i <= n do
+        local c = s:sub(i, i)
+        if c:match("%s") then
+            i = i + 1
+        else
+            local buf, quoted = {}, false
+            while i <= n do
+                c = s:sub(i, i)
+                if c == "\\" and quoted and s:sub(i + 1, i + 1) == '"' then
+                    buf[#buf + 1] = '"'
+                    i = i + 2
+                elseif c == '"' then
+                    quoted = not quoted
+                    i = i + 1
+                elseif c:match("%s") and not quoted then
+                    break
+                else
+                    buf[#buf + 1] = c
+                    i = i + 1
+                end
+            end
+            out[#out + 1] = table.concat(buf)
+        end
     end
     return out
 end
+Compat.SplitCommand = splitCommand
+
 
 --- Runs the subset of console commands resources use at runtime: `add_ace`, `remove_ace`,
 --- `add_principal`, `remove_principal` (need [capabilities] ace_mutate and server allowlist),
@@ -1118,6 +1249,27 @@ Compat._registerSideInstaller(function(installIfMissing)
     if installIfMissing("GetPlayerIdentifiers", Compat.GetPlayerIdentifiers) then
         added[#added + 1] = "GetPlayerIdentifiers"
     end
+    -- The host's own list has `cta:` only; FiveM scripts loop it looking for `license:`. Wrap the
+    -- natives so the list, its count and the indexed getter agree and include the license forms.
+    if nativeGetPlayerIdentifiers ~= nil and GetPlayerIdentifiers == nativeGetPlayerIdentifiers then
+        GetPlayerIdentifiers = Compat.GetPlayerIdentifiers
+        added[#added + 1] = "GetPlayerIdentifiers"
+        if type(GetNumPlayerIdentifiers) == "function" then
+            GetNumPlayerIdentifiers = Compat.GetNumPlayerIdentifiers
+        end
+        if nativeGetPlayerIdentifier ~= nil and GetPlayerIdentifier == nativeGetPlayerIdentifier then
+            GetPlayerIdentifier = function(src, index)
+                if index == nil then
+                    return nativeGetPlayerIdentifier(src)
+                end
+                local idx = math.tointeger(tonumber(index))
+                if idx == nil or idx < 0 then
+                    return nil
+                end
+                return Compat.GetPlayerIdentifiers(src)[idx + 1]
+            end
+        end
+    end
     if installIfMissing("IsAceAllowed", Compat.IsAceAllowed) then
         added[#added + 1] = "IsAceAllowed"
     end
@@ -1147,6 +1299,18 @@ if type(exports) == "function" or type(exports) == "table" then
     exports("GetPlayers", Compat.GetPlayers)
     exports("GetPlayerIdentifier", Compat.GetPlayerIdentifier)
     exports("GetPlayerIdentifiers", Compat.GetPlayerIdentifiers)
+    -- Any server compat function by name, errors caught, for the resource's own tests.
+    exports("TryCompat", function(name, ...)
+        local fn = Compat[name]
+        if type(fn) ~= "function" then
+            return { ok = false, err = "no compat function " .. tostring(name) }
+        end
+        local ok, res = pcall(fn, ...)
+        if not ok then
+            return { ok = false, err = tostring(res) }
+        end
+        return { ok = true, value = res }
+    end)
     exports("IsAceAllowed", Compat.IsAceAllowed)
     exports("ClientAppearanceAllowed", Compat.ClientAppearanceAllowed)
     exports("SetEntityOrphanMode", Compat.SetEntityOrphanMode)

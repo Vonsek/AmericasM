@@ -51,6 +51,11 @@ exports("probe", function()
         strangerIsPlayer = IsPedAPlayer(99),
         health = GetEntityHealth(3),
         playerX = GetEntityCoords(5).x,
+        carExists = DoesEntityExist(7),
+        carType = GetEntityType(7),
+        carModel = GetEntityModel(7),
+        ghostExists = DoesEntityExist(99),
+        ghostType = GetEntityType(99),
     }
 end)
 "#;
@@ -146,6 +151,12 @@ fn server_entity_natives_see_cars_seats_and_players() {
     assert!((num(&m, "carYaw") + 90.0).abs() < 0.01);
     // Players still come first.
     assert_eq!(num(&m, "playerX"), 40.0);
+    // Cars the server knows but this resource did not spawn exist, with their type and model.
+    assert_eq!(get("carExists"), ScriptValue::Bool(true));
+    assert_eq!(num(&m, "carType"), 2.0);
+    assert_eq!(num(&m, "carModel"), 4660.0);
+    assert_eq!(get("ghostExists"), ScriptValue::Bool(false));
+    assert_eq!(num(&m, "ghostType"), 0.0);
 }
 
 const CLIENT_TOML: &str = r#"[resource]
