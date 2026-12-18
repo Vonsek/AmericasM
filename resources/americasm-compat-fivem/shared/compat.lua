@@ -84,9 +84,16 @@ local function writeStateBag(bagName, key, value, replicated)
     local alias = customAlias(bagName, key)
     if alias ~= nil then
         if Compat.IS_SERVER == true then
-            SetStateBag(bagName, key, value, rep)
-            if type(GetStateBag) == "function" and GetStateBag(bagName, alias) ~= nil then
+            local aliased = type(GetStateBag) == "function" and GetStateBag(bagName, alias) ~= nil
+            if aliased and value ~= nil then
+                -- A client already owns this key under the alias: update only that, so a change
+                -- handler fires once and reads cannot see two different values.
                 SetStateBag(bagName, alias, value, rep)
+            else
+                SetStateBag(bagName, key, value, rep)
+                if aliased then
+                    SetStateBag(bagName, alias, nil, rep) -- a delete clears both copies
+                end
             end
         else
             -- A client may not write the plain key: the host would refuse and log it.
@@ -159,6 +166,9 @@ function Compat.StateBagProbe(bagName, op, key, value)
         return Compat.MakeStateBagProxy(bagName):set(key, value, true)
     elseif op == "get" then
         return Compat.MakeStateBagProxy(bagName):get(key)
+    elseif op == "rawset" then
+        SetStateBag(bagName, key, value, true)
+        return true
     end
     return GetStateBag(bagName, key)
 end
@@ -173,10 +183,45 @@ function Compat.NoopStateProbe()
     return GetStateBag("player:0", "noop_probe") == nil and GetStateBag("entity:0", "noop_probe") == nil
         and ps.state.noop_probe == nil and Compat.PlayerState(-1).state:set("a", 1) == false
 end
+
+local probeCalls = {}
+--- Test probe for the change-handler wrapper: "add" (keyFilter, bagFilter) -> cookie, "remove"
+--- (cookie), "calls" -> every call the probe handlers got, "reset".
+function Compat.HandlerProbe(op, a, b)
+    if op == "add" then
+        return AddStateBagChangeHandler(a, b, function(bag, key, value)
+            probeCalls[#probeCalls + 1] = { bag = bag, key = key, value = value }
+        end)
+    elseif op == "remove" then
+        return RemoveStateBagChangeHandler(a)
+    elseif op == "reset" then
+        probeCalls = {}
+        return true
+    end
+    return probeCalls
+end
 -- Change handlers for a plain key also see the `custom:` alias a client write lands in, and
 -- get the plain key name back. Handlers without a key filter see raw host keys unchanged.
+-- Each extra alias handler costs one of the VM's watcher slots, so only the alias the bag
+-- filter can match is registered (both kinds only when there is no bag filter).
 local nativeAddHandler, nativeRemoveHandler
 local extraHandlers = {}
+local warnedAliasHandlers = false
+
+local function aliasKindsFor(bagFilter)
+    if bagFilter == nil or bagFilter == "" then
+        return { "player", "entity" }
+    end
+    local f = tostring(bagFilter):lower()
+    if f:find("^player") then
+        return { "player" }
+    elseif f:find("^entity") then
+        return { "entity" }
+    elseif f:find("^global") then
+        return {}
+    end
+    return { "player", "entity" }
+end
 
 local function wrapAddStateBagChangeHandler(add)
     return function(keyFilter, bagFilter, handler)
@@ -185,15 +230,18 @@ local function wrapAddStateBagChangeHandler(add)
             return cookie
         end
         local extras = {}
-        for _, kind in ipairs({ "player", "entity" }) do
+        for _, kind in ipairs(aliasKindsFor(bagFilter)) do
             local alias = customAlias(kind .. ":0", keyFilter)
-            if alias ~= nil and (bagFilter == nil or bagFilter == "" or kind:find(bagFilter, 1, true) == 1
-                    or tostring(bagFilter):find(kind, 1, true) == 1) then
-                local extra = add(alias, bagFilter, function(bag, _key, ...)
+            if alias ~= nil then
+                local ok, extra = pcall(add, alias, bagFilter, function(bag, _key, ...)
                     return handler(bag, keyFilter, ...)
                 end)
-                if extra ~= nil then
+                if ok and extra ~= nil then
                     extras[#extras + 1] = extra
+                elseif not ok and not warnedAliasHandlers then
+                    warnedAliasHandlers = true
+                    print("[americasm-compat-fivem] state bag handler limit reached: '" .. keyFilter
+                        .. "' will not see client writes of that key (further misses are not logged)")
                 end
             end
         end

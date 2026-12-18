@@ -69,3 +69,51 @@ do
     Test.assertEq(server("DoesEntityExist", 4242).value, false, "an unknown handle does not exist")
     Test.assertEq(server("DeleteEntity", 4242).value, false, "deleting an unknown handle is false")
 end
+
+-- Change handlers: a plain-key handler sees a client's custom: write under the plain key, once;
+-- a server write after that fires it once too; bag filters and removal work.
+do
+    local function srv(op, a, b) return server("HandlerProbe", op, a, b).value end
+    local function ticks() Test.advanceTicks(3, 50) end
+    local cookie = srv("add", "hunger", nil)
+    local cookie5 = srv("add", "hunger", "player:5")
+    local cookieEnt = srv("add", "fuel", "entity:")
+    Test.assert(cookie ~= nil and cookie5 ~= nil and cookieEnt ~= nil, "handlers register")
+    srv("reset")
+    server("StateBagProbe", "player:3", "rawset", "player:custom:hunger", 40)
+    ticks()
+    local calls = srv("calls")
+    Test.assertEq(#calls, 1, "a client custom: write fires the plain-key handler once")
+    Test.assertEq(calls[1].key, "hunger", "the key is reported as the plain key")
+    Test.assertEq(calls[1].value, 40, "the value is passed on")
+    srv("reset")
+    server("StateBagProbe", "player:3", "set", "hunger", 30)
+    ticks()
+    Test.assertEq(#srv("calls"), 1, "a server write over a client alias fires once, not twice")
+    Test.assertEq(server("StateBagProbe", "player:3", "get", "hunger").value, 30, "and reads the new value")
+    srv("reset")
+    server("StateBagProbe", "player:5", "rawset", "player:custom:hunger", 1)
+    server("StateBagProbe", "entity:5", "rawset", "entity:custom:hunger", 1)
+    ticks()
+    -- the unfiltered handler sees player 5 and entity 5; the player:5 handler sees only player 5
+    Test.assertEq(#srv("calls"), 3, "bag filters: all + player:5 for the player bag, all for the entity bag")
+    srv("reset")
+    server("StateBagProbe", "entity:5", "rawset", "entity:custom:fuel", 9)
+    ticks()
+    local c = srv("calls")
+    Test.assertEq(#c, 1, "an entity: handler sees the entity alias once")
+    Test.assertEq(c[1].key, "fuel", "entity key is reported plain")
+    srv("reset")
+    Test.assertEq(srv("remove", cookie), true, "RemoveStateBagChangeHandler removes the handler")
+    Test.assertEq(srv("remove", cookie5), true, "removes the player:5 one")
+    server("StateBagProbe", "player:5", "rawset", "player:custom:hunger", 2)
+    server("StateBagProbe", "player:5", "set", "hunger", 3)
+    ticks()
+    Test.assertEq(#srv("calls"), 0, "removed handlers, extras included, no longer fire")
+end
+
+-- Before the host reports our id, our own ped handle (0) still means "me" everywhere.
+do
+    Test.assertEq(client("IsLocalServerId", 0), false, "with a known id, 0 is not me")
+    Test.assertEq(client("IsLocalServerId", nil), false, "nil is not me")
+end
