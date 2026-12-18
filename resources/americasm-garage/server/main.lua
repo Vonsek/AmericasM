@@ -689,6 +689,20 @@ local function spawnVehicle(playerId, rawPlate, rawGarageId)
     end
     local spot = GarageConfig.garages[garageId]
     local serverNetId = nil
+    -- Refuse instead of stacking a second car on top of one that still stands on the spot.
+    if spot ~= nil and type(GetSpawnedVehicleState) == "function" then
+        for otherPlate, otherNetId in pairs(spawnedNetIds) do
+            local okS, st = pcall(GetSpawnedVehicleState, otherNetId)
+            if otherPlate ~= plate and okS and type(st) == "table" and type(st.pos) == "table" then
+                local dx = (tonumber(st.pos.x) or 0) - spot.x
+                local dy = (tonumber(st.pos.y) or 0) - spot.y
+                local dz = (tonumber(st.pos.z) or 0) - spot.z
+                if dx * dx + dy * dy + dz * dz < 3.0 * 3.0 then
+                    return false, "the garage spot is occupied; move the vehicle standing there first"
+                end
+            end
+        end
+    end
     if type(SpawnServerVehicle) ~= "function" then
         -- Without the spawn binding no entity would exist: never mark the car "outside".
         return false, "vehicle spawn service unavailable"
