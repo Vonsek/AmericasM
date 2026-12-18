@@ -649,8 +649,8 @@ local function useItem(playerId, rawItemId)
         end
         local inv = ensureInventory(pid)
         local remaining = (inv and inv[itemId]) or 1
+        -- Only items another resource registered (usable == "event") raise itemUsed.
         TriggerClientEvent("cta:voice:openRadio", pid)
-        TriggerEvent("cta:inventory:itemUsed", pid, itemId, nil)
         return true, { itemId = itemId, label = def.label, action = "radio", remaining = remaining }
     end
     if def and def.usable == "event" then
