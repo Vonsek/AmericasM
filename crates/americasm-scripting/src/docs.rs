@@ -425,6 +425,15 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "local gz = GetGroundZAt(x, y)",
     },
     ApiDocEntry {
+        name: "IsLocalPlayerReady",
+        category: "Players",
+        side: "client",
+        summary: "`true` once `americasm:playerReady` went out for this connection: the player is in the world, on the server's spawn, as their saved character with no swap left. `false` again after a disconnect. Use it in a resource that starts later than the event (a restart) instead of waiting for an event that already fired.",
+        params: &[],
+        returns: "boolean",
+        example: "if IsLocalPlayerReady() then init() else AddEventHandler('americasm:playerReady', init) end",
+    },
+    ApiDocEntry {
         name: "GetPlayerLanguage",
         category: "Players",
         side: "client",

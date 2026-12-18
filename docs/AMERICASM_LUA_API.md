@@ -2431,6 +2431,14 @@ Returns this client's server player ID, or nil before the join completes.
 local me = GetLocalPlayerServerId()
 ```
 
+### `IsLocalPlayerReady() -> boolean` (`client`)
+
+`true` once `americasm:playerReady` went out for this connection: the player is in the world, on the server's spawn, as their saved character with no swap left. `false` again after a disconnect. Use it in a resource that starts later than the event (a restart) instead of waiting for an event that already fired.
+
+```lua
+if IsLocalPlayerReady() then init() else AddEventHandler('americasm:playerReady', init) end
+```
+
 ### `GetPlayerLanguage() -> string` (`client`)
 
 Returns the player's language as a BCP 47 tag from their Windows settings, such as `pl-PL` or `pt-BR`, or `en-US` (English) when it cannot be read. Use it to pick a translation; it is the player's own setting, not the server's.

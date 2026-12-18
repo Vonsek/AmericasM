@@ -3716,6 +3716,7 @@ impl AsiRuntime {
         self.boot_protagonist_reswap_done = false;
         self.missing_local_models.clear();
         self.player_ready_sent = false;
+        self.resources.set_local_player_ready(false);
         self.spawn_hold_ped = 0;
         self.world_env_at = None;
         self.local_health = 100.0;
@@ -14055,6 +14056,8 @@ fn send_player_ready(rt: &mut AsiRuntime, pos: [f32; 3], heading: f32, model: u6
             pos[0], pos[1], pos[2]
         ),
     );
+    // Before the event: its handlers (and anything they start) already read `true`.
+    rt.resources.set_local_player_ready(true);
     let flush = rt.resources.dispatch_local_event(
         PLAYER_READY_EVENT,
         vec![
