@@ -16,9 +16,11 @@
 //!
 //! A prop is made when the local player comes within [`SHOW_WITHIN_M`] of it, kept where the
 //! server has it (put back when knocked more than [`DRIFT_M`] away), and deleted when the server
-//! drops it or the player goes past [`HIDE_BEYOND_M`]. Model loading goes through the game's
-//! model streaming request by model index, asked again every [`ASK_EVERY`] for at most
-//! [`MAX_ASKS`] times.
+//! drops it or the player goes past [`HIDE_BEYOND_M`]. Models are asked for with the game's
+//! `REQUEST_MODEL` native (the engine's car and ped requests refuse other model kinds), asked
+//! again every [`ASK_EVERY`] for at most [`MAX_ASKS`] times, and asked for again from the start
+//! [`RETRY_AFTER`] after giving up (a model may fail to load in one place, such as the character
+//! creator, and load fine later).
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -45,6 +47,10 @@ pub const DRIFT_M: f32 = 0.25;
 /// How often a model that is not loaded is asked for again, and at most how often.
 pub const ASK_EVERY: Duration = Duration::from_secs(2);
 pub const MAX_ASKS: u32 = 30;
+/// How long a model that did not load is left alone before it is asked for again.
+pub const RETRY_AFTER: Duration = Duration::from_secs(60);
+/// The game's `REQUEST_MODEL` native: takes the model key; works for every model kind.
+const REQUEST_MODEL: u64 = 0x9DB9_03CF_05D7_01C5;
 /// Tries to make one prop before giving up on it for the session.
 pub const MAX_TRIES: u32 = 3;
 /// How often made objects are checked against the server's positions.
@@ -106,6 +112,11 @@ impl Asks {
             self.0.insert(model, (now, 1));
             return Ask::First;
         };
+        if *times > MAX_ASKS && now.saturating_duration_since(*last) >= RETRY_AFTER {
+            *last = now;
+            *times = 1;
+            return Ask::First;
+        }
         if *times > MAX_ASKS || now.saturating_duration_since(*last) < ASK_EVERY {
             return Ask::Wait;
         }
@@ -123,9 +134,12 @@ impl Asks {
         self.0.remove(&model);
     }
 
-    /// Whether `model` already exhausted [`MAX_ASKS`] requests without loading.
-    pub fn timed_out(&self, model: u32) -> bool {
-        self.0.get(&model).is_some_and(|(_, times)| *times > MAX_ASKS)
+    /// Whether `model` exhausted [`MAX_ASKS`] requests without loading and is still being left
+    /// alone (less than [`RETRY_AFTER`] ago).
+    pub fn timed_out(&self, model: u32, now: Instant) -> bool {
+        self.0.get(&model).is_some_and(|(last, times)| {
+            *times > MAX_ASKS && now.saturating_duration_since(*last) < RETRY_AFTER
+        })
     }
 }
 
@@ -196,7 +210,7 @@ struct Shown {
 trait PropBackend {
     fn model_info(&mut self, model_hash: u64) -> Option<(u32, u8)>;
     fn have_assets_loaded(&mut self, model_index: u32) -> bool;
-    fn request_model(&mut self, model_index: u32);
+    fn request_model(&mut self, model_index: u32, model_hash: u64);
     fn create_object(&mut self, model_index: u32, pos: [f32; 3], heading: f32) -> Option<(usize, u32)>;
     fn delete_object(&mut self, o: &Shown) -> &'static str;
     fn object_alive(&mut self, o: &Shown) -> bool;
@@ -223,8 +237,22 @@ impl PropBackend for LivePropBackend<'_> {
         unsafe { engine_have_assets_loaded(self.base, self.ws, model_index) }
     }
 
-    fn request_model(&mut self, model_index: u32) {
-        unsafe { engine_request_vehicle_model(self.base, self.ws, model_index) };
+    fn request_model(&mut self, model_index: u32, model_hash: u64) {
+        // The engine's car request (`vehicle_model_request`) only takes car models; the native
+        // asks for any model kind. Natives run only inside the script tick, as this does.
+        let asked = crate::native_table::invoke(
+            REQUEST_MODEL,
+            &[americasm_script_lua::NativeArg::Int(model_hash as i64)],
+            false,
+            1,
+        );
+        if let Err(e) = asked {
+            crate::diag_log::log(
+                "world_prop_request_failed",
+                &format!("model=0x{model_hash:016x}: {e}"),
+            );
+            unsafe { engine_request_vehicle_model(self.base, self.ws, model_index) };
+        }
     }
 
     fn create_object(
@@ -528,10 +556,11 @@ impl EnginePropMirror {
                 continue;
             }
 
-            let is_failed = self
-                .lifecycle
-                .get(&id)
-                .is_some_and(|rec| matches!(rec.state, PropLifecycleState::Failed(_)));
+            // A model that did not load is asked for again later (see `Asks`), so that failure
+            // does not end the prop.
+            let is_failed = self.lifecycle.get(&id).is_some_and(|rec| {
+                matches!(rec.state, PropLifecycleState::Failed(r) if r != PropFailureReason::ModelLoadTimeout)
+            });
 
             if dist(prop.pos, local_pos) > SHOW_WITHIN_M {
                 if !is_failed {
@@ -586,7 +615,7 @@ impl EnginePropMirror {
             if !backend.have_assets_loaded(model_index) {
                 match self.asks.due(model_index, now) {
                     Ask::First | Ask::Again => {
-                        backend.request_model(model_index);
+                        backend.request_model(model_index, prop.model_hash);
                         self.set_state(id, PropLifecycleState::Streamed);
                     }
                     Ask::GiveUp => {
@@ -603,7 +632,7 @@ impl EnginePropMirror {
                         );
                     }
                     Ask::Wait => {
-                        if self.asks.timed_out(model_index) {
+                        if self.asks.timed_out(model_index, now) {
                             self.set_state(
                                 id,
                                 PropLifecycleState::Failed(PropFailureReason::ModelLoadTimeout),
@@ -861,7 +890,7 @@ mod tests {
             self.loaded.get(&model_index).copied().unwrap_or(false)
         }
 
-        fn request_model(&mut self, _model_index: u32) {
+        fn request_model(&mut self, _model_index: u32, _model_hash: u64) {
             self.request_calls += 1;
         }
 
