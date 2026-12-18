@@ -22070,6 +22070,9 @@ fn send_compact_snapshots_for_client(
         let budget = client.egress_budget_bytes.max(0.0) as usize;
         let sendable = budget / actors.min_record_len.max(1) + 1;
         sort_snapshot_candidates(candidates, actors.meta.len(), client.actor_cursor, sendable);
+    } else if blip_mode != BlipMode::Global && candidates.len() > 1 {
+        // Preserve the old uncapped packet grouping even after IDs and table order diverge.
+        candidates.sort_unstable_by_key(|candidate| candidate.0);
     }
 
     // Decide slim seated encoding per actor instead of all-or-nothing per tick. When at least one
@@ -22761,6 +22764,9 @@ fn send_compact_vehicles_for_client(
         let budget = (client.egress_budget_bytes - actor_reserve).max(0.0) as usize;
         let sendable = budget / vehicles.min_record_len.max(1) + 1;
         sort_vehicle_candidates(candidates, total, client.vehicle_cursor, sendable);
+    } else if blip_mode != BlipMode::Global && candidates.len() > 1 {
+        // Preserve the old uncapped packet grouping even after IDs and table order diverge.
+        candidates.sort_unstable_by_key(|candidate| candidate.idx);
     }
 
     let overhead = (LMP2_DATA_HEADER_SIZE + LMP2_TAG_SIZE) as f64;
@@ -31642,6 +31648,81 @@ end)
             "moving vehicles must receive more updates than idle parked cars (min_far_slow={min_far_slow}, max_parked={max_parked})"
         );
         server.shutdown();
+    }
+
+    #[test]
+    fn uncapped_fanout_preserves_metadata_order_after_churn() {
+        for mode in [BlipMode::Global, BlipMode::Scoped, BlipMode::Off] {
+            let (mut server, pid, rx, mut peer) = servernet_capture_client();
+            let c = server.clients.get_mut(&pid).unwrap();
+            let mut actors = CompactActorBuffers::default();
+            let mut vehicles = CompactVehicleBuffers::default();
+            // The scope index is sorted by ID. Swap removal and bot insertion need
+            // not preserve that order in the snapshot buffers.
+            for id in [501u16, 502, 503] {
+                c.scoped_actors.push((u32::from(id), LodTier::Near));
+                c.scoped_vehicles.push((u32::from(id) + 20000, LodTier::Near));
+            }
+            for id in [503u16, 501, 502] {
+                actors.push_actor(
+                    &PlayerState {
+                        player_id: PlayerId(id),
+                        ped_model: 0x705E_61F2,
+                        ..PlayerState::default()
+                    },
+                    true,
+                    0,
+                    1,
+                );
+                vehicles.push_vehicle(
+                    &VehicleState {
+                        net_id: NetEntityId(u32::from(id) + 20000),
+                        model: 0x1111,
+                        rot_quat: [0.0, 0.0, 0.0, 1.0],
+                        ..VehicleState::default()
+                    },
+                    VehicleDelivery::Changed,
+                    0,
+                );
+            }
+            let mut sent = 0;
+            send_compact_vehicles_for_client(
+                c,
+                &vehicles,
+                &actors,
+                1,
+                mode,
+                0,
+                0.04,
+                &server.socket,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut sent,
+            );
+            send_compact_snapshots_for_client(
+                c,
+                &actors,
+                1,
+                40,
+                25,
+                mode,
+                0,
+                &server.socket,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut sent,
+            );
+            let received = servernet_drain(&rx, &mut peer);
+            server.shutdown();
+            assert_eq!(
+                received,
+                (vec![503, 501, 502], vec![20503, 20501, 20502]),
+                "{mode:?}"
+            );
+        }
     }
 
     #[test]
