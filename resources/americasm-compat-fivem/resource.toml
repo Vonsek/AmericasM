@@ -12,7 +12,7 @@ nui = true
 [scripts]
 shared = ["shared/compat.lua", "shared/api_state.lua", "shared/cfxlua.lua"]
 server = ["server/compat.lua", "server/colshapes.lua", "server/install.lua"]
-client = ["client/compat.lua", "client/natives_named.lua", "client/cfx_extra.lua", "client/install.lua"]
+client = ["client/compat.lua", "client/natives_named.lua", "client/cfx_extra.lua", "client/handling.lua", "client/install.lua"]
 
 [nui]
 layer = "hud"
