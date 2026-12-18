@@ -203,7 +203,15 @@ local function leave(pid, dropped)
         despawn(ref)
     end
     if s.dirty then
-        Storage.save(s.scene)
+        if s.scene.published then
+            -- What everyone sees changes only with Save or Publish: a published scene is never
+            -- overwritten by a draft that was left (it would go live at the next restart).
+            if not dropped then
+                tell(pid, "Unsaved changes were thrown away. A published scene changes only with Save.", "warning")
+            end
+        else
+            Storage.save(s.scene)
+        end
     end
     SetStateBag("player:" .. tostring(pid), "studio:editing", false, true)
     if not dropped then
