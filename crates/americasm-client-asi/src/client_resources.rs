@@ -1458,6 +1458,10 @@ impl ClientResourceManager {
         self.last_lua_tick = None;
         self.host.clear_world_env_snapshot();
         self.runtime.reset_controls();
+        // A fade a resource left black must not cover the next server's join; the HUD drops
+        // the box (and any other leftover script drawing) now, not on a later tick.
+        self.runtime.reset_screen_fade();
+        self.swap_script_draws();
         crate::script_controls::publish_blocks(
             &americasm_script_lua::controls::BlockMasks::default(),
         );
