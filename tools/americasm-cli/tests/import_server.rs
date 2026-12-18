@@ -27,6 +27,18 @@ fn import_is_isolated_ordered_and_does_not_publish_credentials() {
         "CREATE TABLE users (id INT PRIMARY KEY); INSERT INTO users VALUES (7);",
     )
     .unwrap();
+    let inspect = || {
+        Command::new(env!("CARGO_BIN_EXE_americasm-cli"))
+            .arg("inspect-fivem-config")
+            .arg(&source)
+            .output()
+            .unwrap()
+    };
+    let plan = inspect();
+    assert!(plan.status.success(), "{plan:?}");
+    assert_eq!(String::from_utf8(plan.stdout).unwrap().trim(), "mysql");
+    assert!(plan.stderr.is_empty());
+    assert!(!output.exists());
     let run = || {
         Command::new(env!("CARGO_BIN_EXE_americasm-cli"))
             .arg("import-server")
@@ -107,6 +119,7 @@ fn import_is_isolated_ordered_and_does_not_publish_credentials() {
     fs::remove_dir_all(&output).unwrap();
     for invalid in ["exec ../server.cfg", "exec server.cfg"] {
         fs::write(&nested, invalid).unwrap();
+        assert!(!inspect().status.success());
         assert!(!run().status.success());
         assert!(!output.exists());
     }

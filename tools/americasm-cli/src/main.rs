@@ -51,6 +51,8 @@ struct ImportServerArgs {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Check whether server.cfg or an included file declares a MySQL connection.
+    InspectFivemConfig { source: PathBuf },
     /// Import a trusted FiveM server into a new directory, leaving the source untouched.
     ImportServer(ImportServerArgs),
     /// Scaffold a new api_version = 2 resource with Flat Industrial strict-CSP NUI and smoke tests.
@@ -419,6 +421,18 @@ fn main() -> ExitCode {
 #[inline(never)]
 fn dispatch(cli: Cli) -> ExitCode {
     match cli.command {
+        Commands::InspectFivemConfig { source } => {
+            match americasm_cli::import_server::needs_mysql_export(&source) {
+                Ok(required) => {
+                    println!("{}", if required { "mysql" } else { "none" });
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("FiveM config: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Commands::ImportServer(ImportServerArgs { source, output, adapters, sql, script_characters, start }) => {
             match americasm_cli::import_server::run(
                 &source, &output, &adapters, sql.as_deref(), script_characters, start.as_deref(),

@@ -9,6 +9,10 @@ try {
     foreach ($name in @('americasm-cli.exe', 'americasm-server.exe')) {
         New-Item -ItemType File -Path (Join-Path $trusted $name) | Out-Null
     }
+    $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $PSScriptRoot '..\target' }
+    $builtCli = Join-Path $target 'debug\americasm-cli.exe'
+    if (-not (Test-Path -LiteralPath $builtCli)) { throw 'Run cargo build -p americasm-cli before the picker tests.' }
+    Copy-Item -LiteralPath $builtCli -Destination (Join-Path $trusted 'americasm-cli.exe') -Force
     # Both Windows archives need a double-click entry point beside the CLI.
     foreach ($workflow in @('ci-release', 'experimental')) {
         $path = Join-Path $PSScriptRoot "..\.github\workflows\$workflow.yml"
@@ -50,6 +54,11 @@ try {
     $needsDatabase = & $scriptPath -Source $source -AmericasMRoot $trusted -NonInteractive -DryRun
     if ($needsDatabase.NeedsSqlExport -ne $true) { throw 'MySQL source needs a dump prompt before starting' }
     if (($needsDatabase | ConvertTo-Json) -match 'private-placeholder') { throw 'Database settings leaked' }
+    Set-Content -LiteralPath $cfg -Value 'exec "db settings.cfg"'
+    Set-Content -LiteralPath (Join-Path $source 'db settings.cfg') -Value 'set mysql_connection_string "private-placeholder"'
+    $included = & $scriptPath -Source $source -AmericasMRoot $trusted -NonInteractive -DryRun
+    if ($included.NeedsSqlExport -ne $true) { throw 'Included MySQL connection did not request an export' }
+    if (($included | ConvertTo-Json) -match 'private-placeholder') { throw 'Included connection leaked' }
     $withDatabase = & $scriptPath -Source $source -AmericasMRoot $trusted -Sql $dump -NonInteractive -DryRun
     if ($withDatabase.NeedsSqlExport -ne $false) { throw 'Already supplied an export' }
     New-Item -ItemType Directory -Path $dest | Out-Null

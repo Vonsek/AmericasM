@@ -80,8 +80,14 @@ if (-not (Test-Path -LiteralPath (Split-Path -Parent $Output) -PathType Containe
 
 # Prompt before creating a destination. The CLI also follows nested exec directives.
 $cfgPath = Join-Path $Source 'server.cfg'
-$needsSql = -not $Sql -and (Test-Path -LiteralPath $cfgPath -PathType Leaf) -and
-    (Select-String -Quiet -LiteralPath $cfgPath -Pattern '^\s*(?:set[rs]?\s+)?"?mysql_connection_string"?\s+')
+$needsSql = $false
+if (-not $Sql -and (Test-Path -LiteralPath $cfgPath -PathType Leaf)) {
+    $requirement = & $cli inspect-fivem-config $Source
+    if ($LASTEXITCODE -ne 0 -or $requirement -notin @('mysql', 'none')) {
+        throw 'Cannot inspect server.cfg and its included files. Check the configuration and CLI version.'
+    }
+    $needsSql = $requirement -eq 'mysql'
+}
 if ($needsSql -and -not $NonInteractive -and -not $DryRun) {
     $export = New-Object System.Windows.Forms.OpenFileDialog
     try {

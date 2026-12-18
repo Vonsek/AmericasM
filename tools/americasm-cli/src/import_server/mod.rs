@@ -13,6 +13,11 @@ use americasm_resources::{
     fxmanifest::{COMPAT_RESOURCE, alias_for_dependency},
 };
 
+/// Inspect the same bounded include tree as import without exposing connection values.
+pub fn needs_mysql_export(source: &Path) -> io::Result<bool> {
+    Ok(config::Config::read(&source.canonicalize()?)?.mysql)
+}
+
 fn check_entry(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     #[cfg(windows)]
