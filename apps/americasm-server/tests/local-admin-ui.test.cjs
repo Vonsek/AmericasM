@@ -41,3 +41,7 @@ test('panel renders real data endpoints and controls', () => {
   assert.match(js, /api\("GET", "\/v1\/players"\)/);
   assert.match(js, /api\("GET", "\/v1\/players\/history\?/);
 });
+test('the browser script fits the embedding Rust raw string', () => {
+  assert.doesNotMatch(js, /"#/);
+  assert.doesNotThrow(() => new vm.Script(js));
+});

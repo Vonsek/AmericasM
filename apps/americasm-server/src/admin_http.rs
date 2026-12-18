@@ -5681,17 +5681,17 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     const width = canvas.width, height = canvas.height;
     ctx.clearRect(0, 0, width, height);
     ctx.font = "12px Consolas";
-    ctx.fillStyle = "#8B99AD";
+    ctx.fillStyle = '#8B99AD';
     ctx.fillText("X →", width - 34, height - 12);
     ctx.fillText("Y ↑", 12, 18);
-    ctx.strokeStyle = "#2E3A4B";
+    ctx.strokeStyle = '#2E3A4B';
     ctx.strokeRect(40, 40, width - 80, height - 80);
     const points = playerPlotPoints(players, width, height);
     if (!points.length) { ctx.fillText("No valid positions", 52, 60); }
     for (const p of points) {
-      ctx.fillStyle = "#4CA3E8";
+      ctx.fillStyle = '#4CA3E8';
       ctx.beginPath(); ctx.arc(p.x, p.y, 5, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = "#E6ECF5"; ctx.fillText(String(p.id), p.x + 8, p.y - 7);
+      ctx.fillStyle = '#E6ECF5'; ctx.fillText(String(p.id), p.x + 8, p.y - 7);
     }
   }
   function tableRows(id, columns, empty, rows) {
@@ -5737,10 +5737,10 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     if (!tickSamples.length) { return; }
     const top = Math.max(1, ...tickSamples.map(s => Math.max(s.ema, s.p99)));
     const start = time - 300000;
-    ctx.font = "12px Consolas"; ctx.fillStyle = "#8B99AD";
+    ctx.font = "12px Consolas"; ctx.fillStyle = '#8B99AD';
     ctx.fillText(top.toFixed(0) + " µs", 8, 12); ctx.fillText("0", 8, height - 12);
     ctx.fillText("−5 min", 50, height - 3); ctx.fillText("now", width - 32, height - 3);
-    for (const [field, color] of [["ema", "#38B261"], ["p99", "#4CA3E8"]]) {
+    for (const [field, color] of [["ema", '#38B261'], ["p99", '#4CA3E8']]) {
       ctx.strokeStyle = color; ctx.fillStyle = color; ctx.beginPath();
       tickSamples.forEach((s, i) => {
         const x = 50 + (s.time - start) / 300000 * (width - 65);
