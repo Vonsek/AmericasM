@@ -449,7 +449,7 @@ RegisterCommand("dv", function(src, args)
     if pid == nil then
         return
     end
-    if not lib.throttle("vehicles:dv", pid, 3, 5) then
+    if not lib.throttle("vehicles:dv", pid, 3, 0.5) then
         TriggerClientEvent("cta:ui:chatMessage", pid, "Vehicles", "[DENIED] Slow down.")
         return
     end
