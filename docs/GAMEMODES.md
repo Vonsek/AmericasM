@@ -22,7 +22,10 @@ menu key, countdown, vote length, which modes are in the vote (`playlist`), weap
 race cars, race tracks and deathmatch spawn points.
 
 - `rewardPlaces = 3` fires `gamemodes:reward(playerId, place, modeId)` for the top 3, so your
-  economy script can pay out. `rewardCash = { 500, 250, 100 }` pays cash directly when
+  economy script can pay out. Only rounds with at least 2 players count, and only players who
+  played them: in a race the ones who crossed the finish, in other modes the ones who scored.
+  Late joiners waiting for the next round get nothing. A lobby where nobody played the round and
+  nobody voted goes back to the open world. `rewardCash = { 500, 250, 100 }` pays cash directly when
   `americasm-economy` runs (off unless you add it).
 - Admins with the ACE `gamemodes.admin` can end a round with `/endround`.
 - Race checkpoints are checked on the server, in order, with a speed check (70 m/s in a straight
@@ -82,6 +85,8 @@ Add `"hill"` to `playlist` in the config to put it in the vote.
 | `usesWeapons`, `loadout` | Hand out weapons at start and respawn (`loadout` overrides the config). |
 | `spawns` | `{ {x, y, z, heading}, ... }`. Players spawn at the one farthest from others. |
 | `goalText` | Short line under the mode name in the HUD. |
+| `earned(lobby, playerId)` | Optional: true when the player earned a reward this round (default: scored above 0). |
+| `active(lobby, playerId)` | Optional: true when the player took part this round (default: scored or killed). |
 
 ### Events (server)
 

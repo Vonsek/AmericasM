@@ -627,16 +627,45 @@ local function startRound(lobby)
     Kit.push(lobby)
 end
 
+-- Who earned a reward: a player who played this round in its world and did something (a mode can
+-- say what counts; races: crossing the finish). Nobody earns one in a round with fewer than two.
+local function earned(lobby, mode, pid)
+    if not lobby.inWorld[pid] then
+        return false
+    end
+    local custom = hook(mode, "earned", lobby, pid)
+    if custom ~= nil then
+        return custom == true
+    end
+    return (lobby.scores[pid] or 0) > 0
+end
+
+-- Whether anyone in the round world played at all (scored, killed, or made progress in the mode).
+local function anyoneActive(lobby, mode)
+    for pid in pairs(lobby.inWorld) do
+        if (lobby.scores[pid] or 0) ~= 0 or (lobby.kills[pid] or 0) > 0 or hook(mode, "active", lobby, pid) == true then
+            return true
+        end
+    end
+    return false
+end
+
 local function reward(lobby, ranking)
+    local mode = modes[lobby.modeId]
+    if count(lobby.inWorld) < 2 then
+        return
+    end
     local places = math.max(0, math.floor(cfg.rewardPlaces or 0))
     for place = 1, math.min(places, #ranking) do
         local pid = ranking[place]
-        fire("gamemodes:reward", pid, place, lobby.modeId)
-        local cash = cfg.rewardCash and cfg.rewardCash[place]
-        if type(cash) == "number" and cash > 0 and exports["americasm-economy"] ~= nil then
-            pcall(function()
-                exports["americasm-economy"]:AddMoney(pid, "cash", math.floor(cash))
-            end)
+        if earned(lobby, mode, pid) then
+            fire("gamemodes:reward", pid, place, lobby.modeId)
+            local cash = cfg.rewardCash and cfg.rewardCash[place]
+            if type(cash) == "number" and cash > 0 and exports["americasm-economy"] ~= nil then
+                pcall(function()
+                    exports["americasm-economy"]:AddMoney(pid, "cash", math.floor(cash))
+                end)
+            end
         end
     end
 end
@@ -666,6 +695,7 @@ function Kit.endRound(lobby)
         winnerTeam = mode.teams and Kit.leadingTeam(lobby) or nil,
         players = results,
     }
+    lobby.idle = not anyoneActive(lobby, mode)
     hook(mode, "onEnd", lobby)
     for pid in pairs(lobby.players) do
         Kit.takeLoadout(pid)
@@ -715,8 +745,18 @@ end
 
 local function finishVote(lobby)
     local tally = {}
+    local cast = 0
     for _, v in pairs(lobby.votes) do
         tally[v] = (tally[v] or 0) + 1
+        cast = cast + 1
+    end
+    -- Nobody played the last round and nobody voted: don't loop rounds for people who are away.
+    if cast == 0 and lobby.idle then
+        for pid in pairs(lobby.players) do
+            tell(pid, "Nobody played the last round. Back to the open world.")
+        end
+        closeLobby(lobby)
+        return
     end
     -- Most votes wins; a tie goes to the mode that comes first in the playlist.
     local winner, best = lobby.voteOptions[1], -1

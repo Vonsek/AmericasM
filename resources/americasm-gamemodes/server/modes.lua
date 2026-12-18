@@ -260,6 +260,16 @@ local function makeRace(id, label, trackId, description)
         end
     end
 
+    -- Rewards go to racers who crossed the finish; any checkpoint passed counts as playing.
+    function race.earned(lobby, pid)
+        return lobby.data.finished ~= nil and lobby.data.finished[pid] ~= nil
+    end
+
+    function race.active(lobby, pid)
+        local idx = lobby.data.next and lobby.data.next[pid]
+        return (idx ~= nil and idx > 1) or race.earned(lobby, pid)
+    end
+
     function race.rank(lobby)
         local track = lobby.data.track
         local list = {}
