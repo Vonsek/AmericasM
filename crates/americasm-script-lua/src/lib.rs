@@ -12205,4 +12205,53 @@ mod queue_event_tests {
         }));
         assert_eq!(br.dropped_events, 1);
     }
+
+    #[test]
+    fn failed_load_does_not_leak_resource_metadata() {
+        let tmp = std::env::temp_dir().join(format!(
+            "americasm_lua_meta_leak_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dir_a = tmp.join("a-b");
+        let dir_b = tmp.join("a_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(
+            dir_a.join("resource.toml"),
+            "[resource]\nname = \"a-b\"\n[scripts]\nserver = [\"main.lua\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir_a.join("main.lua"), "-- ok\n").unwrap();
+        std::fs::write(
+            dir_b.join("resource.toml"),
+            "[resource]\nname = \"a_b\"\n[scripts]\nserver = [\"main.lua\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir_b.join("main.lua"), "-- dup prefix\n").unwrap();
+
+        let dir_c = tmp.join("missing_src");
+        std::fs::create_dir_all(&dir_c).unwrap();
+        std::fs::write(
+            dir_c.join("resource.toml"),
+            "[resource]\nname = \"missing_src\"\n[scripts]\nserver = [\"nope.lua\"]\n",
+        )
+        .unwrap();
+
+        let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+        let host = americasm_scripting::InMemoryHostApi::new();
+        let res_a = ResourceBundle::load_from_dir(&dir_a).unwrap();
+        let res_b = ResourceBundle::load_from_dir(&dir_b).unwrap();
+        rt.load_resource(&res_a, &host).unwrap();
+        assert!(rt.load_resource(&res_b, &host).is_err());
+        assert!(!rt.metadata.lock_recover().contains_key("a_b"));
+
+        let mut res_c = ResourceBundle::load_from_dir(&dir_a).unwrap();
+        res_c.manifest.resource.name = "missing_src".to_owned();
+        res_c.root_dir = dir_c.clone();
+        res_c.manifest.scripts.server = vec!["nope.lua".to_owned()];
+        assert!(rt.load_resource(&res_c, &host).is_err());
+        assert!(!rt.metadata.lock_recover().contains_key("missing_src"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

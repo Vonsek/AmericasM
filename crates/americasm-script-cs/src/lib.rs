@@ -354,7 +354,6 @@ impl CsResource {
     /// Loads an assembly and starts the scripts in it, confining transitive reference `.dll`
     /// resolution to the resource's canonical `root_dir` (closes PR53-03).
     pub fn load_in_root(&self, root_dir: &Path, dll: &Path) -> Result<(), String> {
-        let m = runtime()?;
         let canon_root = std::fs::canonicalize(root_dir).map_err(|e| format!("resource root: {e}"))?;
         let canon_dll = std::fs::canonicalize(dll).map_err(|e| format!("assembly path: {e}"))?;
         if !canon_dll.starts_with(&canon_root) {
@@ -364,6 +363,7 @@ impl CsResource {
                 root_dir.display()
             ));
         }
+        let m = runtime()?;
         let strip_verbatim = |p: &Path| {
             let s = p.to_string_lossy();
             s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
@@ -801,5 +801,27 @@ mod ffi_tests {
         let mut len = 99i32;
         give("x".to_owned(), std::ptr::null_mut(), &mut len);
         assert_eq!(len, 99);
+    }
+
+    #[test]
+    fn load_in_root_rejects_assembly_outside_root_dir() {
+        let tmp = std::env::temp_dir().join(format!(
+            "americasm_cs_root_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("res");
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let dll = outside.join("evil.dll");
+        std::fs::write(&dll, b"mz").unwrap();
+
+        let cs = CsResource { handle: 0 };
+        let err = cs.load_in_root(&root, &dll).unwrap_err();
+        assert!(err.contains("outside resource root"), "{err}");
+        // Prevent Drop from calling into an uninitialized managed runtime.
+        std::mem::forget(cs);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
