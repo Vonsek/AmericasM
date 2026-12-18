@@ -518,7 +518,10 @@ end)
 
 exports("GetMetadata", function(src, key)
     local rec = getRecord(src)
-    return rec and rec.metadata[tostring(key or "")] or nil
+    if rec == nil then
+        return nil
+    end
+    return rec.metadata[tostring(key or "")] -- false is a value, not a miss
 end)
 
 exports("UseItem", function(src, item)
