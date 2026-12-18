@@ -246,7 +246,14 @@ fn redact_public_ipv6s(input: &str) -> (String, usize) {
 
             // Also catch an unbracketed `addr:port` that is not itself a valid IPv6 literal.
             let public_v6 = |c: &str| c.parse::<Ipv6Addr>().is_ok_and(is_public_ipv6);
-            if candidate.matches(':').count() >= 2
+            // An address stands alone: `larp_gpu::cache::read` and words like `cabbage` that
+            // start with hex letters are code paths and text, not addresses.
+            let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+            let alone_before = start == 0 || !word(bytes[start - 1]) || !lead.is_empty();
+            let alone_after = i == bytes.len() || !word(bytes[i]);
+            if alone_before
+                && alone_after
+                && candidate.matches(':').count() >= 2
                 && (public_v6(candidate)
                     || candidate.rsplit_once(':').is_some_and(|(head, port)| {
                         port.len() == 5
@@ -485,6 +492,20 @@ pub fn export_redacted_crash_bundle_with_localappdata(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_paths_with_double_colons_are_not_addresses() {
+        for line in [
+            "[larp_gpu::host::cache::readmem] 60 fps",
+            "americasm_client::world_sync::ped::face tick",
+            "cabbage::dead::beef",
+        ] {
+            assert_eq!(redact_sensitive_line(line).0, line, "{line}");
+        }
+        // A real address beside code text is still taken out.
+        let (l, n) = redact_sensitive_line("from 2001:4860:4860::8888 via net::tcp");
+        assert_eq!((l.as_str(), n), ("from [REDACTED_IP] via net::tcp", 1));
+    }
 
     #[test]
     fn redacts_public_ipv6_while_preserving_loopback_and_link_local() {

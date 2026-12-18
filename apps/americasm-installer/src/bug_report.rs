@@ -1343,6 +1343,9 @@ pub struct PlayerRequest {
     pub note: String,
     /// The JPEG beside the request, when there is one.
     pub shot: Option<PathBuf>,
+    /// Folders the game wrote `americasm.log` to (`log_dirs=a|b`): read first, so a game in
+    /// its own folder or sandbox sends its own log.
+    pub log_dirs: Vec<PathBuf>,
 }
 
 fn one_line(s: &str, max: usize) -> String {
@@ -1356,11 +1359,16 @@ fn is_request_id(s: &str) -> bool {
 impl PlayerRequest {
     pub fn to_text(&self) -> String {
         format!(
-            "schema={PLAYER_REQUEST_SCHEMA}\ncreated_utc={}\nclient_version={}\nserver={}\nnote={}\n",
+            "schema={PLAYER_REQUEST_SCHEMA}\ncreated_utc={}\nclient_version={}\nserver={}\nnote={}\nlog_dirs={}\n",
             one_line(&self.created_utc, 40),
             one_line(&self.client_version, 40),
             one_line(&self.server, 80),
             one_line(&self.note, MAX_PLAYER_NOTE),
+            self.log_dirs
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join("|"),
         )
     }
 
@@ -1390,6 +1398,15 @@ impl PlayerRequest {
                 "client_version" => r.client_version = one_line(v, 40),
                 "server" => r.server = one_line(v, 80),
                 "note" => r.note = one_line(v, MAX_PLAYER_NOTE),
+                "log_dirs" => {
+                    r.log_dirs = v
+                        .trim()
+                        .split('|')
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_absolute())
+                        .take(4)
+                        .collect();
+                }
                 _ => {}
             }
         }
@@ -1427,6 +1444,7 @@ pub fn write_player_request(
         server: server.to_owned(),
         note: note.to_owned(),
         shot: None,
+        log_dirs: Vec::new(),
     };
     if let Some(jpg) = shot_jpeg.filter(|j| j.len() <= MAX_PLAYER_SHOT) {
         let p = dir.join(format!("{}.jpg", r.id));
@@ -1460,6 +1478,33 @@ pub fn player_requests(data_mp: &Path) -> Vec<PlayerRequest> {
     v.into_iter().map(|(_, r)| r).collect()
 }
 
+/// The server's name for a report. A bare address (direct connect, a LAN or private server)
+/// is not shown: the issue is public.
+fn server_label(server: &str, own: &[String]) -> String {
+    let s = one_line(server, 80);
+    let host = s.rsplit_once(':').map_or(s.as_str(), |(h, port)| {
+        if port.bytes().all(|b| b.is_ascii_digit()) {
+            h
+        } else {
+            s.as_str()
+        }
+    });
+    let host = host.trim_matches(['[', ']']);
+    let looks_like_address = host.parse::<std::net::IpAddr>().is_ok()
+        || (host.contains('.')
+            && !host.contains(' ')
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'));
+    if s.is_empty() {
+        String::new()
+    } else if looks_like_address {
+        "direct connect (address not shown)".to_owned()
+    } else {
+        anonymise(&s, own)
+    }
+}
+
 /// The JSON report for a player's request. `play_logs` are `americasm-play.log` candidates.
 pub fn build_player_report(
     req: &PlayerRequest,
@@ -1480,7 +1525,20 @@ pub fn build_player_report(
         last_crash_mtime: u64::MAX,
         ..BugReportSettings::default()
     };
-    let mut s = scan_with(&settings, log_files, &[], &own, false);
+    // The game's own log folders first; `scan` keeps the log with the newest line.
+    let mut logs: Vec<PathBuf> = req
+        .log_dirs
+        .iter()
+        .map(|d| d.join("americasm.log"))
+        .collect();
+    logs.extend(log_files.iter().cloned());
+    let mut plays: Vec<PathBuf> = req
+        .log_dirs
+        .iter()
+        .map(|d| d.join("americasm-play.log"))
+        .collect();
+    plays.extend(play_logs.iter().cloned());
+    let mut s = scan_with(&settings, &logs, &[], &own, false);
     let note = anonymise(&one_line(&req.note, MAX_PLAYER_NOTE), &own);
     s.problems.insert(
         0,
@@ -1500,7 +1558,7 @@ pub fn build_player_report(
     if s.client_version.is_none() && !req.client_version.is_empty() {
         s.client_version = Some(req.client_version.clone());
     }
-    if let Some(text) = play_logs.iter().find_map(|p| read_tail(p, 64 * 1024)) {
+    if let Some(text) = plays.iter().find_map(|p| read_tail(p, 64 * 1024)) {
         let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
         let start = lines.len().saturating_sub(PLAYER_PLAY_LOG_LINES);
         s.context
@@ -1518,7 +1576,7 @@ pub fn build_player_report(
         let mut e = format!(
             ",\"note\":{},\"server_name\":{}",
             json_str(&note),
-            json_str(&one_line(&req.server, 80))
+            json_str(&server_label(&req.server, &own))
         );
         if let (true, Some(b)) = (with_shot, &shot) {
             e.push_str(&format!(
@@ -1751,6 +1809,36 @@ mod tests {
                 .join(format!("{}.jpg", r.id))
                 .exists()
         );
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn server_addresses_stay_out_and_the_games_own_log_folder_is_read() {
+        let own: Vec<String> = Vec::new();
+        assert_eq!(server_label("SixLife RP", &own), "SixLife RP");
+        for addr in ["127.0.0.1:30410", "192.168.1.20", "[2001:db8::1]:30120", "play.example.net:30120"] {
+            assert_eq!(server_label(addr, &own), "direct connect (address not shown)", "{addr}");
+        }
+        assert_eq!(server_label("", &own), "");
+
+        let d = tmp("player-logdir");
+        let game_logs = d.join("sandbox-logs");
+        fs::create_dir_all(&game_logs).unwrap();
+        let now = utc_ts(SystemTime::now());
+        fs::write(
+            game_logs.join("americasm.log"),
+            format!("[{now}] [v4.0.0 proto=7] [story_guard] from the sandbox log\n"),
+        )
+        .unwrap();
+        let mut r = write_player_request(&d, "logs please", "127.0.0.1:30410", "4.0.0", None).unwrap();
+        r.log_dirs = vec![game_logs.clone()];
+        let dir = d.join(PLAYER_OUTBOX);
+        fs::write(dir.join(format!("{}.txt", r.id)), r.to_text()).unwrap();
+        let back = PlayerRequest::load(&dir, &r.id).unwrap();
+        assert_eq!(back.log_dirs, vec![game_logs]);
+        let j = build_player_report(&back, &[], &[], &r.id, "4.0.0", &now).unwrap();
+        assert!(j.contains("from the sandbox log"));
+        assert!(!j.contains("30410"));
         let _ = fs::remove_dir_all(d);
     }
 

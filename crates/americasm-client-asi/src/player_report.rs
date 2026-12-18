@@ -198,8 +198,17 @@ pub fn write_request(
     if let Some(j) = jpeg.filter(|j| j.len() <= MAX_SHOT_BYTES) {
         std::fs::write(dir.join(format!("{id}.jpg")), j)?;
     }
+    // Where this game writes its log, so the launcher reads this log (a sandbox or portable
+    // install keeps it outside AppData).
+    let log_dirs: Vec<String> = log_dirs()
+        .iter()
+        .filter(|p| p.is_absolute())
+        .take(4)
+        .map(|p| p.display().to_string())
+        .filter(|s| !s.contains('|') && !s.contains('\n'))
+        .collect();
     let text = format!(
-        "schema={SCHEMA}\ncreated_utc={}\nclient_version={}\nserver={}\nnote={}\n",
+        "schema={SCHEMA}\ncreated_utc={}\nclient_version={}\nserver={}\nnote={}\nlog_dirs={}\n",
         crate::diag_log::format_utc_timestamp(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -208,6 +217,7 @@ pub fn write_request(
         crate::diag_log::CLIENT_VERSION,
         one_line(server, 80),
         clean_note(note),
+        log_dirs.join("|"),
     );
     // The text goes last: the launcher only picks up requests whose `.txt` exists.
     let tmp = dir.join(format!("{id}.txt.tmp"));
@@ -215,6 +225,16 @@ pub fn write_request(
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, &path)?;
     Ok(path)
+}
+
+#[cfg(not(test))]
+fn log_dirs() -> Vec<PathBuf> {
+    crate::diag_log::log_dirs()
+}
+
+#[cfg(test)]
+fn log_dirs() -> Vec<PathBuf> {
+    vec![std::env::temp_dir()]
 }
 
 /// `AmericasM.exe` (the launcher) for `data_mp`: beside it in the AppData layout, else the
@@ -381,6 +401,7 @@ mod tests {
         assert!(text.starts_with("schema=americasm.playerreport/1\n"));
         assert!(text.contains("\nnote=car fell through\n"));
         assert!(text.contains("\nserver=SixLife RP\n"));
+        assert!(text.contains("\nlog_dirs="));
         let id = p.file_stem().unwrap().to_str().unwrap();
         assert_eq!(id.len(), 16);
         assert!(d.join(OUTBOX).join(format!("{id}.jpg")).is_file());
