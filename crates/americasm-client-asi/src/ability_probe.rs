@@ -1330,6 +1330,33 @@ fn trace_out(line: &str) {
 }
 static TRACE_SEEN: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
 
+/// Whether a call is the first of its kind (`key`) and still inside its native's line budget.
+/// Counts the line when it is.
+///
+/// The budget is checked first: once a native has used its `max` lines nothing more is ever
+/// logged for it, so its calls neither hash a key nor grow `seen` (calls whose arguments change
+/// every frame would otherwise add one entry per frame for the whole session).
+pub(crate) fn claim_trace_line(
+    seen: &Mutex<Option<std::collections::HashSet<u64>>>,
+    lines: &std::sync::atomic::AtomicU32,
+    max: u32,
+    key: impl FnOnce() -> u64,
+) -> bool {
+    if lines.load(Ordering::Relaxed) >= max {
+        return false;
+    }
+    let key = key();
+    {
+        let Ok(mut seen) = seen.lock() else {
+            return false;
+        };
+        if !seen.get_or_insert_with(Default::default).insert(key) {
+            return false;
+        }
+    }
+    lines.fetch_add(1, Ordering::Relaxed) < max
+}
+
 /// A key for "this script made this call": the native, the script, and the cells after a
 /// leading entity.
 pub fn trace_key(native: usize, prog: u32, cells: &[u64], lead_entity: bool) -> u64 {
@@ -1429,16 +1456,9 @@ fn on_traced_native(regs: &mut americasm_hook::HookRegs, index: usize) {
         }
     }
     let prog = CURRENT_PROG.with(std::cell::Cell::get);
-    let key = trace_key(index, prog, &cells[..n], t.lead_entity);
-    {
-        let Ok(mut seen) = TRACE_SEEN.lock() else {
-            return;
-        };
-        if !seen.get_or_insert_with(Default::default).insert(key) {
-            return;
-        }
-    }
-    if t.lines.fetch_add(1, Ordering::Relaxed) >= TRACE_MAX_LINES {
+    if !claim_trace_line(&TRACE_SEEN, &t.lines, TRACE_MAX_LINES, || {
+        trace_key(index, prog, &cells[..n], t.lead_entity)
+    }) {
         return;
     }
     let shown: Vec<String> = cells[..n].iter().map(|c| format!("{c:#x}")).collect();
@@ -1701,6 +1721,33 @@ pub unsafe fn sp_on_script_run(prog_hash: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_native_past_its_line_budget_stops_growing_the_seen_set() {
+        use std::sync::atomic::AtomicU32;
+        let seen = Mutex::new(None);
+        let lines = AtomicU32::new(0);
+        let calls = std::cell::Cell::new(0u32);
+        // Arguments that change on every call (a per-frame position, say).
+        let claimed = (0..10_000u64)
+            .filter(|&i| {
+                claim_trace_line(&seen, &lines, 40, || {
+                    calls.set(calls.get() + 1);
+                    i
+                })
+            })
+            .count();
+        assert_eq!(claimed, 40, "exactly the budget is logged");
+        assert_eq!(calls.get(), 40, "no key is hashed once the budget is used");
+        let len = seen.lock().unwrap().as_ref().map_or(0, |s| s.len());
+        assert_eq!(len, 40, "the seen set is bounded by the line budget");
+        // The same call twice within budget still logs once.
+        let seen = Mutex::new(None);
+        let lines = AtomicU32::new(0);
+        assert!(claim_trace_line(&seen, &lines, 40, || 7));
+        assert!(!claim_trace_line(&seen, &lines, 40, || 7));
+        assert_eq!(lines.load(Ordering::Relaxed), 1);
+    }
 
     #[derive(Default)]
     struct Fake {
