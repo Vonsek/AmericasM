@@ -4807,16 +4807,16 @@ impl LuaScriptRuntime {
             globals.set(
                 "IsPlayerReady",
                 lua.create_function(move |_, raw: Value| {
-                    // FiveM scripts often pass `source` as a string.
-                    let id = match raw {
-                        Value::String(s) => s
-                            .to_str()
-                            .ok()
-                            .and_then(|s| s.trim().parse::<u16>().ok())
-                            .filter(|&p| p > 0)
-                            .map(PlayerId),
-                        other => parse_lua_player_id(other).ok(),
+                    // FiveM scripts often pass `source` as a string: read it as a Lua number
+                    // ("1", "1.0") and apply the same rules as every other player id.
+                    let raw = match raw {
+                        Value::String(s) => match s.to_str().ok().and_then(|s| s.trim().parse::<f64>().ok()) {
+                            Some(n) => Value::Number(n),
+                            None => return Ok(false),
+                        },
+                        other => other,
                     };
+                    let id = parse_lua_player_id(raw).ok();
                     let Some(id) = id else {
                         return Ok(false);
                     };
