@@ -15,6 +15,15 @@
 - **Admin.** Kick, ban, freeze and teleport need an online target, and `givecash` goes through the economy when it is started (and falls back if that fails).
 - **Garage and cars.** The garage refuses a spawn while another car stands on the spot, and first tries nearby spots. `/dv` is throttled.
 - **Inventory and core.** `asx-inventory` gives no access to containers without a character, and `asx-core` trusts only the shipped asx resources by name.
+- **Server model policy.** `SetModel` and the model sent when joining follow the character model policy, so a client cannot pick any model it likes.
+- **Names and chat.** Player nicknames are cleaned up, kept unique and cannot use reserved names, so nobody can pose as Admin. Line breaks and tabs in player text become spaces, and chat drops empty messages and needs a command name right after the slash.
+- **IPv6.** Rate limits, strikes and address bans are keyed per /64, and lifting a ban with any address in the /64 works.
+- **Bad data.** Client script events whose payload does not decode are dropped, an oversized masterlist chunk fails cleanly, and Windows device names (CON, NUL, COM1 ...) are refused as resource names.
+- **Black screen on the next join.** The screen fade is one per client, shared by every resource, and it is cleared when the session ends. New: `IsLocalPlayerReady()` on the client.
+- **Characters.** The character creator starts for every player without a locked character. A saved model the game does not have is retried instead of blocking play, and `SetPlayerAppearance` refuses models that are not playable characters.
+- **Reconnect.** `americasm:playerReady` waits for the loading page and the local session reset. FiveM compat: `NetworkResurrectLocalPlayer` asks the server to revive a downed player (convar `amcompat_client_revive`, default true).
+- **World drops.** Dropped items expire after 10 minutes, and at the cap the owner's oldest drop is evicted.
+- **Crashes.** The script host and the database recover from a poisoned lock instead of panicking.
 - **Stuck story death screen after joining.** A player whose first character was swapped in before the world was ready could be stuck on the story's death screen. That character is now treated as the old one, so the death sequence is dropped. The red death look also stops on a living player after the story's death sequence, whichever character reference it used.
 
 ## Server owners
