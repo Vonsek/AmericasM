@@ -3,6 +3,10 @@
 VoiceUiConfig = {
     enabled = true,
     maxRadioFreq = 9999,
+    -- Server switch: when on, tuning to a radio channel needs the radio item in the inventory.
+    -- Off by default; the server.cfg convar amvoice_radio_requires_item overrides this value.
+    radioRequiresItem = false,
+    radioItem = "radio_handset",
     -- Radio channels reserved for a permission (americasm-permissions: police has radio.gov,
     -- ems has radio.ems). Set to {} to leave every channel open.
     restrictedChannels = {

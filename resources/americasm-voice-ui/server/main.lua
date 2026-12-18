@@ -147,6 +147,23 @@ local function canUseRadioChannel(pid, freq)
     return true
 end
 
+local function radioRequiresItem()
+    local raw = GetConvar("amvoice_radio_requires_item", "")
+    if raw == nil or raw == "" then
+        return VoiceUiConfig.radioRequiresItem == true
+    end
+    raw = string.lower(tostring(raw))
+    return raw == "true" or raw == "1" or raw == "yes" or raw == "on"
+end
+
+-- Fails closed: with the switch on, an unreachable inventory counts as no radio.
+local function playerHasRadioItem(pid)
+    local ok, has = pcall(function()
+        return exports["americasm-inventory"]:HasItem(pid, VoiceUiConfig.radioItem or "radio_handset", 1)
+    end)
+    return ok and has == true
+end
+
 -- checkAccess = true for player-initiated changes; server exports may assign any channel.
 local function setPlayerRadio(playerId, freq, checkAccess)
     local pid = parsePlayerId(playerId)
@@ -157,6 +174,9 @@ local function setPlayerRadio(playerId, freq, checkAccess)
     local f = math.floor(n)
     if checkAccess == true and not canUseRadioChannel(pid, f) then
         return false, "radio channel " .. tostring(f) .. " is restricted"
+    end
+    if checkAccess == true and f ~= 0 and radioRequiresItem() and not playerHasRadioItem(pid) then
+        return false, "you need a radio to use radio channels"
     end
     local st = ensureVoiceState(pid)
     st.radioFreq = f
@@ -246,6 +266,15 @@ RegisterNetEvent("cta:voice:setCarStation", function(stationId)
     end
     local station = FindVehicleStationById(stationId)
     if station == nil or station.action == "comms" then
+        return
+    end
+    -- The car radio belongs to the car: only a player sitting in one may tune it.
+    local inCar = false
+    if type(IsPlayerInVehicle) == "function" then
+        local okV, seated = pcall(IsPlayerInVehicle, pid)
+        inCar = okV and seated == true
+    end
+    if not inCar then
         return
     end
     local st = ensureVoiceState(pid)
