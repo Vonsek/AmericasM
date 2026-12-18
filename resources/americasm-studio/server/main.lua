@@ -379,6 +379,12 @@ function actions.edit(pid, id)
         tell(pid, "That scene is gone.", "error")
         return sendHome(pid)
     end
+    for other, s in pairs(sessions) do
+        if other ~= pid and s.scene.id == id then
+            tell(pid, "Someone is building in it right now.", "error")
+            return sendHome(pid)
+        end
+    end
     enter(pid, scene)
 end
 
