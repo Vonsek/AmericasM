@@ -592,14 +592,14 @@ pub fn detect_conflicts_in_dirs(
     // Seed declared [exports] from every loaded resource (targets + pool) so cross-resource
     // export calls against pool dependencies resolve accurately.
     for res in &loaded {
-        for exp in &res.manifest.exports.server {
+        for exp in res.manifest.exports.on_server() {
             facts
                 .declared_exports
                 .entry(res.name.clone())
                 .or_default()
                 .insert((exp.name.clone(), ConflictSide::Server));
         }
-        for exp in &res.manifest.exports.client {
+        for exp in res.manifest.exports.on_client() {
             facts
                 .declared_exports
                 .entry(res.name.clone())

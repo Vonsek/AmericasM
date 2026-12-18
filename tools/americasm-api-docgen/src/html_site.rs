@@ -126,7 +126,7 @@ pub fn generate_html_site(config: &HtmlSiteConfig) -> io::Result<HtmlSiteReport>
 
     let export_count: usize = resource_exports
         .iter()
-        .map(|r| r.server.len() + r.client.len())
+        .map(|r| r.server.len() + r.client.len() + r.shared.len())
         .sum();
 
     let mut written_files = Vec::new();
@@ -600,6 +600,7 @@ fn render_api_body(entries: &[ApiDocEntry], resource_exports: &[ResourceExportsE
             }
             render_html_export_rows(&mut out, "server", &res.resource, &res.server);
             render_html_export_rows(&mut out, "client", &res.resource, &res.client);
+            render_html_export_rows(&mut out, "shared", &res.resource, &res.shared);
             out.push_str("  </div>\n");
         }
         out.push_str("</section>\n");

@@ -97,15 +97,15 @@ pub(crate) fn exports<'a>(
          interface AmericasmExports {\n",
     );
     for bundle in resources {
-        let list = match side {
-            FileKind::ServerScript => &bundle.manifest.exports.server,
-            _ => &bundle.manifest.exports.client,
+        let list: Vec<&ExportSignatureDoc> = match side {
+            FileKind::ServerScript => bundle.manifest.exports.on_server().collect(),
+            _ => bundle.manifest.exports.on_client().collect(),
         };
         if list.is_empty() {
             continue;
         }
         let by_name: BTreeMap<&str, &ExportSignatureDoc> =
-            list.iter().map(|e| (e.name.as_str(), e)).collect();
+            list.into_iter().map(|e| (e.name.as_str(), e)).collect();
         out.push_str(&format!("  '{}': {{\n", bundle.name()));
         for (name, e) in by_name {
             if !e.description.is_empty() {
