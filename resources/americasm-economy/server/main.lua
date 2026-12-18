@@ -302,7 +302,9 @@ local function cashHandoverBlocked(fromPid, toPid)
     return nil
 end
 
-local function transferMoney(fromId, toId, account, amount)
+-- enforceRange is true for player-initiated paths (/pay, the transfer callback); the
+-- TransferMoney export, used by other resources, is not range limited.
+local function transferMoney(fromId, toId, account, amount, enforceRange)
     local fromPid = parsePlayerId(fromId)
     local toPid = parsePlayerId(toId)
     local acct = NormalizeAccountName(account or "cash")
@@ -319,7 +321,7 @@ local function transferMoney(fromId, toId, account, amount)
     if not isEconomyOnline(fromPid) then
         return false, "sender player is not online"
     end
-    if acct == "cash" then
+    if enforceRange == true and acct == "cash" then
         local blocked = cashHandoverBlocked(fromPid, toPid)
         if blocked ~= nil then
             return false, blocked
@@ -494,7 +496,7 @@ RegisterCommand("pay", function(src, args)
         TriggerClientEvent("cta:ui:chatMessage", pid, "Economy", "[DENIED] Slow down.")
         return
     end
-    local ok, detail = transferMoney(pid, target, account, amount)
+    local ok, detail = transferMoney(pid, target, account, amount, true)
     if ok then
         TriggerClientEvent("cta:ui:chatMessage", pid, "Economy", "Paid #" .. tostring(target) .. ": " .. detail)
         TriggerClientEvent("cta:ui:chatMessage", target, "Economy", "Received from #" .. tostring(pid) .. ": " .. detail)
@@ -691,32 +693,42 @@ AddEventHandler("playerSpawned", function(playerId)
     end
 end)
 
+local economyCallbacksRegistered = false
+local function registerEconomyCallbacks()
+    if economyCallbacksRegistered then
+        return
+    end
+    if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
+        lib.callback.register("americasm:economy:accounts", function(src)
+            local pid = parsePlayerId(src)
+            if pid == nil then
+                return { ok = false, error = "invalid player" }
+            end
+            if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("economy:balance", pid, 5, 1) then
+                return { ok = false, error = "slow down" }
+            end
+            return {
+                ok = true,
+                cash = getMoney(pid, "cash"),
+                bank = getMoney(pid, "bank"),
+            }
+        end)
+        lib.callback.register("americasm:economy:transfer", function(src, targetId, account, amount)
+            if not lib.throttle("economy:pay", src, 3, 0.5) then
+                return { ok = false, message = "slow down" }
+            end
+            local ok, msg = transferMoney(src, targetId, account or "bank", amount, true)
+            return { ok = ok, message = msg }
+        end)
+        economyCallbacksRegistered = true
+    end
+end
+registerEconomyCallbacks()
+
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-economy" then
         GlobalState.economy_addon_enabled = EconomyConfig.enabled
-        if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
-            lib.callback.register("americasm:economy:accounts", function(src)
-                local pid = parsePlayerId(src)
-                if pid == nil then
-                    return { ok = false, error = "invalid player" }
-                end
-                if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("economy:balance", pid, 5, 1) then
-                    return { ok = false, error = "slow down" }
-                end
-                return {
-                    ok = true,
-                    cash = getMoney(pid, "cash"),
-                    bank = getMoney(pid, "bank"),
-                }
-            end)
-            lib.callback.register("americasm:economy:transfer", function(src, targetId, account, amount)
-                if not lib.throttle("economy:pay", src, 3, 0.5) then
-                    return { ok = false, message = "slow down" }
-                end
-                local ok, msg = transferMoney(src, targetId, account or "bank", amount)
-                return { ok = ok, message = msg }
-            end)
-        end
+        registerEconomyCallbacks()
         print("americasm-economy v2 ready (SQLite WAL native economy + Bank/ATM RPC + multi-account ledger fallback)")
     end
 end)
