@@ -41,6 +41,8 @@ pub const DUMPS_DIR: &str = "crash-dumps";
 pub const MAX_KEPT_DUMPS: usize = 3;
 /// Largest dump that goes out with "Send this crash" (a bigger one stays on the PC).
 pub const MAX_SENT_DUMP_BYTES: u64 = 300 * 1024;
+/// Largest dump file the launcher reads to compress for sending.
+pub const MAX_DUMP_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Written by the client into the data folder: the title build it is running on.
 pub const TITLE_BUILD_FILENAME: &str = "title-build.txt";
 /// Schema of the session counts report.
@@ -367,18 +369,36 @@ fn keep_dump(app_dir: &Path, r: &SessionResult) -> Option<PathBuf> {
 }
 
 /// The notice's dump, when it exists and is small enough to send.
-pub fn dump_to_send(n: &CrashNotice) -> Option<Vec<u8>> {
+pub fn dump_to_send(n: &CrashNotice) -> Option<DumpToSend> {
     if n.dump_path.is_empty() {
         return None;
     }
     let p = Path::new(&n.dump_path);
     let meta = fs::symlink_metadata(p).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SENT_DUMP_BYTES {
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_DUMP_FILE_BYTES {
         return None;
     }
     let bytes = fs::read(p).ok()?;
     // A minidump starts with "MDMP".
-    bytes.starts_with(b"MDMP").then_some(bytes)
+    if !bytes.starts_with(b"MDMP") {
+        return None;
+    }
+    // Filtered dumps are mostly zeroes and compress well; only the gzip size counts.
+    use std::io::Write;
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    gz.write_all(&bytes).ok()?;
+    let gz = gz.finish().ok()?;
+    (gz.len() as u64 <= MAX_SENT_DUMP_BYTES).then_some(DumpToSend {
+        raw_bytes: bytes.len(),
+        gzip: gz,
+    })
+}
+
+/// A dump ready to send: gzip of the minidump file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DumpToSend {
+    pub raw_bytes: usize,
+    pub gzip: Vec<u8>,
 }
 
 /// Standard base64 (RFC 4648, with padding).
@@ -806,9 +826,27 @@ mod tests {
         let n = load_notice(&app).unwrap();
         assert!(n.dump_path.contains(DUMPS_DIR), "{}", n.dump_path);
         assert!(!s.data_mp_dir.join(DUMP_FILENAME).exists(), "moved out of data-mp");
-        assert_eq!(dump_to_send(&n).unwrap(), dmp);
-        // Too big or not a minidump: stays on the PC.
-        fs::write(&n.dump_path, vec![b'M'; (MAX_SENT_DUMP_BYTES + 1) as usize]).unwrap();
+        let sent = dump_to_send(&n).unwrap();
+        assert_eq!(sent.raw_bytes, dmp.len());
+        let mut back = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&sent.gzip[..]), &mut back)
+            .unwrap();
+        assert_eq!(back, dmp);
+        // A big but mostly-zero dump compresses under the limit.
+        let mut big = b"MDMP".to_vec();
+        big.resize(600 * 1024, 0);
+        fs::write(&n.dump_path, &big).unwrap();
+        assert!(dump_to_send(&n).unwrap().gzip.len() < 32 * 1024);
+        // Too big after compression, or not a minidump: stays on the PC.
+        let mut noisy = b"MDMP".to_vec();
+        let mut x = 0x1234_5678u32;
+        for _ in 0..(400 * 1024) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            noisy.push(x as u8);
+        }
+        fs::write(&n.dump_path, &noisy).unwrap();
         assert!(dump_to_send(&n).is_none());
         fs::write(&n.dump_path, b"junk").unwrap();
         assert!(dump_to_send(&n).is_none());
