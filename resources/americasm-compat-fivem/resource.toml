@@ -42,6 +42,8 @@ server = [
     { name = "StateGetterKinds", params = [], returns = "table", description = "Name -> real (answered from tracked state) or default (not tracked: logs once, answers FiveM's nothing-set value)." },
     { name = "DoesPlayerExist", params = ["src: integer"], returns = "boolean", description = "True while the player is connected." },
     { name = "GetPlayerTimeOnline", params = ["src: integer"], returns = "integer", description = "Seconds since the player joined (0 if this resource started after they joined)." },
+    { name = "GiveWeaponToPed", params = ["ped: integer", "weaponHash: integer|string", "ammo: integer"], returns = "boolean", description = "Puts a weapon into the player's loadout (GivePlayerWeapon)." },
+    { name = "RemoveWeaponFromPed", params = ["ped: integer", "weaponHash: integer|string"], returns = "boolean", description = "Takes a weapon out of the player's loadout (RemovePlayerWeapon)." },
 ]
 client = [
     { name = "GetPlayerPed", params = ["playerId?: integer"], returns = "integer", description = "Returns a clean-room ped handle for the local player (-1 or omitted) or specified player ID." },

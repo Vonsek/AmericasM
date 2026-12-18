@@ -53,6 +53,7 @@ binds.press = 아무 키나 누르세요
 binds.row_about = Enter (A): 새 키를 지정한 뒤 누르세요.
 binds.section.anywhere = 공통
 binds.section.core = AmericasM
+binds.section.server = 서버
 binds.section.flying = 비행
 binds.section.menus = 메뉴
 binds.section.on_foot = 도보

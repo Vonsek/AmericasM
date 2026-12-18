@@ -187,6 +187,8 @@ interface AmericasmExports_americasm_compat_fivem {
   GetPlayers(): number[];
   /** Plate text in the vehicle's veh:plate state bag, or an empty string. */
   GetVehicleNumberPlateText(netId: number): string;
+  /** Puts a weapon into the player's loadout (GivePlayerWeapon). */
+  GiveWeaponToPed(ped: number, weaponHash: number | string, ammo: number): boolean;
   /** Evaluates native AmericasM ACE permission for a player ID and permission object. */
   IsAceAllowed(src: number, object: string): boolean;
   /** Returns true if the specified entity handle is dead. */
@@ -201,6 +203,8 @@ interface AmericasmExports_americasm_compat_fivem {
   OpenFinderCount(): number;
   /** Records the vehicles a converted resource's vehicles.meta declares (called by its generated americasm_data_files.lua). */
   RegisterDataVehicles(resource: string, vehicles: Record<string, any>[]): number;
+  /** Takes a weapon out of the player's loadout (RemovePlayerWeapon). */
+  RemoveWeaponFromPed(ped: number, weaponHash: number | string): boolean;
   /** Invokes another resource's export inside pcall and returns (ok, resultOrError). */
   SafeExport(resourceName: string, exportName: string, ...args: any[]): [boolean, any];
   /** Runs the json/vector/promise/helper self-checks and returns { ok, checks, failures }. */
@@ -2226,6 +2230,24 @@ declare function SetTextChatEnabled(enabled: boolean): boolean;
 declare function SetMpGamerTagsVisibleDistance(distance: number): void;
 
 /**
+ * [client] List every resource's key binds under one Server section of the Key Binds settings tab instead of a section named after each resource. Off again at the next session.
+ * @param hide true to hide the resource names.
+ */
+declare function SetKeyMappingHideResources(hide: boolean): void;
+
+/**
+ * [client] The game's own name for a street hash that GetStreetNameAtCoord gives (an empty string when the game has no text for it).
+ * @param hash A street name hash.
+ */
+declare function GetStreetNameFromHashKey(hash: number): string;
+
+/**
+ * [client] Show or hide the minimap. Hidden stays hidden until a script shows it again or the session ends.
+ * @param show false hides the minimap.
+ */
+declare function DisplayRadar(show: boolean): void;
+
+/**
  * [client] The camera position and the unit direction of the line through a screen point (0..1, top left is 0,0), for ray casts from the cursor. Two zero vectors before the game has a camera.
  * @param screenX 0..1 from the left.
  * @param screenY 0..1 from the top.
@@ -2530,12 +2552,6 @@ declare function GetVehicleWheelTireColliderSize(vehicle: number | Record<string
  * @param wheelIndex 0-based, in the game's wheel order.
  */
 declare function GetVehicleWheelFlags(vehicle: number | Record<string, any>, wheelIndex: number): number;
-
-/**
- * [client] Which turn indicators a vehicle shows: 0 none, 1 left, 2 right, 3 both (hazards).
- * @param vehicle Network ID, or the handle from GetVehicleNativeHandle.
- */
-declare function GetVehicleIndicatorLights(vehicle: number | Record<string, any>): number;
 
 /**
  * [client] The top speed modifier ModifyVehicleTopSpeed last set on a vehicle (0.0 when it cannot be read).

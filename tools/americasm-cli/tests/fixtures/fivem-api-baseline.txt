@@ -155,7 +155,6 @@ GetVehicleExtraColours
 GetVehicleFuelLevel
 GetVehicleGearRatio
 GetVehicleHighGear
-GetVehicleIndicatorLights
 GetVehicleLightsState
 GetVehicleLivery
 GetVehicleNextGear
@@ -286,6 +285,7 @@ SetEntityOrphanMode
 SetEntityRoutingBucket
 SetGameType
 SetHttpHandler
+SetKeyMappingHideResources
 SetManualShutdownLoadingScreenNui
 SetMapName
 SetMillisecondsPerGameMinute

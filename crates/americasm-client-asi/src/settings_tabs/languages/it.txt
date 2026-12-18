@@ -53,6 +53,7 @@ binds.press = Premi un tasto
 binds.row_about = Invio (A): assegna un nuovo tasto, poi premilo.
 binds.section.anywhere = Ovunque
 binds.section.core = AmericasM
+binds.section.server = Server
 binds.section.flying = Volo
 binds.section.menus = Menu
 binds.section.on_foot = A piedi

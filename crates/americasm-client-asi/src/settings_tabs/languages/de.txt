@@ -53,6 +53,7 @@ binds.press = Beliebige Taste drücken
 binds.row_about = Enter (A): neue Taste belegen, dann drücken.
 binds.section.anywhere = Überall
 binds.section.core = AmericasM
+binds.section.server = Server
 binds.section.flying = Fliegen
 binds.section.menus = Menüs
 binds.section.on_foot = Zu Fuß

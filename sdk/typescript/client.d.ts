@@ -717,6 +717,24 @@ declare function SetTextChatEnabled(this: void, enabled: boolean): boolean;
 declare function SetMpGamerTagsVisibleDistance(this: void, distance: number): void;
 
 /**
+ * List every resource's key binds under one Server section of the Key Binds settings tab instead of a section named after each resource. Off again at the next session.
+ * @param hide - true to hide the resource names.
+ */
+declare function SetKeyMappingHideResources(this: void, hide: boolean): void;
+
+/**
+ * The game's own name for a street hash that GetStreetNameAtCoord gives (an empty string when the game has no text for it).
+ * @param hash - A street name hash.
+ */
+declare function GetStreetNameFromHashKey(this: void, hash: number): string;
+
+/**
+ * Show or hide the minimap. Hidden stays hidden until a script shows it again or the session ends.
+ * @param show - false hides the minimap.
+ */
+declare function DisplayRadar(this: void, show: boolean): void;
+
+/**
  * The camera position and the unit direction of the line through a screen point (0..1, top left is 0,0), for ray casts from the cursor. Two zero vectors before the game has a camera.
  * @param screenX - 0..1 from the left.
  * @param screenY - 0..1 from the top.
@@ -914,12 +932,6 @@ declare function GetVehicleWheelTireColliderSize(this: void, vehicle: number | R
  * @param wheelIndex - 0-based, in the game's wheel order.
  */
 declare function GetVehicleWheelFlags(this: void, vehicle: number | Record<string, any>, wheelIndex: number): number;
-
-/**
- * Which turn indicators a vehicle shows: 0 none, 1 left, 2 right, 3 both (hazards).
- * @param vehicle - Network ID, or the handle from GetVehicleNativeHandle.
- */
-declare function GetVehicleIndicatorLights(this: void, vehicle: number | Record<string, any>): number;
 
 /**
  * The top speed modifier ModifyVehicleTopSpeed last set on a vehicle (0.0 when it cannot be read).

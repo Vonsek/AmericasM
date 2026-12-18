@@ -2811,6 +2811,51 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "SetMpGamerTagsVisibleDistance(50.0)",
     },
     ApiDocEntry {
+        name: "SetKeyMappingHideResources",
+        category: "Controls",
+        side: "client",
+        summary: "List every resource's key binds under one Server section of the Key Binds settings tab instead of a section named after each resource. Off again at the next session.",
+        params: &[
+            ApiParamDoc {
+                name: "hide",
+                lua_type: "boolean",
+                description: "true to hide the resource names.",
+            },
+        ],
+        returns: "nil",
+        example: "SetKeyMappingHideResources(true)",
+    },
+    ApiDocEntry {
+        name: "GetStreetNameFromHashKey",
+        category: "World",
+        side: "client",
+        summary: "The game's own name for a street hash that GetStreetNameAtCoord gives (an empty string when the game has no text for it).",
+        params: &[
+            ApiParamDoc {
+                name: "hash",
+                lua_type: "integer",
+                description: "A street name hash.",
+            },
+        ],
+        returns: "string",
+        example: "local s = GetStreetNameFromHashKey(streetHash)",
+    },
+    ApiDocEntry {
+        name: "DisplayRadar",
+        category: "HUD",
+        side: "client",
+        summary: "Show or hide the minimap. Hidden stays hidden until a script shows it again or the session ends.",
+        params: &[
+            ApiParamDoc {
+                name: "show",
+                lua_type: "boolean",
+                description: "false hides the minimap.",
+            },
+        ],
+        returns: "nil",
+        example: "DisplayRadar(false)",
+    },
+    ApiDocEntry {
         name: "GetWorldCoordFromScreenCoord",
         category: "Screen",
         side: "client",
@@ -3577,21 +3622,6 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         ],
         returns: "integer",
         example: "local steers = (GetVehicleWheelFlags(veh, 0) & 8) ~= 0",
-    },
-    ApiDocEntry {
-        name: "GetVehicleIndicatorLights",
-        category: "Vehicles",
-        side: "client",
-        summary: "Which turn indicators a vehicle shows: 0 none, 1 left, 2 right, 3 both (hazards).",
-        params: &[
-            ApiParamDoc {
-                name: "vehicle",
-                lua_type: "integer|table",
-                description: "Network ID, or the handle from GetVehicleNativeHandle.",
-            },
-        ],
-        returns: "integer",
-        example: "if GetVehicleIndicatorLights(veh) == 3 then print('hazards on') end",
     },
     ApiDocEntry {
         name: "GetVehicleTopSpeedModifier",

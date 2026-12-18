@@ -53,6 +53,7 @@ binds.press = Prima qualquer tecla
 binds.row_about = Enter (A): atribuir uma nova tecla e depois premi-la.
 binds.section.anywhere = Em qualquer lugar
 binds.section.core = AmericasM
+binds.section.server = Servidor
 binds.section.flying = Voo
 binds.section.menus = Menus
 binds.section.on_foot = A pé

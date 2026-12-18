@@ -53,6 +53,7 @@ binds.press = Appuyez sur une touche
 binds.row_about = Entrée (A) : choisir une nouvelle touche, puis l'appuyer.
 binds.section.anywhere = Partout
 binds.section.core = AmericasM
+binds.section.server = Serveur
 binds.section.flying = Vol
 binds.section.menus = Menus
 binds.section.on_foot = À pied

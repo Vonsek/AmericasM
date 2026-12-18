@@ -53,6 +53,7 @@ binds.press = Press a key
 binds.row_about = Press Enter, then the new key. Esc keeps the key.
 binds.section.anywhere = Anywhere
 binds.section.core = AmericasM
+binds.section.server = Server
 binds.section.flying = Flying
 binds.section.menus = Menus
 binds.section.on_foot = On foot
