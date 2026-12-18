@@ -19,6 +19,7 @@ pub mod host;
 pub mod host_profiles;
 pub mod host_settings;
 pub mod hub;
+pub mod server_host;
 pub mod keybind_file;
 pub mod launch_settings;
 pub mod launch_watch;

@@ -129,6 +129,7 @@ pub enum Page {
     Servers,
     Detail,
     Direct,
+    Host,
     Store,
     Settings,
     Graphics,
@@ -486,6 +487,7 @@ pub struct State {
     pub news_tab: usize,
     pub store_category: Category,
     pub store_page: u32,
+    pub hosted: Result<Vec<americasm_installer::server_host::HostedServer>, &'static str>,
     pub store_catalog: Option<Result<CatalogPage, String>>,
     pub store_rx: Option<Receiver<Result<CatalogPage, String>>>,
     pub preflight: PreflightReport,
@@ -715,6 +717,7 @@ impl State {
             news_tab: 0,
             store_category: Category::All,
             store_page: 1,
+            hosted: Ok(Vec::new()),
             store_catalog: None,
             store_rx: None,
             preflight: PreflightReport::checking(),
@@ -1856,6 +1859,9 @@ impl State {
     // ---------------------------------------------------------------- actions
 
     pub fn go(&mut self, page: Page) {
+        if page == Page::Host {
+            self.hosted = americasm_installer::server_host::managed_servers();
+        }
         if page == self.page {
             if let Some(s) = self.scroll.get_mut(&page) {
                 s.1 = 0.0;
@@ -3148,6 +3154,21 @@ impl State {
             Id::StoreCategory(category) => self.load_store(category, 1),
             Id::StorePage(page) => self.load_store(self.store_category, page),
             Id::StoreRefresh => self.load_store(self.store_category, self.store_page),
+            Id::HostScripts(index) => {
+                let current = americasm_installer::server_host::managed_servers();
+                let link = self.hosted.as_ref().ok()
+                    .and_then(|list| list.get(index))
+                    .filter(|server| current.as_ref().is_ok_and(|list| list.contains(server)))
+                    .and_then(|server| server.scripts_link());
+                if let Some(url) = link {
+                    if !self.shell_open("open", &url) {
+                        self.toast("Couldn't open the local server panel.", ToastKind::Error);
+                    }
+                } else {
+                    self.hosted = current;
+                    self.toast("Server settings changed. Check the list again.", ToastKind::Error);
+                }
+            }
             Id::StoreOpen(id) => {
                 if !self.shell_open("open", &community_store::detail_url(id)) {
                     self.toast("Couldn't open the community resource.", ToastKind::Error);

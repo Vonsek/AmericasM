@@ -52,6 +52,7 @@ pub enum Id {
     NewsTab(usize),
     StoreCategory(americasm_installer::hub::community_store::Category),
     StorePage(u32),
+    HostScripts(usize),
     StoreRefresh,
     StoreOpen(u64),
     Filter(u8),

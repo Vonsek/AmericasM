@@ -305,6 +305,7 @@ pub fn paint(st: &mut State, g: &mut Gfx) {
         Page::Servers => servers(st, g, y0),
         Page::Detail => detail(st, g, y0),
         Page::Direct => direct(st, g, y0),
+        Page::Host => host_page(st, g, y0),
         Page::Store => store_page(st, g, y0),
         Page::Settings => settings(st, g, y0),
         Page::Graphics => graphics(st, g, y0),
@@ -620,10 +621,11 @@ fn rail(st: &mut State, g: &mut Gfx, h: f32, rw: f32) {
         y += 24.0;
     }
 
-    let items: [(Page, &str, Icon); 8] = [
+    let items: [(Page, &str, Icon); 9] = [
         (Page::Home, "Home", Icon::Home),
         (Page::Servers, "Servers", Icon::Globe),
         (Page::Direct, "Direct Connect", Icon::Link),
+        (Page::Host, "Host", Icon::Lan),
         (Page::Store, "Resources", Icon::Folder),
         (Page::Graphics, "Graphics", Icon::Display),
         (Page::Controls, "Controls", Icon::Keyboard),
@@ -635,8 +637,9 @@ fn rail(st: &mut State, g: &mut Gfx, h: f32, rw: f32) {
     } else {
         st.page
     };
-    let item_h = 44.0;
+    // Reserve room for the bottom status card at the minimum window height.
     let item_gap = 6.0;
+    let item_h = ((h - y - 104.0) / items.len() as f32 - item_gap).min(44.0);
     let pad_x = 12.0;
     let mut rects = Vec::with_capacity(items.len());
     for i in 0..items.len() {
@@ -830,6 +833,7 @@ fn topbar(st: &mut State, g: &mut Gfx, main_x: f32, main_w: f32, solid: f32) {
             Page::Servers => "Server Browser",
             Page::Detail => "Server Details",
             Page::Direct => "Direct Connect",
+            Page::Host => "Host",
             Page::Store => "Resources",
             Page::Graphics => "Graphics",
             Page::Controls => "Controls",
@@ -4443,6 +4447,10 @@ fn settings(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     );
     y + 60.0 - y0
 }
+
+#[path = "host_page.rs"]
+mod host_page;
+use host_page::host_page;
 
 fn store_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     use americasm_installer::hub::community_store::Category;
