@@ -639,17 +639,19 @@ AddEventHandler("playerJoining", function(playerId)
     end
 end)
 
-AddEventHandler("playerSpawned", function(playerId)
-    local pid = parsePlayerId(playerId) or parsePlayerId(source)
-    if pid ~= nil then
-        activePlayers[pid] = true
-        ensureLedger(pid)
-    end
-end)
-
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-economy" then
         GlobalState.economy_addon_enabled = EconomyConfig.enabled
+        -- A restart misses the joins of players already on the server: track them for paychecks.
+        if type(GetPlayers) == "function" then
+            for _, raw in ipairs(GetPlayers() or {}) do
+                local pid = parsePlayerId(raw)
+                if pid ~= nil then
+                    activePlayers[pid] = true
+                    ensureLedger(pid)
+                end
+            end
+        end
         if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
             lib.callback.register("americasm:economy:accounts", function(src)
                 local pid = parsePlayerId(src)
