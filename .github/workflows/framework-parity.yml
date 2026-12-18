@@ -1,0 +1,34 @@
+name: FiveM framework parity
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: framework-parity-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  lua-startup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'dev' || github.ref }}
+          persist-credentials: false
+      - name: Check pinned corpus and failure handling offline
+        run: python3 -B tools/framework-parity/test_parity.py
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - name: Build the headless harness
+        run: cargo build --locked --release -p americasm-cli
+      - name: Pull pinned sandbox image
+        run: docker pull ubuntu@sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a
+      - name: Import and boot 50 pinned Lua resources
+        run: python3 -B tools/framework-parity/parity.py
