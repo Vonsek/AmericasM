@@ -48,7 +48,7 @@ ignore = ["**/*.test.lua", "server/dev/**"]       # drops files matched by the g
 works. Files keep the order of the list, are loaded once, and a glob that matches nothing logs
 a warning. `.git`, `node_modules`, `resource.toml`, `fxmanifest.lua` and `*.sig.json` are skipped,
 and a pattern can't point outside the resource folder. `ignore` only filters glob matches, not
-files you list by name. Only the `[scripts]` lists take globs for now.
+files you list by name. `[nui].files` and `[stream].assets` take the same globs (`ui/**/*.{html,css,js}`, `stream/*`); `ignore` only filters the script lists.
 
 Run these commands in the server console. After editing a file, repeat the last command.
 ```text

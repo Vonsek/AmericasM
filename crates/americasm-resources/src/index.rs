@@ -685,39 +685,37 @@ const STREAM_DIR_SKIPPED_EXTENSIONS: &[&str] = &[
 const MAX_STREAM_DIR_FILES: usize = 8_192;
 const MAX_STREAM_DIR_DEPTH: usize = 16;
 
-/// Replaces glob entries in the `[scripts]` lists with the files they match right now, so a
-/// script added later is picked up the next time resources are loaded.
+/// Replaces glob entries in the `[scripts]`, `[nui].files` and `[stream].assets` lists with the
+/// files they match right now, so a file added later is picked up the next time resources are
+/// loaded. `[scripts].ignore` only filters the script lists.
 fn expand_script_globs(
     root_dir: &Path,
     manifest: &mut ResourceManifest,
 ) -> Result<(), ResourceError> {
-    let scripts = &manifest.scripts;
-    if !scripts
+    let has_glob = manifest
+        .scripts
         .shared
         .iter()
-        .chain(&scripts.server)
-        .chain(&scripts.client)
-        .any(|e| crate::glob::is_glob(e))
-    {
+        .chain(&manifest.scripts.server)
+        .chain(&manifest.scripts.client)
+        .chain(&manifest.nui.files)
+        .chain(&manifest.stream.assets)
+        .any(|e| crate::glob::is_glob(e));
+    if !has_glob {
         return Ok(());
     }
-    let ignore = scripts.ignore.clone();
+    let ignore = manifest.scripts.ignore.clone();
     let mut walked = None;
     let mut notes = Vec::new();
-    for list in 0..3 {
-        let entries = match list {
-            0 => &manifest.scripts.shared,
-            1 => &manifest.scripts.server,
-            _ => &manifest.scripts.client,
-        };
-        let expanded =
-            crate::glob::expand_list(entries, &ignore, &mut walked, root_dir, &mut notes)?;
-        match list {
-            0 => manifest.scripts.shared = expanded,
-            1 => manifest.scripts.server = expanded,
-            _ => manifest.scripts.client = expanded,
-        }
-    }
+    let mut expand = |list: &mut Vec<String>, ignore: &[String]| -> Result<(), ResourceError> {
+        *list = crate::glob::expand_list(list, ignore, &mut walked, root_dir, &mut notes)?;
+        Ok(())
+    };
+    expand(&mut manifest.scripts.shared, &ignore)?;
+    expand(&mut manifest.scripts.server, &ignore)?;
+    expand(&mut manifest.scripts.client, &ignore)?;
+    expand(&mut manifest.nui.files, &[])?;
+    expand(&mut manifest.stream.assets, &[])?;
     for note in notes {
         eprintln!("warning: resource '{}': {note}", manifest.resource.name);
     }
