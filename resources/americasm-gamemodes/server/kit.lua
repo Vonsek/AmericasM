@@ -154,6 +154,15 @@ local function finishRemoval(id)
     hook(mode, "onRemoved")
 end
 
+-- Modes taken away while a round of them was on go once that round is over.
+local function sweepRemovals()
+    for id in pairs(removing) do
+        if roundOf(id) == nil then
+            finishRemoval(id)
+        end
+    end
+end
+
 -- Takes a mode out of the menu and the vote now. Lobbies waiting for it close; a round of it
 -- that is on finishes first and the mode goes when it ends. Returns true, plus "queued" then.
 function Kit.removeMode(id)
@@ -791,6 +800,7 @@ function Kit.endRound(lobby)
     end
     fire("gamemodes:roundEnded", lobby.id, lobby.modeId, ranking)
     setState(lobby, "results", cfg.resultsSecs or 8)
+    sweepRemovals()
     return true
 end
 
@@ -975,6 +985,7 @@ function Kit.leave(pid, dropped)
             hook(mode, "onEnd", lobby)
         end
         lobbies[lobby.id] = nil
+        sweepRemovals()
         return true
     end
     if lobby.state == "running" then
@@ -999,7 +1010,16 @@ function Kit.leave(pid, dropped)
             -- Back where they were: the next countdown remembers the spot they are at then.
             lobby.returnTo[p] = nil
         end
-        setState(lobby, "waiting", nil)
+        if removing[lobby.modeId] then
+            -- The mode was taken away meanwhile: nothing left to wait for.
+            for p in pairs(lobby.players) do
+                tell(p, (mode.label or lobby.modeId) .. " was taken away. Back to the open world.")
+            end
+            closeLobby(lobby)
+        else
+            setState(lobby, "waiting", nil)
+        end
+        sweepRemovals()
         return true
     end
     Kit.push(lobby)
@@ -1152,12 +1172,7 @@ function Kit.tick(dtMs)
             end
         end
     end
-    -- Modes taken away while a round of them was on go once that round is over.
-    for id in pairs(removing) do
-        if roundOf(id) == nil then
-            finishRemoval(id)
-        end
-    end
+    sweepRemovals()
 end
 
 -- A mode can end the round early (first to the score limit, last racer home ...).
