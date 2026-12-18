@@ -1,8 +1,11 @@
 {
   "counts": {
     "events": 29,
-    "functions": 329,
+    "functions": 333,
     "natives": 2124,
+    "nodeGlobals": 10,
+    "pageGlobals": 1,
+    "pageMessages": 6,
     "resources": 46,
     "types": 21
   },
@@ -575,6 +578,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Marks an event name as network-callable and optionally attaches a handler function."
     },
@@ -606,6 +613,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Lets each player send a network event to the server at most `count` times in any `windowMs` milliseconds. Extra events are dropped before any handler runs, in every resource. The server logs it and raises `onNetEventRateLimited(player, eventName)`, at most once per window (and once a second) for each player and event. The limit ends when the resource that set it stops. Events the server sends itself are not counted."
     },
@@ -631,6 +642,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Registers a handler function for a local, engine-originated, or registered network event. Built-in server events include `playerConnecting`, `playerJoining`, `playerDropped`, `playerDied`, `OnWeaponDamage`, `americasm:playerReady` (once per connection, with `source`, when the player is in the world on the server's spawn as their saved character; clients get it too, with `x, y, z, heading`), `onNetEventRateLimited(player, eventName)` (see `SetNetEventRateLimit`), and `americasm:shotFired(source, data)` where `data` is `{ source, weaponHash, x, y, z, hit, victimId, count }` (coalesced to <= ~10 events/s per player via `count`)."
     },
@@ -656,6 +671,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Triggers a local event across all loaded resources on the current side."
     },
@@ -681,6 +700,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sends a bounded reliable NetEvent from the client to the server."
     },
@@ -712,6 +734,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Sends a bounded reliable NetEvent from the server to one player ID or -1 (broadcast)."
     },
@@ -743,6 +769,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Registers a chat or console command with an optional restricted admin flag."
     },
@@ -780,6 +810,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Binds a user-remappable default key to a registered command."
     },
@@ -813,6 +846,10 @@
         }
       ],
       "returns": "any",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Reads a State Bag key for 'global', 'player:<id>', or 'entity:<net_id>'."
     },
@@ -850,6 +887,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Sets a State Bag key (coalesced 1x/tick with equality deduplication)."
     },
@@ -881,6 +922,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Makes a key of a player's State Bag private: replicated writes to it reach that player only, other clients lose the value they had, and server scripts still read it. Lasts until it is turned off or the player leaves. Call it before the first write of the key (the same tick is enough)."
     },
@@ -906,6 +951,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Holds a player at the spawn until you release them: their character stays frozen, takes and deals no damage (also after a character model swap), and the server's loading page stays up. Use it from `playerJoining` to keep a player out of the world while your scripts load their character, then release them after `americasm:playerReady`. Writes the server-only player State Bag `player:spawnHold`; a reconnect starts unheld."
     },
@@ -931,6 +980,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Makes a player take no damage (from other players and from the game), or take damage again. It stays on the player's character after a model swap. Writes the server-only player State Bag `player:invincible`; a reconnect starts with it off."
     },
@@ -958,6 +1011,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Returns true while a server script holds the player at the spawn (SetPlayerSpawnHold). On a client, no id means the local player."
     },
@@ -985,6 +1042,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Returns true while a server script made the player invincible (SetPlayerInvincible). On a client, no id means the local player."
     },
@@ -1005,6 +1066,10 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Returns the number of currently connected players in the session."
     },
@@ -1025,6 +1090,10 @@
         }
       ],
       "returns": "string[]",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Returns the connected player IDs as an ascending array of strings (use tonumber on each)."
     },
@@ -1045,6 +1114,9 @@
         }
       ],
       "returns": "integer?",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Returns this client's server player ID, or nil before the join completes."
     },
@@ -1078,6 +1150,9 @@
         }
       ],
       "returns": "number?",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Returns the z of the topmost ground surface at (x, y), or nil where the world is not loaded. Indoors this is the roof, so a value well above a position means it is under cover."
     },
@@ -1098,6 +1173,9 @@
         }
       ],
       "returns": "string",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Returns the player's language as a BCP 47 tag from their Windows settings, such as `pl-PL` or `pt-BR`, or `en-US` (English) when it cannot be read. Use it to pick a translation; it is the player's own setting, not the server's."
     },
@@ -1119,6 +1197,9 @@
         }
       ],
       "returns": "table[]?",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Lists the game's running full-screen effects (story filters, the red death look) as tables with `hash`, `group` (the part of the game that plays it), `strength` (0 to 1) and `stopping`, or nil where the list cannot be read."
     },
@@ -1152,6 +1233,9 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Stops the running screen effects with this hash (only in `group` when given) the way the game stops them, and returns how many it stopped. The game may start an effect again while its cause lasts."
     },
@@ -1171,6 +1255,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Lets the game's own death look (the red low-health filter) play while the player is dead or downed. Off by default: the client stops it, during the death and for 3 s after the respawn."
     },
@@ -1198,6 +1285,10 @@
         }
       ],
       "returns": "string",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Returns \"started\" when the named resource is loaded on this side, otherwise \"missing\"."
     },
@@ -1231,6 +1322,10 @@
         }
       ],
       "returns": "any",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Runs a .lua file of this resource (listed in its scripts or files) and returns what the file returns. What `lib.require` and `require` use."
     },
@@ -1270,6 +1365,10 @@
         }
       ],
       "returns": "string?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Reads a value from a resource's manifest, as in FiveM: name, version, author, description, dependency, provide, fx_version and lua54. Returns nil when the resource or value is unknown."
     },
@@ -1303,6 +1402,10 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "How many values a resource's manifest has for a metadata key (0 when none)."
     },
@@ -1323,6 +1426,10 @@
         }
       ],
       "returns": "table",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Every command loaded resources registered with `RegisterCommand`, as `{ resource = ..., name = ... }` rows."
     },
@@ -1350,6 +1457,10 @@
         }
       ],
       "returns": "string[]",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "The command names one resource registered with `RegisterCommand` (empty list when none)."
     },
@@ -1377,6 +1488,10 @@
         }
       ],
       "returns": "string[]",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "The keys a state bag holds right now, sorted. `bagName` is `global`, `player:<id>` or `entity:<netId>`, as `GetStateBag` takes it."
     },
@@ -1397,6 +1512,10 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "How many resources are loaded on this side, the calling resource included."
     },
@@ -1424,6 +1543,10 @@
         }
       ],
       "returns": "string|nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "The name of the loaded resource at `index` (from 0, sorted by name), or nil past the end."
     },
@@ -1457,6 +1580,10 @@
         }
       ],
       "returns": "string?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Returns one identifier of a connected player, or nil. Without `index` it is the verified persistent Ed25519 `cta:<hex>` identity; with it, entry `index` (from 0) of `GetPlayerIdentifiers`."
     },
@@ -1484,8 +1611,12 @@
         }
       ],
       "returns": "string[]",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
-      "summary": "Returns an array of every identifier of a connected player, each `type:value`: the primary `cta:<hex>` Ed25519 identity, then any verified federated tokens (`discord:...`, `steam:...`, `github:...`, `sso:...`), then `ip:<address>` when the server sets `script_player_ips = true`. Players have identifiers from `playerJoining` on; in `playerConnecting` the `cta:` identity is the handler's second argument."
+      "summary": "Returns an array of every identifier of a connected player, each `type:value`, always in this order: the `cta:<hex>` Ed25519 identity, `steam:<hex SteamID64>` (when the server has a `steam_webApiKey` and checked the player's Steam login), `discord:<user id>` (the account logged in to the player's Discord app, when it is running), other verified types (`github:`, `sso:`), and `ip:<address>` last when the server sets `script_player_ips = true`. Missing ones are left out, none twice. `cta:` (and `ip:`) are there from `playerJoining` on; `steam:` and `discord:` come a few seconds later, once checked, and are gone with the session. In `playerConnecting` the `cta:` identity is the handler's second argument. The same list in Lua and JavaScript."
     },
     {
       "aliases": [],
@@ -1511,6 +1642,10 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Returns how many identifiers `GetPlayerIdentifiers` lists for a connected player (0 when unknown)."
     },
@@ -1544,8 +1679,12 @@
         }
       ],
       "returns": "string?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
-      "summary": "Returns a connected player's first identifier of one type, whole (`discord:123...`), or nil. Types: `cta`, `discord`, `steam`, `github`, `sso`, `ip`; `license`/`license2` give the `cta:` identity under that name."
+      "summary": "Returns a connected player's first identifier of one type, whole (`steam:1100001...`), or nil when the player has none of that type. Types: `cta`, `steam`, `discord`, `github`, `sso`, `ip`, with or without the colon; `license`/`license2` give the `cta:` identity under that name, so `GetPlayerIdentifierByType(source, 'license')` works in `playerJoining`."
     },
     {
       "aliases": [],
@@ -1571,6 +1710,10 @@
         }
       ],
       "returns": "string?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Returns a character's display name, or nil until the appearance is available."
     },
@@ -1612,6 +1755,10 @@
         }
       ],
       "returns": "number?, number?, number?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Returns a player's latest world position as (x, y, z), or the local player's coords when playerId is omitted on client."
     },
@@ -1639,6 +1786,10 @@
         }
       ],
       "returns": "number?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Returns a player's heading in radians (or local player heading when omitted on client)."
     },
@@ -1666,6 +1817,10 @@
         }
       ],
       "returns": "number?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Returns a player's current health value (or local player health when omitted on client)."
     },
@@ -1686,6 +1841,9 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Returns the local player's armor from 0 to 100: the armor pieces they wear, as a share of their full value. Returns 0 when they wear no armor. Another player's armor is the `ped:armor` value of their `player:<id>` state bag."
     },
@@ -1713,6 +1871,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Fills the armor pieces the local player wears to a value from 0 to 100 (clamped). Returns false when they wear no armor: the game cannot give armor to a player without an armor piece. Other players see the new value within a second."
     },
@@ -1740,6 +1901,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Returns true if the specified player (or local player when omitted on client) is seated in a vehicle."
     },
@@ -1761,6 +1926,10 @@
         }
       ],
       "returns": "table[]",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Returns all server-registered RP Clothing and Barber shop zones."
     },
@@ -1782,6 +1951,9 @@
         }
       ],
       "returns": "table?",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Returns the RP ShopZone table the local player is currently standing inside, or nil."
     },
@@ -1839,6 +2011,9 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Creates a resource-owned map blip for a place (shown on the pause map and minimap, max 64 per resource) and returns its id. The optional sprite and colour work as SetBlipSprite and SetBlipColour."
     },
@@ -1866,6 +2041,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Removes a blip this resource made. Pass the id itself."
     },
@@ -1893,6 +2071,9 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Creates a blip that follows a player's ped. Ped handles are player server ids (`PlayerPedId()`, `GetPlayerPed(id)`). Returns the blip id, or 0."
     },
@@ -1938,6 +2119,9 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Creates an area blip: a place with a radius in metres (above 0, at most 10000). Returns the blip id, or 0."
     },
@@ -1965,6 +2149,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Whether a blip id names a live script blip (of any resource)."
     },
@@ -1998,6 +2185,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sets the icon from a sprite id. Common ids map to the closest style of this game (1 plain, 8 waypoint, 40 safehouse, 50/357 garage, 52 shop, 72 car mod, 73 clothes, 75 tattoo, 93 bar, 108 bank, 109 golf, 110 gun shop, 225 car, 280 friend, 315 race, 361 gas, 446 spray shop); other ids pass through raw and leave the icon as it is. A style hash or `BLIP_STYLE_*` name works too."
     },
@@ -2031,6 +2221,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sets this game's blip style directly: a hash or a `BLIP_STYLE_*` name (hashed). Unknown styles leave the icon as it is."
     },
@@ -2058,6 +2251,9 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The sprite id of a blip's style where one is mapped, else the style hash."
     },
@@ -2091,6 +2287,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sets the icon colour from a colour id (0..85). Values above 255 are 0xRRGGBB. `SetBlipColor` is the same."
     },
@@ -2118,6 +2317,9 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The colour value last set with `SetBlipColour` (0 if none). `GetBlipColor` is the same."
     },
@@ -2151,6 +2353,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sets the icon size (1.0 as the game draws it; kept between 0.05 and 10)."
     },
@@ -2184,6 +2389,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Shows the blip only when the player is near (within 400 m)."
     },
@@ -2217,6 +2425,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Display mode. 0 and 1 hide the blip; every other mode shows it (pause map and minimap are not told apart yet)."
     },
@@ -2250,6 +2461,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Blip category. Kept only: the game has no list it changes yet."
     },
@@ -2283,6 +2497,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sets the icon's opacity, 0 (unseen) to 255."
     },
@@ -2310,6 +2527,9 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The opacity last set with `SetBlipAlpha` (255 if none)."
     },
@@ -2343,6 +2563,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "GPS route to the blip. Kept only: no GPS route call is known in this build yet, so no route line is drawn."
     },
@@ -2376,6 +2599,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Route colour. Kept only, like `SetBlipRoute`. `SetBlipRouteColor` is the same."
     },
@@ -2421,6 +2647,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Moves a blip. An entity blip stops following its player."
     },
@@ -2448,6 +2677,9 @@
         }
       ],
       "returns": "vector3",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "A blip's place as a vector3 (a `{x, y, z}` table without `vector3`); an entity blip's is its player's position."
     },
@@ -2467,6 +2699,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Starts a blip name. Pass 'STRING' and add the text with `AddTextComponentString`; other entries (GTA V labels) are kept as text."
     },
@@ -2494,6 +2729,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Gives the built text to a blip as its name on the map."
     },
@@ -2513,6 +2751,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Shows a line in the game's own notification feed (the ticker), as an info `Notify` does. Falls back to an overlay toast above the minimap when the feed is not available or AMERICASM_NATIVE_NOTIFY=0. Control characters are dropped and the text is cut to 180 characters (and 200 UTF-8 bytes on the game's feed)."
     },
@@ -2533,6 +2774,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Shows a notification: a text, or a table as ox_lib's `lib.notify` takes it. An `info` notice goes to the game's own notification feed (the ticker) as `title: description`; a coloured one, or any when the feed is not available or AMERICASM_NATIVE_NOTIFY=0, is an overlay toast above the minimap. `type` colours the toast (`info`/`inform`, `success`, `warning`, `error`); `duration` is 1000-30000 ms (default 6000). The body is cut to 256 bytes and the title to 64. ESX's and QBCore's notifications and the feed natives (`BeginTextCommandThefeedPost`...) show through it in the compat resources."
     },
@@ -2567,6 +2811,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Shows a notification on one player's screen, or every player's with -1, as `Notify` does on the client; no client script is needed. Returns false when the target or the notice is not valid."
     },
@@ -2586,6 +2834,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Shows the text in the game's own hint box for about 3 seconds. Calling it again with the same text while it shows does not post it again, so it can be called every tick. Falls back to the overlay's help prompt when the hint box is not available or AMERICASM_NATIVE_NOTIFY=0. Cut to 160 characters."
     },
@@ -2605,6 +2856,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Registers a per-tick callback guarded by the Lua 5.4 CPU watchdog (0.5 ms warn / 2 ms abort)."
     },
@@ -2624,6 +2879,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "shared",
       "summary": "Spawns a cooperative Lua 5.4 coroutine thread (also aliased as Citizen.CreateThread) guarded by the CPU watchdog and per-VM active thread cap (64)."
     },
@@ -2643,6 +2901,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "shared",
       "summary": "Yields the active CreateThread/SetTimeout coroutine for at least ms milliseconds (also aliased as Citizen.Wait; Wait(0) yields until the next tick)."
     },
@@ -2668,6 +2929,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "shared",
       "summary": "Schedules a one-shot callback to run after delayMs milliseconds inside a watchdog-guarded coroutine."
     },
@@ -2701,6 +2965,10 @@
         }
       ],
       "returns": "string",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Reads a string ConVar value by name, returning defaultValue if unset."
     },
@@ -2728,6 +2996,10 @@
         }
       ],
       "returns": "boolean|nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Reads one of the server's [story] switches by name, or nil for an unknown name."
     },
@@ -2761,6 +3033,10 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Reads an integer ConVar value by name, returning defaultValue if unset or non-numeric."
     },
@@ -2786,6 +3062,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Sets a server-only ConVar (max 128 B key, 4096 B value, no NUL/CRLF, 512 ConVars total). Never replicated to clients; nil on client VMs."
     },
@@ -2811,6 +3091,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Sets a server-authoritative ConVar replicated to clients via GlobalState['__convar:<key>'] (max 128 B key, 4096 B value). Nil on client VMs."
     },
@@ -2836,6 +3120,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Sets a server-info metadata ConVar (`sets`, max 128 B key, 4096 B value). Nil on client VMs."
     },
@@ -2855,6 +3143,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Sets the server `gametype` ServerInfo ConVar reflected in server info and masterlist heartbeats. Nil on client VMs."
     },
@@ -2874,6 +3166,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Sets the server `mapname` ServerInfo ConVar reflected in server info and masterlist heartbeats. Nil on client VMs."
     },
@@ -2901,6 +3197,10 @@
         }
       ],
       "returns": "string|nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Reads a persistent string KVP value owned strictly by the calling resource, or nil if unset."
     },
@@ -2934,6 +3234,10 @@
         }
       ],
       "returns": "string|nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Reads a string KVP value of another resource, read-only. Works only when that resource sets `kvp_shared = true` under `[capabilities]` (fxmanifest: `kvp_shared 'yes'`); otherwise it looks unset (nil)."
     },
@@ -2967,6 +3271,10 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Reads an integer KVP value of another resource, read-only; 0 if unset or the resource has not set `kvp_shared`."
     },
@@ -3000,6 +3308,10 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Reads a float KVP value of another resource, read-only; 0.0 if unset or the resource has not set `kvp_shared`."
     },
@@ -3033,6 +3345,10 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Starts a key search over another resource's KVP (read-only), then walk it with FindKvp and EndFindKvp. Empty unless that resource sets `kvp_shared`."
     },
@@ -3060,6 +3376,10 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Reads a persistent integer KVP value owned strictly by the calling resource (returns 0 if unset)."
     },
@@ -3087,6 +3407,10 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Reads a persistent floating-point KVP value owned strictly by the calling resource (returns 0.0 if unset)."
     },
@@ -3112,6 +3436,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Stores a persistent string KVP entry strictly namespaced to the calling resource (max 128 B key, 64 KiB value; server SQLite WAL / client isolated <data-mp>\\kvp\\)."
     },
@@ -3137,6 +3465,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Stores a persistent 64-bit integer KVP entry strictly namespaced to the calling resource."
     },
@@ -3162,6 +3494,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Stores a persistent finite floating-point KVP entry strictly namespaced to the calling resource."
     },
@@ -3189,6 +3525,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Deletes a persistent KVP entry owned by the calling resource. Returns true if the key existed."
     },
@@ -3216,6 +3556,10 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Starts a per-resource KVP prefix scan and returns a handle (>= 1). Capped at 32 active handles per resource."
     },
@@ -3243,6 +3587,10 @@
         }
       ],
       "returns": "string|nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Advances a per-resource KVP find handle and returns the next matching key, or nil when exhausted."
     },
@@ -3270,6 +3618,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Closes a per-resource KVP find handle and releases its slot."
     },
@@ -3303,6 +3655,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Sets the world clock for every player. Returns false for a time out of range."
     },
@@ -3330,6 +3686,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Sets the weather for every player: CLEAR, EXTRASUNNY, CLOUDS, OVERCAST, RAIN, THUNDER, FOGGY, ... (the server's preset list; another name is ignored)."
     },
@@ -3357,6 +3717,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Stops (true) or restarts (false) the world clock for every player."
     },
@@ -3398,6 +3762,10 @@
         }
       ],
       "returns": "integer, integer, integer, boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "The server's world clock: hour, minute, second, and whether it is frozen. On a client, nothing while the server does not control the clock."
     },
@@ -3418,6 +3786,10 @@
         }
       ],
       "returns": "string?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "The server's weather preset name (on a client, nil while the server does not control the weather)."
     },
@@ -3438,6 +3810,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Whether the game's pause menu, map or settings screen is up (for example to hide a HUD)."
     },
@@ -3465,6 +3840,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sets the Discord application whose name and art assets the player's Rich Presence shows, and turns the presence on. Pass large ids as a string or an integer, not a float. Players can turn presence off with AMERICASM_DISCORD_PRESENCE=0; Streamer Mode hides everything scripts set."
     },
@@ -3492,6 +3870,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sets the first line of the player's Discord Rich Presence. The server name stays on the second line."
     },
@@ -3519,6 +3900,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sets the large image, by its key in the application's Rich Presence art assets (or an https image URL)."
     },
@@ -3546,6 +3930,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sets the large image's hover text."
     },
@@ -3573,6 +3960,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sets the small image, by its art asset key (or an https image URL)."
     },
@@ -3600,6 +3990,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sets the small image's hover text."
     },
@@ -3639,6 +4032,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sets button 0 or 1 of the presence. The URL must start with https:// or americasm://; a <scheme>://connect/<address> join link becomes americasm://connect/<address>. An empty label removes the button. Script buttons replace the built-in Join Server button."
     },
@@ -3673,6 +4069,9 @@
         }
       ],
       "returns": "integer?",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Plays an internet stream (http or https, MP3 or AAC, such as an internet radio station) or an audio file the resource sends to players (.mp3, .m4a, .aac, .ogg, .wav; list it under files) for this player, decoded while it plays. Local and private network addresses are refused. Returns the stream id, or nil when the source or options are not valid. The resource hears how it goes through the local event audioStreamState(id, state, detail) with state playing, ended or error. Streams end with their resource."
     },
@@ -3700,6 +4099,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Fades out and ends an audio stream."
     },
@@ -3733,6 +4135,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Changes an audio stream's volume."
     },
@@ -3784,6 +4189,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Places an audio stream at a point: it fades with distance and comes from that side. Takes x, y, z or a vector3."
     },
@@ -3823,6 +4231,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Makes an audio stream follow a vehicle or a player's ped. In the vehicle it plays at full volume, like the car's radio; outside it fades with distance."
     },
@@ -3850,6 +4261,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Takes an audio stream out of the world: it plays at the same level in both ears."
     },
@@ -3871,6 +4285,9 @@
         }
       ],
       "returns": "table",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Reads the game's own radio for this player: { known, inVehicle, on, station, custom }. station is the playing station's name hash (0 when off); custom is true while it is the server's own station (SetCustomRadioStation). known is false when this game build's radio cannot be read. The station is known for the driver; a passenger reads 0."
     },
@@ -3916,6 +4333,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Puts the server's own 24/7 station on the game's radio wheel: name is shown on the wheel, url is a live MP3 or AAC stream (public http or https address). The stream plays through the game's own car radio (car speakers, doors, distance, the player's radio volume) and every player tunes in to the same live stream. picture is a PNG the resource ships under [stream] assets, shown on the wheel (cropped to a square, scaled to 256 x 256; 4 MB at most). Calling it again changes the name, address, volume or picture. Returns false for a bad name, address or picture path."
     },
@@ -3936,6 +4356,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Takes the server's station off the air. It stays on the wheel as \"Off air\" until a station is set again; it also goes quiet when the resource that set it stops."
     },
@@ -3961,6 +4384,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Assigns a player to an instanced routing bucket (dimension ID; default 0). Players only sync snapshots, vehicles, proximity voice, and entity ownership with peers in the same bucket."
     },
@@ -3988,6 +4415,10 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Returns the current routing bucket (dimension ID) assigned to a player (0 by default)."
     },
@@ -4013,6 +4444,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Moves a networked vehicle/entity (`NetEntityId`) into a specific routing bucket (dimension ID)."
     },
@@ -4038,6 +4473,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Configures the server-authoritative orphan retention policy for a replicated entity (`0` = DeleteWhenNotRelevant, `1` = DeleteOnOwnerDisconnect, `2` = KeepEntity). Nil on client VMs."
     },
@@ -4071,6 +4510,10 @@
         }
       ],
       "returns": "table[]",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Executes a read-only parameterized SQL SELECT confined to this resource's `res_<name>__*` table namespace (positional `?` params, max 256 rows)."
     },
@@ -4104,6 +4547,10 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Executes a parameterized SQL write (`CREATE TABLE`/`INSERT`/`UPDATE`/`DELETE`/`DROP TABLE`) confined to this resource's `res_<name>__*` namespace."
     },
@@ -4145,6 +4592,10 @@
         }
       ],
       "returns": "table, string[]?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Runs one MySQL-dialect statement on the server database in the shared `res_mysql__*` tables. Used by `@americasm-mysql/lib/MySQL.lua`, which gives converted resources `MySQL.query` / `MySQL.Async` / `exports.oxmysql`. Needs the `db` capability."
     },
@@ -4172,6 +4623,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Runs a list of MySQL-dialect statements as one transaction on the server database: every statement commits or, at the first failure, none does. Used by `MySQL.transaction` in `@americasm-mysql/lib/MySQL.lua`. Needs the `db` capability; counts as one DB call."
     },
@@ -4205,6 +4660,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "True when an ACE principal (such as `group.admin` or `identifier.cta:abc`) is allowed an ace, following inherited principals."
     },
@@ -4232,6 +4691,10 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Player id that simulates a networked entity (a player's own ped returns that player), or -1 when the server owns it or the entity is unknown."
     },
@@ -4266,6 +4729,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item)."
     },
@@ -4278,6 +4745,10 @@
       "params": [],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Cancels the currently dispatching cancellable hook (such as OnEntityCreating, OnWeaponDamage, OnWeaponDrop, or OnWeaponPickup)."
     },
@@ -4298,6 +4769,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Returns true if CancelEvent() was invoked during the current event dispatch."
     },
@@ -4446,6 +4921,10 @@
         }
       ],
       "returns": "any, string?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Two forms. With a callback (`PerformHttpRequest(url, cb, method, data, headers)`) it sends one request off the tick and later calls `cb(status, body, headers, errorData)` with the status code, the response body (max 1 MiB) and the response headers; it returns a request id, or nil and an error. `status` is 0 and `errorData` says why when no answer arrived; `errorData` is `'HTTP <code>'` for 4xx/5xx. Without a callback (`PerformHttpRequest(url, method, body, headers)`) it queues a reliable webhook with retries and returns `ok, message`. Both need the http capability (`allow_http_resources`) and a host in `webhook_allowed_hosts` (ports 80/443, or a `host:port` entry); private, loopback and metadata addresses are blocked after DNS. The callback form may also reach an exact `host:port` in `private_backend_hosts` (e.g. `127.0.0.1:3000`); metadata and link-local addresses stay blocked. Max 16 KiB request body, 16 headers, 8 requests in flight per resource, 15 s timeout, no redirects."
     },
@@ -4486,6 +4965,10 @@
         }
       ],
       "returns": "integer?, string?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Opens a WebSocket client connection to a backend off the tick thread and returns its id at once (or nil and an error). Events go to this resource only: `onWebSocketOpen(id)`, `onWebSocketMessage(id, data, isBinary)`, `onWebSocketError(id, message)` and always a final `onWebSocketClose(id, code, reason)` (1006 when the link dropped). Needs the http capability (`allow_http_resources`) and the host in `websocket_allowed_hosts` (ports 80/443, or a `host:port` entry) or an exact `host:port` in `private_backend_hosts`. Private, loopback and metadata addresses are blocked after DNS unless the target is a listed private backend; metadata and link-local are always blocked. Prefer wss://. Max 4 sockets per resource, 64 KiB per message, 50 sends/s per socket; a backend that sends more than 200 messages/s is closed with 1008. Pings are answered and sent automatically. Reconnecting is up to the script. Stopping the resource closes its sockets (1001). These events cannot be raised with TriggerEvent."
     },
@@ -4532,6 +5015,10 @@
         }
       ],
       "returns": "boolean, string?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Queues one message on an open WebSocket (after onWebSocketOpen). Text by default (must be UTF-8); pass isBinary = true for raw bytes. Returns true, or false and an error (unknown id, not open yet, over 64 KiB, rate limit or full queue)."
     },
@@ -4578,6 +5065,10 @@
         }
       ],
       "returns": "boolean, string?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Starts a clean close of a WebSocket; onWebSocketClose follows. Returns true, or false and an error."
     },
@@ -4618,6 +5109,10 @@
         }
       ],
       "returns": "integer | nil, string?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Reads a player's server-authoritative balance for `'cash'`, `'bank'`, or a custom `^[a-z0-9_]{1,24}$` account persisted in SQLite WAL."
     },
@@ -4664,6 +5159,10 @@
         }
       ],
       "returns": "boolean, integer | string",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Sets a player's balance for `'cash'`, `'bank'`, or a custom account to a non-negative integer and persists off-tick in SQLite WAL."
     },
@@ -4710,6 +5209,10 @@
         }
       ],
       "returns": "boolean, integer | string",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Credits a non-negative integer amount to a player's account with overflow checks and off-tick SQLite WAL persistence."
     },
@@ -4756,6 +5259,10 @@
         }
       ],
       "returns": "boolean, integer | string",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Debits a non-negative integer amount from a player's account (rejecting overdrafts) and persists off-tick in SQLite WAL."
     },
@@ -4815,6 +5322,10 @@
         }
       ],
       "returns": "boolean, integer | string, integer?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Atomically transfers a positive integer amount between two connected players on the same account and persists both accounts off-tick in SQLite WAL."
     },
@@ -4835,6 +5346,10 @@
         }
       ],
       "returns": "string",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Returns the canonical name of the currently executing resource VM."
     },
@@ -4862,6 +5377,10 @@
         }
       ],
       "returns": "integer?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Returns the value of a script limit by name (for example `event_payload`, `runaway_server`, `memory_hard`), or nil for an unknown name. The full list is docs/LIMITS.md."
     },
@@ -4882,6 +5401,10 @@
         }
       ],
       "returns": "string?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Returns the name of the resource that called the currently running export, or nil when no other resource invoked it (engine/host calls, events, ticks)."
     },
@@ -4915,6 +5438,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Evaluates whether a connected player's verified Ed25519 identity is permitted for an ACE object (supports principal DAG inheritance, wildcards, and explicit-deny precedence)."
     },
@@ -4954,6 +5481,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Adds a resource-owned ephemeral ACE rule (`allow` or `deny`); requires `ace_mutate = true` capability on `api_version = 2` resources and auto-revokes on resource stop/restart."
     },
@@ -4987,6 +5518,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Removes an ephemeral ACE rule previously added by this resource; requires `ace_mutate = true` capability on `api_version = 2`."
     },
@@ -5020,6 +5555,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Adds a resource-owned ephemeral principal inheritance link (`child` inherits from `parent`); requires `ace_mutate = true` capability on `api_version = 2`."
     },
@@ -5053,8 +5592,35 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Removes an ephemeral principal inheritance link previously added by this resource; requires `ace_mutate = true` capability on `api_version = 2`."
+    },
+    {
+      "aliases": [],
+      "category": "Webhooks",
+      "example": "SetHttpHandler(function(req, res) if req.path == '/ping' then res.writeHead(200, { ['Content-Type'] = 'application/json' }) res.send('{\"ok\":true}') else res.writeHead(404) res.send('not found') end end)",
+      "name": "SetHttpHandler",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Called once per request.",
+          "name": "handler",
+          "optional": false,
+          "type": "fun(req: table, res: table)"
+        }
+      ],
+      "returnValues": [],
+      "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Answers HTTP requests to `http://<server>:<game port>/<resource>/...` (and the asset port) with `handler(req, res)`. `req` has `method`, `path` (after the resource name, with the query string), `headers`, `address`, `body` and `setDataHandler(cb)`. `res` has `writeHead(status, headers)`, `write(data)` and `send(data)`; `send` may come later, for example from a timer. A request body may be 64 KiB and an answer 1 MiB; a request not answered within 10 s gets 504, and a handler error 500. Calling it again replaces the handler; it goes away when the resource stops. Lua and Node."
     },
     {
       "aliases": [],
@@ -5086,6 +5652,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Registers a named server-side RPC handler callable from clients via TriggerServerCallback / AwaitServerCallback (auto-disposed on stop/restart)."
     },
@@ -5125,6 +5695,9 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Invokes a server RPC callback asynchronously over reserved `__am:rpc:req` / `__am:rpc:res` with automatic 10 s timeout cleanup."
     },
@@ -5171,6 +5744,9 @@
         }
       ],
       "returns": "boolean, any",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Coroutine-yielding client RPC call (must run inside CreateThread/SetTimeout) returning `(ok, result)` with mandatory timeout cleanup (default 10000 ms, max 30000 ms)."
     },
@@ -5210,6 +5786,10 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Registers a reactive listener fired whenever matching State Bag keys change (auto-disposed on resource stop/restart)."
     },
@@ -5237,6 +5817,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Unregisters a State Bag change handler previously returned by AddStateBagChangeHandler."
     },
@@ -5264,6 +5848,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sends a bounded JSON message (table or JSON object string, <= 64 KiB) to this resource's mounted WebView2 NUI iframe (requires `capabilities.nui = true` for `api_version >= 2`)."
     },
@@ -5291,6 +5878,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sends a JSON message (table or JSON object/array string, <= 64 KiB) to the server's loading screen page (a resource's `[nui].loadscreen`) while it is up. Any client resource may call it."
     },
@@ -5303,6 +5893,9 @@
       "params": [],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Lets a loading screen page with `loadscreen_manual_shutdown = true` close. It closes once the player is in the world; without this call it closes two minutes after that."
     },
@@ -5322,6 +5915,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Whether the loading page waits for `ShutdownLoadingScreenNui` once the player is in the world (as `loadscreen_manual_shutdown` in the manifest). It still closes after two minutes in the world."
     },
@@ -5342,6 +5938,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Whether a resource that holds NUI focus last called `SetNuiFocusKeepInput(true)`, so game controls still work."
     },
@@ -5361,6 +5960,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Moves this resource's page in the stacking order of resource pages (higher is in front; the HUD layer is 100, chat 200, menus 300, at most 899 so the loading screen stays on top). The page is not reloaded."
     },
@@ -5388,6 +5990,9 @@
         }
       ],
       "returns": "integer, integer",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The mouse cursor in the game window, in pixels from the top left (NUI pages cover the window). 0, 0 when the game window is not known yet."
     },
@@ -5408,6 +6013,9 @@
         }
       ],
       "returns": "string|nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The server this client is connected to, as `host:port`, or nil when not connected."
     },
@@ -5435,6 +6043,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Turns the chat key on or off for this player (false: the chat does not open). Back on when the session ends."
     },
@@ -5454,6 +6065,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "How far other players' overhead names show, in meters (0 to 250; default 25). Back to the default when the session ends."
     },
@@ -5494,6 +6108,9 @@
         }
       ],
       "returns": "vector3, vector3",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The camera position and the unit direction of the line through a screen point (0..1, top left is 0,0), for ray casts from the cursor. Two zero vectors before the game has a camera."
     },
@@ -5514,6 +6131,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Whether voice chat is on for this player (off when the player turned voice off, or a script called `MumbleSetActive(false)`)."
     },
@@ -5533,6 +6153,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "`false` turns voice capture and playback off for this player; `true` gives the player's own setting back (it never turns on voice the player turned off). Back to the player's setting when the session ends."
     },
@@ -5558,6 +6181,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Acquires or releases the exclusive WebView2 NUI focus lease and OS cursor visibility (auto-released if the resource stops, restarts, or quarantines; unblockable Shift+Esc always releases)."
     },
@@ -5577,6 +6203,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Allows game controls to remain active while an NUI panel holds focus."
     },
@@ -5610,6 +6239,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Registers a client Lua handler invoked when this resource's sandboxed NUI page posts a callback (drained <= 8/tick inside the client tick watchdog budget; auto-disposed on stop/restart)."
     },
@@ -5643,6 +6275,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Resets server-authoritative health, clears the player:downed state bag, and sends an in-place ServerRespawn at the player's current coordinates."
     },
@@ -5694,6 +6330,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Server-authoritative teleport: moves the player to the given world coordinates (anticheat grace included)."
     },
@@ -5727,6 +6367,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Authoritatively disconnects a connected player from the server with a kick reason."
     },
@@ -5760,6 +6404,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Authoritatively bans (persisted to ban list) and disconnects a connected player with a reason."
     },
@@ -5793,6 +6441,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Sets a player's server-authoritative health (clamped 0..=200) and notifies interested clients."
     },
@@ -5832,6 +6484,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Grants a weapon hash into the player's authoritative loadout and instructs the client to equip it."
     },
@@ -5865,6 +6521,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Revokes a weapon hash from the player's authoritative loadout and strips it on the client."
     },
@@ -5923,6 +6583,10 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Spawns an authoritative server vehicle with optional plate, RGB colors, health, lock state, and persistence; auto-disposed on resource stop unless opts.persist == true."
     },
@@ -5950,6 +6614,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Deletes a server-authoritative vehicle by NetEntityId and clears its entity state bags."
     },
@@ -5983,6 +6651,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Sets a server vehicle's dirt level (0 clean to 15 filthy, clamped) and syncs it to every client, including late joiners."
     },
@@ -6017,6 +6689,10 @@
         }
       ],
       "returns": "integer, integer",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "The car a player sits in and the seat: (netId, seat), or (0, -1) when the player is on foot. Seat 0 is the driver."
     },
@@ -6037,6 +6713,10 @@
         }
       ],
       "returns": "integer[]",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "The network ids of every car the script side knows about: on a client the cars in its snapshot, on the server every world car."
     },
@@ -6065,6 +6745,10 @@
         }
       ],
       "returns": "table?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "A car's tracked state by network id, or nil for an unknown car. Fields: model, x, y, z, heading, speed, occupants (seat to player id). From the flags the driver's client sends: lights (0 off or game-controlled normal, 1 low beam, 2 high beam: the game's real light state cannot be read, so the H key and script light calls are what is tracked), indicators ({left, right}, set by script calls and the three indicator keys) and engine_on (true unless a script called SetVehicleEngineOn(false)). A car known only from a player's report has no lights, indicators or engine_on (nil). gear (0 is reverse, 1 first, same as GetVehicleGear) is set on a client only, and only while the game has the car's gearbox awake. No rpm, no exact light state and no true neutral yet."
     },
@@ -6092,6 +6776,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sets the local player's seatbelt flag, shared with everyone through the player state bag (player:custom:seatbelt). Only a flag for dashboards and scripts: the game has no seatbelt physics. false when there is no local player."
     },
@@ -6119,6 +6806,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "The seatbelt flag set with SetPlayerSeatbelt; false when never set."
     },
@@ -6165,6 +6856,9 @@
         }
       ],
       "returns": "integer, integer",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The street at a position. Gives two integers, the street name hash and the crossing street hash (0 for none). This build has no native that turns a hash into text, so match the hashes against a table of your own street names; zone names are not available yet."
     },
@@ -6192,6 +6886,9 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "A ped's current stamina in the game's own units; divide by GetPedMaxStamina for a 0..1 bar."
     },
@@ -6219,6 +6916,9 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "A ped's maximum stamina in the game's own units."
     },
@@ -6246,6 +6946,9 @@
         }
       ],
       "returns": "integer?",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The gear a car is in: 0 is reverse, 1 the first forward gear. nil for anything that is not a car with a gearbox, and for a parked car whose gearbox the game has not woken yet (one nobody has driven); every gearbox function answers nil or false for such a car until it moves."
     },
@@ -6279,6 +6982,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Puts a car in a gear it has (0 is reverse). The game's own gearbox keeps shifting afterwards; set the highest gear too to hold a gear. false for a gear the car does not have. Works on the client's own copy of the car: other players do not see the change."
     },
@@ -6306,6 +7012,9 @@
         }
       ],
       "returns": "integer?",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The highest gear a car shifts up to, or nil."
     },
@@ -6339,6 +7048,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sets the highest gear a car shifts up to, with the game's own setter: a forward gear the car has, not below its lowest. A car in a higher gear shifts down to it. false otherwise. Works on the client's own copy of the car: other players do not see the change."
     },
@@ -6372,6 +7084,9 @@
         }
       ],
       "returns": "number?",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "A gear's ratio (gear 0 is reverse), or nil for a gear the car does not have."
     },
@@ -6411,6 +7126,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sets a gear's ratio: finite, not 0, at most 100 either way, and with the sign the gear has now. false otherwise. Works on the client's own copy of the car: other players do not see the change."
     },
@@ -6438,6 +7156,9 @@
         }
       ],
       "returns": "integer?",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The gear a car is shifting to (the same as its gear when it is not shifting), or nil for anything that is not a car with a woken gearbox."
     },
@@ -6465,6 +7186,9 @@
         }
       ],
       "returns": "number?",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The gear the car's dashboard shows, the gear it is in (0 is reverse), as a number; nil like GetVehicleGear."
     },
@@ -6498,6 +7222,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sets only the gear a car is in, leaving the gear it is shifting to (SetVehicleGear sets both). false for a gear the car does not have. Only on this client's copy of the car."
     },
@@ -6531,6 +7258,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sets only the gear a car is shifting to; the gearbox then shifts there. false for a gear the car does not have. Only on this client's copy of the car."
     },
@@ -6551,6 +7281,9 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The ped density multiplier this frame, as SetPedDensityMultiplierThisFrame left it (1.0 when nobody lowered it)."
     },
@@ -6571,6 +7304,9 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The scenario ped density multiplier this frame (the lowest any script set with SetScenarioPedDensityMultiplierThisFrame, 1.0 otherwise)."
     },
@@ -6591,6 +7327,9 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The traffic density this frame: the lower of the random and parked vehicle multipliers, which SetVehicleDensityMultiplierThisFrame lowers together."
     },
@@ -6611,6 +7350,9 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The moving traffic density multiplier this frame (the lowest any script set, 1.0 otherwise)."
     },
@@ -6631,6 +7373,9 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The parked vehicle density multiplier this frame (the lowest any script set, 1.0 otherwise)."
     },
@@ -6651,6 +7396,9 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "How far from the player ambient traffic spawns this frame, as a multiplier (SetAmbientVehicleRangeMultiplierThisFrame; 1.0 otherwise)."
     },
@@ -6671,6 +7419,9 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The strength of the current timecycle modifier, as SetTimecycleModifierStrength left it (0.0 when it cannot be read)."
     },
@@ -6698,6 +7449,9 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The game's own vehicle type number for a vehicle (0 when it cannot be read)."
     },
@@ -6725,6 +7479,9 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "How many wheels the game gives a vehicle (0 when it cannot be read)."
     },
@@ -6758,6 +7515,9 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "A tyre's health: 1000 is whole, under 1000 the tyre is burst, 0 it is gone. 0.0 when the wheel cannot be read."
     },
@@ -6791,6 +7551,9 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "A wheel's steering angle now, in radians (0 for wheels that do not steer)."
     },
@@ -6824,6 +7587,9 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "A tyre's radius in meters, as the game's wheel uses it."
     },
@@ -6857,6 +7623,9 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "A wheel's flags as the game keeps them (8: the wheel steers, 2: it is on the mirrored side)."
     },
@@ -6884,6 +7653,9 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Which turn indicators a vehicle shows: 0 none, 1 left, 2 right, 3 both (hazards)."
     },
@@ -6911,6 +7683,9 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The top speed modifier ModifyVehicleTopSpeed last set on a vehicle (0.0 when it cannot be read)."
     },
@@ -6938,6 +7713,9 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The engine power boost SetVehicleCheatPowerIncrease last set on a vehicle (0.0 when it cannot be read)."
     },
@@ -6965,6 +7743,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Whether a vehicle's alarm is armed (SetVehicleAlarm(veh, true)); IsVehicleAlarmActivated says whether it is sounding."
     },
@@ -7004,6 +7785,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Sets a world door's authoritative lock state and open ratio (0..=1) and broadcasts it to all clients."
     },
@@ -7032,6 +7817,9 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Registers a declarative native-framerate 3D ground/chevron marker (capped at 128 per resource, auto-disposed on stop)."
     },
@@ -7059,6 +7847,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Removes a declarative 3D ground marker previously registered by this resource."
     },
@@ -7110,6 +7901,9 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Registers a declarative floating 3D world prompt (`DrawText3D`, Flat Industrial `#171A21` + `1px #2E3A4B` badge, auto-disposed on stop)."
     },
@@ -7137,6 +7931,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Removes a floating 3D world prompt previously registered by this resource."
     },
@@ -7182,6 +7979,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Plays a synced emote/animation on the local player and emits `ReliableMsg::AnimSync` to nearby peers."
     },
@@ -7203,6 +8003,9 @@
         }
       ],
       "returns": "table[]",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Weapons and handheld items the local player can draw: `{ hash, group, label, held }` per entry. `group` is `pistol`, `rifle`, ... or `gadget`; `label` names gadgets."
     },
@@ -7223,6 +8026,9 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The item hash in the local player's hands (0 = empty hands)."
     },
@@ -7250,6 +8056,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Draws one of the local player's own weapons or handheld items (one `GetOwnedWeapons` lists); 0 or nil puts the hands away. Everyone nearby sees it."
     },
@@ -7270,6 +8079,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Stops the active synced emote on the local player and broadcasts AnimSync stop."
     },
@@ -7293,9 +8105,9 @@
           "type": "string|integer"
         },
         {
-          "description": "Optional appearance fields `{ hair_style, hair_color, beard_style, top_drawable, top_texture, pants_drawable, pants_texture, shoes_drawable, shoes_texture, accessories_drawable, accessories_texture }`.",
+          "description": "The appearance fields to change, each optional: `{ hair_style, hair_color, beard_style, top_drawable, top_texture, pants_drawable, pants_texture, shoes_drawable, shoes_texture, accessories_drawable, accessories_texture }`. The table itself is required.",
           "name": "patchTable",
-          "optional": true,
+          "optional": false,
           "type": "table"
         }
       ],
@@ -7309,6 +8121,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sends a server-verified `ReliableMsg::ShopAppearance` clothing/barber patch for the specified shop zone."
     },
@@ -7342,6 +8157,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "`IsControlJustPressed(group, control)`: true on the script tick after the control (an `INPUT_*` index) went down, once per press, even for a tap shorter than a tick; false while disabled. The older form `IsControlJustPressed(keyName)` (`'E'`, `'G'`, `'Tab'`, `'Alt'`, letters, digits, `'F1'`..`'F12'`) still works. Both are suppressed whenever chat, the F8 console or a focused NUI is active."
     },
@@ -7400,6 +8218,10 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Spawns a server-authoritative replicated WorldProp (`entity_spawn` capability required on `api_version >= 2`; auto-disposed on resource stop unless `opts.persist == true`)."
     },
@@ -7427,6 +8249,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Deletes a server-authoritative WorldProp by NetEntityId (`entity_spawn` capability required on `api_version >= 2`)."
     },
@@ -7485,6 +8311,10 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Spawns a server-authoritative replicated NPC ped (`entity_spawn` capability required on `api_version >= 2`; auto-disposed on resource stop, routing-bucket isolated, and subject to OneSync global/zone caps)."
     },
@@ -7512,6 +8342,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Deletes a server-authoritative replicated NPC ped by NetEntityId (`entity_spawn` capability required on `api_version >= 2`)."
     },
@@ -7545,6 +8379,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Sets the health of a ped this resource spawned with SpawnServerPed (`ped_damage` capability required on `api_version >= 2`). 0 kills the ped and fires `pedDied(netId, 0, 0)`; above 0 heals it, or revives a dead ped. Health is capped at the ped's max health and every player sees the change. Peds spawned by a resource with `ped_damage` can be shot by players: the server checks each hit (attacker alive, same routing bucket, in range of the held weapon, at most the weapon's damage, at most 16 hits a second) and tells only the owning resource through `pedDamaged(netId, attacker, weaponHash, damage, healthLeft, lethal)` and, on a kill, `pedDied(netId, killer, weaponHash)`. A dead ped's body is removed after the spawn option `death_seconds` (default 30, 0 keeps it)."
     },
@@ -7572,6 +8410,10 @@
         }
       ],
       "returns": "number?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Returns the health of a ped this resource spawned with SpawnServerPed, or nil for any other ped (`ped_damage` capability required on `api_version >= 2`)."
     },
@@ -7605,6 +8447,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Sets the max health (1 to 10000, default 100) of a ped this resource spawned with SpawnServerPed. Health above the new max drops to it (`ped_damage` capability required on `api_version >= 2`)."
     },
@@ -7632,6 +8478,10 @@
         }
       ],
       "returns": "number?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Returns the max health of a ped this resource spawned with SpawnServerPed, or nil for any other ped (`ped_damage` capability required on `api_version >= 2`)."
     },
@@ -7665,6 +8515,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Makes a ped this resource spawned with SpawnServerPed take no damage from players, or lets it take damage again (`ped_damage` capability required on `api_version >= 2`). SetPedHealth still works on an invincible ped."
     },
@@ -7692,6 +8546,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Returns `true` when a ped this resource spawned with SpawnServerPed is dead (`ped_damage` capability required on `api_version >= 2`)."
     },
@@ -7725,6 +8583,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Sets the volume of one player's game sound (world, radio, weapons), from 0.0 (silent) to 1.0 (normal) (`audio` capability required on `api_version >= 2`). Voice chat and PlayPlayerSound sounds are not affected. The player's own volume comes back when the resource stops or the player leaves the server."
     },
@@ -7758,6 +8620,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Mutes or unmutes one player's game sound (`audio` capability required on `api_version >= 2`). Voice chat and PlayPlayerSound sounds keep playing. The mute is lifted when the resource stops or the player leaves the server."
     },
@@ -7785,6 +8651,10 @@
         }
       ],
       "returns": "number?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Returns the game volume last set for a player with SetPlayerGameVolume (1.0 when never set), or nil when the player is not connected (`audio` capability required on `api_version >= 2`)."
     },
@@ -7812,6 +8682,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Returns `true` when the player's game sound was muted with SetPlayerAudioMuted (`audio` capability required on `api_version >= 2`)."
     },
@@ -7852,6 +8726,10 @@
         }
       ],
       "returns": "integer?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Plays a sound file to one player only and returns its sound id, or nil when refused (`audio` capability required on `api_version >= 2`). The file must be an `.ogg` or `.wav` that this resource ships to clients in its `[nui] files` or `[stream] assets`, given as a relative path inside the resource. Sounds are capped at 3 minutes and 10 a second per player. They play over the game mute and stop when the resource stops."
     },
@@ -7885,6 +8763,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Stops a sound started with PlayPlayerSound for that player, with a short fade (`audio` capability required on `api_version >= 2`)."
     },
@@ -7904,6 +8786,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "server",
       "summary": "Stops every sound this resource is playing to a player (`audio` capability required on `api_version >= 2`)."
     },
@@ -7936,6 +8822,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Adds a tab of this resource to the game's own Settings screen (pause menu > Settings), or replaces the tab with the same id. Each section has a `title` and `rows`; a row has an `id` (1-32 of `A-Z a-z 0-9 _ -`), a `label`, an optional `description`, a `type` (`switch` with optional `off`/`on` words, `list` with 1-16 `options`, `slider` with `min` (default 0) and `max` up to 1000, or `button`) and a starting `value`. At most 4 tabs a resource, 8 sections a tab, 32 rows a section. When the player changes a row, only this resource hears the client event `americasm:settingChanged(tab, row, value)` (a switch's boolean, a list's option number from 1, a slider's number, `true` for a picked button). The player's picks are saved per server and come back as the same event the next time the tab is added. A tab added while the Settings screen is open shows the next time it opens."
     },
@@ -7955,6 +8844,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Takes this resource's settings tab away (a stopped resource's tabs go by themselves)."
     },
@@ -7988,6 +8880,9 @@
         }
       ],
       "returns": "boolean|integer|nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "A row's value on one of this resource's settings tabs: a switch's boolean, a list's option number (from 1), a slider's number; nil for a button or an unknown row."
     },
@@ -8019,6 +8914,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sets a row's value on one of this resource's settings tabs (shown at once, even with the screen open; not sent back as `americasm:settingChanged`). A list takes an option's number (from 1) or its text."
     },
@@ -8052,6 +8950,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "True while the control (an `INPUT_*` index) is held on keyboard, mouse or pad, or was pressed since the last script tick. False while the control is disabled this tick, and while chat, the F8 console or a focused NUI owns the input. The group is accepted and ignored."
     },
@@ -8085,6 +8986,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "True on the script tick after the control was let go (once per release). False while disabled."
     },
@@ -8118,6 +9022,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The opposite of `IsControlPressed` (also true while the control is disabled)."
     },
@@ -8151,6 +9058,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Same as `IsControlPressed`, but also reads controls disabled with `DisableControlAction`. `IsDisabledControlJustPressed`, `IsDisabledControlJustReleased` and `IsDisabledControlReleased` work the same way."
     },
@@ -8184,6 +9094,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Same as `IsControlJustPressed(group, control)`, also for disabled controls."
     },
@@ -8217,6 +9130,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Same as `IsControlJustReleased`, also for disabled controls."
     },
@@ -8244,6 +9160,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Whether a keyboard key (by Windows virtual key code) is down now or went down since the last tick. Reads false for a key hidden with `DisableRawKeyThisFrame`; `IsDisabledRawKeyDown` reads it anyway. Nothing is read while chat, the console or a focused NUI has the input."
     },
@@ -8271,6 +9190,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Whether a keyboard key is not down (the opposite of `IsRawKeyDown`). A key hidden with `DisableRawKeyThisFrame` reads up."
     },
@@ -8298,6 +9220,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Whether a keyboard key went down since the last script tick (once per press)."
     },
@@ -8325,6 +9250,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Whether a keyboard key was let go since the last script tick."
     },
@@ -8352,6 +9280,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Same as `IsRawKeyDown`, but also reads keys hidden with `DisableRawKeyThisFrame`."
     },
@@ -8379,6 +9310,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Same as `IsRawKeyUp`, also for keys hidden with `DisableRawKeyThisFrame`."
     },
@@ -8406,6 +9340,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Same as `IsRawKeyPressed`, also for keys hidden with `DisableRawKeyThisFrame`."
     },
@@ -8433,6 +9370,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Same as `IsRawKeyReleased`, also for keys hidden with `DisableRawKeyThisFrame`."
     },
@@ -8460,6 +9400,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Hides a key from the `IsRawKey*` reads of every script until the next tick (call it every tick). The game still sees the key; use `DisableControlAction` to hide a control from the game. False for a number that is no virtual key."
     },
@@ -8493,6 +9436,9 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Control value: 0 or 1 for buttons; -1..1 on keys for the movement axes (30/31 MOVE_LR/UD, 59, 146, 149, 195, 196, 218, 219, 8, 9). Mouse look and stick axes read 0. 0 while disabled; `GetDisabledControlNormal` reads disabled controls too."
     },
@@ -8526,6 +9472,9 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Same as `GetControlNormal`, also for disabled controls."
     },
@@ -8557,6 +9506,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Disables a control for the current script tick when `disable` is true or omitted (call it every tick); passing `false` re-enables it instead. Scripts then read it as up (except the `IsDisabledControl*` reads), and its keys, mouse buttons and pad buttons are hidden from the game too. A key shared with an enabled control is hidden as well; mouse look is never hidden."
     },
@@ -8588,6 +9540,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Enables a control for the current script tick, also after `DisableAllControlActions` (its keys stay visible to the game). `enable == false` disables it instead."
     },
@@ -8607,6 +9562,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Disables every control for the current script tick (keys hidden from the game, except Esc: disable 200 explicitly to hide it)."
     },
@@ -8634,6 +9592,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "True when the last input came from keyboard or mouse, false after pad input. `IsInputDisabled(2)` returns the same (a common check for keyboard and mouse)."
     },
@@ -8661,6 +9622,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Same as `IsUsingKeyboard`: true while keyboard and mouse are in use."
     },
@@ -8680,6 +9644,10 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Starts a named span for `profiler record` (console or F8); end it with ProfilerExitScope. Costs nothing while no recording runs."
     },
@@ -8692,6 +9660,10 @@
       "params": [],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Ends the span the last ProfilerEnterScope started."
     },
@@ -8712,6 +9684,10 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "True while `profiler record` runs, so a script can add detail only then."
     },
@@ -8732,6 +9708,9 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Seconds between the last two script ticks (client scripts run every frame, so about 0.016 at 60 fps): scale per-iteration movement by it."
     },
@@ -8752,6 +9731,9 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Game frames since the client started reading input."
     },
@@ -8791,6 +9773,10 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Distance between two points; with `useZ == false` (or nil) height is ignored."
     },
@@ -8824,6 +9810,10 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "3D distance between two points."
     },
@@ -8857,6 +9847,10 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Squared 3D distance (no square root: compare with a squared range)."
     },
@@ -8890,6 +9884,10 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Heading in degrees (0..360, 0 = north/+Y, counter-clockwise like entity headings) of the direction `(dx, dy)`."
     },
@@ -8910,6 +9908,10 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
       "side": "shared",
       "summary": "Monotonic milliseconds (integer) since the scripting layer started; use differences for timeouts."
     },
@@ -8949,6 +9951,9 @@
         }
       ],
       "returns": "integer?",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Creates a DUI: a page of this resource drawn at its own size, shown where DrawSprite or SetDuiWorldQuad puts it (up to 16 per resource, 2048 px a side). Only nui:// pages of resources and the NUI host's own URLs. Returns the DUI id, or nil."
     },
@@ -8968,6 +9973,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Removes a DUI of this resource. A stopped resource's DUIs are removed too."
     },
@@ -9001,6 +10009,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Loads another page into a DUI (same URL rules as CreateDui)."
     },
@@ -9026,6 +10037,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Posts a JSON message to the DUI page (window 'message' event); held until the page has loaded."
     },
@@ -9053,6 +10067,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "True while the DUI exists and belongs to this resource."
     },
@@ -9080,6 +10097,9 @@
         }
       ],
       "returns": "string",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The DUI's handle string, for CreateRuntimeTextureFromDuiHandle."
     },
@@ -9107,6 +10127,9 @@
         }
       ],
       "returns": "string",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Names a runtime texture dictionary (returns the name) for CreateRuntimeTextureFromDuiHandle."
     },
@@ -9146,6 +10169,9 @@
         }
       ],
       "returns": "string",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Binds texture <txd>/<name> to a DUI, so DrawSprite(txd, name, ...) shows that page."
     },
@@ -9201,6 +10227,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Shows a DUI texture for this tick as a 2D sprite: centre and size in 0..1 of the screen, turned by heading degrees. Call it every tick (Wait(0) loop). Only DUI textures for now."
     },
@@ -9300,6 +10329,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Shows a DUI on a surface in the world until cleared: four corners (top-left, top-right, bottom-right, bottom-left), projected with the live camera every tick. Drawn over the world (no depth test yet)."
     },
@@ -9319,6 +10351,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Stops showing a DUI on its world quad."
     },
@@ -9350,6 +10385,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Moves the mouse over a DUI page of this resource, in the page's own pixels (pointer and mouse move events in the page). The DUI id or its GetDuiHandle string."
     },
@@ -9375,6 +10413,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Presses a mouse button over a DUI page of this resource at the last SendDuiMouseMove position."
     },
@@ -9400,6 +10441,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Releases a mouse button over a DUI page of this resource (a down then up makes a click)."
     },
@@ -9431,6 +10475,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Scrolls the mouse wheel over a DUI page of this resource, in pixels."
     },
@@ -9588,6 +10635,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Draws one textured world triangle this tick. Only DUI textures for now: two triangles of the same texture whose texture coordinates together reach the four page corners show the page on that quad, projected with the live camera (the page follows the texture coordinates, so a mirrored mesh still reads the right way). Call both triangles every tick (Wait(0) loop). Drawn over the world (no depth test yet)."
     },
@@ -9607,6 +10657,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Font of the next drawn text. Font ids map to the overlay's fonts: 0 Chalet London -> Segoe UI, 1 House Script -> Outfit, 2 monospace -> Consolas, 4 Chalet Comprime -> Segoe UI semibold, 7 Pricedown -> Outfit extra bold, others -> Segoe UI. Text state applies to the next `EndTextCommandDisplayText` and then goes back to the defaults (font 0, scale 0.35, white, left, no outline or shadow)."
     },
@@ -9632,6 +10685,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Size of the next drawn text. `size` is used (as in GTA); `scale` stands in when `size` is 0. A scale of 0.35 is about 23 px tall at 1080p (approximate: the overlay's fonts are not the game's). Clamped to 0.05..5."
     },
@@ -9669,6 +10725,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Colour of the next drawn text (also `SetTextColor`). `~s~` in the text goes back to this colour."
     },
@@ -9688,6 +10747,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Centres the next drawn text on its `x`."
     },
@@ -9707,6 +10769,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Ends the next drawn text at the wrap end (`SetTextWrap`, default the screen's right edge) instead of starting it at `x`. `SetTextJustification(0 centre | 1 left | 2 right)` sets the same."
     },
@@ -9732,6 +10797,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Horizontal room of the next drawn text (normalized): longer lines break between words; right-justified text ends at `endX`."
     },
@@ -9744,6 +10812,9 @@
       "params": [],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Draws the next text with a 1 px black outline. `SetTextEdge(p0, r, g, b, a)` does the same (its colour is not used)."
     },
@@ -9756,6 +10827,9 @@
       "params": [],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Draws the next text with a black drop shadow. `SetTextDropshadow(distance, r, g, b, a)` does the same (distance 0 turns it off; colour not used). `SetTextProportional` and `SetTextLeading` are accepted and do nothing."
     },
@@ -9775,6 +10849,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Starts a text command (legacy `SetTextEntry`). `STRING` and `CELL_EMAIL_BCON` show their components one after another; a name registered with `AddTextEntry` uses that text, with each `~a~` / `~1~` / `~f~` taking the next component."
     },
@@ -9799,6 +10876,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Adds text to the current text command: drawn text, or a blip name after `BeginTextCommandSetBlipName` (a name is at most 64 bytes in all). `AddTextComponentSubstringPlayerName`, `AddTextComponentSubstringPlainText`, `AddTextComponentSubstringWebsite` and `AddTextComponentSubstringKeyboardDisplay` are the same; `AddTextComponentSubstringTextLabel(label)` adds a label's text. At most 32 components, 1024 bytes of text."
     },
@@ -9818,6 +10898,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Adds a whole number to the current text command."
     },
@@ -9843,6 +10926,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Adds a number with `decimals` decimal places (0-9) to the current text command."
     },
@@ -9868,6 +10954,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Draws the text command's text for this frame (legacy `DrawText(x, y)`), top edge at `y`, with the current text state, then resets the text state. Call it every frame (every tick of a `Wait(0)` loop) while it should show; a frame keeps showing until the next script tick replaces it. Colour codes `~r~ ~g~ ~b~ ~y~ ~p~ ~o~ ~c~ ~m~ ~u~ ~w~ ~s~` and `~n~` (new line) work; other `~codes~` are left out. At most 2000 drawn items per resource per frame."
     },
@@ -9887,6 +10976,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Starts a text command to measure (legacy `SetTextEntryForWidth`); add components, then `EndTextCommandGetWidth`."
     },
@@ -9914,6 +11006,9 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Approximate width of the text command's text in screen widths, for the current font scale (an average character width; the overlay's fonts are not the game's, so leave some margin). `GetTextScaleHeight(size, font)` gives the approximate line height in screen heights."
     },
@@ -9975,6 +11070,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Draws a filled box for this frame, centred on `(x, y)` (normalized), blended over what is below it. Call it every frame while it should show."
     },
@@ -10028,6 +11126,9 @@
         }
       ],
       "returns": "boolean, number, number",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Where a world point is on the screen with the live game camera (also `GetScreenCoordFromWorldCoord`): `onScreen, x, y` normalized. Behind the camera: `false, -1, -1`; in front but off screen: `false` with the coordinates. Text and boxes drawn at exactly the returned `x` (and `y`, or a little below it) follow the point smoothly between script ticks."
     },
@@ -10059,6 +11160,9 @@
       ],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Makes this frame's later text and boxes offsets from a world point (drawn where the point is on screen, not drawn when it is behind the camera) until `ClearDrawOrigin()`."
     },
@@ -10071,6 +11175,9 @@
       "params": [],
       "returnValues": [],
       "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Ends `SetDrawOrigin`: later items use screen coordinates again."
     },
@@ -10098,6 +11205,9 @@
         }
       ],
       "returns": "integer, integer",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The game's screen size in pixels (1920 x 1080 until the overlay has drawn a frame). `GetScreenResolution` returns the same."
     },
@@ -10125,6 +11235,9 @@
         }
       ],
       "returns": "number",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "The screen's width divided by its height."
     },
@@ -10165,6 +11278,9 @@
         }
       ],
       "returns": "integer, ...",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Calls any game native by its 64-bit hash on the game's script thread and returns its first result as an integer (also for handles and booleans as 0/1). Arguments: integers, floats, booleans, strings, vectors ({x, y, z}, two slots) and PointerValue*() out-arguments, whose values come back after the result. Errors for an unknown hash."
     },
@@ -10205,6 +11321,9 @@
         }
       ],
       "returns": "number, ...",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "InvokeNative, with the result read as a float."
     },
@@ -10245,6 +11364,9 @@
         }
       ],
       "returns": "boolean, ...",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "InvokeNative, with the result read as a boolean."
     },
@@ -10285,6 +11407,9 @@
         }
       ],
       "returns": "table, ...",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "InvokeNative, with the result read as a vector (two slots: x, y then z)."
     },
@@ -10325,8 +11450,114 @@
         }
       ],
       "returns": "string?, ...",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "InvokeNative, with the result read as a pointer to text (nil when unreadable)."
+    },
+    {
+      "aliases": [],
+      "category": "Natives",
+      "example": "local prop = InvokeNativeHandle(hash, model, x, y, z)",
+      "name": "InvokeNativeHandle",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Native hash.",
+          "name": "hash",
+          "optional": false,
+          "type": "integer|string"
+        },
+        {
+          "description": "The native's arguments, as for InvokeNative (at most 24).",
+          "name": "...",
+          "optional": false,
+          "type": "any"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "The native's result, as an entity handle.",
+          "name": "result",
+          "optional": false,
+          "type": "table",
+          "variadic": false
+        },
+        {
+          "description": "Values of PointerValue* out-arguments.",
+          "name": "...",
+          "optional": true,
+          "type": "any",
+          "variadic": true
+        }
+      ],
+      "returns": "table, ...",
+      "runtimes": [
+        "lua"
+      ],
+      "side": "client",
+      "summary": "InvokeNative, with the result read as a 16-byte entity handle (a table). Pass the handle to other natives as an argument, or to PointerValueHandle."
+    },
+    {
+      "aliases": [],
+      "category": "Natives",
+      "example": "local veh = GetVehicleNativeHandle(netId)\nif veh then print(GetVehicleGear(veh)) end",
+      "name": "GetVehicleNativeHandle",
+      "overloads": [],
+      "params": [
+        {
+          "description": "The vehicle's network id.",
+          "name": "netId",
+          "optional": false,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": true,
+          "type": "table",
+          "variadic": false
+        }
+      ],
+      "returns": "table?",
+      "runtimes": [
+        "lua"
+      ],
+      "side": "client",
+      "summary": "The game's entity handle of a synced vehicle, by its network id, for passing to InvokeNative* (for example the gear natives). Nil when this client has no such vehicle."
+    },
+    {
+      "aliases": [],
+      "category": "Natives",
+      "example": "local ped = GetPlayerPedNativeHandle(playerId)",
+      "name": "GetPlayerPedNativeHandle",
+      "overloads": [],
+      "params": [
+        {
+          "description": "The player's server id.",
+          "name": "playerId",
+          "optional": false,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": true,
+          "type": "table",
+          "variadic": false
+        }
+      ],
+      "returns": "table?",
+      "runtimes": [
+        "lua"
+      ],
+      "side": "client",
+      "summary": "The game's entity handle of a player's character, by the player's server id, for passing to InvokeNative*. Nil when that player's character isn't in this client's world."
     },
     {
       "aliases": [],
@@ -10358,6 +11589,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "Sets the label of one of the game's own interaction prompts (made with UiPromptRegisterBegin; set its button, mode and type with the UiPrompt natives, then UiPromptRegisterEnd). Up to 120 bytes, control characters dropped. True when set. Prompts a resource made are deleted when it stops."
     },
@@ -10378,6 +11612,9 @@
         }
       ],
       "returns": "table",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "An out-argument for InvokeNative*: the native writes an integer there, returned after the result. See also PointerValueFloat and PointerValueVector."
     },
@@ -10398,6 +11635,9 @@
         }
       ],
       "returns": "table",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "An out-argument for InvokeNative*: the native writes a float there, returned after the result."
     },
@@ -10418,6 +11658,9 @@
         }
       ],
       "returns": "table",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "An out-argument for InvokeNative*: the native writes a vector there (x, y, z), returned after the result."
     },
@@ -10445,6 +11688,9 @@
         }
       ],
       "returns": "table",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "An entity handle passed by pointer to InvokeNative*, for natives that take an entity and may change it (DELETE_ENTITY clears it). The new handle is returned after the result. Deleting or releasing an entity the multiplayer sync shows is refused."
     },
@@ -10472,6 +11718,9 @@
         }
       ],
       "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "True when the game has a native with this hash."
     },
@@ -10492,6 +11741,9 @@
         }
       ],
       "returns": "integer",
+      "runtimes": [
+        "lua"
+      ],
       "side": "client",
       "summary": "How many game natives InvokeNative can call (0 until the table is built, a moment after start)."
     }
@@ -65808,6 +67060,461 @@
       "side": "client"
     }
   ],
+  "nodeGlobals": [
+    {
+      "aliases": [
+        "AddEventHandler"
+      ],
+      "example": "on('playerDropped', (reason) => console.log(`left: ${reason}`));",
+      "kind": "function",
+      "name": "on",
+      "params": [
+        {
+          "description": "Event name.",
+          "name": "eventName",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "Gets the event's arguments; may be async.",
+          "name": "handler",
+          "optional": false,
+          "type": "fun(...: any)"
+        }
+      ],
+      "returnValues": [],
+      "returns": "nil",
+      "summary": "Adds a handler for a local, built-in or registered network event, as AddEventHandler does in Lua."
+    },
+    {
+      "aliases": [],
+      "example": "onNet('shop:buy', (item) => console.log(GetPlayerName(source), item));",
+      "kind": "function",
+      "name": "onNet",
+      "params": [
+        {
+          "description": "Event name.",
+          "name": "eventName",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "Gets the event's arguments; may be async.",
+          "name": "handler",
+          "optional": false,
+          "type": "fun(...: any)"
+        }
+      ],
+      "returnValues": [],
+      "returns": "nil",
+      "summary": "Marks an event as network-callable (RegisterNetEvent) and adds a handler for it. In the handler, the global `source` is the player who sent it."
+    },
+    {
+      "aliases": [
+        "TriggerEvent"
+      ],
+      "example": "emit('shop:restock', 'bread', 10);",
+      "kind": "function",
+      "name": "emit",
+      "params": [
+        {
+          "description": "Event name.",
+          "name": "eventName",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "Arguments for the handlers.",
+          "name": "...",
+          "optional": true,
+          "type": "any"
+        }
+      ],
+      "returnValues": [],
+      "returns": "nil",
+      "summary": "Triggers a local event in every resource on the server, Lua and Node."
+    },
+    {
+      "aliases": [
+        "TriggerClientEvent"
+      ],
+      "example": "emitNet('shop:bought', source, 'bread');",
+      "kind": "function",
+      "name": "emitNet",
+      "params": [
+        {
+          "description": "Event name.",
+          "name": "eventName",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "Player id, or -1 for everyone.",
+          "name": "target",
+          "optional": false,
+          "type": "integer"
+        },
+        {
+          "description": "Arguments for the handlers.",
+          "name": "...",
+          "optional": true,
+          "type": "any"
+        }
+      ],
+      "returnValues": [],
+      "returns": "nil",
+      "summary": "Sends an event to one player, or to everyone with -1, as TriggerClientEvent does in Lua."
+    },
+    {
+      "aliases": [],
+      "example": "const tick = setTick(async () => { await Wait(1000); });",
+      "kind": "function",
+      "name": "setTick",
+      "params": [
+        {
+          "description": "Runs each time; may be async.",
+          "name": "handler",
+          "optional": false,
+          "type": "fun(): any"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "integer",
+          "variadic": false
+        }
+      ],
+      "returns": "integer",
+      "summary": "Runs a function about every 16 ms until clearTick. An async function's next run waits until the previous one has finished."
+    },
+    {
+      "aliases": [],
+      "example": "clearTick(tick);",
+      "kind": "function",
+      "name": "clearTick",
+      "params": [
+        {
+          "description": "The id setTick returned.",
+          "name": "tick",
+          "optional": false,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [],
+      "returns": "nil",
+      "summary": "Stops a function started with setTick."
+    },
+    {
+      "aliases": [
+        "Delay"
+      ],
+      "example": "await Wait(1000);",
+      "kind": "function",
+      "name": "Wait",
+      "params": [
+        {
+          "description": "Milliseconds; defaults to 0.",
+          "name": "ms",
+          "optional": true,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "promise",
+          "variadic": false
+        }
+      ],
+      "returns": "promise",
+      "summary": "Returns a promise that resolves after at least `ms` milliseconds; `await` it. Unlike Lua's Wait it pauses nothing else. Node resources have no CreateThread or SetTimeout: use async functions, setTick and Node's own timers."
+    },
+    {
+      "aliases": [],
+      "example": "onNet('hello', () => emitNet('hi', source));",
+      "kind": "value",
+      "name": "source",
+      "params": [],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": true,
+          "type": "integer",
+          "variadic": false
+        }
+      ],
+      "returns": "integer?",
+      "summary": "While an event handler or command runs, the player who sent the network event or ran the command; null otherwise. Read it before the first `await`."
+    },
+    {
+      "aliases": [],
+      "example": "exports('price', (item) => 100); const balance = exports.bank.balance(1);",
+      "kind": "function",
+      "name": "exports",
+      "params": [
+        {
+          "description": "Export name.",
+          "name": "name",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "The function other resources call; may be async.",
+          "name": "fn",
+          "optional": false,
+          "type": "function"
+        }
+      ],
+      "returnValues": [],
+      "returns": "nil",
+      "summary": "`exports('name', fn)` makes `fn` an export of this resource. `exports.other.name(...)` calls an export of another resource, Lua or Node."
+    },
+    {
+      "aliases": [],
+      "example": "Citizen.trace('ready');",
+      "kind": "value",
+      "name": "Citizen",
+      "params": [],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "table",
+          "variadic": false
+        }
+      ],
+      "returns": "table",
+      "summary": "An object with trace(text) (prints a line), wait (Wait), setTick and clearTick."
+    }
+  ],
+  "pageGlobals": [
+    {
+      "aliases": [],
+      "example": "fetch(`https://${GetParentResourceName()}/close`, { method: 'POST', body: '{}' });",
+      "kind": "function",
+      "name": "GetParentResourceName",
+      "params": [],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "string",
+          "variadic": false
+        }
+      ],
+      "returns": "string",
+      "summary": "The name of the resource that owns the page, read from the page's path."
+    }
+  ],
+  "pageMessages": [
+    {
+      "description": "Calls a RegisterNUICallback handler: the page posts it to its parent window (an object or its JSON text). The compatibility page script sends it for fetch and XMLHttpRequest POSTs to https://<resource>/<callback>.",
+      "direction": "pageToHost",
+      "fields": [
+        {
+          "description": "Callback name.",
+          "name": "callback",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "The page's own request id, sent back in the reply; defaults to 0.",
+          "name": "reqId",
+          "optional": true,
+          "type": "integer"
+        },
+        {
+          "description": "Passed to the handler as its data; defaults to {}.",
+          "name": "payload",
+          "optional": true,
+          "type": "any"
+        },
+        {
+          "description": "Another resource whose callback to call, where that resource allows it; this page's own resource when left out.",
+          "name": "target",
+          "optional": true,
+          "type": "string"
+        }
+      ],
+      "name": "callback",
+      "pages": [
+        "nui",
+        "dui",
+        "loadscreen"
+      ]
+    },
+    {
+      "description": "The answer to a callback, as a message event. The compatibility page script takes it before any page listener and resolves the fetch with it.",
+      "direction": "hostToPage",
+      "fields": [
+        {
+          "description": "Always true.",
+          "name": "__nuiReply",
+          "optional": false,
+          "type": "boolean"
+        },
+        {
+          "description": "The callback's reqId.",
+          "name": "reqId",
+          "optional": false,
+          "type": "integer"
+        },
+        {
+          "description": "False when the handler failed or its answer was not JSON.",
+          "name": "ok",
+          "optional": false,
+          "type": "boolean"
+        },
+        {
+          "description": "What the handler passed to cb; null when ok is false.",
+          "name": "data",
+          "optional": false,
+          "type": "any"
+        }
+      ],
+      "name": "reply",
+      "pages": [
+        "nui",
+        "dui",
+        "loadscreen"
+      ]
+    },
+    {
+      "description": "The answer to a callback that never reached a handler. The compatibility page script turns it into a response with that status and an empty body.",
+      "direction": "hostToPage",
+      "fields": [
+        {
+          "description": "Always true.",
+          "name": "__nuiReply",
+          "optional": false,
+          "type": "boolean"
+        },
+        {
+          "description": "The callback's reqId.",
+          "name": "reqId",
+          "optional": false,
+          "type": "integer"
+        },
+        {
+          "description": "Always false.",
+          "name": "ok",
+          "optional": false,
+          "type": "boolean"
+        },
+        {
+          "description": "403: the other resource does not take callbacks from this page; 404: no such resource or callback; 503: too many callbacks waiting.",
+          "name": "status",
+          "optional": false,
+          "type": "integer"
+        },
+        {
+          "description": "Always true.",
+          "name": "empty",
+          "optional": false,
+          "type": "boolean"
+        },
+        {
+          "description": "Always null.",
+          "name": "data",
+          "optional": false,
+          "type": "nil"
+        }
+      ],
+      "name": "refusedReply",
+      "pages": [
+        "nui",
+        "dui",
+        "loadscreen"
+      ]
+    },
+    {
+      "description": "What SendNUIMessage (nui), SendDuiMessage (dui) or SendLoadingScreenMessage (loadscreen) sent, unchanged, as a message event's data.",
+      "direction": "hostToPage",
+      "fields": [],
+      "name": "scriptMessage",
+      "pages": [
+        "nui",
+        "dui",
+        "loadscreen"
+      ]
+    },
+    {
+      "description": "The client's join progress, as a message event, when it changes and once a second.",
+      "direction": "hostToPage",
+      "fields": [
+        {
+          "description": "Always \"americasm:loading\".",
+          "name": "type",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "\"resources\", \"world\", \"spawn\" or \"done\".",
+          "name": "stage",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "What the client is doing, for display.",
+          "name": "text",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "Progress, 0 to 1.",
+          "name": "fraction",
+          "optional": false,
+          "type": "number"
+        },
+        {
+          "description": "Seconds since the page opened.",
+          "name": "elapsed",
+          "optional": false,
+          "type": "number"
+        },
+        {
+          "description": "True once the player is in the world.",
+          "name": "done",
+          "optional": false,
+          "type": "boolean"
+        }
+      ],
+      "name": "americasm:loading",
+      "pages": [
+        "loadscreen"
+      ]
+    },
+    {
+      "description": "The same progress in the shape common loading screens read, sent with americasm:loading.",
+      "direction": "hostToPage",
+      "fields": [
+        {
+          "description": "Always \"loadProgress\".",
+          "name": "eventName",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "Progress, 0 to 1.",
+          "name": "loadFraction",
+          "optional": false,
+          "type": "number"
+        }
+      ],
+      "name": "loadProgress",
+      "pages": [
+        "loadscreen"
+      ]
+    }
+  ],
   "resourceExports": [
     {
       "client": [
@@ -77178,7 +78885,7 @@
       "version": "0.1.0"
     }
   ],
-  "schemaRevision": 2,
+  "schemaRevision": 4,
   "schemaVersion": 1,
   "sdk": {
     "csharp": "https://github.com/Vonsek/AmericasM/tree/v3.6.0/dotnet/AmericasM.Runtime/API.g.cs",
@@ -77566,10 +79273,10 @@
           "type": "integer"
         },
         {
-          "description": "The part of the game that plays it.",
+          "description": "Number of the part of the game that plays it (StopScreenEffect takes it).",
           "name": "group",
           "optional": false,
-          "type": "string"
+          "type": "integer"
         },
         {
           "description": "0 to 1.",
@@ -77752,13 +79459,13 @@
           "type": "string"
         },
         {
-          "description": "Primary colour index.",
+          "description": "Primary colour as RGB, 0 to 0xFFFFFF.",
           "name": "color_primary",
           "optional": true,
           "type": "integer"
         },
         {
-          "description": "Secondary colour index.",
+          "description": "Secondary colour as RGB, 0 to 0xFFFFFF.",
           "name": "color_secondary",
           "optional": true,
           "type": "integer"
@@ -77824,16 +79531,16 @@
           "type": "number"
         },
         {
-          "description": "Marker kind.",
+          "description": "Marker kind number, 0 to 255 (`type` works too).",
           "name": "kind",
           "optional": true,
-          "type": "integer|string"
+          "type": "integer"
         },
         {
-          "description": "Size.",
+          "description": "Size `{ x = 2, y = 2, z = 1 }` or a list `{ 2, 2, 1 }`; y defaults to x, z to 1.",
           "name": "scale",
           "optional": true,
-          "type": "number"
+          "type": "table"
         },
         {
           "description": "Colour.",

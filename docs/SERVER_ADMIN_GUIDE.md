@@ -367,7 +367,32 @@ menu closes, call `RenderScriptCams(false, false, 0, true, false, 0)` and
 
 ### Player identifiers in scripts
 
-`GetPlayerIdentifiers(source)` lists a player's `cta:<hex>` identity first, then any verified `discord:`/`steam:`/`github:`/`sso:` tokens. Set `script_player_ips = true` in `server.toml` to add `ip:<address>` as well. It is off by default, so scripts never see player addresses unless you turn it on. `GetPlayerIdentifierByType(source, "discord")`, `GetNumPlayerIdentifiers(source)` and `GetPlayerIdentifier(source, index)` (from 0) read the same list.
+`GetPlayerIdentifiers(source)` lists a player's identifiers in a fixed order: `cta:<hex>`, `steam:<hex>`, `discord:<id>`, other verified types (`github:`, `sso:`), then `ip:<address>`. A missing one is left out. `GetPlayerIdentifierByType(source, "steam")`, `GetNumPlayerIdentifiers(source)` and `GetPlayerIdentifier(source, index)` (from 0) read the same list, in Lua and JavaScript.
+
+| Identifier | Where it comes from | Needs on the player's PC | Player has to allow it | You set up |
+| --- | --- | --- | --- | --- |
+| `cta:` | The player's own key, checked in the connection handshake | Nothing | No | Nothing |
+| `steam:` | The Steam account the player is logged in to, checked with Steam | Steam running and logged in | No | `steam_webApiKey` |
+| `discord:` | The Discord account logged in to the player's Discord app | The Discord app running | No | Nothing |
+| `ip:` | The address the server receives the player's packets from | Nothing | No | `script_player_ips = true` |
+
+**Steam.** Get a Steam Web API key at https://steamcommunity.com/dev/apikey (any Steam account can make one) and put it in `server.cfg` as `setr steam_webApiKey "KEY_HERE"` (`set` works too; or `steam_web_api_key = "KEY_HERE"` in `server.toml`, or the `AMERICASM_STEAM_WEB_API_KEY` environment variable). The key stays on the server even with `setr`: it is never a convar, so players and scripts cannot read it. When the player's game finds Steam running, it sends the server a Steam login ticket; the server asks the Steam Web API (`ISteamUserAuth/AuthenticateUserTicket`) whose ticket it is and lists `steam:` with that SteamID64 in hexadecimal (`steam:110000112345678`). The game never just names an account: only what Steam confirms is listed. Steam is never required. Without a key, without Steam on the player's PC, when Steam is down or slow (10 s timeout), the player joins and plays as usual, just without `steam:`. The server logs once at start when the key is missing or does not look like a key, and once when Steam refuses it.
+
+**Discord.** Nothing to set up. When the player's Discord app is running, the game connects to it locally under the built-in AmericasM Discord application and reads which account is logged in, with no prompt. No Discord password, token or cookie is read from the player's PC. Discord's servers do not confirm that account, so a changed game could report someone else's: good for display, stats and linking help, not as proof for permissions or bans. A player without Discord plays as usual without `discord:`.
+
+**IP.** `ip:` is off by default, so scripts never see player addresses unless you set `script_player_ips = true`. It is the address the server itself sees (IPv4, or IPv6 in its short form; an IPv4 address carried in IPv6 is shown as IPv4), never one the player reports.
+
+`steam:` and `discord:` appear a few seconds after `playerJoining`, once checked; read them when you need them rather than only at join. They belong to one connection: after a reconnect they are checked again, and an old one is never shown for a new session.
+
+```lua
+AddEventHandler('playerJoining', function()
+    local src = source
+    print(GetPlayerIdentifierByType(src, 'license'))  -- the cta: identity as license:
+    SetTimeout(10000, function()
+        for _, id in ipairs(GetPlayerIdentifiers(src)) do print(id) end
+    end)
+end)
+```
 
 Set `[scripting] watchdog_hard_us` in `server.toml` (default `5000000`, valid range `2000..=60000000` microseconds) to adjust the runaway limit: a call that runs this long is aborted, and a resource is quarantined after 3 runaways within 60 s. Slow calls below it only log a rate-limited `SCRIPT HITCH` warning and are never stopped. All limits scripts can hit are listed in `docs/LIMITS.md`.
 

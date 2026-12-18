@@ -634,7 +634,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "GetPlayerIdentifiers",
         category: "Players",
         side: "server",
-        summary: "Returns an array of every identifier of a connected player, each `type:value`: the primary `cta:<hex>` Ed25519 identity, then any verified federated tokens (`discord:...`, `steam:...`, `github:...`, `sso:...`), then `ip:<address>` when the server sets `script_player_ips = true`. Players have identifiers from `playerJoining` on; in `playerConnecting` the `cta:` identity is the handler's second argument.",
+        summary: "Returns an array of every identifier of a connected player, each `type:value`, always in this order: the `cta:<hex>` Ed25519 identity, `steam:<hex SteamID64>` (when the server has a `steam_webApiKey` and checked the player's Steam login), `discord:<user id>` (the account logged in to the player's Discord app, when it is running), other verified types (`github:`, `sso:`), and `ip:<address>` last when the server sets `script_player_ips = true`. Missing ones are left out, none twice. `cta:` (and `ip:`) are there from `playerJoining` on; `steam:` and `discord:` come a few seconds later, once checked, and are gone with the session. In `playerConnecting` the `cta:` identity is the handler's second argument. The same list in Lua and JavaScript.",
         params: &[ApiParamDoc {
             name: "playerId",
             lua_type: "integer",
@@ -660,7 +660,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "GetPlayerIdentifierByType",
         category: "Players",
         side: "server",
-        summary: "Returns a connected player's first identifier of one type, whole (`discord:123...`), or nil. Types: `cta`, `discord`, `steam`, `github`, `sso`, `ip`; `license`/`license2` give the `cta:` identity under that name.",
+        summary: "Returns a connected player's first identifier of one type, whole (`steam:1100001...`), or nil when the player has none of that type. Types: `cta`, `steam`, `discord`, `github`, `sso`, `ip`, with or without the colon; `license`/`license2` give the `cta:` identity under that name, so `GetPlayerIdentifierByType(source, 'license')` works in `playerJoining`.",
         params: &[
             ApiParamDoc {
                 name: "playerId",
@@ -2568,6 +2568,19 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "RemovePrincipal('group.admin', 'group.mod')",
     },
     ApiDocEntry {
+        name: "SetHttpHandler",
+        category: "Webhooks",
+        side: "server",
+        summary: "Answers HTTP requests to `http://<server>:<game port>/<resource>/...` (and the asset port) with `handler(req, res)`. `req` has `method`, `path` (after the resource name, with the query string), `headers`, `address`, `body` and `setDataHandler(cb)`. `res` has `writeHead(status, headers)`, `write(data)` and `send(data)`; `send` may come later, for example from a timer. A request body may be 64 KiB and an answer 1 MiB; a request not answered within 10 s gets 504, and a handler error 500. Calling it again replaces the handler; it goes away when the resource stops. Lua and Node.",
+        params: &[ApiParamDoc {
+            name: "handler",
+            lua_type: "fun(req: table, res: table)",
+            description: "Called once per request.",
+        }],
+        returns: "nil",
+        example: "SetHttpHandler(function(req, res) if req.path == '/ping' then res.writeHead(200, { ['Content-Type'] = 'application/json' }) res.send('{\"ok\":true}') else res.writeHead(404) res.send('not found') end end)",
+    },
+    ApiDocEntry {
         name: "RegisterServerCallback",
         category: "RPC",
         side: "server",
@@ -3813,7 +3826,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
             ApiParamDoc {
                 name: "patchTable",
                 lua_type: "table",
-                description: "Optional appearance fields `{ hair_style, hair_color, beard_style, top_drawable, top_texture, pants_drawable, pants_texture, shoes_drawable, shoes_texture, accessories_drawable, accessories_texture }`.",
+                description: "The appearance fields to change, each optional: `{ hair_style, hair_color, beard_style, top_drawable, top_texture, pants_drawable, pants_texture, shoes_drawable, shoes_texture, accessories_drawable, accessories_texture }`. The table itself is required.",
             },
         ],
         returns: "boolean",
@@ -5692,6 +5705,52 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         ],
         returns: "string?, ...",
         example: "local name = InvokeNativeString(hash, ...)",
+    },
+    ApiDocEntry {
+        name: "InvokeNativeHandle",
+        category: "Natives",
+        side: "client",
+        summary: "InvokeNative, with the result read as a 16-byte entity handle (a table). Pass the handle to other natives as an argument, or to PointerValueHandle.",
+        params: &[
+            ApiParamDoc {
+                name: "hash",
+                lua_type: "integer|string",
+                description: "Native hash.",
+            },
+            ApiParamDoc {
+                name: "...",
+                lua_type: "any",
+                description: "The native's arguments, as for InvokeNative (at most 24).",
+            },
+        ],
+        returns: "table, ...",
+        example: "local prop = InvokeNativeHandle(hash, model, x, y, z)",
+    },
+    ApiDocEntry {
+        name: "GetVehicleNativeHandle",
+        category: "Natives",
+        side: "client",
+        summary: "The game's entity handle of a synced vehicle, by its network id, for passing to InvokeNative* (for example the gear natives). Nil when this client has no such vehicle.",
+        params: &[ApiParamDoc {
+            name: "netId",
+            lua_type: "integer",
+            description: "The vehicle's network id.",
+        }],
+        returns: "table?",
+        example: "local veh = GetVehicleNativeHandle(netId)\nif veh then print(GetVehicleGear(veh)) end",
+    },
+    ApiDocEntry {
+        name: "GetPlayerPedNativeHandle",
+        category: "Natives",
+        side: "client",
+        summary: "The game's entity handle of a player's character, by the player's server id, for passing to InvokeNative*. Nil when that player's character isn't in this client's world.",
+        params: &[ApiParamDoc {
+            name: "playerId",
+            lua_type: "integer",
+            description: "The player's server id.",
+        }],
+        returns: "table?",
+        example: "local ped = GetPlayerPedNativeHandle(playerId)",
     },
     ApiDocEntry {
         name: "UiPromptSetText",

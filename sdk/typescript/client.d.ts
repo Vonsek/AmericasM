@@ -177,7 +177,7 @@ declare function GetOwnedWeapons(this: void): AmericasmOwnedWeapon[];
  * Sends a server-verified `ReliableMsg::ShopAppearance` clothing/barber patch for the specified shop zone.
  * @param shopId - Registered ShopZone ID.
  * @param kind - `'clothing'` (0) or `'barber'` (1).
- * @param patchTable - Optional appearance fields `{ hair_style, hair_color, beard_style, top_drawable, top_texture, pants_drawable, pants_texture, shoes_drawable, shoes_texture, accessories_drawable, accessories_texture }`.
+ * @param patchTable - The appearance fields to change, each optional: `{ hair_style, hair_color, beard_style, top_drawable, top_texture, pants_drawable, pants_texture, shoes_drawable, shoes_texture, accessories_drawable, accessories_texture }`. The table itself is required.
  */
 declare function SubmitShopAppearance(
   this: void,
@@ -1424,6 +1424,25 @@ declare function GetActiveScreenResolution(this: void): LuaMultiReturn<[number, 
  * @param physical - Ignored.
  */
 declare function GetAspectRatio(this: void, physical: boolean): number;
+
+/**
+ * InvokeNative, with the result read as a 16-byte entity handle (a table). Pass the handle to other natives as an argument, or to PointerValueHandle.
+ * @param hash - Native hash.
+ * @param args - The native's arguments, as for InvokeNative (at most 24).
+ */
+declare function InvokeNativeHandle(this: void, hash: number | string, ...args: any[]): LuaMultiReturn<[Record<string, any>, any]>;
+
+/**
+ * The game's entity handle of a synced vehicle, by its network id, for passing to InvokeNative* (for example the gear natives). Nil when this client has no such vehicle.
+ * @param netId - The vehicle's network id.
+ */
+declare function GetVehicleNativeHandle(this: void, netId: number): Record<string, any> | undefined;
+
+/**
+ * The game's entity handle of a player's character, by the player's server id, for passing to InvokeNative*. Nil when that player's character isn't in this client's world.
+ * @param playerId - The player's server id.
+ */
+declare function GetPlayerPedNativeHandle(this: void, playerId: number): Record<string, any> | undefined;
 
 /**
  * Sets the label of one of the game's own interaction prompts (made with UiPromptRegisterBegin; set its button, mode and type with the UiPrompt natives, then UiPromptRegisterEnd). Up to 120 bytes, control characters dropped. True when set. Prompts a resource made are deleted when it stops.

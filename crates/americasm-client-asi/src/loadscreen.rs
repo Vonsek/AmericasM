@@ -14,8 +14,9 @@
 //! });
 //! ```
 //!
-//! It closes once the player is in the world. With `loadscreen_manual_shutdown = true` it stays
-//! until a client script calls `ShutdownLoadingScreenNui()`, at most [`MANUAL_LONGEST`] more.
+//! It closes once the player is in the world. With `loadscreen_manual_shutdown = true` (or after
+//! a client script calls `SetManualShutdownLoadingScreenNui(true)`) it stays until a client
+//! script calls `ShutdownLoadingScreenNui()`, at most [`MANUAL_LONGEST`] more.
 
 use std::time::{Duration, Instant};
 

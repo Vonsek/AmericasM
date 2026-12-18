@@ -2404,6 +2404,44 @@ InvokeNative, with the result read as a pointer to text (nil when unreadable).
 local name = InvokeNativeString(hash, ...)
 ```
 
+### `InvokeNativeHandle(hash: integer|string, ...: any) -> table, ...` (`client`)
+
+InvokeNative, with the result read as a 16-byte entity handle (a table). Pass the handle to other natives as an argument, or to PointerValueHandle.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `hash` | `integer|string` | Native hash. |
+| `...` | `any` | The native's arguments, as for InvokeNative (at most 24). |
+
+```lua
+local prop = InvokeNativeHandle(hash, model, x, y, z)
+```
+
+### `GetVehicleNativeHandle(netId: integer) -> table?` (`client`)
+
+The game's entity handle of a synced vehicle, by its network id, for passing to InvokeNative* (for example the gear natives). Nil when this client has no such vehicle.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `netId` | `integer` | The vehicle's network id. |
+
+```lua
+local veh = GetVehicleNativeHandle(netId)
+if veh then print(GetVehicleGear(veh)) end
+```
+
+### `GetPlayerPedNativeHandle(playerId: integer) -> table?` (`client`)
+
+The game's entity handle of a player's character, by the player's server id, for passing to InvokeNative*. Nil when that player's character isn't in this client's world.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `playerId` | `integer` | The player's server id. |
+
+```lua
+local ped = GetPlayerPedNativeHandle(playerId)
+```
+
 ### `UiPromptSetText(prompt: integer, text: string) -> boolean` (`client`)
 
 Sets the label of one of the game's own interaction prompts (made with UiPromptRegisterBegin; set its button, mode and type with the UiPrompt natives, then UiPromptRegisterEnd). Up to 120 bytes, control characters dropped. True when set. Prompts a resource made are deleted when it stops.
@@ -2666,7 +2704,7 @@ local ctaId = GetPlayerIdentifier(source)
 
 ### `GetPlayerIdentifiers(playerId: integer) -> string[]` (`server`)
 
-Returns an array of every identifier of a connected player, each `type:value`: the primary `cta:<hex>` Ed25519 identity, then any verified federated tokens (`discord:...`, `steam:...`, `github:...`, `sso:...`), then `ip:<address>` when the server sets `script_player_ips = true`. Players have identifiers from `playerJoining` on; in `playerConnecting` the `cta:` identity is the handler's second argument.
+Returns an array of every identifier of a connected player, each `type:value`, always in this order: the `cta:<hex>` Ed25519 identity, `steam:<hex SteamID64>` (when the server has a `steam_webApiKey` and checked the player's Steam login), `discord:<user id>` (the account logged in to the player's Discord app, when it is running), other verified types (`github:`, `sso:`), and `ip:<address>` last when the server sets `script_player_ips = true`. Missing ones are left out, none twice. `cta:` (and `ip:`) are there from `playerJoining` on; `steam:` and `discord:` come a few seconds later, once checked, and are gone with the session. In `playerConnecting` the `cta:` identity is the handler's second argument. The same list in Lua and JavaScript.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -2690,7 +2728,7 @@ for i = 0, GetNumPlayerIdentifiers(source) - 1 do print(GetPlayerIdentifier(sour
 
 ### `GetPlayerIdentifierByType(playerId: integer, type: string) -> string?` (`server`)
 
-Returns a connected player's first identifier of one type, whole (`discord:123...`), or nil. Types: `cta`, `discord`, `steam`, `github`, `sso`, `ip`; `license`/`license2` give the `cta:` identity under that name.
+Returns a connected player's first identifier of one type, whole (`steam:1100001...`), or nil when the player has none of that type. Types: `cta`, `steam`, `discord`, `github`, `sso`, `ip`, with or without the colon; `license`/`license2` give the `cta:` identity under that name, so `GetPlayerIdentifierByType(source, 'license')` works in `playerJoining`.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -3796,6 +3834,18 @@ Starts a clean close of a WebSocket; onWebSocketClose follows. Returns true, or 
 WebSocketClose(ws, 1000, 'shutting down')
 ```
 
+### `SetHttpHandler(handler: fun(req: table, res: table)) -> nil` (`server`)
+
+Answers HTTP requests to `http://<server>:<game port>/<resource>/...` (and the asset port) with `handler(req, res)`. `req` has `method`, `path` (after the resource name, with the query string), `headers`, `address`, `body` and `setDataHandler(cb)`. `res` has `writeHead(status, headers)`, `write(data)` and `send(data)`; `send` may come later, for example from a timer. A request body may be 64 KiB and an answer 1 MiB; a request not answered within 10 s gets 504, and a handler error 500. Calling it again replaces the handler; it goes away when the resource stops. Lua and Node.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `handler` | `fun(req: table, res: table)` | Called once per request. |
+
+```lua
+SetHttpHandler(function(req, res) if req.path == '/ping' then res.writeHead(200, { ['Content-Type'] = 'application/json' }) res.send('{"ok":true}') else res.writeHead(404) res.send('not found') end end)
+```
+
 ## World
 
 ### `GetGroundZAt(x: number, y: number) -> number?` (`client`)
@@ -4136,7 +4186,7 @@ Sends a server-verified `ReliableMsg::ShopAppearance` clothing/barber patch for 
 |---|---|---|
 | `shopId` | `string` | Registered ShopZone ID. |
 | `kind` | `string|integer` | `'clothing'` (0) or `'barber'` (1). |
-| `patchTable` | `table` | Optional appearance fields `{ hair_style, hair_color, beard_style, top_drawable, top_texture, pants_drawable, pants_texture, shoes_drawable, shoes_texture, accessories_drawable, accessories_texture }`. |
+| `patchTable` | `table` | The appearance fields to change, each optional: `{ hair_style, hair_color, beard_style, top_drawable, top_texture, pants_drawable, pants_texture, shoes_drawable, shoes_texture, accessories_drawable, accessories_texture }`. The table itself is required. |
 
 ```lua
 SubmitShopAppearance('midtown_clothing_1', 'clothing', { top_drawable = 4, top_texture = 1 })

@@ -926,6 +926,14 @@ pub enum ServerWorldOp {
         net_id: NetEntityId,
         mode: EntityOrphanMode,
     },
+    /// The answer to HTTP request `id` from a resource's `SetHttpHandler` function.
+    HttpRespond {
+        resource: String,
+        id: u64,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    },
     SetPlayerAppearance {
         target_id: PlayerId,
         patch: AppearancePatch,
@@ -1691,20 +1699,14 @@ impl InMemoryHostApi {
     /// Returns all verified identifiers for `player_id`: primary `cta:<hex>` plus any federated tokens.
     pub fn player_identifiers_for(&self, player_id: PlayerId) -> Vec<String> {
         let st = self.inner.lock().expect("host lock");
-        let mut out = Vec::new();
-        if let Some(cta) = st.player_identifiers.get(&player_id)
-            && !cta.is_empty()
-        {
-            out.push(cta.clone());
-        }
-        if let Some(extra) = st.player_federated_identities.get(&player_id) {
-            for tok in extra {
-                if !tok.is_empty() && !out.contains(tok) {
-                    out.push(tok.clone());
-                }
-            }
-        }
-        out
+        crate::identifiers::identifier_list(
+            st.player_identifiers.get(&player_id).map(String::as_str),
+            st.player_federated_identities
+                .get(&player_id)
+                .into_iter()
+                .flatten()
+                .map(String::as_str),
+        )
     }
 
     pub fn set_player_routing_buckets(&self, buckets: BTreeMap<PlayerId, u32>) {
@@ -2771,6 +2773,28 @@ impl ScriptHostApi for InMemoryHostApi {
         Ok(true)
     }
 
+    fn http_respond(
+        &self,
+        resource: &str,
+        id: u64,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    ) -> Result<bool, ScriptError> {
+        let mut st = self.inner.lock().expect("host lock");
+        if st.world_ops.len() >= 512 {
+            return Ok(false);
+        }
+        st.world_ops.push(ServerWorldOp::HttpRespond {
+            resource: resource.to_owned(),
+            id,
+            status,
+            headers,
+            body,
+        });
+        Ok(true)
+    }
+
     fn ban_player(
         &self,
         _resource: &str,
@@ -3615,6 +3639,10 @@ impl ScriptHostApi for InMemoryHostApi {
             .iter()
             .map(|(&pid, id)| (pid, id.clone()))
             .collect()
+    }
+
+    fn player_identifier_list(&self, player_id: PlayerId) -> Vec<String> {
+        self.player_identifiers_for(player_id)
     }
 
     fn check_capability(&self, resource: &str, cap: ResourceCapability) -> Result<(), ScriptError> {

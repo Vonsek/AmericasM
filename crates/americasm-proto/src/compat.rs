@@ -293,6 +293,35 @@ impl CompatReport {
     }
 }
 
+/// Player-facing warning for a client/server version mismatch, or `None` when the builds match.
+/// `server` is the descriptor the server sent, `None` for a server older than the exchange.
+pub fn version_mismatch_warning(local: &BuildInfo, server: Option<&BuildInfo>) -> Option<String> {
+    let legacy = BuildInfo::legacy();
+    let server = server.unwrap_or(&legacy);
+    let report = local.negotiate(server);
+    if report.same_release {
+        return None;
+    }
+    let shown = |s: &str| {
+        if s.is_empty() {
+            "an older version".to_owned()
+        } else {
+            s.to_owned()
+        }
+    };
+    let mut text = format!(
+        "Version mismatch: you run {}, the server runs {}.",
+        shown(&local.release),
+        shown(&server.release)
+    );
+    text.push_str(if report.is_compatible() {
+        " Some things may not work as expected."
+    } else {
+        " They cannot talk to each other; update the game or pick another server."
+    });
+    Some(text)
+}
+
 fn push_str_record(out: &mut Vec<u8>, kind: u8, value: &str) {
     let mut end = value.len().min(MAX_BUILD_INFO_STR_LEN);
     while !value.is_char_boundary(end) {
@@ -426,5 +455,17 @@ mod tests {
         // A descriptor without the host record (any earlier build) decodes with no host.
         info.host.clear();
         assert_eq!(BuildInfo::decode(&info.encode()).unwrap().host, "");
+    }
+
+    #[test]
+    fn version_warning_only_on_mismatch() {
+        let local = BuildInfo::local();
+        assert!(version_mismatch_warning(&local, Some(&local)).is_none());
+        let mut other = BuildInfo::local();
+        other.release = "0.0.1".to_owned();
+        let w = version_mismatch_warning(&local, Some(&other)).unwrap();
+        assert!(w.contains("0.0.1"));
+        let legacy = version_mismatch_warning(&local, None).unwrap();
+        assert!(legacy.contains("older"));
     }
 }
