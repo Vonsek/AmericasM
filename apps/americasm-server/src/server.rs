@@ -8287,6 +8287,20 @@ impl Server {
                         self.pending_state_bag_deltas
                             .insert((delta.target, delta.key.clone()), delta);
                     }
+                    // Alive again: the spawn manager must not keep treating the death as open.
+                    if matches!(
+                        self.state_bags
+                            .get(BagTarget::Player(target_id), "spawn:alive"),
+                        Some(BagValue::Bool(false))
+                    ) && let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                        BagTarget::Player(target_id),
+                        "spawn:alive",
+                        BagValue::Bool(true),
+                        true,
+                    ) {
+                        self.pending_state_bag_deltas
+                            .insert((delta.target, delta.key.clone()), delta);
+                    }
                     if let Some(client) = self.clients.get_mut(&target_id) {
                         client
                             .guard
@@ -24413,6 +24427,32 @@ mod tests {
         }
         assert_eq!(seen[0], ["cta:death:downed", "cta:death:respawnAt"]);
         assert!(seen[1].is_empty());
+    }
+
+    #[test]
+    fn native_revive_marks_the_player_alive_for_the_spawn_manager() {
+        use americasm_scripting::ScriptHostApi;
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        server.lag_comp.set_player_health(pid, 0.0);
+        let host = server.resource_mgr.host();
+        host.set_state_bag(
+            "americasm-spawnmanager",
+            BagTarget::Player(pid),
+            "spawn:alive",
+            BagValue::Bool(false),
+            true,
+        )
+        .unwrap();
+        server.flush_script_outputs(Instant::now());
+        server
+            .resource_mgr
+            .host()
+            .revive_player("admin", pid, 100.0)
+            .unwrap();
+        server.flush_script_outputs(Instant::now());
+        assert_eq!(life_flag(&server, pid, "spawn:alive"), Some(BagValue::Bool(true)));
+        assert!(!server.lag_comp.is_dead(pid));
     }
 
     #[test]
