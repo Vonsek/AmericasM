@@ -195,7 +195,8 @@ pub const GUARDED: &[Guarded] = &[
     watch("revive_perschar", 0x687E_ADEA_B657_3D32),
     // The story's own screen fades: in multiplayer its timed start fades the screen out and
     // never back in (black screen on reconnect, SixLife report 2026-12-17). Fades a resource
-    // asks for are the client's own calls and are not guarded.
+    // asks for are the client's own calls and are not guarded. Before the world is ready the
+    // fade is only watched (see `fade_waits_for_world`).
     skip("initiate_screen_fade_out", 0xF9D8_9F59_6FC8_A650, false),
     watch("revoke_screen_fade_out", 0x4CEE_DCC2_4AA1_0604),
     watch("enable_ambient_road_population", 0x1ADD_715E_436F_420B),
@@ -433,6 +434,9 @@ fn on_guarded_native(regs: &mut americasm_hook::HookRegs, index: usize) {
     if v == Verdict::Skip && index < 64 && LET_THROUGH.load(Ordering::Relaxed) & (1 << index) != 0 {
         v = Verdict::Watch;
     }
+    if v == Verdict::Skip && fade_waits_for_world(g.name, WORLD_READY.load(Ordering::Relaxed)) {
+        v = Verdict::Watch;
+    }
     if v == Verdict::Skip
         && acts_on_one_entity(g.name)
         && !others_held()
@@ -488,6 +492,22 @@ fn on_guarded_native(regs: &mut americasm_hook::HookRegs, index: usize) {
 }
 
 /// The local player's character, for the engine hooks. Set by the client's tick.
+/// The world is ready for this session (set by the client's tick).
+static WORLD_READY: AtomicBool = AtomicBool::new(false);
+
+/// Sets whether the world is ready; the story's fade-out is only dropped once it is.
+pub fn set_world_ready(ready: bool) {
+    WORLD_READY.store(ready, Ordering::Relaxed);
+}
+
+/// The story's screen fade-out is dropped only after the world is ready. During the first load
+/// it runs as in 3.6.0: dropping it there was followed by a GPU device hang on LarpCity AMD
+/// (RX 7900 XTX), 1.6 s after the second dropped fade, in every run (SixLife report 2026-12-18).
+/// The black screen it caused on reconnect comes long after the world is ready.
+fn fade_waits_for_world(name: &str, world_ready: bool) -> bool {
+    name == "initiate_screen_fade_out" && !world_ready
+}
+
 static LOCAL_PED: AtomicUsize = AtomicUsize::new(0);
 static ENGINE_MOVES_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static ENGINE_LINES: [AtomicU32; ENGINE_HOOKS.len()] =
@@ -1106,6 +1126,13 @@ mod tests {
         set_local_ref(0x30, b);
         assert!(names_old_player(&[a[0], a[1]]));
         forget_old_refs();
+    }
+
+    #[test]
+    fn the_story_fade_out_runs_until_the_world_is_ready() {
+        assert!(fade_waits_for_world("initiate_screen_fade_out", false));
+        assert!(!fade_waits_for_world("initiate_screen_fade_out", true));
+        assert!(!fade_waits_for_world("resurrect_ped", false));
     }
 
     #[test]
