@@ -8,6 +8,7 @@
 
 pub mod alerts;
 pub mod catalog;
+pub mod direct_info;
 pub mod language;
 pub mod media;
 pub mod news;
