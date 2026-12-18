@@ -466,6 +466,9 @@ fn on_guarded_native(regs: &mut americasm_hook::HookRegs, index: usize) {
             WATCHED.fetch_add(1, Ordering::Relaxed);
         }
     }
+    if is_story_death_step(g.name) {
+        note_story_death_step();
+    }
     // One line per different call, and not many per native: some come every frame.
     let key = crate::ability_probe::trace_key(index, running, &cells[..n], false);
     {
@@ -708,6 +711,40 @@ pub fn ms_since_place_act() -> Option<u64> {
         0 => None,
         last => Some(guard_ms().saturating_sub(last)),
     }
+}
+
+/// When the story script last took a step of its death sequence ([`guard_ms`]; 0: never).
+static LAST_STORY_DEATH_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The story script's steps when it plays its protagonist's death: bring a character back, clear
+/// its tasks, fade the screen out, bring the player back at a place. Seen ~30 s after a model
+/// swap, also when the swap came long after `world_ready` (SixLife V0, 2026-12-18), whether or
+/// not the guard knew the character's reference.
+fn is_story_death_step(name: &str) -> bool {
+    is_respawn_native(name)
+        || matches!(
+            name,
+            "resurrect_ped" | "clear_ped_tasks_immediately" | "initiate_screen_fade_out"
+        )
+}
+
+fn note_story_death_step() {
+    LAST_STORY_DEATH_MS.store(guard_ms().max(1), Ordering::Relaxed);
+}
+
+/// True when the story script played (part of) its death sequence after the player's character
+/// was last swapped: the story lost its protagonist, so a death look now is the story's, not the
+/// player's. Ref-independent, so it holds when a reference was never read or the story's own
+/// handle differs from the one the client reads.
+pub fn story_death_since_swap() -> bool {
+    story_death_after_swap(
+        LAST_STORY_DEATH_MS.load(Ordering::Relaxed),
+        LAST_LOCAL_SWAP_MS.load(Ordering::Relaxed),
+    )
+}
+
+fn story_death_after_swap(death_ms: u64, swap_ms: u64) -> bool {
+    swap_ms != 0 && death_ms != 0 && death_ms >= swap_ms
 }
 
 /// True for the natives that bring the player back to life at a place: the story script's
@@ -1166,6 +1203,19 @@ mod tests {
         // Just after a model swap: the game already has a new character the tick hasn't seen.
         assert!(!story_call_spares_player(name, &at, 7, 9, (7, me), false));
         assert!(!story_call_spares_player(name, &at, 7, 0, (7, me), false));
+    }
+
+    #[test]
+    fn the_story_death_counts_only_after_a_swap() {
+        assert!(!story_death_after_swap(0, 0));
+        assert!(!story_death_after_swap(5_000, 0));
+        assert!(!story_death_after_swap(0, 5_000));
+        assert!(!story_death_after_swap(4_000, 5_000));
+        assert!(story_death_after_swap(35_900, 5_000));
+        assert!(is_story_death_step("resurrect_ped"));
+        assert!(is_story_death_step("initiate_screen_fade_out"));
+        assert!(is_story_death_step("network_resurrect_local_player_b"));
+        assert!(!is_story_death_step("set_clock_time"));
     }
 
     #[test]
