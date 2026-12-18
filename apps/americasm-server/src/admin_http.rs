@@ -5320,14 +5320,23 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
           <div class="card-h"><h2>Install from the Scripts page</h2><a class="btn btn-sm" href="https://americasm.tech/scripts" target="_blank" rel="noopener">Open the Scripts page</a></div>
           <p class="muted">Scripts shared on americasm.tech. You see the GitHub repository and every file before anything is installed.</p>
           <form id="sc-form" class="row" autocomplete="off">
+            <select id="sc-category" class="input" aria-label="Resource category">
+              <option value="">All categories</option><option value="scripts">Scripts</option>
+              <option value="maps">Maps</option><option value="vehicles">Cars</option>
+            </select>
             <input id="sc-q" type="search" class="input" placeholder="Search scripts" aria-label="Search scripts" maxlength="80">
             <button type="submit" class="btn">Search</button>
           </form>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Script</th><th>Author</th><th>Repository</th><th>Actions</th></tr></thead>
-              <tbody id="sc-rows"><tr><td colspan="4" class="muted">Search to see scripts.</td></tr></tbody>
+              <thead><tr><th>Resource</th><th>Author</th><th>Repository</th><th>User rating</th><th>Actions</th></tr></thead>
+              <tbody id="sc-rows"><tr><td colspan="5" class="muted">Search to see resources.</td></tr></tbody>
             </table>
+          </div>
+          <div class="row">
+            <button type="button" class="btn btn-sm" id="sc-prev" disabled>Previous</button>
+            <span id="sc-page" class="muted" role="status"></span>
+            <button type="button" class="btn btn-sm" id="sc-next" disabled>Next</button>
           </div>
           <div id="sc-confirm" class="stack" hidden>
             <p id="sc-confirm-title"></p>
@@ -6641,25 +6650,48 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   let scPlan = null;
   function scCell(row, text) { const td = document.createElement("td"); td.textContent = text; row.appendChild(td); return td; }
   function safeName(s) { return String(s || "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64); }
-  async function scSearch() {
+  let scPage = 1;
+  let scRequest = 0;
+  function scRating(item) {
+    const score = item.rating_average;
+    const count = item.rating_count;
+    if (!Number.isSafeInteger(count) || count < 1 || !Number.isFinite(score) || score < 1 || score > 5) return "—";
+    return score.toFixed(1) + " / 5 (" + count + ")";
+  }
+  async function scSearch(page = 1) {
+    const request = ++scRequest;
+    const url = new URL(SCRIPTS_API + "/scripts");
+    url.searchParams.set("q", el("sc-q").value.trim());
+    url.searchParams.set("page", String(page));
+    const category = el("sc-category").value;
+    if (category) url.searchParams.set("category", category);
+    el("sc-prev").disabled = true;
+    el("sc-next").disabled = true;
     const body = el("sc-rows");
     const msg = el("sc-msg");
     setMsg(msg, "Loading scripts...", "");
     let data;
     try {
-      const res = await fetch(SCRIPTS_API + "/scripts?q=" + encodeURIComponent(el("sc-q").value.trim()), { cache: "no-store" });
+      const res = await fetch(url.href, { cache: "no-store" });
       data = await res.json();
       if (!res.ok) { throw new Error(data && data.error ? data.error : "HTTP " + res.status); }
     } catch (e) {
+      if (request !== scRequest) return;
       setMsg(msg, "Couldn't reach the Scripts page: " + e.message, "err");
       return;
     }
+    if (request !== scRequest) return;
     body.textContent = "";
-    const list = (data.scripts || []).filter(function (s) { return s.repo; });
+    const pages = Number.isSafeInteger(data.pages) ? Math.min(500, Math.max(1, data.pages)) : 1;
+    scPage = Number.isSafeInteger(data.page) ? Math.min(pages, Math.max(1, data.page)) : 1;
+    el("sc-page").textContent = "Page " + scPage + " of " + pages;
+    el("sc-prev").disabled = scPage <= 1;
+    el("sc-next").disabled = scPage >= pages;
+    const list = Array.isArray(data.scripts) ? data.scripts.filter(s => s && s.repo) : [];
     if (!list.length) {
       const tr = document.createElement("tr");
-      const td = scCell(tr, "No scripts found.");
-      td.colSpan = 4; td.className = "muted";
+      const td = scCell(tr, "No installable resources on this page.");
+      td.colSpan = 5; td.className = "muted";
       body.appendChild(tr);
     }
     for (const s of list) {
@@ -6667,6 +6699,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       scCell(tr, s.title + (s.version ? " " + s.version : ""));
       scCell(tr, s.author && s.author.name ? s.author.name : "");
       scCell(tr, s.repo).className = "mono";
+      scCell(tr, scRating(s));
       const act = scCell(tr, "");
       const b = document.createElement("button");
       b.type = "button"; b.className = "btn btn-sm btn-primary"; b.textContent = "Install";
@@ -6674,7 +6707,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       act.appendChild(b);
       body.appendChild(tr);
     }
-    setMsg(msg, list.length ? "" : "", "");
+    setMsg(msg, "", "");
   }
   async function gh(path) {
     const res = await fetch("https://api.github.com" + path, { headers: { Accept: "application/vnd.github+json" }, cache: "no-store" });
@@ -6752,6 +6785,9 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   }
   el("sc-root").addEventListener("change", scShowRoot);
   el("sc-cancel").addEventListener("click", function () { el("sc-confirm").hidden = true; scPlan = null; setMsg(el("sc-msg"), "", ""); });
+  el("sc-prev").addEventListener("click", () => scSearch(Math.max(1, scPage - 1)));
+  el("sc-next").addEventListener("click", () => scSearch(Math.min(500, scPage + 1)));
+  el("sc-category").addEventListener("change", () => scSearch());
   el("sc-form").addEventListener("submit", function (ev) { ev.preventDefault(); scSearch(); });
   el("sc-install").addEventListener("click", async function () {
     const msg = el("sc-msg");
