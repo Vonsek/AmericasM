@@ -2,12 +2,12 @@
 //! The server creates its unrelated core tables during normal first-start migrations.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::Path;
 
 use americasm_scripting::mysql_compat::{
-    MAX_DUMP_BYTES, MYSQL_SHARED_RESOURCE, MySqlParams, MySqlVerb, prepare_mysql_export,
-    translate_mysql,
+    ExportBlock, ExportScanner, MAX_DUMP_BYTES, MAX_DUMP_STATEMENTS, MYSQL_SHARED_RESOURCE,
+    MySqlParams, MySqlVerb, prepare_mysql_export, translate_mysql,
 };
 use americasm_scripting::validate_resource_sql;
 use rusqlite::{Connection, OpenFlags};
@@ -27,17 +27,86 @@ fn require_unused(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// Operator dumps may contain many megabytes of rows. Keep only the schema
+// and one bounded batch at a time. Keys declared after the data must still
+// apply to the very first row, so collect the schema before executing INSERTs.
+fn scan_export(
+    file: &mut File,
+    mut visit: impl FnMut(ExportBlock, &str) -> Result<(), String>,
+) -> Result<blake3::Hash, String> {
+    file.rewind().map_err(|_| "Cannot rewind SQL export")?;
+    let mut reader = BufReader::new(file);
+    let mut hash = blake3::Hasher::new();
+    let mut block = String::new();
+    let mut first = true;
+    let mut scanner = ExportScanner::default();
+    loop {
+        let before = block.len();
+        let limit = MAX_DUMP_BYTES + 1 - before;
+        let n = reader
+            .by_ref()
+            .take(limit as u64)
+            .read_line(&mut block)
+            .map_err(|_| "Cannot read bounded UTF-8 SQL export block")?;
+        if block.len() > MAX_DUMP_BYTES {
+            return Err(format!("SQL export block exceeds {MAX_DUMP_BYTES} bytes"));
+        }
+        hash.update(&block.as_bytes()[before..]);
+        if first {
+            if block.starts_with('\u{feff}') {
+                block.remove(0);
+            }
+            first = false;
+        }
+        let eof = n == 0;
+        if !eof && !block[before..].contains(';') {
+            continue;
+        }
+        let kind = scanner.classify(&block, eof)?;
+        if kind != ExportBlock::Incomplete {
+            visit(kind, &block)?;
+            block.clear();
+        }
+        if eof {
+            return Ok(hash.finalize());
+        }
+    }
+}
+
+fn read_schema(file: &mut File) -> Result<(Vec<String>, Option<blake3::Hash>), String> {
+    let mut script = String::new();
+    let len = file
+        .metadata()
+        .map_err(|_| "Cannot inspect SQL export")?
+        .len();
+    if len <= MAX_DUMP_BYTES as u64 {
+        file.take(MAX_DUMP_BYTES as u64 + 1)
+            .read_to_string(&mut script)
+            .map_err(|_| "Cannot read SQL export as UTF-8")?;
+        match prepare_mysql_export(&script) {
+            Ok(statements) => return Ok((statements, None)),
+            Err(e) if script.matches(';').count() < MAX_DUMP_STATEMENTS => return Err(e),
+            Err(_) => script.clear(),
+        }
+    }
+    let hash = scan_export(file, |kind, block| {
+        if kind == ExportBlock::Schema {
+            if script.len() + block.len() > MAX_DUMP_BYTES {
+                return Err("Combined SQL schema exceeds 2 MiB".to_owned());
+            }
+            script.push_str(block);
+        }
+        Ok(())
+    })?;
+    Ok((prepare_mysql_export(&script)?, Some(hash)))
+}
+
 /// Publish only a fully imported, closed SQLite database. Never open the destination
 /// with SQLite or replace a file another process created during the import.
 pub fn import_sql(dump: &Path, dest: &Path) -> Result<(), String> {
     require_unused(dest)?;
-    let mut script = String::new();
-    File::open(dump)
-        .map_err(|_| "Cannot open SQL export")?
-        .take(MAX_DUMP_BYTES as u64 + 1)
-        .read_to_string(&mut script)
-        .map_err(|_| "Cannot read SQL export as UTF-8")?;
-    let statements = prepare_mysql_export(&script)?;
+    let mut file = File::open(dump).map_err(|_| "Cannot open SQL export")?;
+    let (statements, expected_hash) = read_schema(&mut file)?;
     let parent = dest.parent().ok_or("Expected a database file path")?;
     let stage = parent.join(format!(".am-import-{}.tmp", std::process::id()));
     require_unused(&stage)?;
@@ -51,7 +120,7 @@ pub fn import_sql(dump: &Path, dest: &Path) -> Result<(), String> {
     options
         .open(&stage)
         .map_err(|_| "Cannot create staging file beside database")?;
-    let result = populate(&stage, &statements).and_then(|()| {
+    let result = populate(&stage, &statements, &mut file, expected_hash).and_then(|()| {
         require_unused(dest)?;
         fs::hard_link(&stage, dest).map_err(|_| {
             "Cannot publish database. Choose an unused filename on a filesystem supporting hard links".to_owned()
@@ -66,14 +135,20 @@ pub fn import_sql(dump: &Path, dest: &Path) -> Result<(), String> {
     result
 }
 
-fn populate(path: &Path, statements: &[String]) -> Result<(), String> {
+fn populate(
+    path: &Path,
+    statements: &[String],
+    file: &mut File,
+    expected_hash: Option<blake3::Hash>,
+) -> Result<(), String> {
     let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(|_| "Cannot open staged SQLite database")?;
     // Exports may order child tables before parents. Check all references after loading.
     conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA trusted_schema = OFF;")
         .map_err(|_| "Cannot configure import database")?;
     let tx = conn.transaction().map_err(|_| "Cannot start SQL import")?;
-    for (index, statement) in statements.iter().enumerate() {
+    let mut index = 0usize;
+    let mut execute = |statement: &str| -> Result<(), String> {
         // SQL and SQLite error strings may contain personal data from the dump.
         let invalid = || format!("Unsupported SQL at converted statement {}", index + 1);
         let translated = translate_mysql(statement, &MySqlParams::None).map_err(|_| invalid())?;
@@ -88,6 +163,24 @@ fn populate(path: &Path, statements: &[String]) -> Result<(), String> {
         tx.execute(&translated.sql, []).map_err(|_| {
             format!("SQL import failed at converted statement {}. Check schema, values and duplicate keys", index + 1)
         })?;
+        index += 1;
+        Ok(())
+    };
+    for statement in statements {
+        execute(statement)?;
+    }
+    if let Some(expected) = expected_hash {
+        let actual = scan_export(file, |kind, block| {
+            if kind == ExportBlock::Rows {
+                for statement in prepare_mysql_export(block)? {
+                    execute(&statement)?;
+                }
+            }
+            Ok(())
+        })?;
+        if actual != expected {
+            return Err("SQL export changed during import".to_owned());
+        }
     }
     let violations: i64 = tx
         .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
@@ -179,6 +272,112 @@ mod tests {
                 assert!(import_sql(dump, dest).is_err(), "{export}");
                 assert!(!dest.exists());
             }
+        });
+    }
+
+    #[test]
+    fn large_export_never_reorders_rows_ahead_of_their_table() {
+        fixture("early-row", |dump, dest| {
+            let tail = "INSERT INTO users VALUES (2);\n".repeat(4100);
+            for drop in ["", "DROP TABLE IF EXISTS users;\n"] {
+                let script = format!(
+                    "INSERT INTO users VALUES (1);\n{drop}CREATE TABLE users (id INT);\n{tail}"
+                );
+                fs::write(dump, script).unwrap();
+                assert!(import_sql(dump, dest).is_err());
+                assert!(!dest.exists());
+            }
+        });
+    }
+
+    #[test]
+    fn large_export_recognizes_comments_after_row_batches() {
+        fixture("row-comments", |dump, dest| {
+            let mut export = "CREATE TABLE t (id INT);\n".to_string();
+            for id in 1..=4100 {
+                export.push_str(&format!("INSERT INTO t VALUES ({id}); -- imported row\n"));
+            }
+            export.push_str("ALTER TABLE t ADD PRIMARY KEY (id);\n");
+            fs::write(dump, export).unwrap();
+            import_sql(dump, dest).unwrap();
+            let db = Connection::open(dest).unwrap();
+            let count: i64 = db
+                .query_row("SELECT COUNT(*) FROM res_mysql__t", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 4100);
+        });
+    }
+
+    #[test]
+    fn many_small_insert_lines_use_the_same_bounded_path() {
+        fixture("many", |dump, dest| {
+            let mut export = String::from("CREATE TABLE t (id INT);\n");
+            for i in 0..4100 {
+                export.push_str(&format!("INSERT INTO t VALUES ({i});\n"));
+            }
+            assert!(export.len() < MAX_DUMP_BYTES);
+            fs::write(dump, export).unwrap();
+            import_sql(dump, dest).unwrap();
+            let db = Connection::open(dest).unwrap();
+            let count: i64 = db
+                .query_row("SELECT COUNT(*) FROM res_mysql__t", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 4100);
+        });
+    }
+
+    #[test]
+    fn large_export_rejects_changes_between_passes() {
+        fixture("changes", |dump, dest| {
+            let rows = "INSERT INTO users VALUES (42);\n";
+            let mut export = "CREATE TABLE users (id INT);\n".to_string();
+            export.push_str(&rows.repeat(2));
+            fs::write(dump, &export).unwrap();
+            let mut file = File::open(dump).unwrap();
+            let expected = scan_export(&mut file, |_, _| Ok(())).unwrap();
+            fs::write(dump, export.replace("42", "43")).unwrap();
+            File::create(dest).unwrap();
+            let schema = prepare_mysql_export("CREATE TABLE users (id INT);").unwrap();
+            let error = populate(dest, &schema, &mut file, Some(expected)).unwrap_err();
+            assert!(error.contains("changed during import"));
+            let db = Connection::open(dest).unwrap();
+            let tables: i64 = db
+                .query_row("SELECT COUNT(*) FROM sqlite_schema", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(tables, 0);
+        });
+    }
+
+    #[test]
+    fn large_export_preserves_rows_and_late_keys_and_rolls_back_bad_tail() {
+        fixture("large", |dump, dest| {
+            let mut export = String::from("CREATE TABLE users (id INT, name TEXT);\r\n");
+            let name = "Å;".repeat(165);
+            for id in 1..=4500 {
+                export.push_str(&format!("INSERT INTO users VALUES ({id}, '{name}');\r\n"));
+            }
+            export.push_str("ALTER TABLE users ADD PRIMARY KEY (id);\n");
+            assert!(export.len() > MAX_DUMP_BYTES);
+            fs::write(
+                dump,
+                format!("{export}INSERT INTO users VALUES (4500, 'private_value');\n"),
+            )
+            .unwrap();
+            let error = import_sql(dump, dest).unwrap_err();
+            assert!(!error.contains("private_value"));
+            assert!(!dest.exists());
+            assert_eq!(fs::read_dir(dump.parent().unwrap()).unwrap().count(), 1);
+            fs::write(dump, &export).unwrap();
+            import_sql(dump, dest).unwrap();
+            let db = Connection::open(dest).unwrap();
+            let rows: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM res_mysql__users WHERE name = ?1",
+                    [&name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(rows, 4500);
         });
     }
 

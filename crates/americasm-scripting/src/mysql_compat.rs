@@ -1408,6 +1408,60 @@ pub fn prepare_mysql_dump(script: &str) -> MySqlDump {
     prepare_dump(script, SqlSource::Resource)
 }
 
+/// Classification for the offline importer. A newline after a semicolon in a
+/// string or a comment is not a statement boundary.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ExportBlock {
+    Incomplete,
+    Schema,
+    Rows,
+}
+
+/// Maintain the original table order across separately processed row batches.
+#[derive(Default)]
+pub struct ExportScanner {
+    created: std::collections::HashSet<String>,
+}
+
+impl ExportScanner {
+    /// Large exports put schema commands and INSERT batches on separate lines.
+    /// Only the full export parser may approve statements for execution.
+    pub fn classify(&mut self, script: &str, eof: bool) -> Result<ExportBlock, String> {
+        if script.len() > MAX_DUMP_BYTES || script.contains('\0') || script.contains("\\0") {
+            return Err("Invalid or oversized SQL export block".to_owned());
+        }
+        let tokens = match lex_with(script, SqlSource::Export) {
+            Ok(tokens) => tokens,
+            Err(_) if !eof => return Ok(ExportBlock::Incomplete),
+            Err(_) => return Err("Invalid SQL export block".to_owned()),
+        };
+        if !eof && !tokens.last().is_some_and(|t| t.is_sym(";")) {
+            return Ok(ExportBlock::Incomplete);
+        }
+        let mut kind = None;
+        for stmt in tokens.split(|t| t.is_sym(";")).filter(|s| !s.is_empty()) {
+            let next = if stmt[0].is_kw("INSERT") {
+                let (name, _) = dump_table_name(stmt, 2).ok_or("Missing INSERT table")?;
+                if !self.created.contains(&name) {
+                    return Err("INSERT precedes its table definition".to_owned());
+                }
+                ExportBlock::Rows
+            } else {
+                if stmt[0].is_kw("CREATE") && is_kw_at(stmt, 1, "TABLE") {
+                    let (name, _) = dump_create_table(stmt).map_err(|_| "Invalid export schema")?;
+                    self.created.insert(name);
+                }
+                ExportBlock::Schema
+            };
+            if kind.is_some_and(|k| k != next) {
+                return Err("Separate INSERT batches from schema commands with newlines".to_owned());
+            }
+            kind = Some(next);
+        }
+        Ok(kind.unwrap_or(ExportBlock::Schema))
+    }
+}
+
 /// Prepare a single-database export for a new file.
 /// A skipped row, unsupported statement or conflicting key must abort the whole import.
 /// Never return parser notes here: they can include fragments of the operator's data.
