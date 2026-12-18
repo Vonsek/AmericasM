@@ -3443,6 +3443,243 @@ declare function DoesNativeExist(hash: number | string): boolean;
  */
 declare function GetNativeCount(): number;
 
+/**
+ * [shared] Registers a handler for a typed network event. Never triggered by local TriggerEvent.
+ * @param name Event name (reserved system prefixes are rejected).
+ * @param handler Callback invoked when the network event arrives.
+ */
+declare function RegisterTypedNetEvent(name: string, handler: (...args: any[]) => any): void;
+
+/**
+ * [shared] Validates a payload table against the resource manifest [events] schema (when declared) and sends a typed event to the server.
+ * @param name Typed event name.
+ * @param payload Field map matching the event schema.
+ */
+declare function TriggerTypedServerEvent(name: string, payload: Record<string, any>): void;
+
+/**
+ * [shared] Validates a payload table against the resource manifest [events] schema (when declared) and sends a typed event to one player or all players (-1).
+ * @param name Typed event name.
+ * @param target Target player server ID, or -1 to broadcast to all players.
+ * @param payload Field map matching the event schema.
+ */
+declare function TriggerTypedClientEvent(name: string, target: number, payload: Record<string, any>): void;
+
+/**
+ * [server] Creates or updates a restart-safe persistent scheduled task backed by the server database.
+ * @param jobName Unique job name within this resource.
+ * @param schedule Schedule specification (interval, cron, or run-at table).
+ * @param handlerExport Export name in this resource called when the job fires.
+ * @param payload Optional JSON-compatible payload passed to the handler.
+ * @param options Optional retry, timeout, or misfire options.
+ */
+declare function SchedulePersistentTask(jobName: string, schedule: Record<string, any>, handlerExport: string, payload?: any, options?: Record<string, any>): Record<string, any>;
+
+/**
+ * [server] Acknowledges an active persistent task dispatch by positive dispatch ID or job name.
+ * @param target Positive dispatch ID or job name.
+ * @param ok Whether the dispatch succeeded (defaults to true).
+ * @param err Optional error message when ok is false.
+ */
+declare function AckPersistentTask(target: number | string, ok?: boolean, err?: string): boolean;
+
+/**
+ * [server] Cancels a persistent scheduled task belonging to this resource.
+ * @param jobName Job name to cancel.
+ * @param reason Optional cancellation reason.
+ */
+declare function CancelPersistentTask(jobName: string, reason?: string): boolean;
+
+/**
+ * [server] Returns the inspection view table for a persistent scheduled task, or nil if not found.
+ * @param jobName Job name to inspect.
+ */
+declare function GetPersistentTask(jobName: string): Record<string, any> | null;
+
+/**
+ * [server] Returns an array of inspection view tables for all persistent tasks owned by this resource.
+ */
+declare function ListPersistentTasks(): Record<string, any>;
+
+/**
+ * [server] Overrides the weather for a routing bucket (instance).
+ * @param bucket Routing bucket ID.
+ * @param weather Canonical weather name (e.g. 'CLEAR', 'RAIN').
+ * @param transitionSecs Optional blend duration in seconds (clamped to 0..3600).
+ */
+declare function SetInstanceWeather(bucket: number, weather: string, transitionSecs?: number): boolean;
+
+/**
+ * [server] Clears the weather override for a routing bucket so it inherits the world default.
+ * @param bucket Routing bucket ID.
+ */
+declare function ClearInstanceWeather(bucket: number): boolean;
+
+/**
+ * [server] Overrides the clock time for a routing bucket (instance).
+ * @param bucket Routing bucket ID.
+ * @param hour Hour (0..23).
+ * @param minute Minute (0..59).
+ * @param second Optional second (0..59, defaults to 0).
+ */
+declare function SetInstanceTime(bucket: number, hour: number, minute: number, second?: number): boolean;
+
+/**
+ * [server] Clears the clock time override for a routing bucket.
+ * @param bucket Routing bucket ID.
+ */
+declare function ClearInstanceTime(bucket: number): boolean;
+
+/**
+ * [server] Freezes or unfreezes time progression for a routing bucket.
+ * @param bucket Routing bucket ID.
+ * @param frozen True to freeze the clock, false to resume.
+ */
+declare function SetInstanceClockFrozen(bucket: number, frozen: boolean): boolean;
+
+/**
+ * [server] Clears the clock-freeze override for a routing bucket.
+ * @param bucket Routing bucket ID.
+ */
+declare function ClearInstanceClockFrozen(bucket: number): boolean;
+
+/**
+ * [server] Sets the clock speed multiplier for a routing bucket (finite 0.0..=60.0).
+ * @param bucket Routing bucket ID.
+ * @param scale Clock multiplier in 0.0..=60.0.
+ */
+declare function SetInstanceTimeScale(bucket: number, scale: number): boolean;
+
+/**
+ * [server] Resets weather, time, clock freeze, and time scale overrides for a routing bucket.
+ * @param bucket Routing bucket ID.
+ */
+declare function ResetInstanceEnvironment(bucket: number): boolean;
+
+/**
+ * [server] Queues destruction of a routing bucket and clears its environment overrides.
+ * @param bucket Routing bucket ID.
+ */
+declare function DestroyInstance(bucket: number): boolean;
+
+/**
+ * [server] Reads a replicated instance variable from a routing bucket's local cache, or nil if unset.
+ * @param bucket Routing bucket ID.
+ * @param key Variable key.
+ */
+declare function GetInstanceVar(bucket: number, key: string): any;
+
+/**
+ * [server] Sets a replicated instance variable for a routing bucket (nil removes it).
+ * @param bucket Routing bucket ID.
+ * @param key Variable key.
+ * @param value Bag-compatible value (nil deletes the key).
+ */
+declare function SetInstanceVar(bucket: number, key: string, value: any): boolean;
+
+/**
+ * [server] Removes a single replicated variable from a routing bucket.
+ * @param bucket Routing bucket ID.
+ * @param key Variable key to remove.
+ */
+declare function RemoveInstanceVar(bucket: number, key: string): boolean;
+
+/**
+ * [server] Clears all replicated variables stored on a routing bucket.
+ * @param bucket Routing bucket ID.
+ */
+declare function ClearInstanceVars(bucket: number): boolean;
+
+/**
+ * [server] Schedules a synchronized cinematic/presentation cue across all players or a single routing bucket and returns its event ID.
+ * @param cueId Cue identifier tag sent to clients.
+ * @param durationMs Cue duration in milliseconds.
+ * @param startDelayMs Optional start delay in milliseconds (defaults to 0).
+ * @param bucket Optional routing bucket ID (nil targets all players).
+ */
+declare function SchedulePresentationEvent(cueId: string, durationMs: number, startDelayMs?: number, bucket?: number): number;
+
+/**
+ * [server] Pauses a running presentation event owned by this resource.
+ * @param eventId Event ID returned by SchedulePresentationEvent.
+ */
+declare function PausePresentationEvent(eventId: number): boolean;
+
+/**
+ * [server] Resumes a paused presentation event owned by this resource.
+ * @param eventId Event ID returned by SchedulePresentationEvent.
+ * @param startDelayMs Optional resume delay in milliseconds (defaults to 0).
+ */
+declare function ResumePresentationEvent(eventId: number, startDelayMs?: number): boolean;
+
+/**
+ * [server] Seeks a presentation event owned by this resource to a target playback offset in milliseconds.
+ * @param eventId Event ID returned by SchedulePresentationEvent.
+ * @param targetMediaMs Target playback offset in milliseconds.
+ */
+declare function SeekPresentationEvent(eventId: number, targetMediaMs: number): boolean;
+
+/**
+ * [server] Cancels a presentation event owned by this resource.
+ * @param eventId Event ID returned by SchedulePresentationEvent.
+ */
+declare function CancelPresentationEvent(eventId: number): boolean;
+
+/**
+ * [server] Returns true if listener has blocked voice chat from speaker.
+ * @param listener Listening player's server ID.
+ * @param speaker Speaking player's server ID.
+ */
+declare function IsPlayerVoiceBlocked(listener: number, speaker: number): boolean;
+
+/**
+ * [server] Returns true if listener has blocked text chat from sender.
+ * @param listener Receiving player's server ID.
+ * @param sender Sending player's server ID.
+ */
+declare function IsPlayerTextBlocked(listener: number, sender: number): boolean;
+
+/**
+ * [shared] Hashes a model name string or parses a numeric model key into its 64-bit game model key (returns 0 if invalid).
+ * @param model Model name or numeric hash.
+ */
+declare function GetModelKey(model: number | string): number;
+
+/**
+ * [server] Returns { pos = { x, y, z }, bucket, seats } for a server-spawned vehicle owned by this resource, or nil if absent/not owned. Requires the entity_spawn capability.
+ * @param id Network entity ID of the spawned vehicle.
+ */
+declare function GetSpawnedVehicleState(id: number): Record<string, any> | null;
+
+/**
+ * [server] Returns the monotonic seat-change revision counter for vehicles owned by this resource. Requires the entity_spawn capability.
+ */
+declare function GetVehicleSeatRevision(): number;
+
+/**
+ * [server] Executes up to 64 parameterized SQL statements inside a single atomic transaction on this resource's tables. Requires the db capability. Returns an array of affected row counts.
+ * @param statements Array of { sql, params? } statement tuples (max 64).
+ */
+declare function DbTransaction(statements: Record<string, any>): Record<string, any>;
+
+/**
+ * [server] Splits a FiveM-style MySQL .sql dump string into safe, re-runnable SQL statements and returns (statements, notes).
+ * @param text Raw contents of the .sql dump file.
+ */
+declare function MySqlPrepareDump(text: string): [string[], string[]];
+
+/**
+ * [server] Returns true if a player's identity has an explicit ACE deny rule for the given permission object (always false for server source 0).
+ * @param source Player server ID.
+ * @param object ACE permission object name.
+ */
+declare function IsPlayerAceDenied(source: number | string, object: string): boolean;
+
+/**
+ * [client] Returns true if any NUI page currently holds input focus or cursor control (including pending SetNuiFocus calls in the current callback).
+ */
+declare function IsNuiFocused(): boolean;
+
 /** Events the engine raises, by name, with their handler signatures. */
 interface AmericasmBuiltinEvents {
   /** [shared] A resource started (this one included). */

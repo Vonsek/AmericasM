@@ -533,3 +533,31 @@ declare function GetHeadingFromVector_2d(this: void, dx: number, dy: number): nu
  * Monotonic milliseconds (integer) since the scripting layer started; use differences for timeouts.
  */
 declare function GetGameTimer(this: void): number;
+
+/**
+ * Registers a handler for a typed network event. Never triggered by local TriggerEvent.
+ * @param name - Event name (reserved system prefixes are rejected).
+ * @param handler - Callback invoked when the network event arrives.
+ */
+declare function RegisterTypedNetEvent(this: void, name: string, handler: (this: void, ...args: any[]) => any): void;
+
+/**
+ * Validates a payload table against the resource manifest [events] schema (when declared) and sends a typed event to the server.
+ * @param name - Typed event name.
+ * @param payload - Field map matching the event schema.
+ */
+declare function TriggerTypedServerEvent(this: void, name: string, payload: Record<string, any>): void;
+
+/**
+ * Validates a payload table against the resource manifest [events] schema (when declared) and sends a typed event to one player or all players (-1).
+ * @param name - Typed event name.
+ * @param target - Target player server ID, or -1 to broadcast to all players.
+ * @param payload - Field map matching the event schema.
+ */
+declare function TriggerTypedClientEvent(this: void, name: string, target: number, payload: Record<string, any>): void;
+
+/**
+ * Hashes a model name string or parses a numeric model key into its 64-bit game model key (returns 0 if invalid).
+ * @param model - Model name or numeric hash.
+ */
+declare function GetModelKey(this: void, model: number | string): number;

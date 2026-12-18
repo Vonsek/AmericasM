@@ -495,7 +495,10 @@ pub const TYPE_REFS: &[(Slot<'static>, &str)] = &[
 pub const RETURN_NAMES: &[(&str, &[(&str, &str)])] = &[
     (
         "GetNuiCursorPosition",
-        &[("x", "Pixels from the left."), ("y", "Pixels from the top.")],
+        &[
+            ("x", "Pixels from the left."),
+            ("y", "Pixels from the top."),
+        ],
     ),
     (
         "GetWorldCoordFromScreenCoord",
@@ -525,6 +528,19 @@ pub const RETURN_NAMES: &[(&str, &[(&str, &str)])] = &[
                 "Row tables for a SELECT, or a MySqlWriteResult for a write.",
             ),
             ("columns", "Column names in order (SELECT only)."),
+        ],
+    ),
+    (
+        "MySqlPrepareDump",
+        &[
+            (
+                "statements",
+                "Safe, re-runnable SQL statements extracted from the dump.",
+            ),
+            (
+                "notes",
+                "Warnings or notes describing skipped or rewritten statements.",
+            ),
         ],
     ),
     (
@@ -655,7 +671,8 @@ pub const RETURN_NAMES: &[(&str, &[(&str, &str)])] = &[
             ("result", "The native's result."),
             ("...", "Values of PointerValue* out-arguments."),
         ],
-    ),    (
+    ),
+    (
         "InvokeNativeHandle",
         &[
             ("result", "The native's result, as an entity handle."),

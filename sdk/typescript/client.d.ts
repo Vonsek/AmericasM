@@ -1517,6 +1517,11 @@ declare function DoesNativeExist(this: void, hash: number | string): boolean;
  */
 declare function GetNativeCount(this: void): number;
 
+/**
+ * Returns true if any NUI page currently holds input focus or cursor control (including pending SetNuiFocus calls in the current callback).
+ */
+declare function IsNuiFocused(this: void): boolean;
+
 interface AmericasmBuiltinEvents {
   /** The local player is in the world, on the server's spawn, as their saved character with no swap left. Once per connection. */
   'americasm:playerReady': (this: void, x: number, y: number, z: number, heading: number) => void;

@@ -10,6 +10,12 @@ namespace AmericasM;
 /// taking a Lua callback are not here: use events.</summary>
 public static class ServerNatives
 {
+    /// <summary>Acknowledges an active persistent task dispatch by positive dispatch ID or job name.</summary>
+    /// <param name="target">Positive dispatch ID or job name.</param>
+    /// <param name="ok">Whether the dispatch succeeded (defaults to true).</param>
+    /// <param name="err">Optional error message when ok is false.</param>
+    public static bool AckPersistentTask(object? target, bool? ok = null, string? err = null) => Natives.Call<bool>("AckPersistentTask", target, ok, err)!;
+
     /// <summary>Adds a resource-owned ephemeral ACE rule (`allow` or `deny`); requires `ace_mutate = true` capability on `api_version = 2` resources and auto-revokes on resource stop/restart.</summary>
     /// <param name="principal">Principal name (e.g. `'group.ems'`, `'identifier.cta:&lt;hex&gt;'`).</param>
     /// <param name="object">ACE object or wildcard pattern (e.g. `'medical.revive'`, `'command.*'`).</param>
@@ -30,6 +36,35 @@ public static class ServerNatives
     /// <summary>Cancels the currently dispatching cancellable hook (such as OnEntityCreating, OnWeaponDamage, OnWeaponDrop, or OnWeaponPickup).</summary>
     public static void CancelEvent() => Natives.Call("CancelEvent");
 
+    /// <summary>Cancels a persistent scheduled task belonging to this resource.</summary>
+    /// <param name="jobName">Job name to cancel.</param>
+    /// <param name="reason">Optional cancellation reason.</param>
+    public static bool CancelPersistentTask(string jobName, string? reason = null) => Natives.Call<bool>("CancelPersistentTask", jobName, reason)!;
+
+    /// <summary>Cancels a presentation event owned by this resource.</summary>
+    /// <param name="eventId">Event ID returned by SchedulePresentationEvent.</param>
+    public static bool CancelPresentationEvent(long eventId) => Natives.Call<bool>("CancelPresentationEvent", eventId)!;
+
+    /// <summary>Clears the clock-freeze override for a routing bucket.</summary>
+    /// <param name="bucket">Routing bucket ID.</param>
+    public static bool ClearInstanceClockFrozen(long bucket) => Natives.Call<bool>("ClearInstanceClockFrozen", bucket)!;
+
+    /// <summary>Clears the clock time override for a routing bucket.</summary>
+    /// <param name="bucket">Routing bucket ID.</param>
+    public static bool ClearInstanceTime(long bucket) => Natives.Call<bool>("ClearInstanceTime", bucket)!;
+
+    /// <summary>Clears all replicated variables stored on a routing bucket.</summary>
+    /// <param name="bucket">Routing bucket ID.</param>
+    public static bool ClearInstanceVars(long bucket) => Natives.Call<bool>("ClearInstanceVars", bucket)!;
+
+    /// <summary>Clears the weather override for a routing bucket so it inherits the world default.</summary>
+    /// <param name="bucket">Routing bucket ID.</param>
+    public static bool ClearInstanceWeather(long bucket) => Natives.Call<bool>("ClearInstanceWeather", bucket)!;
+
+    /// <summary>Executes up to 64 parameterized SQL statements inside a single atomic transaction on this resource's tables. Requires the db capability. Returns an array of affected row counts.</summary>
+    /// <param name="statements">Array of { sql, params? } statement tuples (max 64).</param>
+    public static object? DbTransaction(object? statements) => Natives.Call<object>("DbTransaction", statements);
+
     /// <summary>Deletes a persistent KVP entry owned by the calling resource. Returns true if the key existed.</summary>
     /// <param name="key">KVP key (1..=128 bytes, no NUL).</param>
     public static bool DeleteResourceKvp(string key) => Natives.Call<bool>("DeleteResourceKvp", key)!;
@@ -45,6 +80,10 @@ public static class ServerNatives
     /// <summary>Deletes a server-authoritative WorldProp by NetEntityId (`entity_spawn` capability required on `api_version &gt;= 2`).</summary>
     /// <param name="netId">Authoritative WorldProp NetEntityId (&gt; 0).</param>
     public static bool DeleteWorldProp(long netId) => Natives.Call<bool>("DeleteWorldProp", netId)!;
+
+    /// <summary>Queues destruction of a routing bucket and clears its environment overrides.</summary>
+    /// <param name="bucket">Routing bucket ID.</param>
+    public static bool DestroyInstance(long bucket) => Natives.Call<bool>("DestroyInstance", bucket)!;
 
     /// <summary>Closes a per-resource KVP find handle and releases its slot.</summary>
     /// <param name="handle">Iterator handle returned by StartFindKvp.</param>
@@ -94,6 +133,11 @@ public static class ServerNatives
     /// <param name="dy">Y delta.</param>
     public static double GetHeadingFromVector_2d(double dx, double dy) => Natives.Call<double>("GetHeadingFromVector_2d", dx, dy)!;
 
+    /// <summary>Reads a replicated instance variable from a routing bucket's local cache, or nil if unset.</summary>
+    /// <param name="bucket">Routing bucket ID.</param>
+    /// <param name="key">Variable key.</param>
+    public static object? GetInstanceVar(long bucket, string key) => Natives.Call<object>("GetInstanceVar", bucket, key);
+
     /// <summary>Returns the name of the resource that called the currently running export, or nil when no other resource invoked it (engine/host calls, events, ticks).</summary>
     public static string? GetInvokingResource() => Natives.Call<string>("GetInvokingResource");
 
@@ -103,6 +147,10 @@ public static class ServerNatives
     /// <summary>Returns the value of a script limit by name (for example `event_payload`, `runaway_server`, `memory_hard`), or nil for an unknown name. The full list is docs/LIMITS.md.</summary>
     /// <param name="name">Limit name from docs/LIMITS.md.</param>
     public static long? GetLimit(string name) => Natives.Call<long?>("GetLimit", name);
+
+    /// <summary>Hashes a model name string or parses a numeric model key into its 64-bit game model key (returns 0 if invalid).</summary>
+    /// <param name="model">Model name or numeric hash.</param>
+    public static long GetModelKey(object? model) => Natives.Call<long>("GetModelKey", model)!;
 
     /// <summary>Returns how many identifiers `GetPlayerIdentifiers` lists for a connected player (0 when unknown).</summary>
     /// <param name="playerId">Connected player ID (`1..=65535`); a numeric string is accepted.</param>
@@ -123,6 +171,10 @@ public static class ServerNatives
     /// <summary>Returns the max health of a ped this resource spawned with SpawnServerPed, or nil for any other ped (`ped_damage` capability required on `api_version &gt;= 2`).</summary>
     /// <param name="netId">ServerPed NetEntityId returned by SpawnServerPed.</param>
     public static double? GetPedMaxHealth(long netId) => Natives.Call<double?>("GetPedMaxHealth", netId);
+
+    /// <summary>Returns the inspection view table for a persistent scheduled task, or nil if not found.</summary>
+    /// <param name="jobName">Job name to inspect.</param>
+    public static object? GetPersistentTask(string jobName) => Natives.Call<object>("GetPersistentTask", jobName);
 
     /// <summary>Returns a character's display name, or nil until the appearance is available.</summary>
     /// <param name="playerId">Connected player ID (`1..=65535`).</param>
@@ -200,6 +252,10 @@ public static class ServerNatives
     /// <summary>Returns all server-registered RP Clothing and Barber shop zones.</summary>
     public static object? GetShopZones() => Natives.Call<object>("GetShopZones");
 
+    /// <summary>Returns { pos = { x, y, z }, bucket, seats } for a server-spawned vehicle owned by this resource, or nil if absent/not owned. Requires the entity_spawn capability.</summary>
+    /// <param name="id">Network entity ID of the spawned vehicle.</param>
+    public static object? GetSpawnedVehicleState(long id) => Natives.Call<object>("GetSpawnedVehicleState", id);
+
     /// <summary>Reads a State Bag key for 'global', 'player:&lt;id&gt;', or 'entity:&lt;net_id&gt;'.</summary>
     /// <param name="bagName">Target bag ('global', 'player:1', or 'entity:42').</param>
     /// <param name="key">State Bag key name.</param>
@@ -212,6 +268,9 @@ public static class ServerNatives
     /// <summary>Reads one of the server's [story] switches by name, or nil for an unknown name.</summary>
     /// <param name="name">Switch name, for example 'disable_native_weapon_wheel'.</param>
     public static bool? GetStorySwitch(string name) => Natives.Call<bool?>("GetStorySwitch", name);
+
+    /// <summary>Returns the monotonic seat-change revision counter for vehicles owned by this resource. Requires the entity_spawn capability.</summary>
+    public static long GetVehicleSeatRevision() => Natives.Call<long>("GetVehicleSeatRevision")!;
 
     /// <summary>A car's tracked state by network id, or nil for an unknown car. Fields: model, x, y, z, heading, speed, occupants (seat to player id). From the flags the driver's client sends: lights (0 off or game-controlled normal, 1 low beam, 2 high beam: the game's real light state cannot be read, so the H key and script light calls are what is tracked), indicators ({left, right}, set by script calls and the three indicator keys) and engine_on (true unless a script called SetVehicleEngineOn(false)). A car known only from a player's report has no lights, indicators or engine_on (nil). gear (0 is reverse, 1 first, same as GetVehicleGear) is set on a client only, and only while the game has the car's gearbox awake. No rpm, no exact light state and no true neutral yet.</summary>
     /// <param name="netId">The car's network id.</param>
@@ -238,6 +297,11 @@ public static class ServerNatives
     /// <param name="object">ACE permission object (e.g. `'command.kick'`, `'admin.menu'`).</param>
     public static bool IsPlayerAceAllowed(long playerId, string @object) => Natives.Call<bool>("IsPlayerAceAllowed", playerId, @object)!;
 
+    /// <summary>Returns true if a player's identity has an explicit ACE deny rule for the given permission object (always false for server source 0).</summary>
+    /// <param name="source">Player server ID.</param>
+    /// <param name="object">ACE permission object name.</param>
+    public static bool IsPlayerAceDenied(object? source, string @object) => Natives.Call<bool>("IsPlayerAceDenied", source, @object)!;
+
     /// <summary>Returns `true` when the player's game sound was muted with SetPlayerAudioMuted (`audio` capability required on `api_version &gt;= 2`).</summary>
     /// <param name="source">Player server id.</param>
     public static bool IsPlayerAudioMuted(long source) => Natives.Call<bool>("IsPlayerAudioMuted", source)!;
@@ -254,15 +318,32 @@ public static class ServerNatives
     /// <param name="playerId">The player's server id (client: defaults to the local player).</param>
     public static bool IsPlayerSpawnHeld(long? playerId = null) => Natives.Call<bool>("IsPlayerSpawnHeld", playerId)!;
 
+    /// <summary>Returns true if listener has blocked text chat from sender.</summary>
+    /// <param name="listener">Receiving player's server ID.</param>
+    /// <param name="sender">Sending player's server ID.</param>
+    public static bool IsPlayerTextBlocked(long listener, long sender) => Natives.Call<bool>("IsPlayerTextBlocked", listener, sender)!;
+
+    /// <summary>Returns true if listener has blocked voice chat from speaker.</summary>
+    /// <param name="listener">Listening player's server ID.</param>
+    /// <param name="speaker">Speaking player's server ID.</param>
+    public static bool IsPlayerVoiceBlocked(long listener, long speaker) => Natives.Call<bool>("IsPlayerVoiceBlocked", listener, speaker)!;
+
     /// <summary>True when an ACE principal (such as `group.admin` or `identifier.cta:abc`) is allowed an ace, following inherited principals.</summary>
     /// <param name="principal">Principal name.</param>
     /// <param name="ace">Ace to check, such as `command.kick`.</param>
     public static bool IsPrincipalAceAllowed(string principal, string ace) => Natives.Call<bool>("IsPrincipalAceAllowed", principal, ace)!;
 
+    /// <summary>Returns an array of inspection view tables for all persistent tasks owned by this resource.</summary>
+    public static object? ListPersistentTasks() => Natives.Call<object>("ListPersistentTasks");
+
     /// <summary>Runs a .lua file of this resource (listed in its scripts or files) and returns what the file returns. What `lib.require` and `require` use.</summary>
     /// <param name="path">Path inside the resource, such as "modules/utils.lua".</param>
     /// <param name="resource">Must be this resource's name when given.</param>
     public static object? LoadResourceModule(string path, string? resource = null) => Natives.Call<object>("LoadResourceModule", path, resource);
+
+    /// <summary>Splits a FiveM-style MySQL .sql dump string into safe, re-runnable SQL statements and returns (statements, notes).</summary>
+    /// <param name="text">Raw contents of the .sql dump file.</param>
+    public static List<object?> MySqlPrepareDump(string text) => Natives.Invoke("MySqlPrepareDump", text);
 
     /// <summary>Runs a list of MySQL-dialect statements as one transaction on the server database: every statement commits or, at the first failure, none does. Used by `MySQL.transaction` in `@americasm-mysql/lib/MySQL.lua`. Needs the `db` capability; counts as one DB call.</summary>
     /// <param name="list">Up to 64 entries, each `{ sql, params }` with params as for `MySqlExecute`.</param>
@@ -277,6 +358,10 @@ public static class ServerNatives
     /// <param name="notice">As `Notify` takes it.</param>
     public static bool NotifyPlayer(long playerId, object? notice) => Natives.Call<bool>("NotifyPlayer", playerId, notice)!;
 
+    /// <summary>Pauses a running presentation event owned by this resource.</summary>
+    /// <param name="eventId">Event ID returned by SchedulePresentationEvent.</param>
+    public static bool PausePresentationEvent(long eventId) => Natives.Call<bool>("PausePresentationEvent", eventId)!;
+
     /// <summary>Starts a named span for `profiler record` (console or F8); end it with ProfilerExitScope. Costs nothing while no recording runs.</summary>
     /// <param name="name">What the span measures, shown in the saved trace.</param>
     public static void ProfilerEnterScope(string name) => Natives.Call("ProfilerEnterScope", name);
@@ -287,10 +372,20 @@ public static class ServerNatives
     /// <summary>True while `profiler record` runs, so a script can add detail only then.</summary>
     public static bool ProfilerIsRecording() => Natives.Call<bool>("ProfilerIsRecording")!;
 
+    /// <summary>Registers a handler for a typed network event. Never triggered by local TriggerEvent.</summary>
+    /// <param name="name">Event name (reserved system prefixes are rejected).</param>
+    /// <param name="handler">Callback invoked when the network event arrives.</param>
+    public static void RegisterTypedNetEvent(string name, object? handler) => Natives.Call("RegisterTypedNetEvent", name, handler);
+
     /// <summary>Removes an ephemeral ACE rule previously added by this resource; requires `ace_mutate = true` capability on `api_version = 2`.</summary>
     /// <param name="principal">Principal name.</param>
     /// <param name="object">ACE object pattern.</param>
     public static bool RemoveAce(string principal, string @object) => Natives.Call<bool>("RemoveAce", principal, @object)!;
+
+    /// <summary>Removes a single replicated variable from a routing bucket.</summary>
+    /// <param name="bucket">Routing bucket ID.</param>
+    /// <param name="key">Variable key to remove.</param>
+    public static bool RemoveInstanceVar(long bucket, string key) => Natives.Call<bool>("RemoveInstanceVar", bucket, key)!;
 
     /// <summary>Debits a non-negative integer amount from a player's account (rejecting overdrafts) and persists off-tick in SQLite WAL.</summary>
     /// <param name="src">Connected player ID (`1..=65535`).</param>
@@ -311,6 +406,35 @@ public static class ServerNatives
     /// <summary>Unregisters a State Bag change handler previously returned by AddStateBagChangeHandler.</summary>
     /// <param name="cookie">Numeric watcher cookie returned by AddStateBagChangeHandler.</param>
     public static bool RemoveStateBagChangeHandler(long cookie) => Natives.Call<bool>("RemoveStateBagChangeHandler", cookie)!;
+
+    /// <summary>Resets weather, time, clock freeze, and time scale overrides for a routing bucket.</summary>
+    /// <param name="bucket">Routing bucket ID.</param>
+    public static bool ResetInstanceEnvironment(long bucket) => Natives.Call<bool>("ResetInstanceEnvironment", bucket)!;
+
+    /// <summary>Resumes a paused presentation event owned by this resource.</summary>
+    /// <param name="eventId">Event ID returned by SchedulePresentationEvent.</param>
+    /// <param name="startDelayMs">Optional resume delay in milliseconds (defaults to 0).</param>
+    public static bool ResumePresentationEvent(long eventId, long? startDelayMs = null) => Natives.Call<bool>("ResumePresentationEvent", eventId, startDelayMs)!;
+
+    /// <summary>Creates or updates a restart-safe persistent scheduled task backed by the server database.</summary>
+    /// <param name="jobName">Unique job name within this resource.</param>
+    /// <param name="schedule">Schedule specification (interval, cron, or run-at table).</param>
+    /// <param name="handlerExport">Export name in this resource called when the job fires.</param>
+    /// <param name="payload">Optional JSON-compatible payload passed to the handler.</param>
+    /// <param name="options">Optional retry, timeout, or misfire options.</param>
+    public static object? SchedulePersistentTask(string jobName, object? schedule, string handlerExport, object? payload = null, object? options = null) => Natives.Call<object>("SchedulePersistentTask", jobName, schedule, handlerExport, payload, options);
+
+    /// <summary>Schedules a synchronized cinematic/presentation cue across all players or a single routing bucket and returns its event ID.</summary>
+    /// <param name="cueId">Cue identifier tag sent to clients.</param>
+    /// <param name="durationMs">Cue duration in milliseconds.</param>
+    /// <param name="startDelayMs">Optional start delay in milliseconds (defaults to 0).</param>
+    /// <param name="bucket">Optional routing bucket ID (nil targets all players).</param>
+    public static long SchedulePresentationEvent(string cueId, long durationMs, long? startDelayMs = null, long? bucket = null) => Natives.Call<long>("SchedulePresentationEvent", cueId, durationMs, startDelayMs, bucket)!;
+
+    /// <summary>Seeks a presentation event owned by this resource to a target playback offset in milliseconds.</summary>
+    /// <param name="eventId">Event ID returned by SchedulePresentationEvent.</param>
+    /// <param name="targetMediaMs">Target playback offset in milliseconds.</param>
+    public static bool SeekPresentationEvent(long eventId, long targetMediaMs) => Natives.Call<bool>("SeekPresentationEvent", eventId, targetMediaMs)!;
 
     /// <summary>Sets a server-only ConVar (max 128 B key, 4096 B value, no NUL/CRLF, 512 ConVars total). Never replicated to clients; nil on client VMs.</summary>
     /// <param name="name">ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]).</param>
@@ -346,6 +470,35 @@ public static class ServerNatives
     /// <summary>Sets the server `gametype` ServerInfo ConVar reflected in server info and masterlist heartbeats. Nil on client VMs.</summary>
     /// <param name="name">Game mode / gametype label (&lt;= 4096 bytes, no NUL/CRLF).</param>
     public static void SetGameType(string name) => Natives.Call("SetGameType", name);
+
+    /// <summary>Freezes or unfreezes time progression for a routing bucket.</summary>
+    /// <param name="bucket">Routing bucket ID.</param>
+    /// <param name="frozen">True to freeze the clock, false to resume.</param>
+    public static bool SetInstanceClockFrozen(long bucket, bool frozen) => Natives.Call<bool>("SetInstanceClockFrozen", bucket, frozen)!;
+
+    /// <summary>Overrides the clock time for a routing bucket (instance).</summary>
+    /// <param name="bucket">Routing bucket ID.</param>
+    /// <param name="hour">Hour (0..23).</param>
+    /// <param name="minute">Minute (0..59).</param>
+    /// <param name="second">Optional second (0..59, defaults to 0).</param>
+    public static bool SetInstanceTime(long bucket, long hour, long minute, long? second = null) => Natives.Call<bool>("SetInstanceTime", bucket, hour, minute, second)!;
+
+    /// <summary>Sets the clock speed multiplier for a routing bucket (finite 0.0..=60.0).</summary>
+    /// <param name="bucket">Routing bucket ID.</param>
+    /// <param name="scale">Clock multiplier in 0.0..=60.0.</param>
+    public static bool SetInstanceTimeScale(long bucket, double scale) => Natives.Call<bool>("SetInstanceTimeScale", bucket, scale)!;
+
+    /// <summary>Sets a replicated instance variable for a routing bucket (nil removes it).</summary>
+    /// <param name="bucket">Routing bucket ID.</param>
+    /// <param name="key">Variable key.</param>
+    /// <param name="value">Bag-compatible value (nil deletes the key).</param>
+    public static bool SetInstanceVar(long bucket, string key, object? value) => Natives.Call<bool>("SetInstanceVar", bucket, key, value)!;
+
+    /// <summary>Overrides the weather for a routing bucket (instance).</summary>
+    /// <param name="bucket">Routing bucket ID.</param>
+    /// <param name="weather">Canonical weather name (e.g. 'CLEAR', 'RAIN').</param>
+    /// <param name="transitionSecs">Optional blend duration in seconds (clamped to 0..3600).</param>
+    public static bool SetInstanceWeather(long bucket, string weather, double? transitionSecs = null) => Natives.Call<bool>("SetInstanceWeather", bucket, weather, transitionSecs)!;
 
     /// <summary>Sets the server `mapname` ServerInfo ConVar reflected in server info and masterlist heartbeats. Nil on client VMs.</summary>
     /// <param name="name">Map name label (&lt;= 4096 bytes, no NUL/CRLF).</param>
@@ -483,6 +636,17 @@ public static class ServerNatives
     /// <param name="eventName">Event identifier.</param>
     /// <param name="rest">Bounded serializable arguments (&lt;= 64 KiB).</param>
     public static void TriggerEvent(string eventName, params object?[] rest) => Natives.Call("TriggerEvent", [eventName, ..rest]);
+
+    /// <summary>Validates a payload table against the resource manifest [events] schema (when declared) and sends a typed event to one player or all players (-1).</summary>
+    /// <param name="name">Typed event name.</param>
+    /// <param name="target">Target player server ID, or -1 to broadcast to all players.</param>
+    /// <param name="payload">Field map matching the event schema.</param>
+    public static void TriggerTypedClientEvent(string name, long target, object? payload) => Natives.Call("TriggerTypedClientEvent", name, target, payload);
+
+    /// <summary>Validates a payload table against the resource manifest [events] schema (when declared) and sends a typed event to the server.</summary>
+    /// <param name="name">Typed event name.</param>
+    /// <param name="payload">Field map matching the event schema.</param>
+    public static void TriggerTypedServerEvent(string name, object? payload) => Natives.Call("TriggerTypedServerEvent", name, payload);
 
     /// <summary>Yields the active CreateThread/SetTimeout coroutine for at least ms milliseconds (also aliased as Citizen.Wait; Wait(0) yields until the next tick).</summary>
     /// <param name="ms">Minimum delay in milliseconds (0 yields to the next tick).</param>
