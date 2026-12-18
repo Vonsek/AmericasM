@@ -627,9 +627,10 @@ function Compat.FindWalk(kind)
     return { handle = handle, entities = out, open = Compat.OpenFinderCount() }
 end
 
--- Vehicle classes. This game has no vehicle classes, so FiveM's class comes from the class a
--- resource's vehicles.meta gives the model (`data_file`), else from the game's own boat and
--- train checks; any other vehicle reads as 1 (sedans).
+-- Vehicle classes and kinds. This game has no vehicle classes, so FiveM's class comes from the
+-- class a resource's vehicles.meta gives the model (`data_file`), else from the game's own model
+-- kind checks (car, bike, bicycle, quad bike, heli, plane, boat, train); a car reads as 1
+-- (sedans).
 local VEHICLE_CLASSES = {
     compact = 0, sedan = 1, suv = 2, coupe = 3, muscle = 4, sport_classic = 5, sports_classic = 5,
     sport = 6, sports = 6, super = 7, motorcycle = 8, off_road = 9, offroad = 9, industrial = 10,
@@ -637,6 +638,20 @@ local VEHICLE_CLASSES = {
     emergency = 18, military = 19, commercial = 20, rail = 21, train = 21, open_wheel = 22,
 }
 Compat.VEHICLE_CLASS_SEDAN = 1
+
+-- The game's model kind checks (IS_THIS_MODEL_A_*), most specific first: bicycles are bikes
+-- too, jet skis are boats. FiveM class and GetVehicleType string per kind.
+Compat.VEHICLE_KINDS = {
+    { kind = "bicycle", hash = 0xD7CA5AE9D45F5198, class = 13, type = "bike", name = "IsThisModelABicycle" },
+    { kind = "bike", hash = 0xDEDA33888CCE42E0, class = 8, type = "bike", name = "IsThisModelABike" },
+    { kind = "quadbike", hash = 0xEAFCEB0E8164EABF, class = 9, type = "automobile", name = "IsThisModelAQuadbike" },
+    { kind = "heli", hash = 0x6241EB3F464A92E9, class = 15, type = "heli", name = "IsThisModelAHeli" },
+    { kind = "plane", hash = 0x535078529427C5E3, class = 16, type = "plane", name = "IsThisModelAPlane" },
+    { kind = "jetski", hash = 0xB9874E62FB539C94, class = 14, type = "boat", name = "IsThisModelAJetski" },
+    { kind = "boat", hash = 0xA48BC4EA86630383, class = 14, type = "boat" },
+    { kind = "train", hash = 0x3E120E8B03F73707, class = 21, type = "train" },
+    { kind = "car", hash = 0x53852E42645E00E9, class = 1, type = "automobile", name = "IsThisModelACar" },
+}
 
 --- The FiveM class id for a vehicles.meta class text (`VC_SEDAN`, `sedan`), or nil.
 function Compat.VehicleClassFromText(text)
@@ -647,43 +662,71 @@ function Compat.VehicleClassFromText(text)
     return VEHICLE_CLASSES[t]
 end
 
--- `n` holds modelKey(name) -> the game's model key, isBoat(key), isTrain(key).
+-- `n` holds modelKey(name) -> the game's model key, and check[kind](key) for each kind.
 function Compat.MakeVehicleClass(n)
+    local function kindOf(key)
+        for _, k in ipairs(Compat.VEHICLE_KINDS) do
+            local check = n.check[k.kind]
+            if check ~= nil and check(key) == true then
+                return k
+            end
+        end
+        return nil
+    end
+    local function dataClass(name)
+        local v = (Compat.DataVehicles or {})[name]
+        return v and Compat.VehicleClassFromText(v.class)
+    end
     local function classOfKey(key)
         if key == nil or key == 0 then
             return nil
         end
-        for name, v in pairs(Compat.DataVehicles or {}) do
-            local c = Compat.VehicleClassFromText(v.class)
+        for name in pairs(Compat.DataVehicles or {}) do
+            local c = dataClass(name)
             if c ~= nil and n.modelKey(name) == key then
                 return c
             end
         end
-        if n.isBoat(key) then
-            return 14
-        end
-        if n.isTrain(key) then
-            return 21
-        end
-        return Compat.VEHICLE_CLASS_SEDAN
+        local k = kindOf(key)
+        return k and k.class or Compat.VEHICLE_CLASS_SEDAN
     end
-    local s = {}
-    s.GetVehicleClass = function(vehicle)
+    local function keyOfVehicle(vehicle)
         local st = Compat.VehicleState(vehicle)
-        return st and classOfKey(math.tointeger(st.model)) or 0
+        return st and math.tointeger(st.model) or nil
+    end
+    local s = { kindOf = kindOf }
+    s.GetVehicleClass = function(vehicle)
+        return classOfKey(keyOfVehicle(vehicle)) or 0
     end
     s.GetVehicleClassFromName = function(model)
         local name = type(model) == "string" and model:lower() or Compat.NameForHash(model)
-        if name ~= nil then
-            local c = Compat.VehicleClassFromText((Compat.DataVehicles or {})[name]
-                and Compat.DataVehicles[name].class)
-            if c ~= nil then
-                return c
-            end
-            return classOfKey(n.modelKey(name)) or 0
+        if name == nil then
+            return 0
         end
-        return 0
+        return dataClass(name) or classOfKey(n.modelKey(name)) or 0
     end
+    -- FiveM's entity type strings; a vehicle of no known kind reads "automobile".
+    s.GetVehicleType = function(vehicle)
+        local key = keyOfVehicle(vehicle)
+        if key == nil or key == 0 then
+            return nil
+        end
+        local k = kindOf(key)
+        return k and k.type or "automobile"
+    end
+    local function inKind(kinds)
+        return function(ped)
+            local veh = n.vehicleOf(ped)
+            local key = veh and veh ~= 0 and keyOfVehicle(veh) or nil
+            local k = key and kindOf(key)
+            return k ~= nil and kinds[k.kind] == true
+        end
+    end
+    s.IsPedInAnyHeli = inKind({ heli = true })
+    s.IsPedInAnyPlane = inKind({ plane = true })
+    s.IsPedInAnyBoat = inKind({ boat = true, jetski = true })
+    s.IsPedInAnyTrain = inKind({ train = true })
+    s.IsPedOnAnyBike = inKind({ bike = true, bicycle = true })
     return s
 end
 
@@ -691,17 +734,44 @@ Compat._registerSideInstaller(function(installIfMissing)
     if type(Compat.MakeNamedNative) ~= "function" or type(InvokeNative) ~= "function" then
         return {}
     end
+    local check = {}
+    for _, k in ipairs(Compat.VEHICLE_KINDS) do
+        check[k.kind] = Compat.MakeNamedNative(k.hash, "b", "h")
+    end
     local s = Compat.MakeVehicleClass({
         modelKey = function(name)
             return type(GetModelKey) == "function" and math.tointeger(GetModelKey(name)) or nil
         end,
-        isBoat = Compat.MakeNamedNative(0xA48BC4EA86630383, "b", "h"),
-        isTrain = Compat.MakeNamedNative(0x3E120E8B03F73707, "b", "h"),
+        check = check,
+        vehicleOf = function(ped)
+            return type(GetVehiclePedIsIn) == "function" and GetVehiclePedIsIn(ped, false) or 0
+        end,
     })
     local added = {}
-    for _, name in ipairs({ "GetVehicleClass", "GetVehicleClassFromName" }) do
-        if installIfMissing(name, s[name]) then
+    local function add(name, fn)
+        if installIfMissing(name, fn) then
             added[#added + 1] = name
+        end
+    end
+    for _, name in ipairs({ "GetVehicleClass", "GetVehicleClassFromName", "GetVehicleType", "IsPedInAnyHeli",
+        "IsPedInAnyPlane", "IsPedInAnyBoat", "IsPedInAnyTrain", "IsPedOnAnyBike" }) do
+        add(name, s[name])
+    end
+    -- Scripts pass a model name or its GetHashKey hash; the game's checks take its model key.
+    local function keyOf(model)
+        local name = type(model) == "string" and model:lower() or Compat.NameForHash(model)
+        if name ~= nil and type(GetModelKey) == "function" then
+            return math.tointeger(GetModelKey(name))
+        end
+        return math.tointeger(tonumber(model))
+    end
+    for _, k in ipairs(Compat.VEHICLE_KINDS) do
+        if k.name then
+            local kindCheck = check[k.kind]
+            add(k.name, function(model)
+                local key = keyOf(model)
+                return key ~= nil and key ~= 0 and kindCheck(key) == true
+            end)
         end
     end
     return added
@@ -744,15 +814,31 @@ function Compat.KeepVehicleProbe()
     return moved
 end
 
---- Test hook: classes with fake game checks (key 14 is a boat, 21 a train).
+--- Test hook: classes and kinds with fake game checks.
 function Compat.VehicleClassProbe()
-    local saved = Compat.DataVehicles
+    local saved, savedState = Compat.DataVehicles, Compat.VehicleState
     Compat.DataVehicles = { polmav = { class = "VC_HELICOPTER" }, myvan = { class = "van" } }
-    local keys = { polmav = 1515, myvan = 1212, dinghy = 14, freight = 21, sultan = 33 }
+    local keys = { polmav = 1515, myvan = 1212, dinghy = 14, freight = 21, sultan = 33, buzzard = 55,
+        bmx = 88, sanchez = 77, seashark = 99 }
+    local kinds = { [14] = "boat", [21] = "train", [33] = "car", [55] = "heli", [88] = "bicycle", [77] = "bike",
+        [99] = "jetski", [1515] = "heli" }
+    local check = {}
+    for _, k in ipairs(Compat.VEHICLE_KINDS) do
+        local kind = k.kind
+        check[kind] = function(key)
+            local real = kinds[key]
+            -- The game's own overlaps: a bicycle is a bike too, a jet ski a boat.
+            return real == kind or (kind == "bike" and real == "bicycle") or (kind == "boat" and real == "jetski")
+        end
+    end
+    Compat.VehicleState = function(v)
+        return ({ [0x100001] = { model = 55 }, [0x100002] = { model = 99 }, [0x100003] = { model = 88 } })[v]
+    end
+    local seats = { [7] = 0x100001, [8] = 0x100002 }
     local s = Compat.MakeVehicleClass({
         modelKey = function(name) return keys[name] end,
-        isBoat = function(k) return k == 14 end,
-        isTrain = function(k) return k == 21 end,
+        check = check,
+        vehicleOf = function(ped) return seats[ped] or 0 end,
     })
     local r = {
         heli = s.GetVehicleClassFromName("polmav"),
@@ -760,11 +846,23 @@ function Compat.VehicleClassProbe()
         boat = s.GetVehicleClassFromName("dinghy"),
         train = s.GetVehicleClassFromName("freight"),
         car = s.GetVehicleClassFromName("sultan"),
+        heliModel = s.GetVehicleClassFromName("buzzard"),
+        bicycle = s.GetVehicleClassFromName("bmx"),
+        bike = s.GetVehicleClassFromName("sanchez"),
         unknown = s.GetVehicleClassFromName("nope"),
         noVehicle = s.GetVehicleClass(0),
+        classOfHeli = s.GetVehicleClass(0x100001),
         text = Compat.VehicleClassFromText("VC_SPORT_CLASSIC"),
+        typeHeli = s.GetVehicleType(0x100001),
+        typeJetski = s.GetVehicleType(0x100002),
+        typeBicycle = s.GetVehicleType(0x100003),
+        typeNone = s.GetVehicleType(0x100009),
+        inHeli = s.IsPedInAnyHeli(7),
+        inPlane = s.IsPedInAnyPlane(7),
+        inBoat = s.IsPedInAnyBoat(8),
+        onFoot = s.IsPedInAnyHeli(9),
     }
-    Compat.DataVehicles = saved
+    Compat.DataVehicles, Compat.VehicleState = saved, savedState
     return r
 end
 

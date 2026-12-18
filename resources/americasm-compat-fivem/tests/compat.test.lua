@@ -241,17 +241,29 @@ do
     Test.assertEq(r.wrapped, true, "the runtime's GetVehicleTypeRaw is wrapped")
 end
 
--- Vehicle classes from data_file classes and the game's boat and train checks.
+-- Vehicle classes and kinds from data_file classes and the game's model kind checks.
 do
     local r = Test.callClientExport("americasm-compat-fivem", "CallCompat", "VehicleClassProbe")
     Test.assertEq(r.heli, 15, "a vehicles.meta VC_HELICOPTER is class 15")
     Test.assertEq(r.van, 12, "a lower-case class name and an upper-case model name")
     Test.assertEq(r.boat, 14, "the game's boat check gives 14")
     Test.assertEq(r.train, 21, "the game's train check gives 21")
-    Test.assertEq(r.car, 1, "other vehicles read as sedans")
+    Test.assertEq(r.car, 1, "cars read as sedans")
+    Test.assertEq(r.heliModel, 15, "the game's heli check gives 15")
+    Test.assertEq(r.bicycle, 13, "a bicycle is 13, not a motorcycle")
+    Test.assertEq(r.bike, 8, "a motorcycle is 8")
     Test.assertEq(r.unknown, 0, "a name the game has no model for reads 0")
     Test.assertEq(r.noVehicle, 0, "no vehicle reads 0")
+    Test.assertEq(r.classOfHeli, 15, "GetVehicleClass reads the vehicle's model")
     Test.assertEq(r.text, 5, "VC_SPORT_CLASSIC is 5")
+    Test.assertEq(r.typeHeli, "heli", "GetVehicleType of a helicopter")
+    Test.assertEq(r.typeJetski, "boat", "a jet ski is a boat")
+    Test.assertEq(r.typeBicycle, "bike", "a bicycle is a bike")
+    Test.assertEq(r.typeNone, nil, "no vehicle has no type")
+    Test.assertEq(r.inHeli, true, "IsPedInAnyHeli for a pilot")
+    Test.assertEq(r.inPlane, false, "a helicopter is not a plane")
+    Test.assertEq(r.inBoat, true, "IsPedInAnyBoat on a jet ski")
+    Test.assertEq(r.onFoot, false, "a character on foot is in no helicopter")
 end
 
 -- SetPedCoordsKeepVehicle moves the vehicle a character sits in, else the character.
