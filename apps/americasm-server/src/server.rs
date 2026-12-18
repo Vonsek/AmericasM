@@ -11698,6 +11698,10 @@ impl Server {
             return;
         }
 
+        // Scripts see the nickname as the server will keep it (`finalize_client_join` cleans it
+        // again and makes it unique).
+        let nickname = sanitize_nickname(&nickname);
+
         // Dispatch `playerConnecting` deferral hook before finalizing join!
         let token = self.next_connecting_token;
         self.next_connecting_token = self.next_connecting_token.wrapping_add(1).max(1);
@@ -12049,11 +12053,20 @@ impl Server {
             return;
         };
 
-        let nickname = if nickname.trim().is_empty() {
+        let nickname = sanitize_nickname(&nickname);
+        let nickname = if nickname.is_empty() {
             format!("Player-{player_id}")
         } else {
             nickname
         };
+        let nickname = unique_nickname(nickname, |name| {
+            let name = name.to_lowercase();
+            self.clients
+                .values()
+                .map(|c| c.nickname.as_str())
+                .chain(self.bots.values().map(|b| b.nickname.as_str()))
+                .any(|n| n.to_lowercase() == name)
+        });
 
         let identity_id = pending.identity_id;
         let persisted_char = self
@@ -21762,6 +21775,107 @@ fn script_appearance_model_change(prev_model: u64, next_model: u64) -> Option<u6
     (next_model != prev_model).then_some(next_model)
 }
 
+/// Longest player nickname the server keeps, in characters.
+const MAX_NICKNAME_CHARS: usize = 32;
+
+/// Names the server itself speaks as; a player who asks for one gets a numbered variant.
+const RESERVED_NICKNAMES: [&str; 4] = ["System", "Server", "Console", "Admin"];
+
+/// Whether `c` is invisible or changes how the text around it reads: control characters, bidi
+/// embeddings, overrides, isolates and marks, zero-width characters and joiners, line and
+/// paragraph separators, the soft hyphen, interlinear annotation and tag characters.
+fn is_hidden_text_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
+/// `raw` without terminal escape sequences (CSI and OSC, whole) and without hidden characters
+/// ([`is_hidden_text_char`]), so player text cannot restyle a console or log, or read
+/// differently from what it is.
+fn strip_hidden_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        let csi = match c {
+            '\u{1B}' => match chars.next() {
+                Some('[') => true,
+                Some(']') => {
+                    // OSC runs to BEL or to ESC '\'.
+                    loop {
+                        match chars.next() {
+                            None | Some('\u{7}') => break,
+                            Some('\u{1B}') => {
+                                let _ = chars.next();
+                                break;
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            },
+            '\u{9B}' => true,
+            _ => false,
+        };
+        if csi {
+            // Parameters and intermediates up to the final byte (0x40..=0x7E).
+            for n in chars.by_ref() {
+                if ('\u{40}'..='\u{7E}').contains(&n) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if !is_hidden_text_char(c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A client nickname as the server keeps it: hidden characters and escapes removed, trimmed and
+/// cut to [`MAX_NICKNAME_CHARS`]. May be empty; the caller picks the fallback.
+fn sanitize_nickname(raw: &str) -> String {
+    let cleaned = strip_hidden_text(raw);
+    let cut: String = cleaned.trim().chars().take(MAX_NICKNAME_CHARS).collect();
+    cut.trim_end().to_owned()
+}
+
+/// `base`, or `base-2`, `base-3`, ... (still within [`MAX_NICKNAME_CHARS`]) when `base` is a
+/// [`RESERVED_NICKNAMES`] entry or `taken` by a connected player. Both checks ignore case.
+fn unique_nickname(base: String, taken: impl Fn(&str) -> bool) -> String {
+    let free = |name: &str| {
+        !RESERVED_NICKNAMES
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(name))
+            && !taken(name)
+    };
+    if free(&base) {
+        return base;
+    }
+    (2u32..)
+        .map(|n| {
+            let suffix = format!("-{n}");
+            let keep = MAX_NICKNAME_CHARS.saturating_sub(suffix.len());
+            let head: String = base.chars().take(keep).collect();
+            format!("{}{suffix}", head.trim_end())
+        })
+        .find(|name| free(name))
+        .unwrap_or(base)
+}
+
 /// Sanitizes a client-reported `PlayerDied` event before bucket broadcast and Lua dispatch:
 /// enforces the sender's `player_id`, substitutes the server's last known position (falling back
 /// to finite client coords or `[0, 0, 0]`), and strips client-supplied `killer_id` / `weapon_hash`
@@ -22794,6 +22908,40 @@ fn format_resource_config_convar_value(val: &americasm_resources::ConfigValue) -
         clean.push(ch);
     }
     clean
+}
+
+#[cfg(test)]
+mod nickname_tests {
+    use super::{sanitize_nickname, strip_hidden_text, unique_nickname};
+
+    #[test]
+    fn nickname_drops_escapes_bidi_and_zero_width() {
+        assert_eq!(sanitize_nickname("  \u{1B}[31mRed\u{1B}[0m  "), "Red");
+        assert_eq!(sanitize_nickname("Bob\u{202E}nimdA"), "BobnimdA");
+        assert_eq!(sanitize_nickname("Ad\u{200B}m\u{200D}in\u{FEFF}"), "Admin");
+        assert_eq!(sanitize_nickname("a\nb\tc\u{7}"), "abc");
+        assert_eq!(sanitize_nickname("\u{1B}]0;title\u{7}Neo"), "Neo");
+        assert_eq!(sanitize_nickname(" \u{2066}\u{200B} "), "");
+        assert_eq!(sanitize_nickname("Ana María"), "Ana María");
+        let long = "x".repeat(100);
+        assert_eq!(sanitize_nickname(&long).chars().count(), 32);
+        assert_eq!(strip_hidden_text("\u{9B}2Jok"), "ok");
+    }
+
+    #[test]
+    fn nickname_reserved_and_taken_names_get_a_suffix() {
+        let none = |_: &str| false;
+        assert_eq!(unique_nickname("Rosa".to_owned(), none), "Rosa");
+        assert_eq!(unique_nickname("admin".to_owned(), none), "admin-2");
+        assert_eq!(unique_nickname("SYSTEM".to_owned(), none), "SYSTEM-2");
+        let taken = |n: &str| ["rosa", "rosa-2"].contains(&n.to_lowercase().as_str());
+        assert_eq!(unique_nickname("Rosa".to_owned(), taken), "Rosa-3");
+        let long = "y".repeat(32);
+        let long_taken = |n: &str| n == long;
+        let renamed = unique_nickname(long.clone(), long_taken);
+        assert_eq!(renamed.chars().count(), 32);
+        assert!(renamed.ends_with("-2"));
+    }
 }
 
 #[cfg(test)]
