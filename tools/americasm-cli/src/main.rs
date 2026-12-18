@@ -30,6 +30,23 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Import a trusted FiveM server into a new directory, leaving the source untouched.
+    ImportServer {
+        /// FiveM folder containing server.cfg and resources/.
+        source: PathBuf,
+        /// New destination with an existing parent directory.
+        #[arg(long)]
+        output: PathBuf,
+        /// Trusted AmericasM resources directory containing the compatibility adapters.
+        #[arg(long)]
+        adapters: PathBuf,
+        /// Explicit offline MySQL export (supported CREATE and INSERT statements).
+        #[arg(long)]
+        sql: Option<PathBuf>,
+        /// Run this installed server executable after import. Only use trusted scripts.
+        #[arg(long)]
+        start: Option<PathBuf>,
+    },
     /// Scaffold a new api_version = 2 resource with Flat Industrial strict-CSP NUI and smoke tests.
     New {
         /// Canonical resource name (e.g. "my-coffee-shop").
@@ -389,8 +406,24 @@ enum I18nAction {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    dispatch(Cli::parse())
+}
+
+// Keep clap's generated parser and the command handlers on separate stack frames.
+#[inline(never)]
+fn dispatch(cli: Cli) -> ExitCode {
     match cli.command {
+        Commands::ImportServer { source, output, adapters, sql, start } => {
+            match americasm_cli::import_server::run(
+                &source, &output, &adapters, sql.as_deref(), start.as_deref(),
+            ) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("FiveM import: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Commands::New {
             name,
             template,
