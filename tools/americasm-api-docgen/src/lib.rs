@@ -41,6 +41,8 @@ pub struct ResourceExportsEntry {
     pub description: String,
     pub server: Vec<ExportSignatureDoc>,
     pub client: Vec<ExportSignatureDoc>,
+    /// Exports registered by a shared script: on both sides.
+    pub shared: Vec<ExportSignatureDoc>,
 }
 
 /// Summary returned after writing documentation artifacts to disk.
@@ -77,7 +79,10 @@ pub fn scan_resource_exports(resources_dir: &Path) -> io::Result<Vec<ResourceExp
                 format!("failed to parse {}: {err}", manifest_path.display()),
             )
         })?;
-        if manifest.exports.server.is_empty() && manifest.exports.client.is_empty() {
+        if manifest.exports.server.is_empty()
+            && manifest.exports.client.is_empty()
+            && manifest.exports.shared.is_empty()
+        {
             continue;
         }
         results.push(ResourceExportsEntry {
@@ -86,6 +91,7 @@ pub fn scan_resource_exports(resources_dir: &Path) -> io::Result<Vec<ResourceExp
             description: manifest.resource.description,
             server: manifest.exports.server,
             client: manifest.exports.client,
+            shared: manifest.exports.shared,
         });
     }
     results.sort_by(|a, b| a.resource.cmp(&b.resource));
@@ -160,7 +166,7 @@ pub fn generate_docs(out_dir: &Path, resources_dir: Option<&Path>) -> io::Result
 
     let export_count = resource_exports
         .iter()
-        .map(|r| r.server.len() + r.client.len())
+        .map(|r| r.server.len() + r.client.len() + r.shared.len())
         .sum();
     Ok(DocgenReport {
         binding_count: BUILTIN_API_DOCS.len(),
@@ -228,6 +234,12 @@ pub fn render_markdown_with_exports(
             }
             render_export_table(&mut out, "Server Exports", &res.resource, &res.server);
             render_export_table(&mut out, "Client Exports", &res.resource, &res.client);
+            render_export_table(
+                &mut out,
+                "Shared Exports (server and client)",
+                &res.resource,
+                &res.shared,
+            );
         }
     }
 
@@ -354,7 +366,7 @@ pub fn render_luals_meta_with_exports(
             let class_name = format!("AmericasmExports_{}", sanitize_lua_ident(&res.resource));
             out.push_str(&format!("---@class {class_name}\n"));
             let mut seen = BTreeMap::new();
-            for exp in res.server.iter().chain(res.client.iter()) {
+            for exp in res.server.iter().chain(&res.client).chain(&res.shared) {
                 seen.entry(exp.name.as_str()).or_insert(exp);
             }
             for (_, exp) in seen {
@@ -563,7 +575,7 @@ pub fn render_typescript_dts_with_exports(
             }
             out.push_str(&format!("interface {iface_name} {{\n"));
             let mut seen = BTreeMap::new();
-            for exp in res.server.iter().chain(res.client.iter()) {
+            for exp in res.server.iter().chain(&res.client).chain(&res.shared) {
                 seen.entry(exp.name.as_str()).or_insert(exp);
             }
             for (_, exp) in seen {
@@ -833,7 +845,7 @@ server = [
         // 3. 100% parity with all scanned resource exports.
         let total_exports: usize = resource_exports
             .iter()
-            .map(|r| r.server.len() + r.client.len())
+            .map(|r| r.server.len() + r.client.len() + r.shared.len())
             .sum();
         assert!(
             total_exports >= 110,
@@ -842,7 +854,7 @@ server = [
         for res in &resource_exports {
             let iface = format!("interface AmericasmExports_{}", sanitize_lua_ident(&res.resource));
             assert!(ts_dts.contains(&iface), "missing {iface}");
-            for exp in res.server.iter().chain(res.client.iter()) {
+            for exp in res.server.iter().chain(&res.client).chain(&res.shared) {
                 let needle = format!("  {}(", exp.name);
                 assert!(
                     ts_dts.contains(&needle),

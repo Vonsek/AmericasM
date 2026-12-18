@@ -6924,7 +6924,7 @@ impl Server {
                 (
                     200,
                     format!(
-                        r#"{{"name":"{}","profile":"{}","players":{},"bots":{},"max_players":{},"tick_rate_hz":{},"server_tick":{},"uptime_secs":{},"active_bans":{},"running_resources":{},"whitelist_only":{},"whitelist_count":{},"capacity":{}}}"#,
+                        r#"{{"name":"{}","profile":"{}","players":{},"bots":{},"max_players":{},"tick_rate_hz":{},"server_tick":{},"uptime_secs":{},"active_bans":{},"running_resources":{},"whitelist_only":{},"whitelist_count":{},"capacity":{},"version":"{}","update":{}}}"#,
                         escape_json_str(&s.name),
                         s.server_profile,
                         s.real_players,
@@ -6938,6 +6938,9 @@ impl Server {
                         self.config.whitelist_only,
                         self.whitelist.len(),
                         capacity_json(&self.capacity_gauges()),
+                        escape_json_str(RELEASE_VERSION),
+                        crate::update_check::current()
+                            .map_or_else(|| "null".to_owned(), |u| u.to_json()),
                     ),
                 )
             }

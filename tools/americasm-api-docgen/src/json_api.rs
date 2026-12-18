@@ -217,6 +217,7 @@ pub fn render_json(
                 "description": r.description,
                 "server": export_list(&r.server),
                 "client": export_list(&r.client),
+                "shared": export_list(&r.shared),
             })
         })
         .collect();

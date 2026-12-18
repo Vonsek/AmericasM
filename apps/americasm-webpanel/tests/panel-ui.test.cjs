@@ -209,3 +209,31 @@ test("partial reports keep zero values without inventing tick rates or populatio
   assert.equal(await page.locator("#resmon-entities").textContent(), "—");
   assert.equal(await page.locator("#resmon-tick-p99").textContent(), "—");
 });
+
+test("an outdated server shows the update banner and its version (#290)", async t => {
+  const page = await panel(t, 1280, "superadmin", {
+    status: { json: Object.assign({}, status, {
+      version: "3.6.0",
+      update: { running: "3.6.0", latest: "3.6.3", behind: true, disabled: false, last_error: null,
+        last_check_unix: 1797600000, url: "https://github.com/Vonsek/AmericasM/releases/tag/v3.6.3" },
+    }) },
+  });
+  const banner = page.locator("#update-banner");
+  await banner.waitFor();
+  assert.match(await banner.textContent(), /AmericasM 3\.6\.3 is out; this server runs 3\.6\.0/);
+  assert.equal(await banner.locator("a").getAttribute("href"),
+    "https://github.com/Vonsek/AmericasM/releases/tag/v3.6.3");
+  assert.equal(await page.locator("#version-badge").textContent(), "v3.6.0");
+  await capture(page, "update-banner");
+});
+
+test("an up-to-date server shows no update banner", async t => {
+  const page = await panel(t, 1280, "superadmin", {
+    status: { json: Object.assign({}, status, {
+      version: "3.6.3",
+      update: { running: "3.6.3", latest: "3.6.3", behind: false, disabled: false, last_error: null,
+        last_check_unix: 1797600000, url: null },
+    }) },
+  });
+  assert.equal(await page.locator("#update-banner").isHidden(), true);
+});

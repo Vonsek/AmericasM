@@ -372,6 +372,9 @@ server = [
 client = [
     { name = "IsMenuOpen", params = [], returns = "boolean" },
 ]
+shared = [
+    { name = "FormatPrice", params = ["amount: number"], returns = "string" },
+]
 "#;
     let m = parse_resource_toml(v2_toml).expect("parse v2 manifest");
     assert_eq!(m.resource.api_version, 2);
@@ -406,6 +409,11 @@ client = [
     assert_eq!(m.exports.server[0].returns, "integer");
     assert_eq!(m.exports.client.len(), 1);
     assert_eq!(m.exports.client[0].name, "IsMenuOpen");
+    assert_eq!(m.exports.shared[0].name, "FormatPrice");
+    let on_server: Vec<&str> = m.exports.on_server().map(|e| e.name.as_str()).collect();
+    let on_client: Vec<&str> = m.exports.on_client().map(|e| e.name.as_str()).collect();
+    assert_eq!(on_server, vec!["GetShopRevenue", "FormatPrice"]);
+    assert_eq!(on_client, vec!["IsMenuOpen", "FormatPrice"]);
 
     // 3. Semver caret and exact matching edge cases.
     let caret_zero = SemverReq::parse("^0.2.3").unwrap();

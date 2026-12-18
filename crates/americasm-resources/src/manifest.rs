@@ -407,11 +407,26 @@ pub struct ExportSignatureDoc {
     pub description: String,
 }
 
-/// `[exports]` typed export documentation metadata (`server` and `client`).
+/// `[exports]` typed export documentation metadata (`server`, `client` and `shared`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ExportsManifest {
     pub server: Vec<ExportSignatureDoc>,
     pub client: Vec<ExportSignatureDoc>,
+    /// Exports a shared script registers: callable on the server and on the client (each side
+    /// runs its own copy).
+    pub shared: Vec<ExportSignatureDoc>,
+}
+
+impl ExportsManifest {
+    /// Every export callable on the server: `server`, then `shared`.
+    pub fn on_server(&self) -> impl Iterator<Item = &ExportSignatureDoc> {
+        self.server.iter().chain(self.shared.iter())
+    }
+
+    /// Every export callable on the client: `client`, then `shared`.
+    pub fn on_client(&self) -> impl Iterator<Item = &ExportSignatureDoc> {
+        self.client.iter().chain(self.shared.iter())
+    }
 }
 
 /// What to do with type errors in a resource's TypeScript (`[typescript].check`).
@@ -821,7 +836,13 @@ impl ResourceManifest {
             }
         }
 
-        for exp in self.exports.server.iter().chain(self.exports.client.iter()) {
+        for exp in self
+            .exports
+            .server
+            .iter()
+            .chain(self.exports.client.iter())
+            .chain(self.exports.shared.iter())
+        {
             validate_export_name(&exp.name)?;
         }
 
@@ -1221,6 +1242,9 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
             }
             ("exports", "client") => {
                 manifest.exports.client = parse_toml_export_array(val)?;
+            }
+            ("exports", "shared") => {
+                manifest.exports.shared = parse_toml_export_array(val)?;
             }
             ("typescript", "check") => {
                 manifest.typescript.check = match parse_toml_string(val)?.as_str() {

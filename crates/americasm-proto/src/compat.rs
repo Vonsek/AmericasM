@@ -39,6 +39,10 @@ pub const WIRE_SCHEMA_REV_TOLERANT: u32 = 1;
 /// Identifier of this distribution. A fork changes it so mixed sessions show up in logs.
 pub const FORK_ID: &str = "americasm";
 
+/// GitHub repository (`owner/name`) whose latest stable release servers compare themselves
+/// against (#290). A fork points it at its own releases, next to [`FORK_ID`].
+pub const RELEASE_REPO: &str = "Vonsek/AmericasM";
+
 /// Magic prefix of an encoded [`BuildInfo`] (`"BI"`).
 pub const BUILD_INFO_MAGIC: [u8; 2] = *b"BI";
 
@@ -119,7 +123,7 @@ impl BuildInfo {
     /// Descriptor of the build this crate was compiled into.
     pub fn local() -> Self {
         Self {
-            release: env!("CARGO_PKG_VERSION").to_owned(),
+            release: crate::RELEASE_VERSION.to_owned(),
             fork: FORK_ID.to_owned(),
             protocol_min: MIN_SUPPORTED_PROTOCOL_VERSION,
             protocol_max: PROTOCOL_VERSION,
@@ -293,33 +297,137 @@ impl CompatReport {
     }
 }
 
-/// Player-facing warning for a client/server version mismatch, or `None` when the builds match.
-/// `server` is the descriptor the server sent, `None` for a server older than the exchange.
+/// Player-facing warning for a client/server version mismatch, or `None` when the builds match
+/// or the server sent no descriptor. `server` is the descriptor the server sent.
+///
+/// A client whose release is semver-lower than the server's (same fork) is told to restart
+/// AmericasM to update, or to switch to the experimental channel when the server runs an
+/// experimental build (#291). Other mismatches get a short heads-up.
 pub fn version_mismatch_warning(local: &BuildInfo, server: Option<&BuildInfo>) -> Option<String> {
-    let legacy = BuildInfo::legacy();
-    let server = server.unwrap_or(&legacy);
+    let server = server?;
     let report = local.negotiate(server);
     if report.same_release {
         return None;
     }
     let shown = |s: &str| {
         if s.is_empty() {
-            "an older version".to_owned()
+            "an unknown version".to_owned()
         } else {
             s.to_owned()
         }
     };
-    let mut text = format!(
-        "Version mismatch: you run {}, the server runs {}.",
-        shown(&local.release),
-        shown(&server.release)
-    );
+    let (mine, theirs) = (shown(&local.release), shown(&server.release));
+    let same_fork = local.fork == server.fork;
+    let behind = same_fork
+        && !local.release.is_empty()
+        && !server.release.is_empty()
+        && compare_semver(&local.release, &server.release) == std::cmp::Ordering::Less;
+    if behind && is_experimental_version(&server.release) {
+        return Some(format!(
+            "Your AmericasM is {mine}, this server runs the experimental build {theirs}. \
+             Turn on \"Experimental builds\" in the AmericasM launcher and restart AmericasM \
+             from its shortcut to update."
+        ));
+    }
+    if behind {
+        return Some(format!(
+            "Your AmericasM is {mine}, this server runs {theirs}. Restart AmericasM from its \
+             shortcut to update it; some things may not work until you do."
+        ));
+    }
+    let mut text = format!("Version mismatch: you run {mine}, the server runs {theirs}.");
     text.push_str(if report.is_compatible() {
         " Some things may not work as expected."
     } else {
         " They cannot talk to each other; update the game or pick another server."
     });
     Some(text)
+}
+
+/// Warning for a build whose version is a prerelease (`3.6.1-exp.42`, `3.7.0-rc.1`), or `None`
+/// for a stable release (#293). The client adds how to get back to stable builds.
+pub fn prerelease_warning(version: &str) -> Option<String> {
+    is_prerelease_version(version).then(|| {
+        format!(
+            "AmericasM {} is an experimental build: it is not fully tested and may be unstable.",
+            version.trim()
+        )
+    })
+}
+
+/// SemVer 2.0 precedence (`major.minor.patch[-prerelease][+build]`, ignoring an optional leading
+/// `v`). Build metadata is ignored; prerelease identifiers compare numerically when both are
+/// numbers (`rc.10` > `rc.2`), numbers rank below text, and a longer identifier list wins when all
+/// shared ones are equal. A missing or malformed number counts as 0. So
+/// `3.6.0-exp.4` < `3.6.0` < `3.6.1-exp.1`.
+pub fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let parse = |s: &str| -> (u64, u64, u64, String) {
+        let trimmed = s.trim().strip_prefix('v').unwrap_or(s.trim());
+        let trimmed = trimmed.split_once('+').map_or(trimmed, |(v, _build)| v);
+        let (core, pre) = match trimmed.split_once('-') {
+            Some((c, p)) => (c, p.to_owned()),
+            None => (trimmed, String::new()),
+        };
+        let mut parts = core.split('.');
+        let maj = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        let min = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        let pat = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        (maj, min, pat, pre)
+    };
+    let compare_pre = |a: &str, b: &str| -> Ordering {
+        fn numeric(s: &str) -> Option<&str> {
+            (!s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+                .then(|| s.trim_start_matches('0'))
+        }
+        let mut ai = a.split('.');
+        let mut bi = b.split('.');
+        loop {
+            let ord = match (ai.next(), bi.next()) {
+                (None, None) => return Ordering::Equal,
+                (None, Some(_)) => return Ordering::Less,
+                (Some(_), None) => return Ordering::Greater,
+                (Some(x), Some(y)) => match (numeric(x), numeric(y)) {
+                    // Arbitrary-length numbers: fewer digits is smaller, then digit by digit.
+                    (Some(nx), Some(ny)) => nx.len().cmp(&ny.len()).then_with(|| nx.cmp(ny)),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => x.cmp(y),
+                },
+            };
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+    };
+    let (a_maj, a_min, a_pat, a_pre) = parse(a);
+    let (b_maj, b_min, b_pat, b_pre) = parse(b);
+    a_maj
+        .cmp(&b_maj)
+        .then_with(|| a_min.cmp(&b_min))
+        .then_with(|| a_pat.cmp(&b_pat))
+        .then_with(|| match (a_pre.is_empty(), b_pre.is_empty()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => compare_pre(&a_pre, &b_pre),
+        })
+}
+
+/// `true` for the version of an experimental build (`3.1.3-exp.42`).
+pub fn is_experimental_version(version: &str) -> bool {
+    let v = version.trim();
+    let v = v.split_once('+').map_or(v, |(core, _)| core);
+    v.split_once('-')
+        .is_some_and(|(_, pre)| pre.split('.').next() == Some("exp"))
+}
+
+/// `true` when `version` carries any SemVer prerelease part (`-exp.42`, `-rc.1`, ...). Build
+/// metadata (`+...`) is ignored.
+pub fn is_prerelease_version(version: &str) -> bool {
+    let v = version.trim();
+    let v = v.split_once('+').map_or(v, |(core, _)| core);
+    v.split_once('-').is_some_and(|(_, pre)| !pre.is_empty())
 }
 
 fn push_str_record(out: &mut Vec<u8>, kind: u8, value: &str) {
@@ -350,6 +458,37 @@ fn short_record(needed: usize, remaining: usize) -> CodecError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn semver_orders_experimental_builds_around_releases() {
+        use std::cmp::Ordering;
+        assert_eq!(compare_semver("3.6.0-exp.4", "3.6.0"), Ordering::Less);
+        assert_eq!(compare_semver("v3.6.0", "3.6.1-exp.1"), Ordering::Less);
+        assert_eq!(compare_semver("3.6.1-exp.41", "3.6.0"), Ordering::Greater);
+        assert_eq!(compare_semver("3.6.0-exp.10", "3.6.0-exp.9"), Ordering::Greater);
+        assert_eq!(compare_semver("3.6.2+abc", "v3.6.2"), Ordering::Equal);
+        assert!(is_experimental_version("3.1.3-exp.42"));
+        assert!(!is_experimental_version("3.2.0-rc.1"));
+        assert!(is_prerelease_version("3.2.0-rc.1"));
+        assert!(is_prerelease_version("v3.6.1-exp.42+sha"));
+        assert!(!is_prerelease_version("3.6.2"));
+        assert!(!is_prerelease_version("3.6.2+build-7"));
+        assert!(!is_prerelease_version("3.6.2-"));
+    }
+
+    #[test]
+    fn prerelease_warning_names_the_version_only_for_prereleases() {
+        let w = prerelease_warning("3.6.1-exp.42").unwrap();
+        assert!(w.contains("3.6.1-exp.42") && w.contains("experimental"));
+        assert!(prerelease_warning("3.7.0-rc.1").is_some());
+        assert!(prerelease_warning("3.6.2").is_none());
+    }
+
+    #[test]
+    fn release_version_is_the_package_version() {
+        assert_eq!(crate::RELEASE_VERSION, env!("CARGO_PKG_VERSION"));
+        assert_eq!(BuildInfo::local().release, crate::RELEASE_VERSION);
+    }
 
     #[test]
     fn local_build_info_round_trips() {
@@ -464,8 +603,27 @@ mod tests {
         let mut other = BuildInfo::local();
         other.release = "0.0.1".to_owned();
         let w = version_mismatch_warning(&local, Some(&other)).unwrap();
-        assert!(w.contains("0.0.1"));
-        let legacy = version_mismatch_warning(&local, None).unwrap();
-        assert!(legacy.contains("older"));
+        assert!(w.contains("0.0.1") && w.starts_with("Version mismatch"));
+        assert!(version_mismatch_warning(&local, None).is_none());
+
+        let mut old = BuildInfo::local();
+        old.release = "3.6.0".to_owned();
+        let mut newer = BuildInfo::local();
+        newer.release = "3.6.2".to_owned();
+        let w = version_mismatch_warning(&old, Some(&newer)).unwrap();
+        assert!(w.contains("3.6.0") && w.contains("3.6.2") && w.contains("Restart AmericasM"));
+        newer.release = "3.6.1-exp.41".to_owned();
+        let w = version_mismatch_warning(&old, Some(&newer)).unwrap();
+        assert!(w.contains("experimental build 3.6.1-exp.41") && w.contains("Experimental builds"));
+        // A stable client ahead of an experimental server is not behind.
+        let mut exp_server = BuildInfo::local();
+        exp_server.release = "3.6.0-exp.9".to_owned();
+        let w = version_mismatch_warning(&old, Some(&exp_server)).unwrap();
+        assert!(w.starts_with("Version mismatch"));
+        // Forks number their releases independently: no "update" advice across forks.
+        newer.release = "9.0.0".to_owned();
+        newer.fork = "someone-else".to_owned();
+        let w = version_mismatch_warning(&old, Some(&newer)).unwrap();
+        assert!(w.starts_with("Version mismatch"));
     }
 }

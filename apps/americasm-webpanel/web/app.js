@@ -531,11 +531,51 @@
     badge.className = "badge " + (whitelisted ? "badge-warn" : "badge-ok");
   }
 
+  // #290: a banner on every page while this server runs behind the latest stable release; a
+  // quiet note when the check is off or failed before it ever succeeded.
+  function renderUpdate(update) {
+    const box = byId("update-banner");
+    if (!box) {
+      return;
+    }
+    box.textContent = "";
+    box.className = "update-banner hidden";
+    if (!update) {
+      return;
+    }
+    if (update.behind && update.latest) {
+      box.className = "update-banner";
+      box.appendChild(document.createTextNode(
+        "AmericasM " + String(update.latest) + " is out; this server runs " + String(update.running) + ". "));
+      const url = String(update.url || "");
+      if (url.indexOf("https://github.com/") === 0) {
+        const link = document.createElement("a");
+        link.href = url;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = "See the release";
+        box.appendChild(link);
+      }
+      return;
+    }
+    if (update.disabled || (update.last_error && !update.latest)) {
+      box.className = "update-banner quiet";
+      box.textContent = update.disabled
+        ? "Update check is off (update_check = false)."
+        : "Could not check for a newer AmericasM release: " + String(update.last_error);
+    }
+  }
+
   function renderStatus(status) {
     if (!status) {
       return;
     }
+    renderUpdate(status.update);
     byId("server-name").textContent = String(status.name || "AmericasM Dedicated Server");
+    const versionBadge = byId("version-badge");
+    if (versionBadge) {
+      versionBadge.textContent = status.version ? "v" + String(status.version) : "—";
+    }
     if (typeof status.whitelist_only === "boolean") {
       renderAccessMode(status.whitelist_only, status.whitelist_count);
     }

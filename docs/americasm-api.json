@@ -67615,6 +67615,7 @@
           "returns": "integer"
         }
       ],
+      "shared": [],
       "version": "2.0.0"
     },
     {
@@ -67740,6 +67741,7 @@
           "returns": "table[]"
         }
       ],
+      "shared": [],
       "version": "2.0.0"
     },
     {
@@ -67927,6 +67929,7 @@
           "returns": "table"
         }
       ],
+      "shared": [],
       "version": "2.0.0"
     },
     {
@@ -67982,6 +67985,7 @@
           "returns": "boolean"
         }
       ],
+      "shared": [],
       "version": "2.0.0"
     },
     {
@@ -69114,6 +69118,7 @@
           "returns": "boolean"
         }
       ],
+      "shared": [],
       "version": "3.1.0"
     },
     {
@@ -69717,6 +69722,7 @@
           "returns": "table"
         }
       ],
+      "shared": [],
       "version": "1.0.0"
     },
     {
@@ -70012,6 +70018,7 @@
           "returns": "boolean"
         }
       ],
+      "shared": [],
       "version": "2.0.0"
     },
     {
@@ -70207,6 +70214,7 @@
           "returns": "boolean, string"
         }
       ],
+      "shared": [],
       "version": "1.0.0"
     },
     {
@@ -70476,6 +70484,7 @@
           "returns": "integer"
         }
       ],
+      "shared": [],
       "version": "2.0.0"
     },
     {
@@ -70626,6 +70635,7 @@
       "description": "Emotes for any game mode: F5 opens a wheel of your favourites, /emotes the full list by category with search, where you can also change the wheel. Everyone nearby sees it.",
       "resource": "americasm-emotes",
       "server": [],
+      "shared": [],
       "version": "1.0.0"
     },
     {
@@ -70650,6 +70660,7 @@
           "returns": "string"
         }
       ],
+      "shared": [],
       "version": "2.0.0"
     },
     {
@@ -70873,6 +70884,7 @@
           "returns": "table"
         }
       ],
+      "shared": [],
       "version": "2.0.0"
     },
     {
@@ -71226,6 +71238,7 @@
           "returns": "table"
         }
       ],
+      "shared": [],
       "version": "2.0.0"
     },
     {
@@ -71399,6 +71412,7 @@
           "returns": "integer"
         }
       ],
+      "shared": [],
       "version": "2.0.0"
     },
     {
@@ -71830,6 +71844,7 @@
           "returns": "table"
         }
       ],
+      "shared": [],
       "version": "2.0.0"
     },
     {
@@ -72096,6 +72111,7 @@
           "returns": "table"
         }
       ],
+      "shared": [],
       "version": "1.0.0"
     },
     {
@@ -72136,6 +72152,7 @@
           "returns": "table?"
         }
       ],
+      "shared": [],
       "version": "1.0.0"
     },
     {
@@ -73177,6 +73194,7 @@
           "returns": "table"
         }
       ],
+      "shared": [],
       "version": "1.0.0"
     },
     {
@@ -73406,6 +73424,7 @@
           "returns": "boolean"
         }
       ],
+      "shared": [],
       "version": "2.0.0"
     },
     {
@@ -73474,6 +73493,7 @@
           "returns": "table"
         }
       ],
+      "shared": [],
       "version": "1.0.0"
     },
     {
@@ -73498,6 +73518,7 @@
       "description": "Stand-in for PolyZone: PolyZone, BoxZone, CircleZone, EntityZone and ComboZone with isPointInside, onPlayerInOut, onPointInOut, pause and destroy. Converted resources that import '@PolyZone/...' files get these instead.",
       "resource": "americasm-polyzone",
       "server": [],
+      "shared": [],
       "version": "1.0.0"
     },
     {
@@ -73717,6 +73738,7 @@
           "returns": "table[]"
         }
       ],
+      "shared": [],
       "version": "2.0.0"
     },
     {
@@ -73836,6 +73858,7 @@
           "returns": "table[]"
         }
       ],
+      "shared": [],
       "version": "2.0.0"
     },
     {
@@ -73959,6 +73982,7 @@
           "returns": "table"
         }
       ],
+      "shared": [],
       "version": "2.0.0"
     },
     {
@@ -74054,6 +74078,7 @@
           "returns": "table?"
         }
       ],
+      "shared": [],
       "version": "2.0.0"
     },
     {
@@ -74962,6 +74987,7 @@
       "description": "Stand-in for ox_target and qb-target: zones (sphere, box, poly), entity, model and global ped/vehicle/object/player options with canInteract, onSelect, events, commands, groups and items, on the americasm-lib Alt-key target menu. Scripts reach it as exports.ox_target and exports['qb-target'].",
       "resource": "americasm-target",
       "server": [],
+      "shared": [],
       "version": "1.0.0"
     },
     {
@@ -75054,6 +75080,7 @@
           "returns": "table"
         }
       ],
+      "shared": [],
       "version": "1.0.0"
     },
     {
@@ -75225,6 +75252,7 @@
           "returns": "table"
         }
       ],
+      "shared": [],
       "version": "2.0.0"
     },
     {
@@ -75526,6 +75554,7 @@
           "returns": "table"
         }
       ],
+      "shared": [],
       "version": "2.0.0"
     },
     {
@@ -75606,6 +75635,7 @@
       "description": "Weapon wheel for any game mode: hold Tab, point at a weapon or gadget, let go to draw it (or tap Tab and click). The centre puts your hands away. Lists only what you own, each with an icon.",
       "resource": "americasm-weaponwheel",
       "server": [],
+      "shared": [],
       "version": "1.0.0"
     },
     {
@@ -75695,6 +75725,7 @@
           "returns": "table"
         }
       ],
+      "shared": [],
       "version": "1.0.0"
     },
     {
@@ -75775,6 +75806,7 @@
           "returns": "table"
         }
       ],
+      "shared": [],
       "version": "0.1.0"
     },
     {
@@ -75897,6 +75929,7 @@
           "returns": "table"
         }
       ],
+      "shared": [],
       "version": "0.1.0"
     },
     {
@@ -77362,6 +77395,7 @@
           "returns": "boolean, string?"
         }
       ],
+      "shared": [],
       "version": "0.2.0"
     },
     {
@@ -77386,6 +77420,7 @@
           "returns": "integer"
         }
       ],
+      "shared": [],
       "version": "0.1.0"
     },
     {
@@ -77472,6 +77507,7 @@
           "returns": "boolean"
         }
       ],
+      "shared": [],
       "version": "0.1.0"
     },
     {
@@ -77693,6 +77729,7 @@
           "returns": "boolean"
         }
       ],
+      "shared": [],
       "version": "0.1.0"
     },
     {
@@ -78208,6 +78245,7 @@
           "returns": "table"
         }
       ],
+      "shared": [],
       "version": "0.1.0"
     },
     {
@@ -78348,6 +78386,7 @@
           "returns": "table?"
         }
       ],
+      "shared": [],
       "version": "0.1.0"
     },
     {
@@ -78372,6 +78411,7 @@
           "returns": "table"
         }
       ],
+      "shared": [],
       "version": "0.1.0"
     },
     {
@@ -78476,6 +78516,7 @@
           "returns": "boolean"
         }
       ],
+      "shared": [],
       "version": "0.1.0"
     },
     {
@@ -78596,6 +78637,7 @@
           "returns": "integer"
         }
       ],
+      "shared": [],
       "version": "0.1.0"
     },
     {
@@ -78644,6 +78686,7 @@
           "returns": "boolean"
         }
       ],
+      "shared": [],
       "version": "0.2.0"
     },
     {
@@ -78668,6 +78711,7 @@
           "returns": "table"
         }
       ],
+      "shared": [],
       "version": "0.1.0"
     },
     {
@@ -78722,6 +78766,7 @@
           "returns": "integer"
         }
       ],
+      "shared": [],
       "version": "0.1.0"
     },
     {
@@ -78992,6 +79037,7 @@
           "returns": "table?"
         }
       ],
+      "shared": [],
       "version": "0.1.0"
     }
   ],

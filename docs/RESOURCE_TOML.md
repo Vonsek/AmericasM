@@ -183,9 +183,15 @@ server = [
   { name = "balance", params = ["account: number"], returns = "number", description = "Current balance." },
 ]
 client = []
+shared = [
+  { name = "formatMoney", params = ["amount: number"], returns = "string", description = "Money as text." },
+]
 ```
 
-`name` is required; `returns` defaults to `any`.
+`name` is required; `returns` defaults to `any`. `shared` is for exports a shared script
+registers: each side runs its own copy of a shared script, so the export can be called on the
+server and on the client alike (each side calls its own copy). Editors and TypeScript list it on
+both sides; `americasm-api.json` keeps it under `shared`.
 
 ## `[typescript]`
 
