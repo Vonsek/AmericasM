@@ -341,6 +341,15 @@ local function canEnter(pid)
         sendState(pid)
         return false
     end
+    -- A player in a game mode round is in that round's world: building would pull them out.
+    local ok, round = false, nil
+    if type(GetStateBag) == "function" then
+        ok, round = pcall(GetStateBag, "player:" .. tostring(pid), "gamemode:round")
+    end
+    if ok and round ~= nil and round ~= false then
+        tell(pid, "Leave your game mode round first (Page Up or /leavegame).", "error")
+        return false
+    end
     return true
 end
 

@@ -756,6 +756,11 @@ function Kit.join(pid, modeId)
     if GetStateBag(bag(pid), "player:downed") == true or GetStateBag(bag(pid), "death:respawnPending") == true then
         return false, "Wait until you are back on your feet."
     end
+    -- A builder in Studio is in their own draft world: close the scene first.
+    local editing = GetStateBag(bag(pid), "studio:editing")
+    if editing ~= nil and editing ~= false then
+        return false, "Close your Studio scene first."
+    end
     local lobby
     for _, l in pairs(lobbies) do
         if l.modeId == modeId and (l.state == "waiting" or l.state == "countdown") and count(l.players) < mode.maxPlayers then
