@@ -7,6 +7,9 @@
 - **Version notices.** After you join, you get one notice when your client is older than the server (and one when you or the server run an experimental build), shown once in the world after the character creator. Joining is never blocked.
 - **Client outdated.** The "Client outdated" rejection now names the release you are running instead of a very old version.
 - **NUI page errors.** A page whose `<style>` `@import` fails now names the URL that failed (#301).
+- **Files with `@`, spaces or non-ASCII names.** NUI pages can now load such files.
+- **Missing files.** A resource that every client would load with missing files (over the per-resource file limit) is refused with a clear error instead of failing for each player.
+- **Signed resources with globs.** Signed resources that use globs or stream folders start again.
 - **Stuck story death screen after joining.** A player whose first character was swapped in before the world was ready could be stuck on the story's death screen. That character is now treated as the old one, so the death sequence is dropped.
 
 ## Server owners
@@ -16,6 +19,9 @@
 ## Resource developers
 
 - **Globs in `nui.files` and `stream.assets`.** `resource.toml` now accepts `*`, `**` and `{a,b}` patterns in the NUI file list and the stream asset list too, the same as in the script lists.
+- **File kinds and script order from `resource.toml`.** The client takes each file's kind and the script order from `resource.toml`, globs included. Stream globs skip scripts, executables and readmes like stream folders do.
+- **FiveM conversion.** `ui_page` and `loadscreen` accept `./` and backslash paths. A converted FiveM resource follows later `fxmanifest.lua` edits and rebuilt web files until you edit its `resource.toml`.
+- **Web panel.** Panel routes that change something now refuse the request (503) when the permission check cannot be reached. JSON escapes in panel keys and values are decoded, and duplicate action keys are rejected.
 - **Full `resource.toml` reference.** `docs/RESOURCE_TOML.md` lists every key.
 
 Everything from 3.6.2 is included.
