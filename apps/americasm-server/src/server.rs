@@ -9622,7 +9622,9 @@ impl Server {
         let mut affected = BTreeSet::new();
         let removed = if let Ok(ip) = target.parse::<IpAddr>() {
             for ban in self.bans.entries() {
-                if ban.ip.map(canonicalize_ip) == Some(canonicalize_ip(ip))
+                if ban
+                    .ip
+                    .is_some_and(|banned| crate::bans::same_ban_net(banned, ip))
                     && let Some(id) = &ban.identity_id
                 {
                     affected.insert(id.clone());

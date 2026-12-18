@@ -59,7 +59,7 @@ impl BanEntry {
 
 /// Whether `ip` falls under an address ban on `banned`: the same IPv4 address, or the same IPv6
 /// /64 (see [`BanEntry::matches`]).
-fn same_ban_net(banned: IpAddr, ip: IpAddr) -> bool {
+pub(crate) fn same_ban_net(banned: IpAddr, ip: IpAddr) -> bool {
     match (canonicalize_ip(banned), canonicalize_ip(ip)) {
         (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a) >> 64) == (u128::from(b) >> 64),
         (a, b) => a == b,
@@ -184,12 +184,12 @@ impl BanList {
         self.entries.len() < before
     }
 
-    /// Removes any ban matching `ip` (canonicalizing IPv4-mapped IPv6). Returns true if removed.
+    /// Removes any ban whose address is `ip`, or for IPv6 in the same /64 as `ip` (the reach of
+    /// an IPv6 address ban, see [`BanEntry::matches`]). Returns true if removed.
     pub fn unban_ip(&mut self, ip: IpAddr) -> bool {
-        let canon = canonicalize_ip(ip);
         let before = self.entries.len();
         self.entries
-            .retain(|e| e.ip.map(canonicalize_ip) != Some(canon));
+            .retain(|e| !e.ip.is_some_and(|banned| same_ban_net(banned, ip)));
         self.entries.len() < before
     }
 
@@ -562,6 +562,10 @@ mod tests {
         assert!(list.is_banned(Some("cta:anyone"), same_64, 200).is_some());
         assert!(list.is_banned(None, other_64, 200).is_none());
         assert_eq!(list.entries()[0].ip, Some(banned));
+        // Any address in the /64 lifts it; one outside does not.
+        assert!(!list.unban_ip(other_64));
+        assert!(list.unban_ip(same_64));
+        assert!(list.is_banned(None, banned, 200).is_none());
         // An IPv4 ban never matches an IPv6 peer and the other way round.
         let v4: IpAddr = "203.0.113.55".parse().unwrap();
         assert!(list.is_banned(None, v4, 200).is_none());
