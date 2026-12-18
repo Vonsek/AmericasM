@@ -462,6 +462,9 @@ fn on_guarded_native(regs: &mut americasm_hook::HookRegs, index: usize) {
             WATCHED.fetch_add(1, Ordering::Relaxed);
         }
     }
+    if is_story_death_step(g.name) {
+        note_story_death_step();
+    }
     // One line per different call, and not many per native: some come every frame.
     let key = crate::ability_probe::trace_key(index, running, &cells[..n], false);
     {
@@ -513,9 +516,25 @@ pub fn local_ref_needed(ped: usize) -> bool {
 }
 
 /// Tells the guard the script reference of the local player's character `ped`.
+/// A living character keeps its reference, so a different one read for the player means the
+/// character changed: the earlier one is kept as an old character, also when the change was not
+/// a swap the guard was told of.
 pub fn set_local_ref(ped: usize, cells: [u64; 2]) {
     if let Ok(mut r) = LOCAL_REF.lock() {
+        if r.1 != [0, 0] && r.1 != cells {
+            remember_old_ref(r.1);
+        }
         *r = (ped, cells);
+    }
+}
+
+/// Tells the guard the script reference of the player's character that a model swap is about to
+/// destroy. Read at the swap itself: when the swap came before the client tick had learned that
+/// reference (a swap before `world_ready`), the story script's death on the old character was
+/// taken for a call on someone else and ran (SixLife report on 3.6.2: `watch resurrect_ped`).
+pub fn note_old_player_ref(cells: [u64; 2]) {
+    if cells != [0, 0] {
+        remember_old_ref(cells);
     }
 }
 
@@ -672,6 +691,40 @@ pub fn ms_since_place_act() -> Option<u64> {
         0 => None,
         last => Some(guard_ms().saturating_sub(last)),
     }
+}
+
+/// When the story script last took a step of its death sequence ([`guard_ms`]; 0: never).
+static LAST_STORY_DEATH_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The story script's steps when it plays its protagonist's death: bring a character back, clear
+/// its tasks, fade the screen out, bring the player back at a place. Seen ~30 s after a model
+/// swap, also when the swap came long after `world_ready` (SixLife V0, 2026-12-18), whether or
+/// not the guard knew the character's reference.
+fn is_story_death_step(name: &str) -> bool {
+    is_respawn_native(name)
+        || matches!(
+            name,
+            "resurrect_ped" | "clear_ped_tasks_immediately" | "initiate_screen_fade_out"
+        )
+}
+
+fn note_story_death_step() {
+    LAST_STORY_DEATH_MS.store(guard_ms().max(1), Ordering::Relaxed);
+}
+
+/// True when the story script played (part of) its death sequence after the player's character
+/// was last swapped: the story lost its protagonist, so a death look now is the story's, not the
+/// player's. Ref-independent, so it holds when a reference was never read or the story's own
+/// handle differs from the one the client reads.
+pub fn story_death_since_swap() -> bool {
+    story_death_after_swap(
+        LAST_STORY_DEATH_MS.load(Ordering::Relaxed),
+        LAST_LOCAL_SWAP_MS.load(Ordering::Relaxed),
+    )
+}
+
+fn story_death_after_swap(death_ms: u64, swap_ms: u64) -> bool {
+    swap_ms != 0 && death_ms != 0 && death_ms >= swap_ms
 }
 
 /// True for the natives that bring the player back to life at a place: the story script's
@@ -1072,6 +1125,24 @@ mod tests {
         assert!(!names_old_player(&[old[0]]));
         forget_old_refs();
         assert!(!names_old_player(&[old[0], old[1]]));
+
+        // A swap before the tick read the first character's reference (before `world_ready`):
+        // the reference read at the swap itself is kept.
+        let first = [0x5555_6666_7777_8888, 0x2_0000_0000_0002];
+        note_local_swap();
+        note_old_player_ref(first);
+        note_old_player_ref([0, 0]);
+        assert!(names_old_player(&[first[0], first[1]]));
+        assert!(!names_old_player(&[0, 0]));
+
+        // A new reference read for the player without a swap the guard was told of: the earlier
+        // one is an old character too.
+        let a = [0x9999_aaaa_bbbb_cccc, 0x2_0000_0000_0003];
+        let b = [0xdddd_eeee_ffff_0000, 0x2_0000_0000_0004];
+        set_local_ref(0x20, a);
+        set_local_ref(0x30, b);
+        assert!(names_old_player(&[a[0], a[1]]));
+        forget_old_refs();
     }
 
     #[test]
@@ -1105,6 +1176,19 @@ mod tests {
         // Just after a model swap: the game already has a new character the tick hasn't seen.
         assert!(!story_call_spares_player(name, &at, 7, 9, (7, me), false));
         assert!(!story_call_spares_player(name, &at, 7, 0, (7, me), false));
+    }
+
+    #[test]
+    fn the_story_death_counts_only_after_a_swap() {
+        assert!(!story_death_after_swap(0, 0));
+        assert!(!story_death_after_swap(5_000, 0));
+        assert!(!story_death_after_swap(0, 5_000));
+        assert!(!story_death_after_swap(4_000, 5_000));
+        assert!(story_death_after_swap(35_900, 5_000));
+        assert!(is_story_death_step("resurrect_ped"));
+        assert!(is_story_death_step("initiate_screen_fade_out"));
+        assert!(is_story_death_step("network_resurrect_local_player_b"));
+        assert!(!is_story_death_step("set_clock_time"));
     }
 
     #[test]

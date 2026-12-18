@@ -399,9 +399,12 @@ pub unsafe fn tick(addrs: ScreenEffectAddrs, dead: bool, now: Instant) {
         log: EffectLog::default(),
     });
     // The story script's own death sequence on a living player (it lost its protagonist to a
-    // model swap): its red look is stopped for a while after its respawn try was dropped.
+    // model swap): its red look is stopped for a while after its respawn try was dropped, and
+    // for as long as the player lives once the story played its death after the last swap (the
+    // story keeps asking for the look; seen stuck on a player at 100 HP).
     let story_death = crate::story_guard::ms_since_story_respawn_try()
-        .is_some_and(|ms| ms < STORY_DEATH_CLEAR.as_millis() as u64);
+        .is_some_and(|ms| ms < STORY_DEATH_CLEAR.as_millis() as u64)
+        || (!dead && crate::story_guard::story_death_since_swap());
     let clear = st.window.step(dead, now) || story_death;
     let logging = log_enabled();
     if !clear && !logging {
