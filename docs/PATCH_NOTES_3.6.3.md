@@ -9,6 +9,10 @@
 - **NUI page errors.** A page whose `<style>` `@import` fails now names the URL that failed (#301).
 - **Stuck story death screen after joining.** A player whose first character was swapped in before the world was ready could be stuck on the story's death screen. That character is now treated as the old one, so the death sequence is dropped.
 
+## Server owners
+
+- **Server update notice.** The server checks once at startup and then every 24 hours whether a newer stable release is out. While it is behind, the console and log warn on every check and the admin panel shows a banner with the release link. The running version always shows in the panel. It only informs: the server never downloads or installs anything.
+
 ## Resource developers
 
 - **Globs in `nui.files` and `stream.assets`.** `resource.toml` now accepts `*`, `**` and `{a,b}` patterns in the NUI file list and the stream asset list too, the same as in the script lists.
