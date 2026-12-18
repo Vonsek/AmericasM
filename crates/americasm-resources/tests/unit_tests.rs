@@ -818,3 +818,23 @@ fn resource_toml_script_globs_are_expanded_on_every_load() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn resource_toml_nui_and_stream_globs_are_expanded() {
+    let root = std::env::temp_dir().join(format!("am_toml_glob_nui_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for f in ["ui/index.html", "ui/css/a.css", "ui/js/app.js", "stream/car.yft", "stream/car.ytd"] {
+        let p = root.join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "x").unwrap();
+    }
+    std::fs::write(
+        root.join("resource.toml"),
+        "[resource]\nname = \"globnui\"\n\n[nui]\npage = \"ui/index.html\"\nfiles = [\"ui/**/*.{html,css,js}\"]\n\n[stream]\nassets = [\"stream/*\"]\n",
+    )
+    .unwrap();
+    let b = americasm_resources::ResourceBundle::load_from_dir(&root).unwrap();
+    assert_eq!(b.manifest.nui.files, ["ui/css/a.css", "ui/index.html", "ui/js/app.js"]);
+    assert_eq!(b.manifest.stream.assets, ["stream/car.yft", "stream/car.ytd"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
