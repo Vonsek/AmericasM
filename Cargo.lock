@@ -35,7 +35,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "americasm-aob"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "memchr",
  "thiserror",
@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-api-docgen"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "americasm-resources",
  "americasm-scripting",
@@ -53,11 +53,11 @@ dependencies = [
 
 [[package]]
 name = "americasm-assetconv"
-version = "3.6.3"
+version = "3.6.4"
 
 [[package]]
 name = "americasm-bench"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "americasm-proto",
  "clap",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-browser"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "americasm-proto",
  "ed25519-dalek",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-cli"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "americasm-aob",
  "americasm-api-docgen",
@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-client-asi"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "americasm-aob",
  "americasm-browser",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-diag"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "blake3",
  "clap",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-hook"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "iced-x86",
  "thiserror",
@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-installer"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "americasm-browser",
  "americasm-proto",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-nui"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "americasm-proto",
  "americasm-resources",
@@ -164,7 +164,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-pcap"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "americasm-proto",
  "clap",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-proto"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -186,11 +186,11 @@ dependencies = [
 
 [[package]]
 name = "americasm-proxy"
-version = "3.6.3"
+version = "3.6.4"
 
 [[package]]
 name = "americasm-resources"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "blake3",
  "thiserror",
@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-script-cs"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "americasm-proto",
  "americasm-resources",
@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-script-js"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "americasm-proto",
  "americasm-resources",
@@ -220,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-script-lua"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "americasm-proto",
  "americasm-resources",
@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-script-node"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "americasm-proto",
  "americasm-resources",
@@ -243,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-script-wasm"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "americasm-proto",
  "americasm-resources",
@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-scripting"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "americasm-proto",
  "americasm-resources",
@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-server"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "americasm-browser",
  "americasm-proto",
@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-typescript"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "americasm-resources",
  "americasm-scripting",
@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-vfs"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "americasm-proto",
  "americasm-resources",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-voice"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "americasm-proto",
  "lewton",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-webpanel"
-version = "3.6.3"
+version = "3.6.4"
 dependencies = [
  "americasm-proto",
  "americasm-resources",
