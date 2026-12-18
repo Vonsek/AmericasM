@@ -10700,7 +10700,11 @@ fn run_script_tick_inner(paused: bool) {
                 if player_ready_now(&PlayerReadyInputs {
                     world_ready: rt.world_ready,
                     landing_pending: rt.landing_guard.is_some(),
-                    creator_pending: creator_open || rt.pending_open_creator,
+                    creator_pending: creator_holds_player_ready(
+                        creator_open,
+                        rt.pending_open_creator,
+                        creator_waits_for_server(&rt),
+                    ),
                     swap_pending: rt.world_sync.has_pending_local_model_swap(),
                     wanted_model,
                     ped_model: lp.ped_model,
@@ -14021,6 +14025,13 @@ fn creator_waits(deferred: Option<&BagValue>, active: Option<&BagValue>) -> bool
     matches!(deferred, Some(BagValue::Bool(true))) && !matches!(active, Some(BagValue::Bool(true)))
 }
 
+/// Whether the Creator keeps `americasm:playerReady` back: it is open, or about to open. A
+/// Creator the gamemode deferred and has not begun (`waits_for_server`) may never open for this
+/// player (asx-identity begins it only after its own flow), so it holds nothing.
+fn creator_holds_player_ready(open: bool, pending_open: bool, waits_for_server: bool) -> bool {
+    open || (pending_open && !waits_for_server)
+}
+
 /// The longest a server loading page waits for `americasm:playerReady` once the world is
 /// ready, unless a spawn hold keeps it up.
 const PLAYER_READY_LONGEST: Duration = Duration::from_secs(90);
@@ -14136,6 +14147,17 @@ mod tests {
             americasm_proto::AppearanceSetting::list_to_text(&parsed.settings),
             "4:700,5:-200,6:-200"
         );
+    }
+
+    #[test]
+    fn a_deferred_creator_not_begun_does_not_hold_player_ready() {
+        // Deferred by the gamemode and not begun: the player is in and gets playerReady.
+        assert!(!creator_holds_player_ready(false, true, true));
+        // About to open (not deferred, or begun by the server), or open: held.
+        assert!(creator_holds_player_ready(false, true, false));
+        assert!(creator_holds_player_ready(true, false, false));
+        assert!(creator_holds_player_ready(true, false, true));
+        assert!(!creator_holds_player_ready(false, false, false));
     }
 
     #[test]
