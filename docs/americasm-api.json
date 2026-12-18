@@ -7,6 +7,7 @@
     "pageGlobals": 1,
     "pageMessages": 6,
     "resources": 46,
+    "scriptGlobals": 4,
     "types": 21
   },
   "events": [
@@ -84871,6 +84872,385 @@
   ],
   "schemaRevision": 5,
   "schemaVersion": 1,
+  "scriptGlobals": [
+    {
+      "failureNotes": "Lua raises a Lua error (catch it with pcall). Node and client JavaScript throw an Error with the same message. A missing export is found when the call runs, so `typeof exports.res.name` is always 'function'.",
+      "failures": [
+        {
+          "behaviour": "error",
+          "message": "export target resource '<resource>' is not loaded",
+          "when": "the resource is not running (or has no VM on this side)"
+        },
+        {
+          "behaviour": "error",
+          "message": "export '<resource>:<name>' not found",
+          "when": "the resource is running but registered no export with that name"
+        },
+        {
+          "behaviour": "error",
+          "message": "export '<resource>:<name>' failed: <original error>",
+          "when": "the export raises an error"
+        },
+        {
+          "behaviour": "error",
+          "message": "re-entrant cross-resource export cycle calling '<resource>:<name>'",
+          "when": "the export calls back into a resource that is waiting on it"
+        }
+      ],
+      "forms": [
+        {
+          "example": "exports('price', function(item) return 100 end)",
+          "params": [
+            {
+              "description": "Export name. Registering a name again replaces the function.",
+              "name": "name",
+              "optional": false,
+              "type": "string"
+            },
+            {
+              "description": "Called with the caller's arguments; its results go back to the caller.",
+              "name": "fn",
+              "optional": false,
+              "type": "function"
+            }
+          ],
+          "returnValues": [],
+          "returns": "nil",
+          "role": "register",
+          "runtime": "lua",
+          "sides": [
+            "client",
+            "server"
+          ],
+          "usage": "exports(name, fn)"
+        },
+        {
+          "alternatives": [
+            "exports.resource.name(...)",
+            "exports.resource:name(...)",
+            "exports[resource]:name(...)"
+          ],
+          "description": "A caller in Lua gets every value the export returns (`return ok, n` gives both), as with a local call. Zero results give nothing. A Node export gives one value.",
+          "example": "local ok, balance = exports['asx-core']:AddMoney(src, 'cash', 10)",
+          "multipleResults": "values",
+          "params": [
+            {
+              "description": "Arguments for the export. Functions cannot cross to another resource.",
+              "name": "...",
+              "optional": true,
+              "type": "any"
+            }
+          ],
+          "returnValues": [
+            {
+              "description": "Every value the export returned.",
+              "name": "...",
+              "optional": true,
+              "type": "any",
+              "variadic": true
+            }
+          ],
+          "returns": "...",
+          "role": "call",
+          "runtime": "lua",
+          "sides": [
+            "client",
+            "server"
+          ],
+          "usage": "exports[resource].name(...)"
+        },
+        {
+          "example": "exports('price', (item) => 100);",
+          "params": [
+            {
+              "description": "Export name.",
+              "name": "name",
+              "optional": false,
+              "type": "string"
+            },
+            {
+              "description": "May be async: the caller gets what the promise settles to, or nil when it stays pending past a short wait.",
+              "name": "fn",
+              "optional": false,
+              "type": "function"
+            }
+          ],
+          "returnValues": [],
+          "returns": "nil",
+          "role": "register",
+          "runtime": "node",
+          "sides": [
+            "server"
+          ],
+          "usage": "exports(name, fn)"
+        },
+        {
+          "alternatives": [
+            "exports['resource'].name(...)"
+          ],
+          "description": "A Lua export with several results gives an array in Node (`const [ok, balance] = exports['asx-core'].AddMoney(...)`). Node exports return one value.",
+          "example": "const [ok, balance] = exports['asx-core'].AddMoney(source, 'cash', 10);",
+          "multipleResults": "array",
+          "params": [
+            {
+              "description": "Arguments for the export.",
+              "name": "...",
+              "optional": true,
+              "type": "any"
+            }
+          ],
+          "returnValues": [
+            {
+              "description": "No result gives undefined, one result that value, several results an array of all of them.",
+              "name": "result",
+              "optional": true,
+              "type": "any",
+              "variadic": false
+            }
+          ],
+          "returns": "any",
+          "role": "call",
+          "runtime": "node",
+          "sides": [
+            "server"
+          ],
+          "usage": "exports.resource.name(...)"
+        },
+        {
+          "example": "exports('price', (item) => 100);",
+          "params": [
+            {
+              "description": "Export name.",
+              "name": "name",
+              "optional": false,
+              "type": "string"
+            },
+            {
+              "description": "The function other client resources call.",
+              "name": "fn",
+              "optional": false,
+              "type": "function"
+            }
+          ],
+          "returnValues": [],
+          "returns": "nil",
+          "role": "register",
+          "runtime": "quickjs",
+          "sides": [
+            "client"
+          ],
+          "usage": "exports(name, fn)"
+        },
+        {
+          "alternatives": [
+            "exports['resource'].name(...)"
+          ],
+          "description": "Client JavaScript gets the results as server JavaScript does.",
+          "example": "const [ok, text] = exports.shop.describe(item);",
+          "multipleResults": "array",
+          "params": [
+            {
+              "description": "Arguments for the export.",
+              "name": "...",
+              "optional": true,
+              "type": "any"
+            }
+          ],
+          "returnValues": [
+            {
+              "description": "No result gives undefined, one result that value, several results an array of all of them.",
+              "name": "result",
+              "optional": true,
+              "type": "any",
+              "variadic": false
+            }
+          ],
+          "returns": "any",
+          "role": "call",
+          "runtime": "quickjs",
+          "sides": [
+            "client"
+          ],
+          "usage": "exports.resource.name(...)"
+        }
+      ],
+      "kind": "function",
+      "name": "exports",
+      "requires": null,
+      "runtimes": [
+        "lua",
+        "node",
+        "quickjs"
+      ],
+      "sides": [
+        "client",
+        "server"
+      ],
+      "summary": "Registers this resource's exports and calls those of other resources. An export belongs to one side: a server script calls server exports, a client script client exports; a shared script that registers one registers it on both sides, each with its own copy. Looking up `exports.res` or `exports.res.name` never fails: the lookup gives a function, and a missing resource or export raises an error when it is called (never nil)."
+    },
+    {
+      "forms": [
+        {
+          "example": "AddEventHandler('shop:buy', function(item) print(source, item) end)",
+          "returns": "integer?",
+          "role": "read",
+          "runtime": "lua",
+          "sides": [
+            "client",
+            "server"
+          ],
+          "usage": "source"
+        },
+        {
+          "example": "onNet('shop:buy', (item) => console.log(source, item));",
+          "returns": "integer?",
+          "role": "read",
+          "runtime": "node",
+          "sides": [
+            "server"
+          ],
+          "usage": "source"
+        },
+        {
+          "example": "on('shop:buy', () => console.log(source));",
+          "returns": "integer?",
+          "role": "read",
+          "runtime": "quickjs",
+          "sides": [
+            "client"
+          ],
+          "usage": "source"
+        }
+      ],
+      "kind": "value",
+      "name": "source",
+      "requires": null,
+      "runtimes": [
+        "lua",
+        "node",
+        "quickjs"
+      ],
+      "sides": [
+        "client",
+        "server"
+      ],
+      "summary": "The player behind the event or command being handled. In Lua it is set before each handler runs: the sender's server id for a network event, 0 for a local event. It keeps its last value after the handler returns and is nil before the first handler. In Node it is the sender's id inside a handler or command and null otherwise; in client JavaScript it is undefined outside handlers. Read it before the first `await`.",
+      "type": "integer"
+    },
+    {
+      "forms": [
+        {
+          "example": "local open = GlobalState.shopOpen",
+          "returns": "any",
+          "role": "read",
+          "runtime": "lua",
+          "sides": [
+            "client",
+            "server"
+          ],
+          "usage": "GlobalState.key"
+        },
+        {
+          "example": "GlobalState.shopOpen = true",
+          "returns": "nil",
+          "role": "write",
+          "runtime": "lua",
+          "sides": [
+            "client",
+            "server"
+          ],
+          "usage": "GlobalState.key = value"
+        }
+      ],
+      "kind": "table",
+      "name": "GlobalState",
+      "requires": null,
+      "runtimes": [
+        "lua"
+      ],
+      "sides": [
+        "client",
+        "server"
+      ],
+      "summary": "The global state bag. `GlobalState.key` reads a key and `GlobalState.key = value` writes it and replicates it, as GetStateBag('global', key) and SetStateBag('global', key, value, true) do. Only Lua has it: Node and client JavaScript do not define `GlobalState` (the type file americasm.d.ts declares it for plain TypeScript); they call GetStateBag and SetStateBag instead.",
+      "type": "AmericasmStateBag"
+    },
+    {
+      "forms": [
+        {
+          "example": "Citizen.CreateThread(function() Citizen.Wait(1000) end)",
+          "returns": "table",
+          "role": "read",
+          "runtime": "lua",
+          "sides": [
+            "client",
+            "server"
+          ],
+          "usage": "Citizen.CreateThread(fn)"
+        },
+        {
+          "example": "Citizen.trace('ready');",
+          "returns": "table",
+          "role": "read",
+          "runtime": "node",
+          "sides": [
+            "server"
+          ],
+          "usage": "Citizen.trace(text)"
+        },
+        {
+          "example": "Citizen.trace('ready');",
+          "returns": "table",
+          "role": "read",
+          "runtime": "quickjs",
+          "sides": [
+            "client"
+          ],
+          "usage": "Citizen.trace(text)"
+        }
+      ],
+      "kind": "table",
+      "members": {
+        "lua": [
+          "CreateThread",
+          "Wait",
+          "SetTimeout",
+          "InvokeNative (client)"
+        ],
+        "luaWithCompat": [
+          "Await",
+          "Trace",
+          "CreateThreadNow"
+        ],
+        "node": [
+          "trace",
+          "wait",
+          "setTick",
+          "clearTick"
+        ],
+        "quickjs": [
+          "trace",
+          "wait",
+          "setTick",
+          "clearTick",
+          "createThread"
+        ]
+      },
+      "name": "Citizen",
+      "requires": null,
+      "runtimes": [
+        "lua",
+        "node",
+        "quickjs"
+      ],
+      "sides": [
+        "client",
+        "server"
+      ],
+      "summary": "FiveM-style helper table. Lua: CreateThread, Wait and SetTimeout (the same functions as the globals), and InvokeNative on a client. americasm-compat-fivem adds Await, Trace and CreateThreadNow. Node: trace, wait, setTick and clearTick. Client JavaScript: trace, wait, setTick, clearTick and createThread.",
+      "type": "table"
+    }
+  ],
   "sdk": {
     "csharp": "https://github.com/Vonsek/AmericasM/tree/v3.6.0/dotnet/AmericasM.Runtime/API.g.cs",
     "lua": "https://github.com/Vonsek/AmericasM/tree/v3.6.0/sdk/americasm_natives.lua",

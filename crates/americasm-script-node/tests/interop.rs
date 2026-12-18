@@ -425,3 +425,62 @@ exports('lateFail', async () => { await Wait(50); throw new Error('too late'); }
     rt.unload_resource_with_host("items", &host).unwrap();
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Issues #308, #309 and #312: what Node gets for `exports`, `source`, `Citizen` and `GlobalState`,
+/// and what a call to a missing export or resource does (it throws), as `sdk.json` says.
+#[test]
+fn node_exports_global_throws_for_missing_targets_and_has_no_global_state() {
+    let Some(node) = node_or_skip() else { return };
+    let root = std::env::temp_dir().join(format!("americasm_node_glob_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let bank = make_resource(
+        &root.join("bank"),
+        "bank",
+        &[("server/main.lua", "exports('pair', function(a) return true, a * 2 end)")],
+        &["server/main.lua"],
+    );
+    let shop = make_resource(
+        &root.join("shop"),
+        "shop",
+        &[(
+            "server/main.js",
+            r#"
+exports('globals', () => [typeof GlobalState, typeof Citizen.trace, String(source), typeof exports]);
+exports('pair', () => exports.bank.pair(21));
+const message = (fn) => { try { fn(); return 'no error'; } catch (e) { return e.message; } };
+exports('missingExport', () => message(() => exports.bank.nope()));
+exports('missingResource', () => message(() => exports.ghost.fn()));
+"#,
+        )],
+        &["server/main.js"],
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    rt.set_node_loader(Some(Arc::new(NodeLoader { node })));
+    rt.load_resource(&bank, &host).unwrap();
+    rt.load_resource(&shop, &host)
+        .unwrap_or_else(|e| panic!("load: {e}"));
+    assert_eq!(
+        rt.call_export("shop", "globals", vec![], &host).unwrap(),
+        ScriptValue::Array(vec![s("undefined"), s("function"), s("null"), s("function")])
+    );
+    // Two Lua results reach Node as an array.
+    assert_eq!(
+        rt.call_export("shop", "pair", vec![], &host).unwrap(),
+        ScriptValue::Array(vec![ScriptValue::Bool(true), ScriptValue::Int(42)])
+    );
+    let ScriptValue::Str(e) = rt.call_export("shop", "missingExport", vec![], &host).unwrap()
+    else {
+        panic!("no message")
+    };
+    assert!(e.contains("export 'bank:nope' not found"), "{e}");
+    let ScriptValue::Str(e) = rt.call_export("shop", "missingResource", vec![], &host).unwrap()
+    else {
+        panic!("no message")
+    };
+    assert!(
+        e.contains("export target resource 'ghost' is not loaded"),
+        "{e}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
