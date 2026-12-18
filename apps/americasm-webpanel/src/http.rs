@@ -846,24 +846,25 @@ mod tests {
 
     #[test]
     fn upstream_request_rejects_crlf_injection_in_request_line_and_bearer() {
-        assert!(
-            upstream_http_request("http://127.0.0.1:9", 9, "GET\r\nX-Inj: 1", "/", None, None)
-                .is_err()
-        );
-        assert!(
-            upstream_http_request("http://127.0.0.1:9", 9, "GET", "/a\r\nX-Inj: 1", None, None)
-                .is_err()
-        );
-        assert!(
-            upstream_http_request(
-                "http://127.0.0.1:9",
-                9,
-                "GET",
-                "/",
-                Some("tok\r\nX-Inj: 1"),
-                None
-            )
-            .is_err()
-        );
+        let cases = [
+            ("GET\r\nX-Inj: 1", "/", None),
+            ("GET", "/a\r\nX-Inj: 1", None),
+            ("GET", "/", Some("tok\r\nX-Inj: 1")),
+            ("GET /", "/", None),
+            ("GET", "/has space", None),
+            ("GET", "/del\x7f", None),
+            ("GET", "/nul\0", None),
+            ("GET", "/", Some("tok\x7f")),
+            ("GET", "/", Some("tok\0")),
+        ];
+        for (method, path, bearer) in cases {
+            let err = upstream_http_request("http://127.0.0.1:9", 9, method, path, bearer, None)
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "expected InvalidInput for ({method:?}, {path:?}, {bearer:?}), got {err:?}"
+            );
+        }
     }
 }
