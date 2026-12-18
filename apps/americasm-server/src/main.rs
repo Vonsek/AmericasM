@@ -458,6 +458,7 @@ fn run_server() -> std::result::Result<(), String> {
         server.config().onesync_population_mode,
     );
     let summary_card = with_prerelease_warning(summary_card, env!("CARGO_PKG_VERSION"));
+    americasm_server::update_check::start(server.config().update_check);
     if let Some(warning) = americasm_proto::prerelease_warning(env!("CARGO_PKG_VERSION")) {
         tracing::warn!(version = env!("CARGO_PKG_VERSION"), "{warning}");
     }

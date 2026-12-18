@@ -415,6 +415,10 @@ visibility = "public"
 # Optional custom masterlist URL override (uncomment to override visibility default):
 # masterlist_url = "https://americasm.tech"
 
+# Check GitHub once a day for a newer stable AmericasM release and warn in the console and
+# the admin panel while this server is behind (it never downloads anything):
+# update_check = true
+
 # Optional explicit public ip:port advertised to the masterlist:
 # public_endpoint = "203.0.113.10:30120"
 
@@ -908,6 +912,9 @@ pub fn render_server_toml_from_config(cfg: &ServerConfig) -> String {
     }
     if let Some(ep) = &cfg.public_endpoint {
         visibility_extras.push_str(&format!("public_endpoint = \"{}\"\n", escape_toml_str(ep)));
+    }
+    if !cfg.update_check {
+        visibility_extras.push_str("update_check = false\n");
     }
 
     format!(
@@ -1580,6 +1587,7 @@ pub(crate) const KNOWN_SERVER_TOML_KEYS: &[&str] = &[
     "rcon_allow_remote",
     "masterlist_url",
     "sv_masterlist",
+    "update_check",
     "public_endpoint",
     "sv_endpoint",
     "tags",
@@ -2764,6 +2772,8 @@ pub struct ServerConfig {
     pub config_path: Option<PathBuf>,
     /// Optional HTTP masterlist base URL (e.g. `"http://127.0.0.1:30130"`).
     pub masterlist_url: Option<String>,
+    /// Check GitHub for a newer stable release at startup and daily (#290); default on.
+    pub update_check: bool,
     /// Public `host:port` endpoint advertised to masterlist (defaults to `bind`).
     pub public_endpoint: Option<String>,
     /// Server discovery tags (e.g. `["freeroam", "high"]`).
@@ -3042,6 +3052,7 @@ impl Default for ServerConfig {
             web_panel_bind: None,
             config_path: None,
             masterlist_url: None,
+            update_check: true,
             public_endpoint: None,
             tags: Vec::new(),
             icon_url: None,
@@ -3577,6 +3588,11 @@ impl ServerConfig {
                 "rcon_allow_remote" => {
                     if let Some(b) = parse_bool(unquoted) {
                         cfg.rcon_allow_remote = b;
+                    }
+                }
+                "update_check" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.update_check = b;
                     }
                 }
                 "asset_http_bind" | "sv_asset_http_bind" => {
@@ -4892,6 +4908,21 @@ disabled_resources = ["americasm-economy"]
 
         let _ = fs::remove_file(&cfg_path);
         let _ = fs::remove_dir(&tmp_dir);
+    }
+
+    #[test]
+    fn update_check_is_on_by_default_and_survives_a_rewrite_when_off() {
+        assert!(ServerConfig::default().update_check);
+        let dir = std::env::temp_dir().join(format!("am-update-check-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("server.toml");
+        fs::write(&path, "name = \"X\"\nupdate_check = false\n").unwrap();
+        let cfg = ServerConfig::load(&path).expect("load");
+        assert!(!cfg.update_check);
+        let rendered = render_server_toml_from_config(&cfg);
+        fs::write(&path, &rendered).unwrap();
+        assert!(!ServerConfig::load(&path).expect("reload").update_check);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
