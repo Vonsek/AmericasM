@@ -857,3 +857,14 @@ fn bundle_over_the_client_file_limit_is_refused_with_a_clear_error() {
     assert!(err.to_string().contains("split it"), "{err}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn resource_names_that_are_windows_device_names_are_rejected() {
+    use americasm_resources::validate_resource_name;
+    for bad in ["CON", "con", "Prn", "aux", "NUL", "com1", "COM9", "lpt1", "Lpt9"] {
+        assert!(validate_resource_name(bad).is_err(), "{bad:?}");
+    }
+    for good in ["console", "con-test", "com0", "com10", "lpt", "nul_mod"] {
+        assert!(validate_resource_name(good).is_ok(), "{good:?}");
+    }
+}
