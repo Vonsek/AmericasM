@@ -608,6 +608,9 @@ end
 -- 0 means none, so a 0-based GTA V drawable d becomes d + 1.
 
 Compat.APPEARANCE_EVENT = "americasm-compat:appearance"
+-- A client script brought the local player back (`NetworkResurrectLocalPlayer`, the ambulance
+-- job pattern): the server revives them, since it owns the downed state.
+Compat.RESURRECT_EVENT = "americasm-compat:resurrect"
 
 local componentSlots = { [2] = "hair", [4] = "pants", [6] = "shoes", [7] = "accessories", [11] = "top" }
 local headOverlaySlots = { [1] = "beard", [2] = "eyebrows" }

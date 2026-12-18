@@ -1250,6 +1250,14 @@ function Compat.IsScreenFadingIn()
     return fade.to <= 0.0 and a > 0.0
 end
 
+--- `NetworkResurrectLocalPlayer(x, y, z, heading, ...)`: ambulance scripts call it on the client
+--- after the server decided to revive the player. The server owns the downed state (a local
+--- revive alone is undone by it), so this asks the server to revive the player where they are
+--- (see amcompat_client_revive on the server).
+function Compat.NetworkResurrectLocalPlayer()
+    Compat.TriggerServerEvent(Compat.RESURRECT_EVENT)
+end
+
 -- Register non-destructive client global aliases for Compat.InstallGlobals()
 Compat._registerSideInstaller(function(installIfMissing)
     local added = {}
@@ -1268,6 +1276,7 @@ Compat._registerSideInstaller(function(installIfMissing)
         { "SetPedArmour", Compat.SetPedArmour },
         { "AddArmourToPed", Compat.AddArmourToPed },
         { "IsEntityDead", Compat.IsEntityDead },
+        { "NetworkResurrectLocalPlayer", Compat.NetworkResurrectLocalPlayer },
         { "IsPedDeadOrDying", Compat.IsPedDeadOrDying },
         { "IsPedFatallyInjured", Compat.IsPedDeadOrDying },
         { "IsPlayerDead", Compat.IsPlayerDead },
