@@ -11,6 +11,7 @@
 pub mod appdata;
 pub mod bug_report;
 pub mod crash_bundle;
+pub mod crash_id;
 pub mod deeplink;
 pub mod delta_patch;
 pub mod game_dir;
@@ -24,6 +25,7 @@ pub mod nat_probe;
 pub mod player_id;
 pub mod prefetch;
 pub mod program;
+pub mod session_health;
 pub mod update_health;
 pub mod updater;
 pub mod winhttp;
