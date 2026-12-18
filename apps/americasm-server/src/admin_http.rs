@@ -5257,6 +5257,25 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
           </div>
         </section>
         <section class="card">
+          <div class="card-h"><h2>Restart schedule</h2><button id="local-schedule-refresh" type="button" class="btn btn-sm">Refresh schedule</button></div>
+          <p id="local-schedule-current" class="muted" role="status">Waiting for schedule status.</p>
+          <p id="local-schedule-detail" class="muted"></p>
+          <form id="local-schedule-form" autocomplete="off" class="stack">
+            <div class="grid2">
+              <label class="field"><span>Mode</span><select id="local-schedule-mode" class="input"><option value="once">One-time restart</option><option value="repeat">Recurring restart</option></select></label>
+              <label class="field"><span id="local-schedule-delay-label">Delay (seconds)</span><input id="local-schedule-delay" type="number" class="input" min="3" max="604800" step="1" value="300" required></label>
+            </div>
+            <label class="field"><span>Player warning times (seconds before restart, comma separated)</span><input id="local-schedule-countdown" class="input" value="300,60,30,10" maxlength="128" required></label>
+            <label class="field"><span>Reason</span><input id="local-schedule-reason" class="input" maxlength="200" value="Scheduled maintenance" required></label>
+            <p class="muted">A one-time restart applies to this process. A saved recurring policy resumes on boot. Cancel disables the saved schedule as well.</p>
+            <div class="actions">
+              <button id="local-schedule-submit" type="submit" class="btn btn-danger" disabled>Review restart schedule</button>
+              <button id="local-schedule-cancel" type="button" class="btn" disabled>Cancel schedule</button>
+            </div>
+          </form>
+          <p id="local-schedule-result" class="msg" role="status"></p>
+        </section>
+        <section class="card">
           <div class="card-h"><h2>Performance (resmon) &amp; Hot-Reload</h2><label class="check" title="Restart a resource by itself when one of its files is saved"><input id="hr-toggle" type="checkbox" disabled> Reload on save</label></div>
           <div class="table-wrap">
             <table>
@@ -5819,6 +5838,168 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   }
   // End local benchmark viewer.
   wireBenchmarkReport();
+
+  function localScheduleBody(mode, delay, rawWarnings, reason) {
+    if (mode === "cancel") { return {cancel: true}; }
+    if (mode !== "once" && mode !== "repeat") { throw new Error("Choose a restart mode."); }
+    const oneTime = mode === "once";
+    if (!Number.isInteger(delay) || delay < (oneTime ? 3 : 1) || delay > (oneTime ? 604800 : 10080)) {
+      throw new Error(oneTime ? "Enter 3–604800 seconds." : "Enter 1–10080 minutes.");
+    }
+    const raw = rawWarnings.split(",").map(value => value.trim());
+    if (raw.length > 16 || raw.some(value => !/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 604800)) {
+      throw new Error("Enter up to 16 comma-separated warning times, each 1–604800 seconds.");
+    }
+    const delaySeconds = oneTime ? delay : delay * 60;
+    const warnings = Array.from(new Set(raw.map(Number).filter(value => value <= delaySeconds))).sort((a, b) => b - a);
+    if (!warnings.length) { warnings.push(Math.min(delaySeconds, 30)); }
+    const text = reason.trim();
+    if (!text || /[\u0000-\u001f\u007f-\u009f]/.test(text) || new TextEncoder().encode(text).length > 200) {
+      throw new Error("Enter a single-line reason of 1–200 UTF-8 bytes.");
+    }
+    const body = {enabled: true};
+    body[oneTime ? "in_secs" : "interval_mins"] = delay;
+    body.countdown_secs = warnings;
+    body.reason = text;
+    return body;
+  }
+  function localScheduleState(data) {
+    if (!data || typeof data.enabled !== "boolean" || typeof data.reason !== "string" ||
+      !Array.isArray(data.countdown_secs) || data.countdown_secs.some(n => !Number.isInteger(n) || n < 1)) { return null; }
+    const once = data.in_secs !== undefined;
+    const repeat = data.interval_mins !== undefined;
+    if (once === repeat || (once && (!Number.isInteger(data.in_secs) || data.in_secs < 3 || data.in_secs > 604800)) ||
+      (repeat && (!Number.isInteger(data.interval_mins) || data.interval_mins < 1 || data.interval_mins > 10080))) { return null; }
+    const noTimer = data.remaining_secs === null && data.next_restart_unix_secs === null;
+    if (!noTimer && (!Number.isInteger(data.remaining_secs) || data.remaining_secs < 0 ||
+      !Number.isSafeInteger(data.next_restart_unix_secs) || data.next_restart_unix_secs < 0)) { return null; }
+    if (!data.enabled && (!noTimer || once)) { return null; }
+    return {mode: !data.enabled ? "off" : noTimer ? "unarmed" : once ? "once" : "repeat",
+      delay: once ? data.in_secs : data.interval_mins, reason: data.reason,
+      warnings: data.countdown_secs, remaining: data.remaining_secs, next: data.next_restart_unix_secs};
+  }
+  function sameLocalSchedule(a, b) {
+    const previous = localScheduleState(a), current = localScheduleState(b);
+    if (!previous || !current || previous.mode !== current.mode || previous.delay !== current.delay ||
+      previous.reason !== current.reason || previous.warnings.join(",") !== current.warnings.join(",")) { return false; }
+    return previous.next === null ? current.next === null : current.next !== null && Math.abs(previous.next - current.next) <= 2;
+  }
+  async function executeLocalSchedule(payload, previous, confirm, request, isCurrent) {
+    let message;
+    if (payload.cancel) {
+      message = "Cancel the current restart and disable the saved schedule?";
+    } else {
+      const timing = payload.in_secs !== undefined ? "in " + payload.in_secs + " seconds" : "every " + payload.interval_mins + " minutes";
+      message = "Schedule a server restart " + timing + "? This replaces the current restart.\nReason: " + payload.reason +
+        "\nPlayer warnings (seconds before): " + payload.countdown_secs.join(", ");
+    }
+    if (!confirm(message)) { return {kind: "cancelled"}; }
+    const latest = await request("GET", "/v1/schedule");
+    if (!isCurrent()) { return {kind: "stale"}; }
+    if (!latest.ok) { return {kind: "result", stage: "check", result: latest}; }
+    if (!sameLocalSchedule(previous, latest.data)) { return {kind: "stale"}; }
+    return {kind: "result", stage: "write", result: await request("POST", "/v1/schedule", payload)};
+  }
+  function wireLocalSchedule() {
+    let schedule = null;
+    let session = "";
+    let loading = false;
+    let writing = false;
+    const current = el("local-schedule-current");
+    const detail = el("local-schedule-detail");
+    const result = el("local-schedule-result");
+    const submit = el("local-schedule-submit");
+    const cancel = el("local-schedule-cancel");
+    const mode = el("local-schedule-mode");
+    const delay = el("local-schedule-delay");
+    const refreshButton = el("local-schedule-refresh");
+    function controls() {
+      const available = !!schedule && !!token && session === token && !loading && !writing;
+      submit.disabled = !available;
+      cancel.disabled = !available || !schedule.enabled;
+      refreshButton.disabled = loading || writing;
+    }
+    function updateMode() {
+      const once = mode.value === "once";
+      el("local-schedule-delay-label").textContent = once ? "Delay (seconds)" : "Interval (minutes)";
+      delay.min = once ? "3" : "1";
+      delay.max = once ? "604800" : "10080";
+      delay.value = once ? "300" : "360";
+    }
+    mode.addEventListener("change", updateMode);
+    function render(data) {
+      const state = localScheduleState(data);
+      schedule = state ? data : null;
+      if (!state) {
+        current.textContent = "Schedule status unavailable.";
+        detail.textContent = "";
+      } else if (state.mode === "off") {
+        current.textContent = "No restart scheduled.";
+        detail.textContent = "";
+      } else if (state.mode === "unarmed") {
+        current.textContent = "Schedule enabled, but server reports no active timer.";
+        detail.textContent = state.reason;
+      } else {
+        current.textContent = (state.mode === "once" ? "One-time restart" : "Recurring every " + state.delay + " min") +
+          " · " + new Date(state.next * 1000).toLocaleString() + " (" + state.remaining + " s remaining at last poll)";
+        detail.textContent = state.reason + " · warnings: " + state.warnings.join(", ") + " s";
+      }
+      controls();
+    }
+    async function load() {
+      if (!token || el("panel-main").classList.contains("hidden")) {
+        schedule = null; session = ""; controls(); return;
+      }
+      if (loading || writing) { return; }
+      const activeToken = token;
+      if (session !== activeToken) { schedule = null; result.textContent = ""; }
+      session = activeToken;
+      loading = true; controls();
+      try {
+        const response = await api("GET", "/v1/schedule");
+        if (token !== activeToken) { return; }
+        if (response.ok) { render(response.data); }
+        else { render(null); current.textContent = describe(response); }
+      } finally { loading = false; controls(); }
+    }
+    async function save(cancelRequested) {
+      if (!schedule || token !== session || loading || writing) { return; }
+      let payload;
+      try {
+        payload = localScheduleBody(cancelRequested ? "cancel" : mode.value, delay.valueAsNumber,
+          el("local-schedule-countdown").value, el("local-schedule-reason").value);
+      } catch (error) { setMsg(result, error.message, "err"); return; }
+      const activeToken = token;
+      writing = true; controls();
+      try {
+        const outcome = await executeLocalSchedule(payload, schedule, message => window.confirm(message), api,
+          () => token === activeToken && !el("panel-main").classList.contains("hidden"));
+        if (token !== activeToken) { schedule = null; return; }
+        if (outcome.kind === "cancelled") { setMsg(result, "Action cancelled.", ""); }
+        else if (outcome.kind === "stale") { setMsg(result, "Schedule or session changed. Check the latest status and review again.", "err"); }
+        else {
+          const response = outcome.result;
+          const state = localScheduleState(response.data);
+          if (outcome.stage === "write" && response.ok && state && (payload.cancel ? state.mode === "off" :
+            state.mode === (payload.in_secs !== undefined ? "once" : "repeat"))) {
+            render(response.data);
+            setMsg(result, payload.cancel ? "Server confirmed schedule cancellation." : "Server confirmed the restart schedule.", "ok");
+          } else if (response.data && response.data.requires_approval === true) {
+            setMsg(result, "Dual approval is required by server policy. Action was blocked.", "err");
+          } else if (outcome.stage === "write" && (response.status === 0 || response.ok)) {
+            setMsg(result, "Schedule result is unknown. Check the current schedule before retrying.", "err");
+          } else {
+            setMsg(result, (outcome.stage === "check" ? "Could not recheck schedule: " : "Schedule change rejected: ") + describe(response), "err");
+          }
+        }
+      } finally { writing = false; controls(); load(); }
+    }
+    el("local-schedule-form").addEventListener("submit", function (event) { event.preventDefault(); save(false); });
+    cancel.addEventListener("click", function () { save(true); });
+    refreshButton.addEventListener("click", load);
+    setInterval(load, 5000);
+  }
+  wireLocalSchedule();
 
   function playerPlotPoints(players, width, height) {
     const valid = players.filter(p => Array.isArray(p.pos) && p.pos.length === 3 && p.pos.every(Number.isFinite));
