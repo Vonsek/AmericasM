@@ -4365,6 +4365,27 @@ fn settings(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         rr.right() - bl + 10.0,
     );
     y += rr.h + 10.0;
+    let rr = R::new(x, y, w, 84.0);
+    row_card(g, rr);
+    let bl = button_rtl(
+        st,
+        g,
+        Id::ShowSetupGuide,
+        rr.right() - 20.0,
+        rr.cy() - 20.0,
+        40.0,
+        "Setup guide",
+        Some(Icon::Check),
+        BtnKind::Secondary,
+    );
+    row_text(
+        g,
+        rr,
+        "Setup guide",
+        "Re-open the 3-step setup checklist on the Home screen.",
+        rr.right() - bl + 10.0,
+    );
+    y += rr.h + 10.0;
     // Report a bug: one line, sent with the game's logs (anonymised). The game's pause menu
     // and `bug <text>` in F8 do the same with a screenshot.
     let rr = R::new(x, y, w, 140.0);
@@ -4410,27 +4431,6 @@ fn settings(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         None,
     );
     st.bug_note = tb;
-    y += rr.h + 10.0;
-    let rr = R::new(x, y, w, 84.0);
-    row_card(g, rr);
-    let bl = button_rtl(
-        st,
-        g,
-        Id::ShowSetupGuide,
-        rr.right() - 20.0,
-        rr.cy() - 20.0,
-        40.0,
-        "Setup guide",
-        Some(Icon::Check),
-        BtnKind::Secondary,
-    );
-    row_text(
-        g,
-        rr,
-        "Setup guide",
-        "Re-open the 3-step setup checklist on the Home screen.",
-        rr.right() - bl + 10.0,
-    );
     y += rr.h + 28.0;
     g.text(
         "Singleplayer saves are never touched by AmericasM. Multiplayer data lives in its own folder.",
