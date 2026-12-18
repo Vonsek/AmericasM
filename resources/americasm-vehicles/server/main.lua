@@ -449,6 +449,10 @@ RegisterCommand("dv", function(src, args)
     if pid == nil then
         return
     end
+    if not lib.throttle("vehicles:dv", pid, 3, 5) then
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Vehicles", "[DENIED] Slow down.")
+        return
+    end
     local vid
     if args and args[1] ~= nil then
         vid = parseFiniteInt(args[1], 1, 2147483647)
