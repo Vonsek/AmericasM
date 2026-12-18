@@ -253,3 +253,11 @@ do
     Test.assertEq(r.noVehicle, 0, "no vehicle reads 0")
     Test.assertEq(r.text, 5, "VC_SPORT_CLASSIC is 5")
 end
+
+-- SetPedCoordsKeepVehicle moves the vehicle a character sits in, else the character.
+do
+    local m = Test.callClientExport("americasm-compat-fivem", "CallCompat", "KeepVehicleProbe")
+    Test.assertEq(m[1][1], 0x100005, "a seated character's vehicle moves")
+    Test.assertEq(m[1][4], 3.0, "to the given coordinates")
+    Test.assertEq(m[2][1], 8, "a character on foot moves alone")
+end

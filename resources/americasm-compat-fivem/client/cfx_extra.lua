@@ -707,6 +707,43 @@ Compat._registerSideInstaller(function(installIfMissing)
     return added
 end)
 
+--- `SetPedCoordsKeepVehicle(ped, x, y, z)`: a character in a vehicle moves with the vehicle;
+--- one on foot moves alone. `n` holds vehicleOf(ped) and setCoords(entity, x, y, z).
+function Compat.MakeSetPedCoordsKeepVehicle(n)
+    return function(ped, x, y, z)
+        local veh = n.vehicleOf(ped)
+        local target = (veh ~= nil and veh ~= 0 and veh ~= false) and veh or ped
+        return n.setCoords(target, x, y, z)
+    end
+end
+
+Compat._registerSideInstaller(function(installIfMissing)
+    local fn = Compat.MakeSetPedCoordsKeepVehicle({
+        vehicleOf = function(ped)
+            return type(GetVehiclePedIsIn) == "function" and GetVehiclePedIsIn(ped, false) or 0
+        end,
+        setCoords = function(e, x, y, z)
+            if type(SetEntityCoords) == "function" then
+                return SetEntityCoords(e, x, y, z, false, false, false, false)
+            end
+        end,
+    })
+    return installIfMissing("SetPedCoordsKeepVehicle", fn) and { "SetPedCoordsKeepVehicle" } or {}
+end)
+
+--- Test hook: who SetPedCoordsKeepVehicle moves, on foot and in a vehicle.
+function Compat.KeepVehicleProbe()
+    local moved = {}
+    local seats = { [7] = 0x100005 }
+    local set = Compat.MakeSetPedCoordsKeepVehicle({
+        vehicleOf = function(ped) return seats[ped] or 0 end,
+        setCoords = function(e, x, y, z) moved[#moved + 1] = { e, x, y, z } end,
+    })
+    set(7, 1.0, 2.0, 3.0)
+    set(8, 4.0, 5.0, 6.0)
+    return moved
+end
+
 --- Test hook: classes with fake game checks (key 14 is a boat, 21 a train).
 function Compat.VehicleClassProbe()
     local saved = Compat.DataVehicles
