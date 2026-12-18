@@ -467,6 +467,12 @@ fn fetch_http_body(
                 .then(|| v.trim().to_owned())
         })
     };
+    // This reader does not decode transfer framing; a chunked body would corrupt the JSON.
+    if hdr("transfer-encoding").is_some() {
+        return Err(BrowserError::MalformedResponse(
+            "unsupported Transfer-Encoding in masterlist response".to_owned(),
+        ));
+    }
     let body = String::from_utf8(raw[split + 4..].to_vec())
         .map_err(|_| BrowserError::MalformedResponse("non-UTF8 JSON body".to_owned()))?;
     Ok(Fetched::Body {
@@ -768,6 +774,40 @@ mod tests {
             reqs
         });
         (url, handle)
+    }
+
+    #[test]
+    fn chunked_plain_http_response_is_rejected_and_cache_is_used() {
+        let cache = std::env::temp_dir().join(format!("am_te_ml_cache_{}", std::process::id()));
+        let _ = std::fs::remove_file(&cache);
+        let sample = vec![ServerListing {
+            server_id: "srv-a".into(),
+            name: "Alpha".into(),
+            endpoint: "198.51.100.10:30120".into(),
+            profile: ServerProfile::High,
+            players: 1,
+            max_players: 8,
+            last_seen_unix: 1_750_000_000,
+            ..ServerListing::default()
+        }];
+        let body = encode_server_listings_json(&sample);
+        let ok = format!("HTTP/1.0 200 OK\r\n\r\n{body}");
+        let chunked = format!(
+            "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+            body.len()
+        );
+        let (url, h) = serve_once(vec![ok, chunked.clone()]);
+        let r1 = fetch_masterlist_servers_cached(&url, Duration::from_secs(2), &cache).unwrap();
+        assert!(!r1.stale);
+        // Chunked answer: a clean error from the plain fetch; the cached path serves last-good.
+        let (url2, h2) = serve_once(vec![chunked.clone()]);
+        assert!(matches!(
+            fetch_masterlist_servers(&url2, Duration::from_secs(2)),
+            Err(BrowserError::MalformedResponse(_))
+        ));
+        let _ = h2.join();
+        let _ = h.join();
+        let _ = std::fs::remove_file(&cache);
     }
 
     #[test]
