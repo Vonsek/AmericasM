@@ -5168,6 +5168,7 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
     <main id="panel-main" class="hidden">
       <nav class="tabbar" role="tablist" aria-label="Panel sections">
         <button type="button" class="tab-btn active" role="tab" aria-selected="true" aria-controls="tab-overview" data-tab="overview">Overview &amp; Resmon</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-players" data-tab="players">Players &amp; History</button>
         <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-onesync" data-tab="onesync">OneSync Infinity</button>
         <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-anticheat" data-tab="anticheat">Anti-Cheat v2 &amp; Backups</button>
       </nav>
@@ -5180,6 +5181,11 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
           <div class="kpi"><div class="kpi-l">Entities</div><div id="k-ent" class="kpi-v">0</div></div>
         </div>
 
+        <section class="card">
+          <div class="card-h"><h2>Tick duration</h2><span id="tick-plot-label" class="muted" role="status">Waiting for samples</span></div>
+          <canvas id="tick-plot" class="telemetry-plot" width="960" height="160" role="img" aria-label="Tick duration in microseconds, average and p99 over the last five minutes"></canvas>
+          <p class="muted">Average (green), p99 (blue). Samples collected while this page is open, up to 5 minutes.</p>
+        </section>
         <section class="card">
           <div class="card-h"><h2>Performance (resmon) &amp; Hot-Reload</h2><label class="check" title="Restart a resource by itself when one of its files is saved"><input id="hr-toggle" type="checkbox" disabled> Reload on save</label></div>
           <div class="table-wrap">
@@ -5251,11 +5257,38 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
 
         <section class="card">
           <div class="card-h"><h2>Live Console &amp; Log Stream</h2></div>
+          <label class="field"><span>Search displayed console entries (up to 250)</span><input id="log-search" type="search" class="input" placeholder="Level, target or message"></label>
+          <p id="log-search-count" class="muted" role="status"></p>
           <div id="log-box" class="console-box" role="log" aria-live="polite"></div>
           <form id="cmd-form" class="row" autocomplete="off">
             <input id="cmd-input" type="text" class="input mono" placeholder="status | players | resources | pcap start | backup..." aria-label="Console command" required>
             <button type="submit" class="btn btn-primary">Run</button>
           </form>
+        </section>
+      </div>
+
+      <div id="tab-players" class="tab-pane stack hidden" role="tabpanel">
+        <section class="card">
+          <div class="card-h"><h2>Live player positions</h2><span id="player-status" class="msg" role="status">Waiting for players...</span></div>
+          <canvas id="player-plot" class="telemetry-plot" width="960" height="320" role="img" aria-label="Current player positions in the world XY coordinate plane"></canvas>
+          <p class="muted">World XY coordinate plot, auto-scaled to current players. No geographic background or instance information is supplied by the player endpoint.</p>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Player ID</th><th>Nickname</th><th>RTT (ms)</th><th>X</th><th>Y</th><th>Z</th></tr></thead>
+            <tbody id="player-rows"><tr><td colspan="6" class="muted">Loading...</td></tr></tbody>
+          </table></div>
+        </section>
+        <section class="card">
+          <div class="card-h"><h2>Player history</h2><span class="muted">Latest 100 matching records</span></div>
+          <form id="player-history-form" class="row" autocomplete="off">
+            <input id="player-history-q" type="search" class="input" placeholder="Nickname, identity or reason" aria-label="Search player history" maxlength="64">
+            <select id="player-history-event" class="input" aria-label="Event type"><option value="all">All events</option><option value="join">Join</option><option value="warn">Warning</option><option value="kick">Kick</option><option value="ban">Ban</option><option value="unban">Unban</option></select>
+            <button type="submit" class="btn">Search</button>
+          </form>
+          <div id="player-history-status" class="msg" role="status"></div>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Time</th><th>Player</th><th>Event</th><th>Actor</th><th>Reason</th></tr></thead>
+            <tbody id="player-history-rows"><tr><td colspan="5" class="muted">Search for history.</td></tr></tbody>
+          </table></div>
         </section>
       </div>
 
@@ -5458,6 +5491,7 @@ th { background-color: #161C24; color: #8B99AD; font-size: 11px; text-transform:
 td.cell-actions { white-space: nowrap; }
 .console-box { background-color: #11161E; border: 1px solid #2E3A4B; height: 240px; overflow-y: auto; padding: 10px; font-family: Consolas, ui-monospace, monospace; font-size: 12px; }
 .log-row { white-space: pre-wrap; margin-bottom: 3px; }
+.telemetry-plot { display: block; width: 100%; height: auto; border: 1px solid #2E3A4B; background: #11161E; }
 [hidden] { display: none !important; }
 .console-box.file-list { height: auto; min-height: 0; max-height: 240px; }
 .tabbar { display: flex; gap: 6px; border-bottom: 1px solid #2E3A4B; padding-bottom: 8px; overflow-x: auto; }
@@ -5620,14 +5654,145 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     return;
   }
 
+  function playerPlotPoints(players, width, height) {
+    const valid = players.filter(p => Array.isArray(p.pos) && p.pos.length === 3 && p.pos.every(Number.isFinite));
+    if (!valid.length) { return []; }
+    const xs = valid.map(p => p.pos[0]);
+    const ys = valid.map(p => p.pos[1]);
+    const midX = (Math.min(...xs) + Math.max(...xs)) / 2;
+    const midY = (Math.min(...ys) + Math.max(...ys)) / 2;
+    const scale = Math.min((width - 80) / Math.max(20, Math.max(...xs) - Math.min(...xs)),
+                           (height - 80) / Math.max(20, Math.max(...ys) - Math.min(...ys)));
+    return valid.map(p => ({id: p.id, x: width / 2 + (p.pos[0] - midX) * scale,
+                            y: height / 2 - (p.pos[1] - midY) * scale}));
+  }
+  function tickSample(data, time) {
+    const ema = data.tick_ema_us;
+    const p99 = data.tick_p99_us;
+    if (![ema, p99, time].every(Number.isFinite) || ema < 0 || p99 < 0) { return null; }
+    return { time, ema, p99 };
+  }
+  function logMatches(text, search) {
+    return text.toLowerCase().includes(search.trim().toLowerCase());
+  }
+  function drawPlayerPlot(players) {
+    const canvas = el("player-plot");
+    const ctx = canvas.getContext("2d");
+    const width = canvas.width, height = canvas.height;
+    ctx.clearRect(0, 0, width, height);
+    ctx.font = "12px Consolas";
+    ctx.fillStyle = "#8B99AD";
+    ctx.fillText("X →", width - 34, height - 12);
+    ctx.fillText("Y ↑", 12, 18);
+    ctx.strokeStyle = "#2E3A4B";
+    ctx.strokeRect(40, 40, width - 80, height - 80);
+    const points = playerPlotPoints(players, width, height);
+    if (!points.length) { ctx.fillText("No valid positions", 52, 60); }
+    for (const p of points) {
+      ctx.fillStyle = "#4CA3E8";
+      ctx.beginPath(); ctx.arc(p.x, p.y, 5, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#E6ECF5"; ctx.fillText(String(p.id), p.x + 8, p.y - 7);
+    }
+  }
+  function tableRows(id, columns, empty, rows) {
+    const output = rows.map(values => {
+      const tr = document.createElement("tr");
+      for (const value of values) {
+        const td = document.createElement("td"); td.textContent = String(value); tr.appendChild(td);
+      }
+      return tr;
+    });
+    if (!output.length) {
+      const tr = document.createElement("tr"); const td = document.createElement("td");
+      td.colSpan = columns; td.className = "muted"; td.textContent = empty; tr.appendChild(td); output.push(tr);
+    }
+    el(id).replaceChildren(...output);
+  }
+  function renderPlayers(result) {
+    if (!result.ok || !Array.isArray(result.data)) {
+      setMsg(el("player-status"), describe(result), "err");
+      drawPlayerPlot([]);
+      tableRows("player-rows", 6, "Player list unavailable.", []);
+      return;
+    }
+    const players = result.data;
+    setMsg(el("player-status"), players.length + " player records · updated " + new Date().toLocaleTimeString(), "");
+    drawPlayerPlot(players);
+    tableRows("player-rows", 6, "No connected players.", players.map(p => [p.id, p.nickname, p.rtt_ms,
+      ...[0, 1, 2].map(i => Number.isFinite(p.pos?.[i]) ? p.pos[i].toFixed(2) : "—")]));
+  }
+  let tickSamples = [];
+  let tickUptime = null;
+  function drawTickPlot(data) {
+    const time = Date.now();
+    const canvas = el("tick-plot"), ctx = canvas.getContext("2d");
+    const width = canvas.width, height = canvas.height;
+    ctx.clearRect(0, 0, width, height);
+    const sample = tickSample(data, time);
+    if (Number.isFinite(data.uptime_secs) && tickUptime !== null && data.uptime_secs < tickUptime) { tickSamples = []; }
+    if (Number.isFinite(data.uptime_secs)) { tickUptime = data.uptime_secs; }
+    if (sample) { tickSamples.push(sample); }
+    tickSamples = tickSamples.filter(s => s.time >= time - 300000).slice(-180);
+    el("tick-plot-label").textContent = sample ? sample.ema.toFixed(1) + " / " + sample.p99.toFixed(1) + " µs · " + tickSamples.length + " samples" : "Latest sample unavailable";
+    if (!tickSamples.length) { return; }
+    const top = Math.max(1, ...tickSamples.map(s => Math.max(s.ema, s.p99)));
+    const start = time - 300000;
+    ctx.font = "12px Consolas"; ctx.fillStyle = "#8B99AD";
+    ctx.fillText(top.toFixed(0) + " µs", 8, 12); ctx.fillText("0", 8, height - 12);
+    ctx.fillText("−5 min", 50, height - 3); ctx.fillText("now", width - 32, height - 3);
+    for (const [field, color] of [["ema", "#38B261"], ["p99", "#4CA3E8"]]) {
+      ctx.strokeStyle = color; ctx.fillStyle = color; ctx.beginPath();
+      tickSamples.forEach((s, i) => {
+        const x = 50 + (s.time - start) / 300000 * (width - 65);
+        const y = height - 20 - s[field] / top * (height - 40);
+        if (i === 0 || s.time - tickSamples[i - 1].time > 10000) { ctx.moveTo(x, y); } else { ctx.lineTo(x, y); }
+        ctx.fillRect(x - 1, y - 1, 3, 3);
+      });
+      ctx.stroke();
+    }
+  }
+  let historyVersion = 0;
+  async function searchHistory() {
+    if (!token) { return; }
+    const version = ++historyVersion;
+    const currentToken = token;
+    const query = encodeURIComponent(el("player-history-q").value.trim());
+    const event = el("player-history-event").value;
+    setMsg(el("player-history-status"), "Loading history...", "");
+    const r = await api("GET", "/v1/players/history?q=" + query + "&type=" + encodeURIComponent(event) + "&limit=100");
+    if (version !== historyVersion || token !== currentToken) { return; }
+    if (!r.ok || !Array.isArray(r.data)) {
+      setMsg(el("player-history-status"), describe(r), "err");
+      tableRows("player-history-rows", 5, "History unavailable.", []);
+      return;
+    }
+    setMsg(el("player-history-status"), r.data.length + " matching records", "");
+    tableRows("player-history-rows", 5, "No matching history.", r.data.map(row => [
+      new Date(row.created_unix_secs * 1000).toLocaleString(), row.nickname || row.identity_id,
+      row.event_type, row.actor, row.reason]));
+  }
+  el("player-history-form").addEventListener("submit", function (ev) { ev.preventDefault(); searchHistory(); });
+  function filterLogs() {
+    const box = el("log-box");
+    const search = el("log-search").value;
+    let matching = 0;
+    for (const row of box.children) {
+      row.hidden = !logMatches(row.textContent, search);
+      if (!row.hidden) { matching += 1; }
+    }
+    el("log-search-count").textContent = matching + " of " + box.children.length + " displayed entries";
+  }
+  el("log-search").addEventListener("input", filterLogs);
   function appendLog(text) {
     const box = el("log-box");
     const div = document.createElement("div");
     div.className = "log-row";
     div.textContent = String(text);
+    const atBottom = box.scrollHeight - box.clientHeight - box.scrollTop < 24;
     box.appendChild(div);
     while (box.childNodes.length > 250) { box.removeChild(box.firstChild); }
-    box.scrollTop = box.scrollHeight;
+    filterLogs();
+    if (atBottom) { box.scrollTop = box.scrollHeight; }
   }
 
   let armedStop = "";
@@ -5675,8 +5840,13 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     }
   }
 
+  let refreshing = false;
   async function refresh() {
-    if (!token) { return; }
+    if (!token || refreshing) { return; }
+    refreshing = true;
+    try { await refreshStatus(); } finally { refreshing = false; }
+  }
+  async function refreshStatus() {
     // One request first: a wrong token must cost one failed attempt, not three (the server
     // locks the address out after five), and must not stay saved for the next poll.
     const st = await api("GET", "/v1/status");
@@ -5684,10 +5854,11 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       token = "";
       sessionStorage.removeItem(KEY);
     }
-    const [rm, lg] = st.ok ? await Promise.all([
+    const [rm, lg, players] = st.ok ? await Promise.all([
       api("GET", "/v1/resmon"),
-      api("GET", "/v1/logs?since=" + logSeq + "&limit=80")
-    ]) : [{ ok: false }, { ok: false }];
+      api("GET", "/v1/logs?since=" + logSeq + "&limit=80"),
+      api("GET", "/v1/players")
+    ]) : [{ ok: false }, { ok: false }, { ok: false }];
     if (!st.ok) {
       el("auth-card").classList.remove("hidden");
       el("panel-main").classList.add("hidden");
@@ -5699,6 +5870,8 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     el("panel-main").classList.remove("hidden");
     el("srv-sub").textContent = String(st.data.name || "AmericasM Server") + " · " + String(st.data.profile || "high") + (st.data.version ? " · v" + String(st.data.version) : "");
     renderUpdate(st.data.update);
+    renderPlayers(players);
+    drawTickPlot(rm.ok ? rm.data : {});
     el("k-players").textContent = String(st.data.players || 0) + " / " + String(st.data.max_players || 64);
     el("k-res").textContent = String(st.data.running_resources || 0);
     if (rm.ok && rm.data) {
