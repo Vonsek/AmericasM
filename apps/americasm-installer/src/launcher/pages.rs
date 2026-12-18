@@ -1225,18 +1225,8 @@ fn hero(st: &mut State, g: &mut Gfx, r: R) {
         let zoom = 1.05 - 0.05 * e;
         g.image_cover(img, r, 0.58, 0.56, zoom, 1.0);
     }
-    // Flat scrim: dark left editorial zone with a darker top and bottom band into #1B222C.
-    g.fill(r, BG_RAIL.a(0.28));
-    let top_h = 130.0f32.min(r.h * 0.36);
-    g.fill(R::new(r.x, r.y, r.w, top_h), BG_RAIL.a(0.34));
-    let left_w = r.w * 0.72;
-    g.fill(R::new(r.x, r.y, left_w, r.h), BG_RAIL.a(0.46));
-    let bot_h = r.h * 0.44;
-    g.fill(
-        R::new(r.x, r.bottom() - bot_h, r.w, bot_h + 1.0),
-        BG_CANVAS.a(0.55),
-    );
-    g.dither(r, 1.0);
+    // One flat, uniform scrim over the whole image: no stacked bands, so no hard edges at any width.
+    g.fill(r, BG_RAIL.a(0.62));
     // Subtle logo-green bottom edge accent bar across the hero seam.
     g.fill(
         R::new(r.x, r.bottom() - 2.0, r.w, 2.0),
