@@ -20,3 +20,7 @@ Test.assert((result.checks or 0) >= 30, "SelfTest ran its checks")
 
 Test.assert(Test.callServerExport("americasm-compat-framework", "RemoveMoney", 4, "cash", 10 ^ 9) == false,
     "overdraft is refused through the export too")
+
+-- A false metadata value reads back as false, not nil.
+Test.assertEq(Test.callServerExport("americasm-compat-framework", "SetMetadata", 4, "isCuffed", false), true, "SetMetadata false")
+Test.assertEq(Test.callServerExport("americasm-compat-framework", "GetMetadata", 4, "isCuffed"), false, "GetMetadata returns false")
