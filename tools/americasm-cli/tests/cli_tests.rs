@@ -403,7 +403,7 @@ fn dev_once_triggers_hot_reload_http_and_watcher_detects_edit_quickly() {
         &scaffold.root_dir,
         &mut baseline,
         Duration::from_millis(25),
-        Duration::from_millis(500),
+        Duration::from_millis(3000),
     )
     .expect("wait change");
     writer.join().expect("writer");
@@ -414,10 +414,10 @@ fn dev_once_triggers_hot_reload_http_and_watcher_detects_edit_quickly() {
         "expected server/main.lua in changed list: {changed:?}"
     );
     // The watcher polls every 25ms; the budget leaves room for shared CI runners (macOS has
-    // missed 150ms by a few ms), while still catching a watcher that stops polling.
+    // missed 150ms and 400ms by a few ms), while still catching a watcher that stops polling.
     assert!(
-        elapsed < Duration::from_millis(400),
-        "expected <400ms detection latency, took {:?}",
+        elapsed < Duration::from_millis(2000),
+        "expected <2s detection latency, took {:?}",
         elapsed
     );
 

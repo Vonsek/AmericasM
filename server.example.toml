@@ -27,6 +27,10 @@ webapi_info = true
 webapi_players = true
 webapi_dynamic = true
 # webapi_players_token = "a-long-random-string"
+# Steam identifiers for scripts (GetPlayerIdentifiers), optional. The key stays on the server:
+# players and scripts never see it (server.cfg: setr steam_webApiKey "KEY_HERE"). Discord
+# identifiers need no setup: they come from the player's Discord app.
+# steam_web_api_key = "KEY_HERE"
 # PNG (64 KiB at most, 96x96 works best) sent in /info.json as Base64.
 # server_icon = "icon.png"
 

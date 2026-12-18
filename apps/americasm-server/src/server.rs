@@ -281,6 +281,8 @@ pub const EVENT_LMP3_SCOPE: &str = "__americasm:lmp3:scope";
 /// Prefix of all engine LMP3 events. The historic names stay on the wire for V2/V3 compatibility,
 /// but clients and resources may not use the prefix (wire-07).
 const LMP3_EVENT_PREFIX: &str = "__americasm:lmp3:";
+/// Identifier proofs (`crate::identity`): handled by the server, never relayed or given to Lua.
+const IDENTITY_EVENT_PREFIX: &str = "__americasm:identity:";
 
 /// Max entity ids per `__americasm:lmp3:scope` event. An id is at most 10 digits plus a comma,
 /// so 64 ids stay well under the 900-byte `MAX_EVENT_PAYLOAD_LEN`; a bigger delta is split
@@ -3236,6 +3238,8 @@ struct TypeScriptRestart {
 
 pub struct Server {
     config: ServerConfig,
+    /// Steam and Discord identifier checks (off when the owner set up neither).
+    identity_checker: crate::identity::IdentityChecker,
     socket: Arc<UdpSocket>,
     local_addr: SocketAddr,
     resources: Vec<String>,
@@ -3506,6 +3510,7 @@ impl Server {
     pub fn bind(mut config: ServerConfig) -> io::Result<Self> {
         let hot_reload = crate::hot_reload::HotReloader::spawn(config.hot_reload);
         config.sanitize();
+        config.prepare_identity_checks();
         let socket = UdpSocket::bind(&config.bind)?;
         socket.set_nonblocking(true)?;
         let local_addr = socket.local_addr()?;
@@ -4389,8 +4394,10 @@ impl Server {
         let max_players = config.max_players;
         let weapon_drop_ttl_ms = config.weapon_drop_expiry_secs.saturating_mul(1_000);
 
+        let identity_checker = crate::identity::checker_for(&config);
         let mut server = Self {
             config,
+            identity_checker,
             socket: Arc::new(socket),
             local_addr,
             resources,
@@ -8675,6 +8682,41 @@ impl Server {
                 ServerWorldOp::SetEntityOrphanMode { net_id, mode } => {
                     let _ = self.entity_authority.set_entity_orphan_mode(net_id, mode);
                 }
+                ServerWorldOp::HttpRespond {
+                    id,
+                    status,
+                    headers,
+                    body,
+                    ..
+                } => {
+                    if let Some(http) = self.asset_http.as_mut() {
+                        let _ = http.answer_script_request(id, status, &headers, &body, now);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Hands HTTP requests under `/<resource>/` to that resource's `SetHttpHandler`; one without
+    /// a handler gets 404 at once.
+    fn dispatch_script_http_requests(
+        &mut self,
+        requests: Vec<americasm_scripting::HttpServerRequest>,
+        now: Instant,
+    ) {
+        for req in requests {
+            let handled = match self.resource_mgr.dispatch_http_request(&req) {
+                Ok(handled) => handled,
+                Err(err) => {
+                    tracing::warn!(resource = %req.resource, %err, "SetHttpHandler failed");
+                    if let Some(http) = self.asset_http.as_mut() {
+                        http.answer_script_request(req.id, 500, &[], b"script error", now);
+                    }
+                    continue;
+                }
+            };
+            if !handled && let Some(http) = self.asset_http.as_mut() {
+                http.answer_script_request(req.id, 404, &[], b"not found", now);
             }
         }
     }
@@ -9036,6 +9078,114 @@ impl Server {
         client.federated_identities = parsed.clone();
         self.sync_script_snapshot();
         Ok(parsed)
+    }
+
+    /// Replaces the identifier checker, for embedders and tests with providers of their own.
+    pub fn set_identity_checker(&mut self, checker: crate::identity::IdentityChecker) {
+        self.identity_checker = checker;
+    }
+
+    /// A Steam ticket or Discord code from a player's game: queued for a check off the tick.
+    /// Nothing about it can refuse or slow down the player.
+    fn handle_identity_proof(&mut self, player: PlayerId, name: &str, payload: &[u8], now: Instant) {
+        use crate::identity::{Proof, Session, Submitted};
+        let Some(client) = self.clients.get(&player) else {
+            return;
+        };
+        let session = Session {
+            cta: client.identity_id.as_str().to_owned(),
+            session_id: client.cipher.session_id(),
+        };
+        let args = americasm_scripting::decode_script_args(payload).unwrap_or_default();
+        let Some(proof) = Proof::from_event(name, &args) else {
+            tracing::debug!(%player, event = name, "ignored a malformed identifier proof");
+            return;
+        };
+        let kind = proof.kind();
+        let refusal = match self.identity_checker.submit(player, session, proof) {
+            Submitted::Queued => return,
+            Submitted::Off => "off: this server does not check it",
+            Submitted::AlreadyChecking => return,
+            Submitted::TooMany => "too many tries this session",
+            Submitted::Busy => "busy: try later",
+        };
+        self.send_identity_result(player, kind, false, refusal, now);
+    }
+
+    /// Applies finished identifier checks: a found `steam:`/`discord:` joins the player's list
+    /// (replacing one of the same type) and scripts see it from the next read on.
+    fn apply_identity_checks(&mut self, now: Instant) {
+        let done = self.identity_checker.drain();
+        if done.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for checked in done {
+            let Some(client) = self.clients.get_mut(&checked.player) else {
+                continue;
+            };
+            if client.identity_id.as_str() != checked.session.cta
+                || client.cipher.session_id() != checked.session.session_id
+            {
+                continue;
+            }
+            let kind = checked.kind;
+            match checked.result {
+                Ok(id) => {
+                    let prefix = format!("{}:", kind.as_str());
+                    client.federated_identities.retain(|t| !t.starts_with(&prefix));
+                    client.federated_identities.push(id);
+                    changed = true;
+                    tracing::info!(
+                        player = %checked.player,
+                        kind = kind.as_str(),
+                        "identifier checked and added"
+                    );
+                    self.send_identity_result(checked.player, kind, true, "ok", now);
+                }
+                Err(err) => {
+                    tracing::info!(
+                        player = %checked.player,
+                        kind = kind.as_str(),
+                        reason = %err.message(),
+                        "identifier not added"
+                    );
+                    self.send_identity_result(checked.player, kind, false, &err.message(), now);
+                }
+            }
+        }
+        if changed {
+            self.sync_script_snapshot();
+        }
+    }
+
+    fn send_identity_result(
+        &mut self,
+        player: PlayerId,
+        kind: crate::identity::IdentityKind,
+        ok: bool,
+        message: &str,
+        now: Instant,
+    ) {
+        use americasm_scripting::ScriptValue as V;
+        let Ok(payload) = americasm_scripting::encode_script_args(&[
+            V::Str(kind.as_str().to_owned()),
+            V::Bool(ok),
+            V::Str(message.to_owned()),
+        ]) else {
+            return;
+        };
+        let _ = self.queue_client_reliable(
+            player,
+            ReliableLane::Events,
+            ReliableMsg::NetEvent {
+                target: EventTarget::Player(player),
+                sender_id: PlayerId::SERVER,
+                name: crate::identity::EVENT_RESULT.to_owned(),
+                payload,
+            },
+            now,
+        );
     }
 
     /// Returns whether this server enforces whitelist-only access.
@@ -10670,6 +10820,7 @@ impl Server {
         // 2. Evict timed-out clients, expired connecting deferrals, & stale pending handshake sessions.
         self.evict_timed_out(now);
         self.evict_timed_out_connecting(now);
+        self.apply_identity_checks(now);
         self.prune_expired_weapon_drops(now);
         if now.saturating_duration_since(self.last_housekeeping) >= Duration::from_secs(5) {
             self.last_housekeeping = now;
@@ -10802,7 +10953,11 @@ impl Server {
         if let Some(mut http) = self.asset_http.take() {
             http.update_server_card(&self.config.name, self.clients.len());
             http.poll_with(self.resource_mgr.catalog(), now, Some(&*self));
+            let script_requests = http.take_script_requests();
             self.asset_http = Some(http);
+            if !script_requests.is_empty() {
+                self.dispatch_script_http_requests(script_requests, now);
+            }
         }
 
         // 5c. Poll strictly non-blocking token-protected Admin REST API (when enabled).
@@ -16489,6 +16644,13 @@ impl Server {
         if name_lc.starts_with(LMP3_EVENT_PREFIX) {
             return;
         }
+        // Steam tickets and Discord codes are for the server alone: never relayed or seen by Lua.
+        if name_lc.starts_with(IDENTITY_EVENT_PREFIX) {
+            if target == EventTarget::Server {
+                self.handle_identity_proof(sender_id, &name, &payload, now);
+            }
+            return;
+        }
         if name_lc.starts_with(RESERVED_SYSTEM_EVENT_PREFIX) {
             if target == EventTarget::Server && name == EVENT_RPC_REQUEST {
                 self.handle_rpc_request(sender_id, &payload, now);
@@ -20134,6 +20296,7 @@ impl Server {
         let Some(mut client) = self.clients.remove(&client_id) else {
             return;
         };
+        self.identity_checker.forget(client_id);
         self.outbox_pending = self.outbox_pending.saturating_sub(client.outbox.len());
         self.addr_to_id.remove(&client.addr);
         self.session_to_id.remove(&client.cipher.session_id());

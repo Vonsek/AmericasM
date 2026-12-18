@@ -826,7 +826,7 @@ function GetResourceByFindIndex(index) end
 ---@return string?
 function GetPlayerIdentifier(playerId, index) end
 
---- [server] Returns an array of every identifier of a connected player, each `type:value`: the primary `cta:<hex>` Ed25519 identity, then any verified federated tokens (`discord:...`, `steam:...`, `github:...`, `sso:...`), then `ip:<address>` when the server sets `script_player_ips = true`. Players have identifiers from `playerJoining` on; in `playerConnecting` the `cta:` identity is the handler's second argument.
+--- [server] Returns an array of every identifier of a connected player, each `type:value`, always in this order: the `cta:<hex>` Ed25519 identity, `steam:<hex SteamID64>` (when the server has a `steam_webApiKey` and checked the player's Steam login), `discord:<user id>` (the account logged in to the player's Discord app, when it is running), other verified types (`github:`, `sso:`), and `ip:<address>` last when the server sets `script_player_ips = true`. Missing ones are left out, none twice. `cta:` (and `ip:`) are there from `playerJoining` on; `steam:` and `discord:` come a few seconds later, once checked, and are gone with the session. In `playerConnecting` the `cta:` identity is the handler's second argument. The same list in Lua and JavaScript.
 ---@param playerId integer Connected player ID (`1..=65535`); a numeric string is accepted.
 ---@return string[]
 function GetPlayerIdentifiers(playerId) end
@@ -836,7 +836,7 @@ function GetPlayerIdentifiers(playerId) end
 ---@return integer
 function GetNumPlayerIdentifiers(playerId) end
 
---- [server] Returns a connected player's first identifier of one type, whole (`discord:123...`), or nil. Types: `cta`, `discord`, `steam`, `github`, `sso`, `ip`; `license`/`license2` give the `cta:` identity under that name.
+--- [server] Returns a connected player's first identifier of one type, whole (`steam:1100001...`), or nil when the player has none of that type. Types: `cta`, `steam`, `discord`, `github`, `sso`, `ip`, with or without the colon; `license`/`license2` give the `cta:` identity under that name, so `GetPlayerIdentifierByType(source, 'license')` works in `playerJoining`.
 ---@param playerId integer Connected player ID (`1..=65535`); a numeric string is accepted.
 ---@param type string Identifier type, without the colon (case ignored).
 ---@return string?
@@ -1457,6 +1457,10 @@ function AddPrincipal(child, parent) end
 ---@return boolean
 function RemovePrincipal(child, parent) end
 
+--- [server] Answers HTTP requests to `http://<server>:<game port>/<resource>/...` (and the asset port) with `handler(req, res)`. `req` has `method`, `path` (after the resource name, with the query string), `headers`, `address`, `body` and `setDataHandler(cb)`. `res` has `writeHead(status, headers)`, `write(data)` and `send(data)`; `send` may come later, for example from a timer. A request body may be 64 KiB and an answer 1 MiB; a request not answered within 10 s gets 504, and a handler error 500. Calling it again replaces the handler; it goes away when the resource stops. Lua and Node.
+---@param handler fun(req: table, res: table) Called once per request.
+function SetHttpHandler(handler) end
+
 --- [server] Registers a named server-side RPC handler callable from clients via TriggerServerCallback / AwaitServerCallback (auto-disposed on stop/restart).
 ---@param name string Unique RPC callback name (e.g. `'coffee:buy'`).
 ---@param handler fun(source: integer, ...: any): any Server handler receiving caller PlayerId and request arguments.
@@ -1866,7 +1870,7 @@ function StopEmote() end
 --- [client] Sends a server-verified `ReliableMsg::ShopAppearance` clothing/barber patch for the specified shop zone.
 ---@param shopId string Registered ShopZone ID.
 ---@param kind string|integer `'clothing'` (0) or `'barber'` (1).
----@param patchTable table Optional appearance fields `{ hair_style, hair_color, beard_style, top_drawable, top_texture, pants_drawable, pants_texture, shoes_drawable, shoes_texture, accessories_drawable, accessories_texture }`.
+---@param patchTable table The appearance fields to change, each optional: `{ hair_style, hair_color, beard_style, top_drawable, top_texture, pants_drawable, pants_texture, shoes_drawable, shoes_texture, accessories_drawable, accessories_texture }`. The table itself is required.
 ---@return boolean
 function SubmitShopAppearance(shopId, kind, patchTable) end
 
@@ -2434,6 +2438,22 @@ function InvokeNativeVector(hash, ...) end
 ---@param ... any The native's arguments, as for InvokeNative (at most 24).
 ---@return string?, ...
 function InvokeNativeString(hash, ...) end
+
+--- [client] InvokeNative, with the result read as a 16-byte entity handle (a table). Pass the handle to other natives as an argument, or to PointerValueHandle.
+---@param hash integer|string Native hash.
+---@param ... any The native's arguments, as for InvokeNative (at most 24).
+---@return table, ...
+function InvokeNativeHandle(hash, ...) end
+
+--- [client] The game's entity handle of a synced vehicle, by its network id, for passing to InvokeNative* (for example the gear natives). Nil when this client has no such vehicle.
+---@param netId integer The vehicle's network id.
+---@return table?
+function GetVehicleNativeHandle(netId) end
+
+--- [client] The game's entity handle of a player's character, by the player's server id, for passing to InvokeNative*. Nil when that player's character isn't in this client's world.
+---@param playerId integer The player's server id.
+---@return table?
+function GetPlayerPedNativeHandle(playerId) end
 
 --- [client] Sets the label of one of the game's own interaction prompts (made with UiPromptRegisterBegin; set its button, mode and type with the UiPrompt natives, then UiPromptRegisterEnd). Up to 120 bytes, control characters dropped. True when set. Prompts a resource made are deleted when it stops.
 ---@param prompt integer Prompt handle from UiPromptRegisterBegin.

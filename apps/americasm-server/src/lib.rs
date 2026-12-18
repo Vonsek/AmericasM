@@ -18,6 +18,7 @@ pub mod facets;
 pub mod fanout_pool;
 pub mod hot_reload;
 pub mod http_fetch;
+pub mod identity;
 pub mod instance_env;
 pub mod instance_state;
 pub mod interest;

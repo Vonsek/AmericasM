@@ -5964,6 +5964,20 @@ mod loadscreen_tests {
     use crate::loadscreen::{LINGER, Stage};
 
     fn write_resource(root: &Path, name: &str, manual: bool) -> ResourceBundle {
+        write_resource_with(
+            root,
+            name,
+            manual,
+            "SendLoadingScreenMessage({ tip = 'Press F8 for the console' })\nShutdownLoadingScreenNui()\n",
+        )
+    }
+
+    fn write_resource_with(
+        root: &Path,
+        name: &str,
+        manual: bool,
+        client_lua: &str,
+    ) -> ResourceBundle {
         let dir = root.join(name);
         std::fs::create_dir_all(dir.join("ui")).unwrap();
         std::fs::write(
@@ -5975,12 +5989,56 @@ mod loadscreen_tests {
         .unwrap();
         std::fs::write(dir.join("ui/menu.html"), "<html>menu</html>").unwrap();
         std::fs::write(dir.join("ui/load.html"), "<html>loading</html>").unwrap();
-        std::fs::write(
-            dir.join("client.lua"),
-            "SendLoadingScreenMessage({ tip = 'Press F8 for the console' })\nShutdownLoadingScreenNui()\n",
-        )
-        .unwrap();
+        std::fs::write(dir.join("client.lua"), client_lua).unwrap();
         ResourceBundle::load_from_dir(&dir).unwrap()
+    }
+
+    #[test]
+    fn a_script_can_make_the_loading_page_wait_or_close_on_its_own() {
+        use crate::loadscreen::MANUAL_LONGEST;
+        let root = std::env::temp_dir().join(format!(
+            "am_loadscreen_manual_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        // The manifest says close on its own; the script asks to wait and never shuts it.
+        let mut mgr = ClientResourceManager::new();
+        mgr.load_verified_bundle(write_resource_with(
+            &root,
+            "wait-load",
+            false,
+            "SetManualShutdownLoadingScreenNui(true)\n",
+        ))
+        .unwrap();
+        let t0 = Instant::now();
+        let _ = mgr.poll_and_tick(t0, BTreeMap::new(), &StateBagStore::new(), &[], None);
+        assert!(mgr.tick_loading_screen(Stage::Spawn, true, t0));
+        assert!(mgr.tick_loading_screen(Stage::Spawn, true, t0 + LINGER * 2));
+        assert!(!mgr.tick_loading_screen(
+            Stage::Spawn,
+            true,
+            t0 + MANUAL_LONGEST + Duration::from_secs(1)
+        ));
+
+        // The manifest says wait; the script lets it close on its own.
+        let mut mgr = ClientResourceManager::new();
+        mgr.load_verified_bundle(write_resource_with(
+            &root,
+            "free-load",
+            true,
+            "SetManualShutdownLoadingScreenNui(false)\n",
+        ))
+        .unwrap();
+        let _ = mgr.poll_and_tick(t0, BTreeMap::new(), &StateBagStore::new(), &[], None);
+        assert!(mgr.tick_loading_screen(Stage::Spawn, true, t0));
+        assert!(!mgr.tick_loading_screen(
+            Stage::Spawn,
+            true,
+            t0 + LINGER + Duration::from_millis(100)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn frame(mgr: &ClientResourceManager, name: &str) -> Option<americasm_nui::MountedNuiFrame> {

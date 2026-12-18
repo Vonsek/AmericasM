@@ -93,6 +93,34 @@ Errors and results:
 
 ---
 
+### HTTP endpoints
+
+A server resource can answer web requests to `http://<server>:<game port>/<resource>/...` (the asset port works too), for example for a store webhook, a status page or a tool outside the game:
+
+```lua
+SetHttpHandler(function(req, res)
+  -- req.method, req.path ("/ping?x=1": the part after the resource name), req.headers,
+  -- req.address, req.body
+  if req.path == '/ping' then
+    res.writeHead(200, { ['Content-Type'] = 'application/json' })
+    res.send('{"ok":true}')
+  elseif req.method == 'POST' and req.path == '/order' then
+    req.setDataHandler(function(body)
+      SetTimeout(0, function() res.send('thanks') end)  -- an answer may come later
+    end)
+  else
+    res.writeHead(404)
+    res.send('not found')
+  end
+end)
+```
+
+- `res.writeHead(status, headers)` sets the status and headers (a list value sends a header once per entry), `res.write(data)` adds to the body and `res.send(data)` finishes the answer. Without `writeHead` the answer is `200` with `text/plain`.
+- A request body may be 64 KiB and an answer 1 MiB. A request that gets no answer within 10 seconds gets `504`, and one whose handler fails gets `500`. Requests to a resource without a handler get `404`.
+- The server's own paths (`/info.json`, `/players.json`, `/dynamic.json`, `/asset/`, `/resources/`, `/manifest`, `/v1/`) are never handed to a resource. Each address has the same rate limit as the rest of the server's web port.
+- Anyone who can reach the port can call the handler: check a secret header or token yourself before doing anything that matters.
+- It works in Lua and Node resources. Calling it again replaces the handler, and it goes away when the resource stops.
+
 ## 3. Add a WebView2 interface
 
 Put HTML, stylesheets and scripts in the manifest’s `[nui]` file list. The client checks the files against their BLAKE3 hashes and serves them under `https://americasm-nui.local/<resource>/<rel_path>`. The content security policy starts with these directives.
@@ -121,6 +149,8 @@ Call a callback from the page with `fetch(`https://${GetParentResourceName()}/<c
 A page may call another resource's callbacks with `https://<other>/<callback>` only if that resource sets `callback_strict_mode = false`. Build that URL in script, as in ``fetch(`https://${other}/<callback>`)``: the file check refuses a literal URL whose host is not the page's own resource. Otherwise the request resolves with a non-ok response, status 403 and an empty body, and the console logs that strict mode blocked it. To share data with other resources while strict mode stays on, use exports, plus a callback of your own that calls the export.
 
 A page can also post `parent.postMessage({ callback, reqId, payload }, "https://americasm-nui.local")` and check `event.source === window.parent` before handling the reply.
+
+For tools that build types: `pageMessages` in `sdk.json` (`docs/americasm-api.json`) lists every message a page sends or gets (callback, reply, refused reply, script message, and the loading screen's progress), with its fields, direction and pages. `pageGlobals` lists `GetParentResourceName`.
 
 WebView2 renders on a separate DirectComposition surface. Under Proton or Wine, the client can draw some interface elements itself if WebView2 is unavailable. Test custom menus on the platform you plan to use.
 
@@ -223,6 +253,7 @@ setTick(async () => { await Wait(1000); });
 ```
 
 - `on`/`AddEventHandler`, `onNet`/`RegisterNetEvent`, `emit`/`TriggerEvent`, `emitNet`/`TriggerClientEvent`, `exports`, `setTick`/`clearTick`, `Wait`/`Delay` and the global `source` work as in FiveM. Every other server function from the [Lua API](./AMERICASM_LUA_API.md) is a global with the same name (`GetPlayerName`, `DropPlayer`, `PerformHttpRequest`, ...). A Lua function with several results gives an array.
+- For tools that build types: in `sdk.json` (`docs/americasm-api.json`), each function's `runtimes` lists `node` when Node resources get it, and `nodeGlobals` describes Node's own globals (`on`, `onNet`, `emit`, `emitNet`, `setTick`, `clearTick`, the promise `Wait`/`Delay`, `source`, `exports`, `Citizen`). `CreateThread`, `SetTimeout` and Lua's `Wait` are Lua only.
 - npm: put a `package.json` in the resource folder. On first start the server runs `npm ci` (or `npm install`) with `--omit=dev` if `node_modules` is missing. `require` resolves from the resource folder.
 - Each Node resource runs in its own `node` process, which stops when the resource stops. Files in one resource share one global scope, as in FiveM. `.mjs` files load as ES modules.
 - TypeScript: see [TypeScript on Node](#typescript-on-node) below.
