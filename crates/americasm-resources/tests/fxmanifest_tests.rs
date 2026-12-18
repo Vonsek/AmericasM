@@ -698,3 +698,20 @@ server_script 'Shop.Server.net.dll'
     assert_eq!(m.scripts.server, vec!["Shop.Server.net.dll".to_owned()]);
     assert!(conv.notes.iter().any(|n| n.contains("C# client script")), "{:?}", conv.notes);
 }
+
+#[test]
+fn dot_slash_ui_page_and_loadscreen_convert_and_validate() {
+    let root = unique_temp_dir("dotslash");
+    write(
+        &root,
+        "fxmanifest.lua",
+        "fx_version 'cerulean'\ngame 'gta5'\nui_page './html/index.html'\nloadscreen './html/load.html'\nfiles { './html/*' }\n",
+    );
+    write(&root, "html/index.html", "<!doctype html><html></html>");
+    write(&root, "html/load.html", "<!doctype html><html></html>");
+    let conv = convert_fxmanifest_dir(&root, "dotslash").unwrap();
+    assert_eq!(conv.manifest.nui.page.as_deref(), Some("html/index.html"));
+    assert_eq!(conv.manifest.nui.loadscreen.as_deref(), Some("html/load.html"));
+    let mut m = conv.manifest.clone();
+    m.validate().unwrap();
+}
