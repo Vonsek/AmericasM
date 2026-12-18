@@ -286,6 +286,8 @@ end)
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-death-respawn" then
         registerHospitalBlips()
+        -- A restarted script lost the downed screen: the server sends it again if still down.
+        TriggerServerEvent("cta:death:syncRequest")
         print("americasm-death-respawn client v2 state ready (hospital blips, bleedout HUD, EMS distress)")
     end
 end)

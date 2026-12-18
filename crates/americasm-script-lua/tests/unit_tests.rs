@@ -5767,8 +5767,9 @@ fn ems_cpr_client(target: &str, completed: bool) -> (bool, Vec<ScriptEvent>) {
     // Simulate the NUI reply for the exact progress operation the resource opened.
     let mut started = false;
     for ev in host.drain_outbound_events() {
+        // The client asks for its downed state once at start; that is not a revive request.
         assert!(
-            !matches!(ev, OutboundEvent::Server { .. }),
+            !matches!(&ev, OutboundEvent::Server { name, .. } if name != "cta:death:syncRequest"),
             "request before CPR finished"
         );
         if let OutboundEvent::Local { name, args, .. } = ev

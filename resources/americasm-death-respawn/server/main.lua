@@ -649,6 +649,38 @@ AddEventHandler("americasm:playerReady", function(playerId)
     TriggerClientEvent("cta:ui:chatMessage", pid, "Medical", "You left while incapacitated: you are still down.")
 end)
 
+-- A restarted client script asks for the state it lost.
+RegisterNetEvent("cta:death:syncRequest", function()
+    local pid = parsePlayerId(source)
+    if pid == nil then
+        return
+    end
+    if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("death:sync", pid, 3, 1) then
+        return
+    end
+    local entry = downedPlayers[pid]
+    if entry == nil or revivedElsewhere(pid, entry) then
+        return
+    end
+    if entry.downedAt == nil then
+        TriggerClientEvent("cta:death:respawnPending", pid, {
+            generation = entry.generation,
+            hospitalLabel = entry.hospital and entry.hospital.label,
+        })
+        return
+    end
+    local now = os.time()
+    TriggerClientEvent("cta:death:downed", pid, {
+        respawnTimerSecs = math.max(0, (entry.canRespawnAt or now) - now),
+        bleedoutTimerSecs = math.max(0, (entry.bleedoutAt or now) - now),
+        canRespawnAt = entry.canRespawnAt,
+        bleedoutAt = entry.bleedoutAt,
+        serverNow = now,
+        hospitalLabel = entry.hospital and entry.hospital.label,
+        generation = entry.generation,
+    })
+end)
+
 AddEventHandler("playerDropped", function(playerId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
     if pid ~= nil then
