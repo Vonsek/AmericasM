@@ -424,22 +424,49 @@ end)
 -- owner is no longer playing (it may have been occupied when the owner left).
 local SWEEP_SECONDS, SWEEP_GRACE = 60, 30
 
+local EMPTY_PARK_SECONDS = 300 -- empty this long, continuously, before an owner-less car is parked
+
 local function sweepSpawned()
     local players = ASX.core("GetPlayers")
     if type(players) ~= "table" then
         return
     end
-    local live = {}
+    local live, liveList = {}, {}
     for _, d in ipairs(players) do
         live[d.citizenid] = true
+        liveList[#liveList + 1] = d.citizenid
     end
     local now = os.time()
     local stale = {}
     for plate, car in pairs(spawned) do
         if now - (car.at or 0) >= SWEEP_GRACE and not busy[plate] then
             local st = GetSpawnedVehicleState(car.netId)
-            if st == nil or (not live[car.owner] and next(st.seats or {}) == nil) then
-                stale[#stale + 1] = plate
+            if st == nil then
+                -- One missed read can be a hiccup: the entity must be gone twice in a row.
+                car.misses = (car.misses or 0) + 1
+                if car.misses >= 2 then
+                    stale[#stale + 1] = plate
+                end
+            else
+                car.misses = nil
+                if next(st.seats or {}) ~= nil then
+                    car.emptySince = nil
+                else
+                    car.emptySince = car.emptySince or now
+                    if not live[car.owner] and now - car.emptySince >= EMPTY_PARK_SECONDS then
+                        -- A friend who is online and holds a key may still want the car.
+                        local wanted = false
+                        for _, cid in ipairs(liveList) do
+                            if hasKey(cid, plate) then
+                                wanted = true
+                                break
+                            end
+                        end
+                        if not wanted then
+                            stale[#stale + 1] = plate
+                        end
+                    end
+                end
             end
         end
     end
