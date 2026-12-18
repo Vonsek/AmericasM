@@ -2,6 +2,11 @@
 
 ## Players
 
+- **Resource limit.** The client accepts up to 1024 resources (was 128) and 1 GB of downloads per join (was 256 MB), and logs anything it has to drop.
+- **GPU hang on first load.** The story's screen fade-out runs as in 3.6.0 until the world is ready. Dropping it earlier was followed by a GPU device hang on some AMD cards.
+- **Version notices.** After you join, you get one notice when your client is older than the server (and one when you or the server run an experimental build), shown once in the world after the character creator. Joining is never blocked.
+- **Client outdated.** The "Client outdated" rejection now names the release you are running instead of a very old version.
+- **NUI page errors.** A page whose `<style>` `@import` fails now names the URL that failed (#301).
 - **Stuck story death screen after joining.** A player whose first character was swapped in before the world was ready could be stuck on the story's death screen. That character is now treated as the old one, so the death sequence is dropped.
 
 ## Resource developers
