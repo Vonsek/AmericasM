@@ -691,31 +691,6 @@ fn scan_with(
             }
         }
     }
-    // Keep the lines from two minutes before each problem until shortly after it.
-    let mut context: Vec<String> = if problem_times.is_empty() || !around_problems {
-        context.into_iter().map(|(_, l)| l).collect()
-    } else {
-        context
-            .into_iter()
-            .filter(|(t, _)| {
-                t.is_none_or(|t| {
-                    problem_times
-                        .iter()
-                        .any(|p| t >= p - CONTEXT_BEFORE_MS && t <= p + CONTEXT_AFTER_MS)
-                })
-            })
-            .map(|(_, l)| l)
-            .collect()
-    };
-    if context.len() > MAX_CONTEXT_LINES {
-        context.drain(..context.len() - MAX_CONTEXT_LINES);
-    }
-    let mut bytes: usize = context.iter().map(|l| l.len() + 1).sum();
-    while bytes > MAX_CONTEXT_BYTES && !context.is_empty() {
-        bytes -= context.remove(0).len() + 1;
-    }
-    out.context = context;
-
     for p in crash_logs {
         let Some(mt) = mtime_secs(p) else { continue };
         if mt <= settings.last_crash_mtime {
@@ -760,6 +735,37 @@ fn scan_with(
             out.crash_log = Some(clean.join("\n"));
         }
     }
+
+    // A boot notice describes the previous run. Keep it reportable on its own, but a
+    // fresh crash or a player report needs the latest lines from this run.
+    let keep_tail = !around_problems || out.crash_log.is_some();
+    if keep_tail {
+        out.problems.retain(|p| p.category != "boot_notice");
+    }
+    // Keep the lines from two minutes before each problem until shortly after it.
+    let mut context: Vec<String> = if problem_times.is_empty() || keep_tail {
+        context.into_iter().map(|(_, l)| l).collect()
+    } else {
+        context
+            .into_iter()
+            .filter(|(t, _)| {
+                t.is_none_or(|t| {
+                    problem_times
+                        .iter()
+                        .any(|p| t >= p - CONTEXT_BEFORE_MS && t <= p + CONTEXT_AFTER_MS)
+                })
+            })
+            .map(|(_, l)| l)
+            .collect()
+    };
+    if context.len() > MAX_CONTEXT_LINES {
+        context.drain(..context.len() - MAX_CONTEXT_LINES);
+    }
+    let mut bytes: usize = context.iter().map(|l| l.len() + 1).sum();
+    while bytes > MAX_CONTEXT_BYTES && !context.is_empty() {
+        bytes -= context.remove(0).len() + 1;
+    }
+    out.context = context;
     out
 }
 
@@ -1153,7 +1159,10 @@ pub fn run_once(
     let mut s = scan(&settings, log_files, crash_logs, &own_names());
     // A crash notice waiting in the launcher goes out with this report: its Send button then
     // says it was already sent.
-    if let Some(n) = crate::session_health::load_notice(app_dir).filter(|n| !n.sent) {
+    // An earlier run's notice must not claim the pending session or disable its Send button.
+    if !s.problems.iter().any(|p| p.category == "boot_notice")
+        && let Some(n) = crate::session_health::load_notice(app_dir).filter(|n| !n.sent)
+    {
         s.session = Some(SessionNote {
             outcome: "abnormal".to_owned(),
             stage: n.stage.clone(),
@@ -1233,7 +1242,7 @@ pub fn send_crash_now(
         ..BugReportSettings::default()
     };
     let own = own_names();
-    let mut s = scan(&settings, log_files, &[], &own);
+    let mut s = scan_with(&settings, log_files, &[], &own, false);
     if !notice.crash_log.is_empty() {
         s.crash = crate::crash_id::parse_crash_log(&notice.crash_log, &notice.client_version);
         let clean: Vec<String> = notice
@@ -2052,6 +2061,74 @@ mod tests {
         let s3 = scan(&st2, &[], &[c], &[]);
         assert_eq!(s3.problems[0].kind, ProblemKind::Crash);
         let _ = fs::remove_dir_all(d);
+    }
+
+    const LOG_AFTER_FAILED_START: &str = concat!(
+        "[2026-12-17T12:00:04.000Z] [v3.6.3 proto=2] [boot_notice] Last session ended unexpectedly while downloading server resources. Report: asi-crash.log\n",
+        "[2026-12-17T12:00:05.000Z] [v3.6.3 proto=2] [script] [shop] ERROR: early\n",
+        "[2026-12-17T12:06:00.000Z] [v3.6.3 proto=3] [health_30s] final world sample\n",
+    );
+
+    #[test]
+    fn manual_crash_report_keeps_the_current_tail_after_a_prior_boot_notice() {
+        let d = tmp("manual-tail");
+        let log = d.join("americasm.log");
+        fs::write(&log, LOG_AFTER_FAILED_START).unwrap();
+        let notice = crate::session_health::CrashNotice {
+            when_utc: "2026-12-17T12:00:00.000Z".into(),
+            stage: "in_world".into(),
+            ..Default::default()
+        };
+        send_crash_now(&notice, &[log], &|j| {
+            assert!(j.contains("final world sample"));
+            assert!(j.contains("\"category\":\"session\""));
+            assert!(j.contains("\"category\":\"script\""));
+            assert!(!j.contains("\"category\":\"boot_notice\""));
+            Ok(())
+        })
+        .unwrap();
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn fresh_crash_log_keeps_the_current_tail_in_automatic_reports() {
+        let d = tmp("auto-tail");
+        let log = d.join("americasm.log");
+        fs::write(&log, LOG_AFTER_FAILED_START).unwrap();
+        let crash = d.join("asi-crash.log");
+        fs::write(
+            &crash,
+            "[americasm-panic] sha=abc thread=main at x.rs:1:2: oops\n",
+        )
+        .unwrap();
+        let s = scan(&BugReportSettings::default(), &[log], &[crash], &[]);
+        assert!(s.context.last().unwrap().contains("final world sample"));
+        assert_eq!(s.problems[0].category, "asi-crash.log");
+        assert!(!s.problems.iter().any(|p| p.category == "boot_notice"));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_standalone_prior_boot_notice_does_not_consume_a_new_session_notice() {
+        let d = tmp("prior-notice");
+        let log = d.join("americasm.log");
+        fs::write(&log, LOG_AFTER_FAILED_START.lines().next().unwrap()).unwrap();
+        let mut settings = BugReportSettings::default();
+        settings.set_consent(true, "2026-12-17T11:00:00.000Z", 0);
+        settings.save(&d).unwrap();
+        fs::write(
+            d.join(crate::session_health::NOTICE_FILENAME),
+            "when_utc=2026-12-17T12:00:00.000Z\nstage=in_world\nsent=0\n",
+        )
+        .unwrap();
+        let result = run_once(&d, &[log], &[], &|j| {
+            assert!(j.contains("\"category\":\"boot_notice\""));
+            assert!(j.contains("\"session\":null"));
+            Ok(())
+        });
+        assert_eq!(result.sent, 1);
+        assert!(!crate::session_health::load_notice(&d).unwrap().sent);
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
