@@ -150,9 +150,9 @@ fn f04_snap_to_grid_alignment_guides_and_safe_area_clamping() {
         "expected center alignment guide, got {guides:?}"
     );
 
-    // Sibling alignment guide snaps to Cash/Bank left edge.
+    // Sibling alignment guide snaps to Health/Armor left edge.
     let cash_rect = mgr
-        .resolve_widget_rect(WIDGET_CASH_BANK, vp, HudContext::default())
+        .resolve_widget_rect(WIDGET_HEALTH_ARMOR, vp, HudContext::default())
         .unwrap();
     guides.clear();
     let aligned = mgr.snap_and_clamp_rect(
@@ -271,7 +271,7 @@ fn f04_multiple_profiles_per_server_binding_and_sp_isolated_persistence() {
     mgr.create_profile("RP Minimal", Some("Default")).unwrap();
     mgr.select_profile("RP Minimal").unwrap();
     mgr.set_widget_opacity(WIDGET_HEALTH_ARMOR, 0.55).unwrap();
-    mgr.set_widget_rect(WIDGET_CASH_BANK, HudRect::new(400, 120, 230, 62), vp)
+    mgr.set_widget_rect(WIDGET_TOASTS, HudRect::new(400, 120, 230, 62), vp)
         .unwrap();
 
     // Bind specific server to "RP Minimal", switch active global back to "Default".
@@ -784,6 +784,35 @@ fn f04_live_gameplay_renders_zero_fake_chrome_and_gates_on_real_state() {
     assert!(
         canvas.pixels[center_off + 3] > 0,
         "scoreboard must draw at center when scoreboard_open=true"
+    );
+}
+
+#[test]
+fn live_hud_never_draws_cash_bank_even_if_saved_layout_lists_it() {
+    let mut mgr = HudLayoutManager::new();
+    mgr.from_json_merge(
+        r#"{"version":1,"active_profile":"Default","server_bindings":{},"profiles":[{"name":"Default","placements":[{"id":"core:cash_bank","anchor":"TopRight","offset_x":0,"offset_y":0,"width":230,"height":62,"visible":true,"opacity":1.0,"locked":false}]}]}"#,
+    )
+    .unwrap();
+    assert!(
+        mgr.specs().iter().all(|s| s.id != WIDGET_CASH_BANK),
+        "cash/bank must not be an editable HUD widget"
+    );
+    let hud = InWorldHudSnapshot {
+        cash: Some(1250),
+        bank: Some(14800),
+        voice_enabled: false,
+        local_health: None,
+        local_armor: None,
+        ..Default::default()
+    };
+    let mut canvas = OverlayCanvas::new(1920, 1080);
+    let mut editor = HudEditorOverlay::new();
+    canvas.clear([0, 0, 0, 0]);
+    editor.render_live_hud_widgets(&mut canvas, &mgr, &hud, HudContext::default());
+    assert!(
+        canvas.content_bounds().is_none(),
+        "live HUD must not draw cash/bank (pause menu only)"
     );
 }
 

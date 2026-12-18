@@ -250,9 +250,6 @@
     if (!state.livePreview) {
       return widget.w + "x" + widget.h + " · " + widget.collapsePolicy;
     }
-    if (widget.id === "core:cash_bank") {
-      return "CASH $1,250 · BANK $14,800";
-    }
     if (widget.id === "core:voice") {
       return "Voice [N]: Normal";
     }

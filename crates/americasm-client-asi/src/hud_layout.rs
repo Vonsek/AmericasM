@@ -48,6 +48,7 @@ pub const MIN_WIDGET_OPACITY: f32 = 0.15;
 pub const MAX_WIDGET_OPACITY: f32 = 1.0;
 
 /// Built-in core HUD widget identifiers.
+/// Retired: cash/bank is shown only in the pause menu, never as an in-world HUD widget.
 pub const WIDGET_CASH_BANK: &str = "core:cash_bank";
 pub const WIDGET_WEAPON_AMMO: &str = "core:weapon_ammo";
 pub const WIDGET_VOICE: &str = "core:voice";
@@ -583,25 +584,6 @@ impl HudLayoutManager {
                 allow_hide: true,
                 collapse_policy: CollapsePolicy::CollapseOnPause,
                 priority: 70,
-                avoid_collisions: true,
-            },
-            HudWidgetSpec {
-                id: WIDGET_CASH_BANK.to_owned(),
-                resource: "core".to_owned(),
-                label: "Cash & Bank".to_owned(),
-                anchor: HudAnchor::TopRight,
-                default_offset_x: 0,
-                default_offset_y: 0,
-                default_w: 230,
-                default_h: 62,
-                min_w: 170,
-                min_h: 54,
-                max_w: 360,
-                max_h: 110,
-                resizable: true,
-                allow_hide: true,
-                collapse_policy: CollapsePolicy::Never,
-                priority: 80,
                 avoid_collisions: true,
             },
             HudWidgetSpec {

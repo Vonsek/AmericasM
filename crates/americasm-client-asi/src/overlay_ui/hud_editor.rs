@@ -1216,7 +1216,8 @@ fn draw_widget_content(
     // Live gameplay mode: NEVER draw fake chrome or inactive overlays (PRODUCT.md zero-fake-chrome).
     if !is_editor_preview {
         match id {
-            WIDGET_CASH_BANK if hud.cash.is_none() && hud.bank.is_none() => return,
+            // Cash/bank lives only in the pause menu; never draw it in the live HUD.
+            WIDGET_CASH_BANK => return,
             WIDGET_WEAPON_AMMO if hud.held_weapon_name.is_none() => return,
             WIDGET_VOICE if !hud.voice_enabled => return,
             WIDGET_HEALTH_ARMOR if !hud.local_health.is_some_and(f32::is_finite) => return,
@@ -1248,54 +1249,6 @@ fn draw_widget_content(
     canvas.stroke_rect(r.x, r.y, r.w, r.h, 1, border);
 
     match id {
-        WIDGET_CASH_BANK => {
-            if let Some(cash) = hud.cash {
-                canvas.draw_text_clipped(
-                    r.x + 10,
-                    r.y + 8,
-                    r.w - 20,
-                    &format!("CASH  ${cash}"),
-                    OverlayFont::Consolas,
-                    14,
-                    700,
-                    ok_col,
-                );
-            } else if is_editor_preview {
-                canvas.draw_text_clipped(
-                    r.x + 10,
-                    r.y + 8,
-                    r.w - 20,
-                    "CASH  --",
-                    OverlayFont::Consolas,
-                    14,
-                    700,
-                    txt_muted,
-                );
-            }
-            if let Some(bank) = hud.bank {
-                canvas.draw_text_clipped(
-                    r.x + 10,
-                    r.y + 32,
-                    r.w - 20,
-                    &format!("BANK  ${bank}"),
-                    OverlayFont::Consolas,
-                    14,
-                    700,
-                    txt_primary,
-                );
-            } else if is_editor_preview {
-                canvas.draw_text_clipped(
-                    r.x + 10,
-                    r.y + 32,
-                    r.w - 20,
-                    "BANK  --",
-                    OverlayFont::Consolas,
-                    14,
-                    700,
-                    txt_muted,
-                );
-            }
-        }
         WIDGET_WEAPON_AMMO => {
             let name = hud
                 .held_weapon_name
