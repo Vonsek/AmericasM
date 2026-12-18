@@ -17,7 +17,7 @@ use super::CrashFix;
 
 pub const FIX: CrashFix = CrashFix {
     id: "listener-list",
-    issue: "#258",
+    issue: "#258 (#284, #286)",
     signature: "title-<build>+0x04e98e1a (read, ACCESS_VIOLATION)",
     summary: "A ped event relay calls a listener that was freed without being unregistered, and the game reads its broken vtable.",
     reproduce: "Not reproduced on demand: seen once on a busy RP server (remote cars spawning and despawning) on 3.6.0.",

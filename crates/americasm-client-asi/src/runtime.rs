@@ -205,6 +205,50 @@ pub fn refuse_script_thread(
         || (block_story && (STORY_DENY_HASHES.contains(&prog_hash) || extra.contains(&prog_hash)))
 }
 
+/// Starts per program (open addressing, hash 0 = free). Programs past its size are not counted.
+static STARTS_BY_HASH: [(AtomicU32, AtomicU32); 256] =
+    [const { (AtomicU32::new(0), AtomicU32::new(0)) }; 256];
+static REPEATED_START_LOGGED: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
+
+/// Counts one start of `prog_hash` and returns the starts so far (0 when not counted).
+fn count_script_start(prog_hash: u32) -> u32 {
+    if prog_hash == 0 {
+        return 0;
+    }
+    let n = STARTS_BY_HASH.len();
+    let first = prog_hash.wrapping_mul(0x9E37_79B9) as usize % n;
+    for k in 0..n {
+        let (hash, count) = &STARTS_BY_HASH[(first + k) % n];
+        let cur = hash.load(Ordering::Relaxed);
+        if cur == prog_hash
+            || (cur == 0
+                && hash
+                    .compare_exchange(0, prog_hash, Ordering::Relaxed, Ordering::Relaxed)
+                    .map_or_else(|now| now == prog_hash, |_| true))
+        {
+            return count.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        }
+    }
+    0
+}
+
+/// Logs the first refusal of each program (up to 16 programs).
+fn log_repeated_start_refusal(prog_hash: u32, starts: u32) {
+    for slot in &REPEATED_START_LOGGED {
+        match slot.compare_exchange(0, prog_hash, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => {
+                crate::diag_log::log(
+                    "story_scripts",
+                    &format!("refused repeated start prog_hash=0x{prog_hash:08x} starts={starts}"),
+                );
+                return;
+            }
+            Err(cur) if cur == prog_hash => return,
+            Err(_) => {}
+        }
+    }
+}
+
 /// Strips low 4-bit host engine pointer tags (`ptr & !0x0f`).
 #[inline]
 pub const fn untag_ptr(ptr: u64) -> usize {
@@ -13075,6 +13119,26 @@ extern "C" fn on_create_thread(regs: *mut HookRegs, _user: usize) {
     ffi_guard("asi::on_create_thread", (), || {
         SCRIPT_THREAD_SEEN.store(true, Ordering::Relaxed);
         SCRIPT_THREADS_ASKED.fetch_add(1, Ordering::Relaxed);
+        if regs.is_null() {
+            return;
+        }
+        // Programs JustNoScript stops anyway, started again and again (#278-#287).
+        {
+            // SAFETY: `regs` is our valid 16-byte aligned HookRegs frame.
+            let r = unsafe { &mut *regs };
+            let prog_hash = r.rcx as u32;
+            let starts = count_script_start(prog_hash);
+            if crate::crash_fixes::script_restart::refuse_repeated_start(
+                starts,
+                crate::boot_spawn::is_allowlisted_script(prog_hash),
+                crate::boot_spawn::suppressed_script_count() > 0,
+            ) {
+                SCRIPT_THREADS_REFUSED.fetch_add(1, Ordering::Relaxed);
+                r.rcx = 0;
+                log_repeated_start_refusal(prog_hash, starts);
+                return;
+            }
+        }
         let block_story = BLOCK_STORY_SCRIPTS.load(Ordering::Relaxed);
         let story_on = crate::boot_spawn::story_script_wanted();
         if (!block_story && !story_on) || regs.is_null() {

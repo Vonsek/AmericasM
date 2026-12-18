@@ -12,7 +12,8 @@ A crash signature is `<module>-<version or build>+0x<offset>` of the first frame
 | [story-restart](#story-restart) | N5 | `title-<build>+0x03de5d73 (game assert, 0x80000003)` | The main story script restarts while the shaders build at about 2 fps before world_ready, and the game asserts. |
 | [seat-index](#seat-index) | - | `title-<build>+<SET_PED_INTO_VEHICLE handler> (ACCESS_VIOLATION reading past the seat array)` | A script seats a ped in a seat number the car doesn't have. |
 | [hang-kill](#hang-kill) | #257 | `title-<build>+0x02215c35 (write to 0, kind HANG_KILL)` | The game's own watchdog ends the process on purpose when its main loop has not ticked for 30 s. |
-| [listener-list](#listener-list) | #258 | `title-<build>+0x04e98e1a (read, ACCESS_VIOLATION)` | A ped event relay calls a listener that was freed without being unregistered, and the game reads its broken vtable. |
+| [listener-list](#listener-list) | #258 (#284, #286) | `title-<build>+0x04e98e1a (read, ACCESS_VIOLATION)` | A ped event relay calls a listener that was freed without being unregistered, and the game reads its broken vtable. |
+| [script-restart](#script-restart) | #278-#285, #287 | `title-<build>+0x03de5877 / +0x03de5d73 (BREAKPOINT_ASSERT), then +0x022106e0` | A game script restarts a program JustNoScript stops, over and over, until the script VM's call stack is full and the game asserts. |
 
 ## ped-ptr-array
 
@@ -76,10 +77,20 @@ A crash signature is `<module>-<version or build>+0x<offset>` of the first frame
 
 ## listener-list
 
-- **Issue:** #258
+- **Issue:** #258 (#284, #286)
 - **Signature:** `title-<build>+0x04e98e1a (read, ACCESS_VIOLATION)`
 - **What crashed:** A ped event relay calls a listener that was freed without being unregistered, and the game reads its broken vtable.
 - **Reproduce:** Not reproduced on demand: seen once on a busy RP server (remote cars spawning and despawning) on 3.6.0.
 - **Engine site:** event_list_broadcast 0x4E98DD0 from relay vfunc 0x20A4500, call sites 0x20A45AD and 0x20A4628 (ENGINE_ATLAS CRASH40)
 - **Fix:** `stability_hooks::on_before_listener_broadcast (crash_fixes::listener_list::compact)`
 - **Test:** `crash_fixes::listener_list::tests`
+
+## script-restart
+
+- **Issue:** #278-#285, #287
+- **Signature:** `title-<build>+0x03de5877 / +0x03de5d73 (BREAKPOINT_ASSERT), then +0x022106e0`
+- **What crashed:** A game script restarts a program JustNoScript stops, over and over, until the script VM's call stack is full and the game asserts.
+- **Reproduce:** Seen 8 times on one asx-framework server (#278-#285, #287): just_no_script suppressed prog_hash=0xd565c1bf / 0x2f44071a total=128+ before the assert.
+- **Engine site:** script VM interpreter 0x3de2550 (stack check at 0x3de5877 and 0x3de5d73), scr_vm_run_function 0x3de1f10 (ENGINE_ATLAS CRASH40)
+- **Fix:** `runtime::on_create_thread (crash_fixes::script_restart::refuse_repeated_start)`
+- **Test:** `crash_fixes::script_restart::tests`
