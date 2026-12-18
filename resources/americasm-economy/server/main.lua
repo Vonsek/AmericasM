@@ -279,6 +279,29 @@ local function removeMoney(playerId, account, amount)
     return true, nextBal
 end
 
+-- Cash changes hands on foot: both players must share a routing bucket and stand close.
+-- Bank transfers have no distance limit.
+local CASH_HANDOVER_RANGE = 3.0
+
+local function cashHandoverBlocked(fromPid, toPid)
+    local okB1, b1 = pcall(GetPlayerRoutingBucket, fromPid)
+    local okB2, b2 = pcall(GetPlayerRoutingBucket, toPid)
+    if okB1 and okB2 and b1 ~= b2 then
+        return "that player is too far away to hand cash over (use a bank transfer)"
+    end
+    local okA, ax, ay, az = pcall(GetPlayerCoords, fromPid)
+    local okC, cx, cy, cz = pcall(GetPlayerCoords, toPid)
+    if not (okA and okC and ax and cx) then
+        return "could not locate both players to hand cash over (use a bank transfer)"
+    end
+    local dx, dy, dz = ax - cx, ay - cy, (az or 0) - (cz or 0)
+    if dx * dx + dy * dy + dz * dz > CASH_HANDOVER_RANGE * CASH_HANDOVER_RANGE then
+        return "that player is too far away to hand cash over (within "
+            .. tostring(math.floor(CASH_HANDOVER_RANGE)) .. " m, or use a bank transfer)"
+    end
+    return nil
+end
+
 local function transferMoney(fromId, toId, account, amount)
     local fromPid = parsePlayerId(fromId)
     local toPid = parsePlayerId(toId)
@@ -295,6 +318,12 @@ local function transferMoney(fromId, toId, account, amount)
     end
     if not isEconomyOnline(fromPid) then
         return false, "sender player is not online"
+    end
+    if acct == "cash" then
+        local blocked = cashHandoverBlocked(fromPid, toPid)
+        if blocked ~= nil then
+            return false, blocked
+        end
     end
     activePlayers[toPid] = true
     if hasNativeEconomy() then
