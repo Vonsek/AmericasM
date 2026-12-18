@@ -303,13 +303,22 @@ local function showLive(scene)
     return failed
 end
 
+-- What a race still lacks before it can be raced, or nil when it is ready.
+local function raceProblem(scene)
+    if scene.kind == "race" and (#scene.grid < 1 or #scene.checkpoints < 2) then
+        return "A race needs at least 1 start spot and 2 checkpoints."
+    end
+    return nil
+end
+
 local function publish(id)
     local scene = Storage.load(id)
     if scene == nil then
         return false, "No such scene."
     end
-    if scene.kind == "race" and (#scene.grid < 1 or #scene.checkpoints < 2) then
-        return false, "A race needs at least 1 start spot and 2 checkpoints."
+    local problem = raceProblem(scene)
+    if problem then
+        return false, problem
     end
     scene.published = true
     Storage.save(scene)
@@ -644,9 +653,16 @@ function actions.save(pid)
     if s == nil then
         return
     end
+    local problem = raceProblem(s.scene)
+    if problem and s.scene.published then
+        -- Everyone races the saved version: keep the last good one until this one is complete.
+        return tell(pid, "Not saved. " .. problem .. " Add them, or take the race down first.", "error")
+    end
     Storage.save(s.scene)
     s.dirty = false
-    if s.scene.published then
+    if problem then
+        tell(pid, "Saved. Not ready to race yet: " .. problem, "warning")
+    elseif s.scene.published then
         -- Saving a published scene shows the new version to everyone.
         showLive(Storage.load(s.scene.id))
         tell(pid, "Saved. Everyone sees the new version.", "success")
@@ -669,7 +685,7 @@ end
 function actions.publish(pid, id)
     id = tostring(id)
     local s = sessions[pid]
-    if s and s.scene.id == id and s.dirty then
+    if s and s.scene.id == id and s.dirty and not (s.scene.published and raceProblem(s.scene)) then
         Storage.save(s.scene)
         s.dirty = false
     end
