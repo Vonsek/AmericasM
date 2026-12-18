@@ -259,6 +259,12 @@ pub trait EconomyBridge: Send + Sync {
         account: &str,
         amount: i64,
     ) -> Result<(i64, i64), String>;
+
+    /// Weapon hashes on the player's account (Lua `GetPlayerWeapons`), sorted. Hosts without a
+    /// weapon store answer with an error.
+    fn get_weapons(&self, _player_id: PlayerId) -> Result<Vec<u32>, String> {
+        Err("weapon list is not available on this server".to_owned())
+    }
 }
 
 /// Validates a canonical economy account name (`^[a-z0-9_]{1,24}$`, e.g. `"cash"`, `"bank"`, `"crypto"`).

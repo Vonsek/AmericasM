@@ -1505,6 +1505,18 @@ Reads a player's server-authoritative balance for `'cash'`, `'bank'`, or a custo
 local cash = GetPlayerMoney(source, 'cash')
 ```
 
+### `GetPlayerWeapons(src: integer) -> integer[] | nil, string?` (`server`)
+
+The weapon hashes on a player's account (bought or given with `GivePlayerWeapon`), sorted; the server's own list, not the client's.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `src` | `integer` | Connected player ID (`1..=65535`). |
+
+```lua
+local owned = GetPlayerWeapons(source) or {}
+```
+
 ### `SetPlayerMoney(src: integer, account: string, amount: integer) -> boolean, integer | string` (`server`)
 
 Sets a player's balance for `'cash'`, `'bank'`, or a custom account to a non-negative integer and persists off-tick in SQLite WAL.
@@ -3640,8 +3652,8 @@ Round-based game modes on any server: races, deathmatch and team deathmatch in t
 | `exports["americasm-gamemodes"].JoinMode` | `(playerId: integer, modeId: string)` | `boolean, string?` | Puts a player in the queue for a mode. |
 | `exports["americasm-gamemodes"].LeaveLobby` | `(playerId: integer)` | `boolean` | Takes a player out of their lobby and back to where they were. |
 | `exports["americasm-gamemodes"].ListModes` | `()` | `table[]` | The registered modes: { id, label, description, minPlayers, maxPlayers }. |
-| `exports["americasm-gamemodes"].RegisterRaceTrack` | `(id: string, label: string, track: table)` | `boolean, string?` | Adds a race track as its own mode `race_<id>` in the menu and the vote: { radius?, grid = { {x, y, z, heading} }, checkpoints = { {x, y, z, label?} } }. Studio calls this on Publish. |
-| `exports["americasm-gamemodes"].RemoveMode` | `(modeId: string)` | `boolean, string?` | Takes a mode out of the menu and the vote (refused while a round of it runs). |
+| `exports["americasm-gamemodes"].RegisterRaceTrack` | `(id: string, label: string, track: table)` | `boolean, string?` | Adds a race track as its own mode `race_<id>` in the menu and the vote: { radius?, grid = { {x, y, z, heading} }, checkpoints = { {x, y, z, label?} }, scene? } where `scene` is a published Studio scene whose objects stand in each round's world. Studio calls this on Publish. |
+| `exports["americasm-gamemodes"].RemoveMode` | `(modeId: string)` | `boolean, string?` | Takes a mode out of the menu and the vote now and closes lobbies waiting for it. A round of it that is on finishes first; then it returns true, "queued". |
 
 #### Client Exports
 
@@ -3973,6 +3985,8 @@ Build the world in game: place props and vehicles, build race tracks, save scene
 | `exports["americasm-studio"].GetScene` | `(id: string)` | `table?` | A saved scene: { id, name, kind, objects = { {t, m, x, y, z, h} }, grid, checkpoints, published }. |
 | `exports["americasm-studio"].PublishScene` | `(id: string)` | `boolean, string?` | Shows a scene to everyone (and a race in game modes). Survives restarts. |
 | `exports["americasm-studio"].UnpublishScene` | `(id: string)` | `boolean` | Takes a published scene away again. |
+| `exports["americasm-studio"].SpawnSceneInWorld` | `(id: string, bucket: integer)` | `integer?, integer|string` | Puts a published scene's objects up in another world (routing bucket > 0), e.g. a race round. Returns a handle and how many objects could not be shown (or nil and why). |
+| `exports["americasm-studio"].DespawnSceneInWorld` | `(handle: integer)` | `boolean` | Removes the objects SpawnSceneInWorld put up. |
 
 ### `americasm-target` (`v1.0.0`)
 

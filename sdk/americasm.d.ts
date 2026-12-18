@@ -335,9 +335,9 @@ interface AmericasmExports_americasm_gamemodes {
   OpenMenu(): boolean;
   /** Adds a game mode: { id, label, description, minPlayers, maxPlayers, durationSecs, teams, spawns }. Lifecycle arrives as events (gamemodes:roundStarted, gamemodes:playerKilled, gamemodes:roundEnded ...) or as functions in the table (onStart, onKill, onTick, onEnd). */
   RegisterMode(mode: Record<string, any>): [boolean, string | null];
-  /** Adds a race track as its own mode `race_<id>` in the menu and the vote: { radius?, grid = { {x, y, z, heading} }, checkpoints = { {x, y, z, label?} } }. Studio calls this on Publish. */
+  /** Adds a race track as its own mode `race_<id>` in the menu and the vote: { radius?, grid = { {x, y, z, heading} }, checkpoints = { {x, y, z, label?} }, scene? } where `scene` is a published Studio scene whose objects stand in each round's world. Studio calls this on Publish. */
   RegisterRaceTrack(id: string, label: string, track: Record<string, any>): [boolean, string | null];
-  /** Takes a mode out of the menu and the vote (refused while a round of it runs). */
+  /** Takes a mode out of the menu and the vote now and closes lobbies waiting for it. A round of it that is on finishes first; then it returns true, "queued". */
   RemoveMode(modeId: string): [boolean, string | null];
 }
 
@@ -647,12 +647,16 @@ interface AmericasmExports_americasm_spawnmanager {
 
 /** Build the world in game: place props and vehicles, build race tracks, save scenes on the server and publish them for everyone. Players with the ACE studio.edit open it with /studio. (v1.0.0) */
 interface AmericasmExports_americasm_studio {
+  /** Removes the objects SpawnSceneInWorld put up. */
+  DespawnSceneInWorld(handle: number): boolean;
   /** A saved scene: { id, name, kind, objects = { {t, m, x, y, z, h} }, grid, checkpoints, published }. */
   GetScene(id: string): Record<string, any> | null;
   /** Saved scenes: { id, name, kind, author, objects, published }. */
   ListScenes(): Record<string, any>[];
   /** Shows a scene to everyone (and a race in game modes). Survives restarts. */
   PublishScene(id: string): [boolean, string | null];
+  /** Puts a published scene's objects up in another world (routing bucket > 0), e.g. a race round. Returns a handle and how many objects could not be shown (or nil and why). */
+  SpawnSceneInWorld(id: string, bucket: number): [number | null, number | string];
   /** Takes a published scene away again. */
   UnpublishScene(id: string): boolean;
 }
@@ -1970,6 +1974,12 @@ declare function WebSocketClose(id: number, code?: number, reason?: string): [bo
  * @param account Account name (`'cash'`, `'bank'`, or custom `^[a-z0-9_]{1,24}$`).
  */
 declare function GetPlayerMoney(src: number, account: string): [number | null, string | null];
+
+/**
+ * [server] The weapon hashes on a player's account (bought or given with `GivePlayerWeapon`), sorted; the server's own list, not the client's.
+ * @param src Connected player ID (`1..=65535`).
+ */
+declare function GetPlayerWeapons(src: number): [number[] | null, string | null];
 
 /**
  * [server] Sets a player's balance for `'cash'`, `'bank'`, or a custom account to a non-negative integer and persists off-tick in SQLite WAL.

@@ -2127,6 +2127,19 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "local cash = GetPlayerMoney(source, 'cash')",
     },
     ApiDocEntry {
+        name: "GetPlayerWeapons",
+        category: "Economy",
+        side: "server",
+        summary: "The weapon hashes on a player's account (bought or given with `GivePlayerWeapon`), sorted; the server's own list, not the client's.",
+        params: &[ApiParamDoc {
+            name: "src",
+            lua_type: "integer",
+            description: "Connected player ID (`1..=65535`).",
+        }],
+        returns: "integer[] | nil, string?",
+        example: "local owned = GetPlayerWeapons(source) or {}",
+    },
+    ApiDocEntry {
         name: "SetPlayerMoney",
         category: "Economy",
         side: "server",

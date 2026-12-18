@@ -1110,6 +1110,21 @@ impl ServerEconomyBridge {
 }
 
 impl EconomyBridge for ServerEconomyBridge {
+    fn get_weapons(&self, player_id: PlayerId) -> Result<Vec<u32>, String> {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let cta = st
+            .player_to_cta
+            .get(&player_id)
+            .ok_or_else(|| format!("player #{player_id} is not connected"))?;
+        let mut weapons: Vec<u32> = st
+            .store
+            .get(cta)
+            .map(|acc| acc.weapons.iter().copied().collect())
+            .unwrap_or_default();
+        weapons.sort_unstable();
+        Ok(weapons)
+    }
+
     fn get_money(&self, player_id: PlayerId, account: &str) -> Result<i64, String> {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let cta = st

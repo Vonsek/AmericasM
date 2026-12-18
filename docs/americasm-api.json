@@ -1,7 +1,7 @@
 {
   "counts": {
     "events": 26,
-    "functions": 265,
+    "functions": 266,
     "natives": 2116,
     "resources": 48
   },
@@ -2716,6 +2716,21 @@
       "returns": "integer | nil, string?",
       "side": "server",
       "summary": "Reads a player's server-authoritative balance for `'cash'`, `'bank'`, or a custom `^[a-z0-9_]{1,24}$` account persisted in SQLite WAL."
+    },
+    {
+      "category": "Economy",
+      "example": "local owned = GetPlayerWeapons(source) or {}",
+      "name": "GetPlayerWeapons",
+      "params": [
+        {
+          "description": "Connected player ID (`1..=65535`).",
+          "name": "src",
+          "type": "integer"
+        }
+      ],
+      "returns": "integer[] | nil, string?",
+      "side": "server",
+      "summary": "The weapon hashes on a player's account (bought or given with `GivePlayerWeapon`), sorted; the server's own list, not the client's."
     },
     {
       "category": "Economy",
@@ -45818,7 +45833,7 @@
           "returns": "table[]"
         },
         {
-          "description": "Adds a race track as its own mode `race_<id>` in the menu and the vote: { radius?, grid = { {x, y, z, heading} }, checkpoints = { {x, y, z, label?} } }. Studio calls this on Publish.",
+          "description": "Adds a race track as its own mode `race_<id>` in the menu and the vote: { radius?, grid = { {x, y, z, heading} }, checkpoints = { {x, y, z, label?} }, scene? } where `scene` is a published Studio scene whose objects stand in each round's world. Studio calls this on Publish.",
           "name": "RegisterRaceTrack",
           "params": [
             "id: string",
@@ -45828,7 +45843,7 @@
           "returns": "boolean, string?"
         },
         {
-          "description": "Takes a mode out of the menu and the vote (refused while a round of it runs).",
+          "description": "Takes a mode out of the menu and the vote now and closes lobbies waiting for it. A round of it that is on finishes first; then it returns true, \"queued\".",
           "name": "RemoveMode",
           "params": [
             "modeId: string"
@@ -47048,6 +47063,23 @@
           "name": "UnpublishScene",
           "params": [
             "id: string"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "Puts a published scene's objects up in another world (routing bucket > 0), e.g. a race round. Returns a handle and how many objects could not be shown (or nil and why).",
+          "name": "SpawnSceneInWorld",
+          "params": [
+            "id: string",
+            "bucket: integer"
+          ],
+          "returns": "integer?, integer|string"
+        },
+        {
+          "description": "Removes the objects SpawnSceneInWorld put up.",
+          "name": "DespawnSceneInWorld",
+          "params": [
+            "handle: integer"
           ],
           "returns": "boolean"
         }

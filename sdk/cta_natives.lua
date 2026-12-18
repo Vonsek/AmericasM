@@ -199,8 +199,8 @@ lib = {}
 ---@field ListModes fun(): table[] The registered modes: { id, label, description, minPlayers, maxPlayers }.
 ---@field OpenMenu fun(): boolean Opens the game modes menu.
 ---@field RegisterMode fun(mode: table): boolean, string? Adds a game mode: { id, label, description, minPlayers, maxPlayers, durationSecs, teams, spawns }. Lifecycle arrives as events (gamemodes:roundStarted, gamemodes:playerKilled, gamemodes:roundEnded ...) or as functions in the table (onStart, onKill, onTick, onEnd).
----@field RegisterRaceTrack fun(id: string, label: string, track: table): boolean, string? Adds a race track as its own mode `race_<id>` in the menu and the vote: { radius?, grid = { {x, y, z, heading} }, checkpoints = { {x, y, z, label?} } }. Studio calls this on Publish.
----@field RemoveMode fun(modeId: string): boolean, string? Takes a mode out of the menu and the vote (refused while a round of it runs).
+---@field RegisterRaceTrack fun(id: string, label: string, track: table): boolean, string? Adds a race track as its own mode `race_<id>` in the menu and the vote: { radius?, grid = { {x, y, z, heading} }, checkpoints = { {x, y, z, label?} }, scene? } where `scene` is a published Studio scene whose objects stand in each round's world. Studio calls this on Publish.
+---@field RemoveMode fun(modeId: string): boolean, string? Takes a mode out of the menu and the vote now and closes lobbies waiting for it. A round of it that is on finishes first; then it returns true, "queued".
 
 ---@class AmericasmExports_americasm_garage
 ---@field GetCachedGarageVehicles fun(): table[] Returns locally cached list of the player's garage vehicles.
@@ -355,9 +355,11 @@ lib = {}
 ---@field requestRespawn fun(playerId: integer, requestedSpawnId?: string): table? Authoritatively respawns a player at the chosen spawn point.
 
 ---@class AmericasmExports_americasm_studio
+---@field DespawnSceneInWorld fun(handle: integer): boolean Removes the objects SpawnSceneInWorld put up.
 ---@field GetScene fun(id: string): table? A saved scene: { id, name, kind, objects = { {t, m, x, y, z, h} }, grid, checkpoints, published }.
 ---@field ListScenes fun(): table[] Saved scenes: { id, name, kind, author, objects, published }.
 ---@field PublishScene fun(id: string): boolean, string? Shows a scene to everyone (and a race in game modes). Survives restarts.
+---@field SpawnSceneInWorld fun(id: string, bucket: integer): integer?, integer|string Puts a published scene's objects up in another world (routing bucket > 0), e.g. a race round. Returns a handle and how many objects could not be shown (or nil and why).
 ---@field UnpublishScene fun(id: string): boolean Takes a published scene away again.
 
 ---@class AmericasmExports_americasm_target
@@ -1320,6 +1322,11 @@ function WebSocketClose(id, code, reason) end
 ---@param account string Account name (`'cash'`, `'bank'`, or custom `^[a-z0-9_]{1,24}$`).
 ---@return integer | nil, string?
 function GetPlayerMoney(src, account) end
+
+--- [server] The weapon hashes on a player's account (bought or given with `GivePlayerWeapon`), sorted; the server's own list, not the client's.
+---@param src integer Connected player ID (`1..=65535`).
+---@return integer[] | nil, string?
+function GetPlayerWeapons(src) end
 
 --- [server] Sets a player's balance for `'cash'`, `'bank'`, or a custom account to a non-negative integer and persists off-tick in SQLite WAL.
 ---@param src integer Connected player ID (`1..=65535`).

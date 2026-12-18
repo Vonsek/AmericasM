@@ -5991,7 +5991,39 @@ impl LuaScriptRuntime {
                 )?;
             }
             // Server-only native Economy bindings (`GetPlayerMoney`, `SetPlayerMoney`,
-            // `AddPlayerMoney`, `RemovePlayerMoney`, `TransferPlayerMoney`).
+            // `AddPlayerMoney`, `RemovePlayerMoney`, `TransferPlayerMoney`, `GetPlayerWeapons`).
+            {
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "GetPlayerWeapons",
+                    lua.create_function(move |lua, raw_src: Value| {
+                        let pid = match parse_lua_player_id(raw_src) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                return Ok((Value::Nil, Value::String(lua.create_string(err)?)));
+                            }
+                        };
+                        let Some(econ) = bridge.lock_recover().economy_bridge.clone() else {
+                            return Ok((
+                                Value::Nil,
+                                Value::String(lua.create_string(
+                                    "economy bridge is not available on this server",
+                                )?),
+                            ));
+                        };
+                        match econ.get_weapons(pid) {
+                            Ok(list) => {
+                                let t = lua.create_table_with_capacity(list.len(), 0)?;
+                                for (i, hash) in list.into_iter().enumerate() {
+                                    t.raw_set(i + 1, i64::from(hash))?;
+                                }
+                                Ok((Value::Table(t), Value::Nil))
+                            }
+                            Err(err) => Ok((Value::Nil, Value::String(lua.create_string(err)?))),
+                        }
+                    })?,
+                )?;
+            }
             {
                 let bridge = self.bridge.clone();
                 globals.set(
