@@ -796,11 +796,11 @@ mod tests {
             "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
             body.len()
         );
-        let (url, h) = serve_once(vec![ok, chunked.clone()]);
+        let (url, h) = serve_once(vec![ok]);
         let r1 = fetch_masterlist_servers_cached(&url, Duration::from_secs(2), &cache).unwrap();
         assert!(!r1.stale);
         // Chunked answer: a clean error from the plain fetch; the cached path serves last-good.
-        let (url2, h2) = serve_once(vec![chunked.clone()]);
+        let (url2, h2) = serve_once(vec![chunked]);
         assert!(matches!(
             fetch_masterlist_servers(&url2, Duration::from_secs(2)),
             Err(BrowserError::MalformedResponse(_))
