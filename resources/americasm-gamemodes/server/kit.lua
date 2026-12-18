@@ -710,6 +710,8 @@ local function startRound(lobby)
     hook(mode, "onStart", lobby)
     if mode.loadout ~= false and mode.usesWeapons then
         for pid in pairs(lobby.inWorld) do
+            -- From now on the client's list would hold the round's own weapons: no answers taken.
+            lobby.askedOwned[pid] = nil
             Kit.giveLoadout(pid, mode.loadout)
         end
     end
@@ -788,7 +790,10 @@ function Kit.endRound(lobby)
     lobby.idle = not anyoneActive(lobby, mode)
     hook(mode, "onEnd", lobby)
     for pid in pairs(lobby.players) do
-        Kit.takeLoadout(pid, lobby.owned[pid])
+        -- Late joiners waiting for the next round got nothing, so nothing is taken from them.
+        if lobby.inWorld[pid] then
+            Kit.takeLoadout(pid, lobby.owned[pid])
+        end
         lobby.respawnAt[pid] = nil
         if lobby.dead[pid] then
             revive(pid)
