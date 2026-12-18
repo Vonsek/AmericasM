@@ -1,7 +1,7 @@
 {
   "counts": {
     "events": 29,
-    "functions": 273,
+    "functions": 280,
     "natives": 2124,
     "resources": 41,
     "types": 21
@@ -1080,6 +1080,26 @@
       "returns": "number?",
       "side": "client",
       "summary": "Returns the z of the topmost ground surface at (x, y), or nil where the world is not loaded. Indoors this is the roof, so a value well above a position means it is under cover."
+    },
+    {
+      "aliases": [],
+      "category": "Players",
+      "example": "if IsLocalPlayerReady() then init() else AddEventHandler('americasm:playerReady', init) end",
+      "name": "IsLocalPlayerReady",
+      "overloads": [],
+      "params": [],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "side": "client",
+      "summary": "`true` once `americasm:playerReady` went out for this connection: the player is in the world, on the server's spawn, as their saved character with no swap left. `false` again after a disconnect. Use it in a resource that starts later than the event (a restart) instead of waiting for an event that already fired."
     },
     {
       "aliases": [],
@@ -8514,6 +8534,124 @@
       "returns": "nil",
       "side": "client",
       "summary": "Draws a filled box for this frame, centred on `(x, y)` (normalized), blended over what is below it. Call it every frame while it should show."
+    },
+    {
+      "aliases": [],
+      "category": "Drawing",
+      "example": "DoScreenFadeOut(500)\nwhile not IsScreenFadedOut() do Wait(0) end",
+      "name": "DoScreenFadeOut",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Fade time in milliseconds; 0 or nothing is instant.",
+          "name": "ms?",
+          "optional": true,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [],
+      "returns": "nil",
+      "side": "client",
+      "summary": "Fades the screen to black over `ms` and keeps it black until a fade in. There is one fade for the whole client: a fade one resource starts, any other resource can end with `DoScreenFadeIn` and see with `IsScreenFadedOut`. Script drawing and pages stay on top of it."
+    },
+    {
+      "aliases": [],
+      "category": "Drawing",
+      "example": "DoScreenFadeIn(500)",
+      "name": "DoScreenFadeIn",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Fade time in milliseconds; 0 or nothing is instant.",
+          "name": "ms?",
+          "optional": true,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [],
+      "returns": "nil",
+      "side": "client",
+      "summary": "Fades the screen back in from black over `ms` (the client's one fade, whichever resource started it)."
+    },
+    {
+      "aliases": [],
+      "category": "Drawing",
+      "example": "if IsScreenFadedOut() then DoScreenFadeIn(500) end",
+      "name": "IsScreenFadedOut",
+      "overloads": [],
+      "params": [],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "side": "client",
+      "summary": "`true` while the client's screen fade is fully black."
+    },
+    {
+      "aliases": [],
+      "category": "Drawing",
+      "example": "local clear = IsScreenFadedIn()",
+      "name": "IsScreenFadedIn",
+      "overloads": [],
+      "params": [],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "side": "client",
+      "summary": "`true` while the client's screen fade is fully clear."
+    },
+    {
+      "aliases": [],
+      "category": "Drawing",
+      "example": "local going = IsScreenFadingOut()",
+      "name": "IsScreenFadingOut",
+      "overloads": [],
+      "params": [],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "side": "client",
+      "summary": "`true` while the client's screen fade is on its way to black."
+    },
+    {
+      "aliases": [],
+      "category": "Drawing",
+      "example": "local coming = IsScreenFadingIn()",
+      "name": "IsScreenFadingIn",
+      "overloads": [],
+      "params": [],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "side": "client",
+      "summary": "`true` while the client's screen fade is on its way back to clear."
     },
     {
       "aliases": [],
@@ -33255,7 +33393,7 @@
         }
       ],
       "returns": "boolean",
-      "shadowedByFunction": false,
+      "shadowedByFunction": true,
       "side": "client"
     },
     {
@@ -33271,7 +33409,7 @@
         }
       ],
       "returns": "boolean",
-      "shadowedByFunction": false,
+      "shadowedByFunction": true,
       "side": "client"
     },
     {
@@ -33287,7 +33425,7 @@
         }
       ],
       "returns": "boolean",
-      "shadowedByFunction": false,
+      "shadowedByFunction": true,
       "side": "client"
     },
     {
@@ -33303,7 +33441,7 @@
         }
       ],
       "returns": "boolean",
-      "shadowedByFunction": false,
+      "shadowedByFunction": true,
       "side": "client"
     },
     {
