@@ -834,6 +834,65 @@ local function countDropsOwnedBy(ownerCtaId)
     return n
 end
 
+-- Takes a drop out of the world and hands its items back to the owner: the persisted row already
+-- counts them (escrow), so releasing the escrow is enough for an offline owner; an online owner's
+-- cached inventory is credited and synced. Used for expiry, disconnect and the per-player cap.
+local function releaseWorldDrop(dropId)
+    local drop = worldDrops[dropId]
+    if drop == nil then
+        return false
+    end
+    local ownerCtaId = dropOwners[dropId]
+    local fresh = dropFresh[dropId]
+    removeWorldDrop(dropId)
+    if ownerCtaId ~= nil then
+        adjustEscrow(ownerCtaId, drop.itemId, -drop.qty)
+        local inv = playerInventories[ownerCtaId]
+        if inv ~= nil then
+            inv[drop.itemId] = (inv[drop.itemId] or 0) + drop.qty
+            putFresh(ownerCtaId, drop.itemId, fresh or {})
+            for pid, cta in pairs(activeCtaByPid) do
+                if cta == ownerCtaId then
+                    syncInventoryState(pid)
+                end
+            end
+        end
+    end
+    return true
+end
+
+local function oldestDropOwnedBy(ownerCtaId)
+    local bestId, bestAt = nil, nil
+    for id, owner in pairs(dropOwners) do
+        if owner == ownerCtaId then
+            local at = worldDrops[id] and worldDrops[id].createdAt or 0
+            if bestId == nil or at < bestAt or (at == bestAt and id < bestId) then
+                bestId, bestAt = id, at
+            end
+        end
+    end
+    return bestId
+end
+
+-- Removes every drop older than the configured lifetime; `now` is injectable for tests.
+local function expireWorldDrops(now)
+    local lifetime = tonumber(InventoryConfig.dropLifetimeSeconds) or 600
+    if lifetime <= 0 then
+        return 0
+    end
+    now = now or os.time()
+    local stale = {}
+    for id, drop in pairs(worldDrops) do
+        if (drop.createdAt or now) + lifetime <= now then
+            stale[#stale + 1] = id
+        end
+    end
+    for i = 1, #stale do
+        releaseWorldDrop(stale[i])
+    end
+    return #stale
+end
+
 local function dropItemToWorld(playerId, rawItemId, rawQty)
     local pid = parsePlayerId(playerId)
     local itemId = NormalizeInventoryItemId(rawItemId)
@@ -857,12 +916,19 @@ local function dropItemToWorld(playerId, rawItemId, rawQty)
     -- Load the cached inventory before the escrow changes (loadInventoryFromDb subtracts escrow).
     local inv, _, ownerCtaId, err = ensureInventory(pid)
     if not inv then return false, err end
-    -- Refuse instead of evicting: eviction destroyed another player's items.
-    if countWorldDrops() >= MAX_WORLD_DROPS then
-        return false, "too many dropped items in the world; pick some up first"
-    end
+    -- Never evict another player's drop. At a cap, the player's own oldest drop goes back into
+    -- their inventory to make room; with none of their own, the drop is refused.
     if countDropsOwnedBy(ownerCtaId) >= MAX_WORLD_DROPS_PER_PLAYER then
-        return false, "you have too many dropped items in the world"
+        local oldest = oldestDropOwnedBy(ownerCtaId)
+        if oldest == nil or not releaseWorldDrop(oldest) then
+            return false, "you have too many dropped items in the world"
+        end
+    end
+    if countWorldDrops() >= MAX_WORLD_DROPS then
+        local oldest = oldestDropOwnedBy(ownerCtaId)
+        if oldest == nil or not releaseWorldDrop(oldest) then
+            return false, "too many dropped items in the world; pick some up first"
+        end
     end
     adjustEscrow(ownerCtaId, itemId, qty)
     local droppedFresh = takeFresh(ownerCtaId, itemId, qty)
@@ -1103,8 +1169,38 @@ AddEventHandler("playerDropped", function(playerId)
         if storage == "sqlite" and type(ctaId) == "string" and ctaId ~= "" then
             playerInventories[ctaId] = nil
         end
+        -- Their world drops go back to them (the escrow is released), so a disconnect never leaves
+        -- props lying around that count against the world cap.
+        if type(ctaId) == "string" then
+            local mine = {}
+            for id, owner in pairs(dropOwners) do
+                if owner == ctaId then
+                    mine[#mine + 1] = id
+                end
+            end
+            for i = 1, #mine do
+                releaseWorldDrop(mine[i])
+            end
+        end
         activeCtaByPid[pid] = nil
     end
+end)
+
+if type(CreateThread) == "function" and type(Wait) == "function" then
+    CreateThread(function()
+        while true do
+            Wait(15000)
+            expireWorldDrops()
+        end
+    end)
+end
+
+exports("GetWorldDropCount", function()
+    return countWorldDrops()
+end)
+
+exports("ExpireWorldDrops", function(now)
+    return expireWorldDrops(tonumber(now))
 end)
 
 -- Items other resources add at runtime (ox_inventory stand-in, converted scripts). Built-in items
