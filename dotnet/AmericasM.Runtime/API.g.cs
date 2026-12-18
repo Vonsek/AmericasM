@@ -246,6 +246,10 @@ public static class ServerNatives
     /// <param name="playerId">The player's server id (client: defaults to the local player).</param>
     public static bool IsPlayerInvincible(long? playerId = null) => Natives.Call<bool>("IsPlayerInvincible", playerId)!;
 
+    /// <summary>Returns true once the player is fully in the world on this connection (they sent `americasm:playerReady`). The `americasm:playerReady` event fires only once; use this to ask later, for example after a resource restart. False for an unknown id; a reconnect starts false.</summary>
+    /// <param name="playerId">The player's server id.</param>
+    public static bool IsPlayerReady(long playerId) => Natives.Call<bool>("IsPlayerReady", playerId)!;
+
     /// <summary>Returns true while a server script holds the player at the spawn (SetPlayerSpawnHold). On a client, no id means the local player.</summary>
     /// <param name="playerId">The player's server id (client: defaults to the local player).</param>
     public static bool IsPlayerSpawnHeld(long? playerId = null) => Natives.Call<bool>("IsPlayerSpawnHeld", playerId)!;
@@ -388,7 +392,7 @@ public static class ServerNatives
     /// <param name="health">Target health in [0, 200].</param>
     public static bool SetPlayerHealth(long targetId, double health) => Natives.Call<bool>("SetPlayerHealth", targetId, health)!;
 
-    /// <summary>Makes a player take no damage (from other players and from the game), or take damage again. It stays on the player's character after a model swap. Writes the server-only player State Bag `player:invincible`; a reconnect starts with it off.</summary>
+    /// <summary>Makes a player take no damage (from other players and from the game), or take damage again. It stays on the player's character after a model swap. Writes the server-only player State Bag `player:invincible`; a reconnect starts with it off, and it is switched off when the resource that set it stops or crashes.</summary>
     /// <param name="playerId">The player's server id.</param>
     /// <param name="invincible">true for no damage.</param>
     public static void SetPlayerInvincible(long playerId, bool invincible) => Natives.Call("SetPlayerInvincible", playerId, invincible);
@@ -404,7 +408,7 @@ public static class ServerNatives
     /// <param name="bucket">Routing bucket / dimension ID (0 = default shared world).</param>
     public static void SetPlayerRoutingBucket(long playerId, long bucket) => Natives.Call("SetPlayerRoutingBucket", playerId, bucket);
 
-    /// <summary>Holds a player at the spawn until you release them: their character stays frozen, takes and deals no damage (also after a character model swap), and the server's loading page stays up. Use it from `playerJoining` to keep a player out of the world while your scripts load their character, then release them after `americasm:playerReady`. Writes the server-only player State Bag `player:spawnHold`; a reconnect starts unheld.</summary>
+    /// <summary>Holds a player at the spawn until you release them: their character stays frozen, takes and deals no damage (also after a character model swap), and the server's loading page stays up. Use it from `playerJoining` to keep a player out of the world while your scripts load their character, then release them after `americasm:playerReady`. Writes the server-only player State Bag `player:spawnHold`; a reconnect starts unheld, and the hold is released when the resource that set it stops or crashes.</summary>
     /// <param name="playerId">The player's server id.</param>
     /// <param name="held">true holds the player, false lets them go.</param>
     public static void SetPlayerSpawnHold(long playerId, bool held) => Natives.Call("SetPlayerSpawnHold", playerId, held);

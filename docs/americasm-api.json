@@ -1,7 +1,7 @@
 {
   "counts": {
     "events": 29,
-    "functions": 335,
+    "functions": 336,
     "natives": 2124,
     "nodeGlobals": 10,
     "pageGlobals": 1,
@@ -956,7 +956,7 @@
         "node"
       ],
       "side": "server",
-      "summary": "Holds a player at the spawn until you release them: their character stays frozen, takes and deals no damage (also after a character model swap), and the server's loading page stays up. Use it from `playerJoining` to keep a player out of the world while your scripts load their character, then release them after `americasm:playerReady`. Writes the server-only player State Bag `player:spawnHold`; a reconnect starts unheld."
+      "summary": "Holds a player at the spawn until you release them: their character stays frozen, takes and deals no damage (also after a character model swap), and the server's loading page stays up. Use it from `playerJoining` to keep a player out of the world while your scripts load their character, then release them after `americasm:playerReady`. Writes the server-only player State Bag `player:spawnHold`; a reconnect starts unheld, and the hold is released when the resource that set it stops or crashes."
     },
     {
       "aliases": [],
@@ -985,7 +985,38 @@
         "node"
       ],
       "side": "server",
-      "summary": "Makes a player take no damage (from other players and from the game), or take damage again. It stays on the player's character after a model swap. Writes the server-only player State Bag `player:invincible`; a reconnect starts with it off."
+      "summary": "Makes a player take no damage (from other players and from the game), or take damage again. It stays on the player's character after a model swap. Writes the server-only player State Bag `player:invincible`; a reconnect starts with it off, and it is switched off when the resource that set it stops or crashes."
+    },
+    {
+      "aliases": [],
+      "category": "Players",
+      "example": "for _, id in ipairs(GetPlayers()) do if IsPlayerReady(id) then LoadCharacter(id) end end",
+      "name": "IsPlayerReady",
+      "overloads": [],
+      "params": [
+        {
+          "description": "The player's server id.",
+          "name": "playerId",
+          "optional": false,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Returns true once the player is fully in the world on this connection (they sent `americasm:playerReady`). The `americasm:playerReady` event fires only once; use this to ask later, for example after a resource restart. False for an unknown id; a reconnect starts false."
     },
     {
       "aliases": [],
@@ -73978,6 +74009,84 @@
             }
           ],
           "returns": "table?"
+        },
+        {
+          "description": "FiveM spawnmanager compatibility. Remembered only: the server (and americasm-death-respawn) always decides when a dead player respawns.",
+          "name": "setAutoSpawn",
+          "parameters": [
+            {
+              "name": "enabled",
+              "optional": false,
+              "type": "boolean"
+            }
+          ],
+          "params": [
+            "enabled: boolean"
+          ],
+          "returnValues": [],
+          "returns": "nil"
+        },
+        {
+          "description": "FiveM spawnmanager compatibility. Remembered only, never called: the server owns respawns.",
+          "name": "setAutoSpawnCallback",
+          "parameters": [
+            {
+              "name": "cb",
+              "optional": false,
+              "type": "function"
+            }
+          ],
+          "params": [
+            "cb: function"
+          ],
+          "returnValues": [],
+          "returns": "nil"
+        },
+        {
+          "description": "FiveM spawnmanager compatibility. A dead player is respawned by the server at a configured spawn point (a spawn id string or a table with an id picks one; coordinates from the client are never used). A living player stays where the server placed them. `cb(spawn)` runs and `playerSpawned` fires once the server answers.",
+          "name": "spawnPlayer",
+          "parameters": [
+            {
+              "name": "spawn",
+              "optional": true,
+              "type": "integer|string|table"
+            },
+            {
+              "name": "cb",
+              "optional": true,
+              "type": "function"
+            }
+          ],
+          "params": [
+            "spawn?: integer|string|table",
+            "cb?: function"
+          ],
+          "returnValues": [],
+          "returns": "nil"
+        },
+        {
+          "description": "The last value given to setAutoSpawn (true by default).",
+          "name": "isAutoSpawnEnabled",
+          "parameters": [],
+          "params": [],
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": false,
+              "type": "boolean",
+              "variadic": false
+            }
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "FiveM spawnmanager compatibility. Asks the server to respawn the dead local player at a configured spawn point (same rules as cta:spawn:requestRespawn).",
+          "name": "forceRespawn",
+          "parameters": [],
+          "params": [],
+          "returnValues": [],
+          "returns": "nil"
         }
       ],
       "description": "Authoritative Harbor/Westside spawn point & ServerRespawn coordinator with RPC spawn listing",

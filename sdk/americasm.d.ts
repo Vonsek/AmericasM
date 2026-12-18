@@ -645,14 +645,24 @@ interface AmericasmExports_americasm_shops {
 
 /** Authoritative Harbor/Westside spawn point & ServerRespawn coordinator with RPC spawn listing (v2.0.0) */
 interface AmericasmExports_americasm_spawnmanager {
+  /** FiveM spawnmanager compatibility. Asks the server to respawn the dead local player at a configured spawn point (same rules as cta:spawn:requestRespawn). */
+  forceRespawn(): void;
   /** Returns the most recent ServerRespawn directive received by the client. */
   getLastSpawn(): Record<string, any> | null;
   /** Returns all configured Harbor/Westside spawn point definitions. */
   getSpawnPoints(): Record<string, any>[];
+  /** The last value given to setAutoSpawn (true by default). */
+  isAutoSpawnEnabled(): boolean;
   /** Selects a requested or round-robin spawn point. */
   pickSpawnPoint(requestedId?: string): Record<string, any>;
   /** Authoritatively respawns a player at the chosen spawn point. */
   requestRespawn(playerId: number, requestedSpawnId?: string): Record<string, any> | null;
+  /** FiveM spawnmanager compatibility. Remembered only: the server (and americasm-death-respawn) always decides when a dead player respawns. */
+  setAutoSpawn(enabled: boolean): void;
+  /** FiveM spawnmanager compatibility. Remembered only, never called: the server owns respawns. */
+  setAutoSpawnCallback(cb: (...args: any[]) => any): void;
+  /** FiveM spawnmanager compatibility. A dead player is respawned by the server at a configured spawn point (a spawn id string or a table with an id picks one; coordinates from the client are never used). A living player stays where the server placed them. `cb(spawn)` runs and `playerSpawned` fires once the server answers. */
+  spawnPlayer(spawn?: number | string | Record<string, any>, cb?: (...args: any[]) => any): void;
 }
 
 /** Stand-in for ox_target and qb-target: zones (sphere, box, poly), entity, model and global ped/vehicle/object/player options with canInteract, onSelect, events, commands, groups and items, on the americasm-lib Alt-key target menu. Scripts reach it as exports.ox_target and exports['qb-target']. (v1.0.0) */
@@ -1230,18 +1240,24 @@ declare function SetStateBag(bagName: string, key: string, value: any, replicate
 declare function SetPlayerStatePrivate(playerId: number, key: string, isPrivate?: boolean): void;
 
 /**
- * [server] Holds a player at the spawn until you release them: their character stays frozen, takes and deals no damage (also after a character model swap), and the server's loading page stays up. Use it from `playerJoining` to keep a player out of the world while your scripts load their character, then release them after `americasm:playerReady`. Writes the server-only player State Bag `player:spawnHold`; a reconnect starts unheld.
+ * [server] Holds a player at the spawn until you release them: their character stays frozen, takes and deals no damage (also after a character model swap), and the server's loading page stays up. Use it from `playerJoining` to keep a player out of the world while your scripts load their character, then release them after `americasm:playerReady`. Writes the server-only player State Bag `player:spawnHold`; a reconnect starts unheld, and the hold is released when the resource that set it stops or crashes.
  * @param playerId The player's server id.
  * @param held true holds the player, false lets them go.
  */
 declare function SetPlayerSpawnHold(playerId: number, held: boolean): void;
 
 /**
- * [server] Makes a player take no damage (from other players and from the game), or take damage again. It stays on the player's character after a model swap. Writes the server-only player State Bag `player:invincible`; a reconnect starts with it off.
+ * [server] Makes a player take no damage (from other players and from the game), or take damage again. It stays on the player's character after a model swap. Writes the server-only player State Bag `player:invincible`; a reconnect starts with it off, and it is switched off when the resource that set it stops or crashes.
  * @param playerId The player's server id.
  * @param invincible true for no damage.
  */
 declare function SetPlayerInvincible(playerId: number, invincible: boolean): void;
+
+/**
+ * [server] Returns true once the player is fully in the world on this connection (they sent `americasm:playerReady`). The `americasm:playerReady` event fires only once; use this to ask later, for example after a resource restart. False for an unknown id; a reconnect starts false.
+ * @param playerId The player's server id.
+ */
+declare function IsPlayerReady(playerId: number): boolean;
 
 /**
  * [shared] Returns true while a server script holds the player at the spawn (SetPlayerSpawnHold). On a client, no id means the local player.
