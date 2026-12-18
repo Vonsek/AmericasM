@@ -537,12 +537,49 @@ pub struct AdminHttpServer {
     token_hash: [u8; 32],
     webpanel_delegation_hash: Option<[u8; 32]>,
     serve_web_ui: bool,
+    import_report: Option<String>,
     allowed_origins: Vec<ParsedOrigin>,
     trusted_proxies: Vec<IpAddr>,
     ip_buckets: HashMap<IpAddr, TrackedAdminBucket>,
     auth_failures: HashMap<IpAddr, AdminAuthFailureWindow>,
     pending: Vec<PendingAdminConn>,
     features: AdminFeatureHost,
+}
+
+// Read the local import artifact once, outside the tick loop. Never serve an
+// arbitrary file or extra fields added by a different report generator.
+fn read_import_report(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    const LIMIT: u64 = 5 * 1024 * 1024;
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LIMIT {
+        return None;
+    }
+    let report: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    if report["version"] != 1 {
+        return None;
+    }
+    let mut rows = Vec::new();
+    for row in report.get("resources")?.as_array()? {
+        let name = row.get("name")?.as_str()?;
+        let status = row.get("status")?.as_str()?;
+        let missing = row.get("missing")?.as_array()?;
+        let notes = row.get("notes")?.as_array()?;
+        if !matches!(status, "works" | "partly" | "missing")
+            || !missing.iter().chain(notes).all(serde_json::Value::is_string)
+        {
+            return None;
+        }
+        rows.push(serde_json::json!({
+            "name": name, "status": status, "missing": missing, "notes": notes
+        }));
+    }
+    Some(serde_json::json!({"version": 1, "resources": rows}).to_string())
 }
 
 impl AdminHttpServer {
@@ -603,6 +640,11 @@ impl AdminHttpServer {
             token_hash,
             webpanel_delegation_hash,
             serve_web_ui,
+            import_report: if serve_web_ui {
+                read_import_report(std::path::Path::new("compat-report.json"))
+            } else {
+                None
+            },
             allowed_origins,
             trusted_proxies,
             ip_buckets: HashMap::new(),
@@ -1353,6 +1395,13 @@ impl AdminHttpServer {
         // F20 per-request live UTC shift & explicit ACE deny verification when delegated operator headers are present.
         if let Some(err_resp) = self.check_temp_shift_headers(header_str) {
             return err_resp;
+        }
+
+        if self.serve_web_ui && method == "GET" && path == "/v1/import-report" {
+            return build_json_response(
+                200,
+                self.import_report.as_deref().unwrap_or(r#"{"available":false}"#),
+            );
         }
 
         // Live hosted feature routes (F02 admin, F08 server rules, F16 resource config, F19 webhooks,
@@ -6532,6 +6581,46 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn imported_panel_report_exposes_only_compatibility_fields() {
+        let path = std::env::temp_dir().join(format!("am-panel-{}.json", std::process::id()));
+        let valid = r#"{"version":1,"private":"hide","resources":[{"name":"bank","status":"partly","missing":[],"notes":[],"cfg":"hide"}]}"#;
+        std::fs::write(&path, valid).unwrap();
+        let data = super::read_import_report(&path).unwrap();
+        assert!(data.contains("bank"));
+        assert!(!data.contains("hide"));
+        std::fs::write(&path, valid.replace("partly", "unknown")).unwrap();
+        assert!(super::read_import_report(&path).is_none());
+        std::fs::File::create(&path).unwrap().set_len(5 * 1024 * 1024 + 1).unwrap();
+        assert!(super::read_import_report(&path).is_none());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn imported_panel_report_requires_login_and_handles_non_imported_servers() {
+        let mut http = super::AdminHttpServer::bind_web_panel("127.0.0.1:0", "test-admin").unwrap();
+        http.import_report = None;
+        let mut get = |token: &str| {
+            let req = format!(
+                "GET /v1/import-report HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\n\r\n",
+                http.local_addr()
+            );
+            let bytes = http.process_request(
+                req.as_bytes(),
+                "127.0.0.1".parse().unwrap(),
+                std::time::Instant::now(),
+                false,
+                false,
+                &mut |_| panic!("reports do not mutate the server"),
+            );
+            String::from_utf8(bytes).unwrap()
+        };
+        assert!(get("wrong").starts_with("HTTP/1.1 401"));
+        let response = get("test-admin");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with(r#"{"available":false}"#));
+    }
+
     #[test]
     fn warning_route_dispatches_one_named_target_and_rejects_bad_requests() {
         use super::AdminHttpServer;
