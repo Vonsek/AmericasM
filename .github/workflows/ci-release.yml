@@ -58,16 +58,19 @@ jobs:
         run: |
           cargo run --locked -p americasm-cli -- validate resources
           cargo run --locked -p americasm-cli -- conflicts resources
-      - name: Build Windows release binaries (client ASI, AmericasM-Setup.exe, server, webpanel, cli, diag)
-        run: >-
-          cargo build --locked --release --target x86_64-pc-windows-msvc
-          -p americasm-client-asi
-          -p americasm-proxy
-          -p americasm-installer
-          -p americasm-server
-          -p americasm-webpanel
-          -p americasm-cli
-          -p americasm-diag
+      - name: Build Windows release binaries (client ASI, AmericasM-Setup.exe, server, webpanel, cli, diag, sign tool)
+        run: |
+          cargo build --locked --release --target x86_64-pc-windows-msvc `
+            -p americasm-client-asi `
+            -p americasm-proxy `
+            -p americasm-installer `
+            -p americasm-server `
+            -p americasm-webpanel `
+            -p americasm-cli `
+            -p americasm-diag
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target x86_64-pc-windows-msvc `
+            -p americasm-proto --bin americasm-sign
       - name: Package Windows release artifacts
         shell: pwsh
         env:
@@ -111,7 +114,7 @@ jobs:
             [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($env:AMERICASM_RELEASE_SIGNING_KEY_B64))
             try {
               foreach ($f in "americasm.asi", "americasm_proxy.dll", "americasm-signatures.toml", "AmericasM-Setup.exe") {
-                cargo run --locked --release -p americasm-proto --bin americasm-sign -- sign "$dist\$f" --key $key --version $ver
+                & "$t\americasm-sign.exe" sign "$dist\$f" --key $key --version $ver
                 if ($LASTEXITCODE -ne 0) { throw "signing $f failed" }
               }
               # Delta patches so Setup downloads only what changed since the last 3 releases.
@@ -122,8 +125,10 @@ jobs:
                 $old = Join-Path $env:RUNNER_TEMP "old-$tag"
                 gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern americasm.asi --dir $old --clobber
                 if ($LASTEXITCODE -eq 0 -and (Test-Path "$old\americasm.asi")) {
-                  cargo run --locked --release -p americasm-installer --bin AmericasM-Setup -- make-delta-patch --old "$old\americasm.asi" --new "$dist\americasm.asi" --key $key --out-dir "dist\patches"
-                  if ($LASTEXITCODE -ne 0) { Write-Warning "delta patch from $tag failed" }
+                  $deltaProc = Start-Process -FilePath "$t\AmericasM-Setup.exe" `
+                    -ArgumentList @("make-delta-patch", "--old", "`"$old\americasm.asi`"", "--new", "`"$dist\americasm.asi`"", "--key", "`"$key`"", "--out-dir", "`"dist\patches`"") `
+                    -Wait -PassThru -NoNewWindow
+                  if ($deltaProc.ExitCode -ne 0) { Write-Warning "delta patch from $tag failed" }
                 }
               }
               $global:LASTEXITCODE = 0
@@ -158,7 +163,7 @@ jobs:
               if (-not (Test-Path "$dist\$name")) { throw "release asset $name is missing" }
               Copy-Item "$dist\$name" "$out\$name"
             }
-            cargo run --locked --release -p americasm-proto --bin americasm-sign -- verify "$out\$f" --sig "$out\$f.sig.json" --pubkey $pubkey --version $ver
+            & "target\x86_64-pc-windows-msvc\release\americasm-sign.exe" verify "$out\$f" --sig "$out\$f.sig.json" --pubkey $pubkey --version $ver
             if ($LASTEXITCODE -ne 0) { throw "$f does not verify against the release key and version $ver" }
           }
           if (Test-Path "dist\patches\*.amdpatch") { Copy-Item "dist\patches\*.amdpatch" $out }
@@ -255,6 +260,7 @@ jobs:
         with:
           key: release-${{ matrix.target }}
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: matrix.cross == false
         with:
           dotnet-version: "8.0.x"
       - name: Build the C# runtime and its test fixture
