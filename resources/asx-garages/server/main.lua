@@ -189,8 +189,11 @@ lib.callback.register("asx:garages:park", function(src, id)
     if car == nil or (car.owner ~= xPlayer.citizenid and not vehicles("HasKey", xPlayer.citizenid, car.plate)) then
         return reply(src, id, false, "bring your vehicle closer")
     end
-    if car.occupied then
-        return reply(src, id, false, "everyone must get out of the vehicle first")
+    -- Driving in and parking is normal; only someone else inside stops it.
+    for seat, pid in pairs(car.seats or {}) do
+        if tonumber(pid) ~= src or (tonumber(seat) or 0) ~= -1 then
+            return reply(src, id, false, "everyone else must get out of the vehicle first")
+        end
     end
     local res = vehicles("Despawn", car.plate, "stored", id, 0)
     return reply(src, id, res.ok, res.error)

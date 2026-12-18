@@ -230,6 +230,7 @@ local function nearest(src, radius, citizenid)
                 local found = {
                     plate = plate, netId = car.netId, owner = car.owner, locked = car.locked, distance = math.sqrt(d),
                     occupied = st ~= nil and next(st.seats or {}) ~= nil,
+                    seats = st and st.seats or {},
                 }
                 if d <= bestD then
                     best, bestD = found, d
