@@ -5650,7 +5650,11 @@ impl Server {
             self.manifest_revision = self.manifest_revision.wrapping_add(1).max(1);
             for res in &started {
                 self.publish_resource_manifest(res, now);
-                let payload = self.build_resource_started_payload(res);
+                let payload = Self::resource_reload_notice(
+                    res,
+                    self.manifest_revision,
+                    self.build_resource_started_payload(res),
+                );
                 self.broadcast_reliable(
                     ReliableMsg::NetEvent {
                         target: EventTarget::Broadcast,
@@ -5681,7 +5685,11 @@ impl Server {
             self.manifest_revision = self.manifest_revision.wrapping_add(1).max(1);
             for res in &started {
                 self.publish_resource_manifest(res, now);
-                let payload = self.build_resource_started_payload(res);
+                let payload = Self::resource_reload_notice(
+                    res,
+                    self.manifest_revision,
+                    self.build_resource_started_payload(res),
+                );
                 self.broadcast_reliable(
                     ReliableMsg::NetEvent {
                         target: EventTarget::Broadcast,
@@ -6100,11 +6108,12 @@ impl Server {
         self.manifest_revision = self.manifest_revision.wrapping_add(1).max(1);
         self.publish_resource_manifest(name, now);
         let base_json = diff.to_client_json();
-        let payload = if let Some(rest) = base_json.strip_prefix('{') {
+        let full = if let Some(rest) = base_json.strip_prefix('{') {
             format!(r#"{{"revision":{},{rest}"#, self.manifest_revision).into_bytes()
         } else {
             base_json.into_bytes()
         };
+        let payload = Self::resource_reload_notice(name, self.manifest_revision, full);
         self.broadcast_reliable(
             ReliableMsg::NetEvent {
                 target: EventTarget::Broadcast,
@@ -6118,6 +6127,20 @@ impl Server {
         if name.eq_ignore_ascii_case("americasm-loadingscreen") {
             self.reload_loading_screen_from_config(now);
         }
+    }
+
+    // File hashes already travel in authenticated manifest chunks. Keep inline diffs
+    // when they fit and send a single refresh signal otherwise. A notification per
+    // chunk would cause repeated unloads of the same script.
+    fn resource_reload_notice(name: &str, revision: u32, full: Vec<u8>) -> Vec<u8> {
+        if full.len() <= americasm_proto::MAX_EVENT_PAYLOAD_LEN {
+            return full;
+        }
+        format!(
+            r#"{{"revision":{revision},"resource":"{}","full_reload":true,"changed":[],"removed":[]}}"#,
+            escape_json_str(name),
+        )
+        .into_bytes()
     }
 
     fn build_resource_started_payload(&self, res_name: &str) -> Vec<u8> {
@@ -23401,6 +23424,41 @@ mod chat_name_tests {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hot_reload_notice_fits_the_event_encoder_at_the_payload_limit() {
+        use super::{Server, EVENT_RESOURCE_HOT_RELOAD};
+        use americasm_proto::{
+            EventTarget, MAX_EVENT_PAYLOAD_LEN, PROTOCOL_VERSION, PacketHeader, PlayerId,
+            ReliableMsg, encode_reliable_msg_into, header_flags,
+        };
+        for size in [MAX_EVENT_PAYLOAD_LEN, MAX_EVENT_PAYLOAD_LEN + 1] {
+            let full = vec![b'x'; size];
+            let payload = Server::resource_reload_notice("demo", u32::MAX, full.clone());
+            if size == MAX_EVENT_PAYLOAD_LEN {
+                assert_eq!(payload, full);
+            } else {
+                let report: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                assert_eq!(report["resource"], "demo");
+                assert_eq!(report["revision"], u32::MAX);
+                assert_eq!(report["full_reload"], true);
+            }
+            let msg = ReliableMsg::NetEvent {
+                target: EventTarget::Broadcast,
+                sender_id: PlayerId::SERVER,
+                name: EVENT_RESOURCE_HOT_RELOAD.to_owned(),
+                payload,
+            };
+            let header = PacketHeader {
+                version: PROTOCOL_VERSION,
+                flags: header_flags::RELIABLE,
+                seq: 0,
+                ack: 0,
+                ack_bits: 0,
+            };
+            encode_reliable_msg_into(header, &msg, &mut Vec::new()).unwrap();
+        }
+    }
+
     /// The setup wizard's visibility edit must never turn the whitelist off: "private" only
     /// unlists the server, it does not let strangers in.
     #[test]
