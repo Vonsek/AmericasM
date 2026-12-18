@@ -27,29 +27,104 @@ Compat = {
 -- State Bag Proxies (GlobalState, Player(src).state, Entity(netId).state)
 -- ============================================================================
 
-local function readStateBag(bagName, key)
-    if type(GetStateBag) == "function" then
-        return GetStateBag(bagName, tostring(key))
+-- The host lets a client write only a few fixed keys and `player:custom:*` / `entity:custom:*`
+-- onto player and entity bags (apps/americasm-server). FiveM scripts use plain keys such as
+-- `hunger` or `fuel`, so the proxies keep every ordinary key of a player/entity bag in that
+-- `custom:` namespace: the client writes only there, reads look there first and fall back to
+-- the plain key (values the server or the host wrote), and a server write of the plain key
+-- also refreshes an alias that already holds a value so the two never disagree.
+local FIXED_BAG_KEYS = {
+    ["player:anim"] = true,
+    ["player:voice_mode"] = true,
+    ["entity:anim"] = true,
+    ["entity:lights"] = true,
+    ["entity:look"] = true,
+    ["entity:radio"] = true,
+}
+
+--- `custom:` alias of `key` on `bagName`, or nil when the key is not remapped (global bag,
+--- keys already in the host's `player:`/`entity:` namespace).
+local function customAlias(bagName, key)
+    if type(bagName) ~= "string" then
+        return nil
     end
-    return nil
+    local kind = bagName:match("^(%a+):%d+$")
+    if kind ~= "player" and kind ~= "entity" then
+        return nil
+    end
+    if key:find("^player:") or key:find("^entity:") or FIXED_BAG_KEYS[key] then
+        return nil
+    end
+    return kind .. ":custom:" .. key
+end
+Compat.StateBagCustomAlias = customAlias
+
+local function readStateBag(bagName, key)
+    if bagName == nil or type(GetStateBag) ~= "function" then
+        return nil
+    end
+    key = tostring(key)
+    local alias = customAlias(bagName, key)
+    if alias ~= nil then
+        local v = GetStateBag(bagName, alias)
+        if v ~= nil then
+            return v
+        end
+    end
+    return GetStateBag(bagName, key)
 end
 
 local function writeStateBag(bagName, key, value, replicated)
-    if type(SetStateBag) == "function" then
-        local rep = true
-        if replicated ~= nil then
-            rep = replicated == true
+    if bagName == nil or type(SetStateBag) ~= "function" then
+        return false
+    end
+    local rep = true
+    if replicated ~= nil then
+        rep = replicated == true
+    end
+    key = tostring(key)
+    local alias = customAlias(bagName, key)
+    if alias ~= nil then
+        if Compat.IS_SERVER == true then
+            local aliased = type(GetStateBag) == "function" and GetStateBag(bagName, alias) ~= nil
+            if aliased and value ~= nil then
+                -- A client already owns this key under the alias: update only that, so a change
+                -- handler fires once and reads cannot see two different values.
+                SetStateBag(bagName, alias, value, rep)
+            else
+                SetStateBag(bagName, key, value, rep)
+                if aliased then
+                    SetStateBag(bagName, alias, nil, rep) -- a delete clears both copies
+                end
+            end
+        else
+            -- A client may not write the plain key: the host would refuse and log it.
+            SetStateBag(bagName, alias, value, rep)
         end
-        SetStateBag(bagName, tostring(key), value, rep)
         return true
     end
-    return false
+    SetStateBag(bagName, key, value, rep)
+    return true
+end
+
+local function noopStateBagProxy()
+    return setmetatable({}, {
+        __index = function(_t, key)
+            if key == "set" then
+                return function() return false end
+            elseif key == "get" then
+                return function() return nil end
+            end
+            return nil
+        end,
+        __newindex = function() end,
+    })
 end
 
 --- Creates a lightweight read/write State Bag proxy for `bagName`.
 --- Supports `bag[key]`, `bag[key] = value`, and `bag:set(key, value, replicated)`.
 --- `bagName` is a bag name, or a function returning one for bags whose name is only known
---- later (the local player's, before the server id arrives).
+--- later (the local player's, before the server id arrives); a nil name makes it a no-op.
 function Compat.MakeStateBagProxy(bagName)
     local resolve
     if type(bagName) == "function" then
@@ -87,11 +162,117 @@ end
 
 Compat.GlobalState = Compat.MakeStateBagProxy("global")
 
+--- Test probe: `op` is "set" / "get" through a bag proxy, or "raw" for the host's own key.
+function Compat.StateBagProbe(bagName, op, key, value)
+    if op == "set" then
+        return Compat.MakeStateBagProxy(bagName):set(key, value, true)
+    elseif op == "get" then
+        return Compat.MakeStateBagProxy(bagName):get(key)
+    elseif op == "rawset" then
+        SetStateBag(bagName, key, value, true)
+        return true
+    end
+    return GetStateBag(bagName, key)
+end
+
+
+--- Test probe: the no-op bags that bad handles get never touch a shared `player:0` / `entity:0` bag.
+function Compat.NoopStateProbe()
+    local ps = Compat.PlayerState(nil)
+    ps.state.noop_probe = 1
+    local es = Compat.EntityState(0 / 0)
+    es.state.noop_probe = 1
+    return GetStateBag("player:0", "noop_probe") == nil and GetStateBag("entity:0", "noop_probe") == nil
+        and ps.state.noop_probe == nil and Compat.PlayerState(-1).state:set("a", 1) == false
+end
+
+local probeCalls = {}
+--- Test probe for the change-handler wrapper: "add" (keyFilter, bagFilter) -> cookie, "remove"
+--- (cookie), "calls" -> every call the probe handlers got, "reset".
+function Compat.HandlerProbe(op, a, b)
+    if op == "add" then
+        return AddStateBagChangeHandler(a, b, function(bag, key, value)
+            probeCalls[#probeCalls + 1] = { bag = bag, key = key, value = value }
+        end)
+    elseif op == "remove" then
+        return RemoveStateBagChangeHandler(a)
+    elseif op == "reset" then
+        probeCalls = {}
+        return true
+    end
+    return probeCalls
+end
+-- Change handlers for a plain key also see the `custom:` alias a client write lands in, and
+-- get the plain key name back. Handlers without a key filter see raw host keys unchanged.
+-- Each extra alias handler costs one of the VM's watcher slots, so only the alias the bag
+-- filter can match is registered (both kinds only when there is no bag filter).
+local nativeAddHandler, nativeRemoveHandler
+local extraHandlers = {}
+local warnedAliasHandlers = false
+
+local function aliasKindsFor(bagFilter)
+    if bagFilter == nil or bagFilter == "" then
+        return { "player", "entity" }
+    end
+    local f = tostring(bagFilter):lower()
+    if f:find("^player") then
+        return { "player" }
+    elseif f:find("^entity") then
+        return { "entity" }
+    elseif f:find("^global") then
+        return {}
+    end
+    return { "player", "entity" }
+end
+
+local function wrapAddStateBagChangeHandler(add)
+    return function(keyFilter, bagFilter, handler)
+        local cookie = add(keyFilter, bagFilter, handler)
+        if type(keyFilter) ~= "string" or keyFilter == "" or type(handler) ~= "function" or cookie == nil then
+            return cookie
+        end
+        local extras = {}
+        for _, kind in ipairs(aliasKindsFor(bagFilter)) do
+            local alias = customAlias(kind .. ":0", keyFilter)
+            if alias ~= nil then
+                local ok, extra = pcall(add, alias, bagFilter, function(bag, _key, ...)
+                    return handler(bag, keyFilter, ...)
+                end)
+                if ok and extra ~= nil then
+                    extras[#extras + 1] = extra
+                elseif not ok and not warnedAliasHandlers then
+                    warnedAliasHandlers = true
+                    print("[americasm-compat-fivem] state bag handler limit reached: '" .. keyFilter
+                        .. "' will not see client writes of that key (further misses are not logged)")
+                end
+            end
+        end
+        if #extras > 0 then
+            extraHandlers[cookie] = extras
+        end
+        return cookie
+    end
+end
+
+local function wrapRemoveStateBagChangeHandler(remove)
+    return function(cookie)
+        local extras = extraHandlers[cookie]
+        if extras ~= nil then
+            extraHandlers[cookie] = nil
+            for i = 1, #extras do
+                remove(extras[i])
+            end
+        end
+        return remove(cookie)
+    end
+end
+
+
 --- Returns a `{ state = <proxy> }` wrapper for `player:<src>`.
 function Compat.PlayerState(src)
     local pid = tonumber(src)
-    if not pid or pid < 0 then
-        return { state = Compat.MakeStateBagProxy("player:0") }
+    if not pid or pid ~= pid or pid <= 0 then
+        return { state = noopStateBagProxy() }
     end
     return { state = Compat.MakeStateBagProxy("player:" .. tostring(math.floor(pid))) }
 end
@@ -99,8 +280,8 @@ end
 --- Returns a `{ state = <proxy> }` wrapper for `entity:<netId>`.
 function Compat.EntityState(netId)
     local nid = tonumber(netId)
-    if not nid or nid < 0 then
-        return { state = Compat.MakeStateBagProxy("entity:0") }
+    if not nid or nid ~= nid or nid <= 0 then
+        return { state = noopStateBagProxy() }
     end
     return { state = Compat.MakeStateBagProxy("entity:" .. tostring(math.floor(nid))) }
 end
@@ -608,6 +789,9 @@ end
 -- 0 means none, so a 0-based GTA V drawable d becomes d + 1.
 
 Compat.APPEARANCE_EVENT = "americasm-compat:appearance"
+-- A client script brought the local player back (`NetworkResurrectLocalPlayer`, the ambulance
+-- job pattern): the server revives them, since it owns the downed state.
+Compat.RESURRECT_EVENT = "americasm-compat:resurrect"
 
 local componentSlots = { [2] = "hair", [4] = "pants", [6] = "shoes", [7] = "accessories", [11] = "top" }
 local headOverlaySlots = { [1] = "beard", [2] = "eyebrows" }
@@ -1735,6 +1919,15 @@ function Compat.InstallGlobals()
     if installIfMissing("GlobalState", Compat.GlobalState) then
         installed[#installed + 1] = "GlobalState"
     end
+    -- Wrap (not replace) the native change-handler registration so plain keys see `custom:` writes.
+    if not nativeAddHandler and type(_G.AddStateBagChangeHandler) == "function"
+        and type(_G.RemoveStateBagChangeHandler) == "function" then
+        nativeAddHandler, nativeRemoveHandler = _G.AddStateBagChangeHandler, _G.RemoveStateBagChangeHandler
+        _G.AddStateBagChangeHandler = wrapAddStateBagChangeHandler(nativeAddHandler)
+        _G.RemoveStateBagChangeHandler = wrapRemoveStateBagChangeHandler(nativeRemoveHandler)
+        installed[#installed + 1] = "AddStateBagChangeHandler"
+    end
+
 
     -- Fill missing members of the native Citizen table without replacing existing ones.
     if type(Citizen) == "table" then

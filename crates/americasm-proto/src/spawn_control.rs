@@ -12,6 +12,9 @@ pub const INVINCIBLE_BAG_KEY: &str = "player:invincible";
 /// Client and server event: the player is in the world, on the server's spawn, as their saved
 /// character, with no character swap left.
 pub const PLAYER_READY_EVENT: &str = "americasm:playerReady";
+/// Server-only player state bag: `true` once the player sent [`PLAYER_READY_EVENT`] on this
+/// connection. Read it with `IsPlayerReady`; a reconnect starts without it.
+pub const PLAYER_READY_BAG_KEY: &str = "player:ready";
 
 use crate::state_bag::{BagTarget, BagValue, StateBagStore};
 use crate::types::PlayerId;

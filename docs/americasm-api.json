@@ -1,7 +1,7 @@
 {
   "counts": {
     "events": 29,
-    "functions": 335,
+    "functions": 343,
     "natives": 2124,
     "nodeGlobals": 10,
     "pageGlobals": 1,
@@ -956,7 +956,7 @@
         "node"
       ],
       "side": "server",
-      "summary": "Holds a player at the spawn until you release them: their character stays frozen, takes and deals no damage (also after a character model swap), and the server's loading page stays up. Use it from `playerJoining` to keep a player out of the world while your scripts load their character, then release them after `americasm:playerReady`. Writes the server-only player State Bag `player:spawnHold`; a reconnect starts unheld."
+      "summary": "Holds a player at the spawn until you release them: their character stays frozen, takes and deals no damage (also after a character model swap), and the server's loading page stays up. Use it from `playerJoining` to keep a player out of the world while your scripts load their character, then release them after `americasm:playerReady`. Writes the server-only player State Bag `player:spawnHold`; a reconnect starts unheld, and the hold is released when the resource that set it stops or crashes."
     },
     {
       "aliases": [],
@@ -985,7 +985,38 @@
         "node"
       ],
       "side": "server",
-      "summary": "Makes a player take no damage (from other players and from the game), or take damage again. It stays on the player's character after a model swap. Writes the server-only player State Bag `player:invincible`; a reconnect starts with it off."
+      "summary": "Makes a player take no damage (from other players and from the game), or take damage again. It stays on the player's character after a model swap. Writes the server-only player State Bag `player:invincible`; a reconnect starts with it off, and it is switched off when the resource that set it stops or crashes."
+    },
+    {
+      "aliases": [],
+      "category": "Players",
+      "example": "for _, id in ipairs(GetPlayers()) do if IsPlayerReady(id) then LoadCharacter(id) end end",
+      "name": "IsPlayerReady",
+      "overloads": [],
+      "params": [
+        {
+          "description": "The player's server id.",
+          "name": "playerId",
+          "optional": false,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Returns true once the player is fully in the world on this connection (they sent `americasm:playerReady`). The `americasm:playerReady` event fires only once; use this to ask later, for example after a resource restart. False for an unknown id; a reconnect starts false."
     },
     {
       "aliases": [],
@@ -1155,6 +1186,29 @@
       ],
       "side": "client",
       "summary": "Returns the z of the topmost ground surface at (x, y), or nil where the world is not loaded. Indoors this is the roof, so a value well above a position means it is under cover."
+    },
+    {
+      "aliases": [],
+      "category": "Players",
+      "example": "if IsLocalPlayerReady() then init() else AddEventHandler('americasm:playerReady', init) end",
+      "name": "IsLocalPlayerReady",
+      "overloads": [],
+      "params": [],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
+      "side": "client",
+      "summary": "`true` once `americasm:playerReady` went out for this connection: the player is in the world, on the server's spawn, as their saved character with no swap left. `false` again after a disconnect. Use it in a resource that starts later than the event (a restart) instead of waiting for an event that already fired."
     },
     {
       "aliases": [],
@@ -4734,7 +4788,7 @@
         "node"
       ],
       "side": "server",
-      "summary": "Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item)."
+      "summary": "Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item). Returns false, and changes nothing, for a model that is not one of the playable characters (a misspelt name)."
     },
     {
       "aliases": [],
@@ -11119,6 +11173,142 @@
       ],
       "side": "client",
       "summary": "Draws a filled box for this frame, centred on `(x, y)` (normalized), blended over what is below it. Call it every frame while it should show."
+    },
+    {
+      "aliases": [],
+      "category": "Drawing",
+      "example": "DoScreenFadeOut(500)\nwhile not IsScreenFadedOut() do Wait(0) end",
+      "name": "DoScreenFadeOut",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Fade time in milliseconds; 0 or nothing is instant.",
+          "name": "ms?",
+          "optional": true,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [],
+      "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
+      "side": "client",
+      "summary": "Fades the screen to black over `ms` and keeps it black until a fade in. There is one fade for the whole client: a fade one resource starts, any other resource can end with `DoScreenFadeIn` and see with `IsScreenFadedOut`. Script drawing and pages stay on top of it."
+    },
+    {
+      "aliases": [],
+      "category": "Drawing",
+      "example": "DoScreenFadeIn(500)",
+      "name": "DoScreenFadeIn",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Fade time in milliseconds; 0 or nothing is instant.",
+          "name": "ms?",
+          "optional": true,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [],
+      "returns": "nil",
+      "runtimes": [
+        "lua"
+      ],
+      "side": "client",
+      "summary": "Fades the screen back in from black over `ms` (the client's one fade, whichever resource started it)."
+    },
+    {
+      "aliases": [],
+      "category": "Drawing",
+      "example": "if IsScreenFadedOut() then DoScreenFadeIn(500) end",
+      "name": "IsScreenFadedOut",
+      "overloads": [],
+      "params": [],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
+      "side": "client",
+      "summary": "`true` while the client's screen fade is fully black."
+    },
+    {
+      "aliases": [],
+      "category": "Drawing",
+      "example": "local clear = IsScreenFadedIn()",
+      "name": "IsScreenFadedIn",
+      "overloads": [],
+      "params": [],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
+      "side": "client",
+      "summary": "`true` while the client's screen fade is fully clear."
+    },
+    {
+      "aliases": [],
+      "category": "Drawing",
+      "example": "local going = IsScreenFadingOut()",
+      "name": "IsScreenFadingOut",
+      "overloads": [],
+      "params": [],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
+      "side": "client",
+      "summary": "`true` while the client's screen fade is on its way to black."
+    },
+    {
+      "aliases": [],
+      "category": "Drawing",
+      "example": "local coming = IsScreenFadingIn()",
+      "name": "IsScreenFadingIn",
+      "overloads": [],
+      "params": [],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
+      "side": "client",
+      "summary": "`true` while the client's screen fade is on its way back to clear."
     },
     {
       "aliases": [],
@@ -36014,7 +36204,7 @@
         }
       ],
       "returns": "boolean",
-      "shadowedByFunction": false,
+      "shadowedByFunction": true,
       "side": "client"
     },
     {
@@ -36030,7 +36220,7 @@
         }
       ],
       "returns": "boolean",
-      "shadowedByFunction": false,
+      "shadowedByFunction": true,
       "side": "client"
     },
     {
@@ -36046,7 +36236,7 @@
         }
       ],
       "returns": "boolean",
-      "shadowedByFunction": false,
+      "shadowedByFunction": true,
       "side": "client"
     },
     {
@@ -36062,7 +36252,7 @@
         }
       ],
       "returns": "boolean",
-      "shadowedByFunction": false,
+      "shadowedByFunction": true,
       "side": "client"
     },
     {
@@ -68850,6 +69040,36 @@
           "returns": "table"
         },
         {
+          "description": "Calls the server compat function `name` with errors caught: { ok, value | err } (for tests).",
+          "name": "TryCompat",
+          "parameters": [
+            {
+              "name": "name",
+              "optional": false,
+              "type": "string"
+            },
+            {
+              "name": "...",
+              "optional": false,
+              "type": "any"
+            }
+          ],
+          "params": [
+            "name: string",
+            "...: any"
+          ],
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": false,
+              "type": "table",
+              "variadic": false
+            }
+          ],
+          "returns": "table"
+        },
+        {
           "description": "Plate text in the vehicle's veh:plate state bag, or an empty string.",
           "name": "GetVehicleNumberPlateText",
           "parameters": [
@@ -74002,6 +74222,84 @@
             }
           ],
           "returns": "table?"
+        },
+        {
+          "description": "FiveM spawnmanager compatibility. Remembered only: the server (and americasm-death-respawn) always decides when a dead player respawns.",
+          "name": "setAutoSpawn",
+          "parameters": [
+            {
+              "name": "enabled",
+              "optional": false,
+              "type": "boolean"
+            }
+          ],
+          "params": [
+            "enabled: boolean"
+          ],
+          "returnValues": [],
+          "returns": "nil"
+        },
+        {
+          "description": "FiveM spawnmanager compatibility. Accepted and ignored: the callback is never called, the server owns respawns.",
+          "name": "setAutoSpawnCallback",
+          "parameters": [
+            {
+              "name": "cb",
+              "optional": false,
+              "type": "function"
+            }
+          ],
+          "params": [
+            "cb: function"
+          ],
+          "returnValues": [],
+          "returns": "nil"
+        },
+        {
+          "description": "FiveM spawnmanager compatibility. A dead player is respawned by the server at a configured spawn point (a spawn id string or a table with an id picks one; coordinates from the client are never used). A living player stays where the server placed them. `cb(spawn)` runs and `playerSpawned` fires once the server answers.",
+          "name": "spawnPlayer",
+          "parameters": [
+            {
+              "name": "spawn",
+              "optional": true,
+              "type": "integer|string|table"
+            },
+            {
+              "name": "cb",
+              "optional": true,
+              "type": "function"
+            }
+          ],
+          "params": [
+            "spawn?: integer|string|table",
+            "cb?: function"
+          ],
+          "returnValues": [],
+          "returns": "nil"
+        },
+        {
+          "description": "The last value given to setAutoSpawn (true by default).",
+          "name": "isAutoSpawnEnabled",
+          "parameters": [],
+          "params": [],
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": false,
+              "type": "boolean",
+              "variadic": false
+            }
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "FiveM spawnmanager compatibility. Asks the server to respawn the dead local player at a configured spawn point (same rules as cta:spawn:requestRespawn).",
+          "name": "forceRespawn",
+          "parameters": [],
+          "params": [],
+          "returnValues": [],
+          "returns": "nil"
         }
       ],
       "description": "Authoritative Harbor/Westside spawn point & ServerRespawn coordinator with RPC spawn listing",

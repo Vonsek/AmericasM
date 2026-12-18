@@ -216,9 +216,78 @@ pub(crate) fn expand_list(
     Ok(out)
 }
 
+/// Expands a `resource.toml` list against a known set of resource-relative paths instead of the
+/// disk, with the same rules as the server's expansion. Clients use it on the file list the server
+/// sent, so a glob in `[scripts]`, `[nui].files` or `[stream].assets` classifies and orders the
+/// downloaded files exactly as the server did. Invalid patterns are skipped.
+pub fn expand_against(entries: &[String], ignore: &[String], files: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in entries {
+        let Ok(entry) = check_glob_pattern(raw) else {
+            continue;
+        };
+        if !is_glob(&entry) {
+            if let Ok(norm) = validate_relative_path(&entry)
+                && !out.contains(&norm)
+            {
+                out.push(norm);
+            }
+            continue;
+        }
+        let mut sorted: Vec<&String> = files.iter().collect();
+        sorted.sort();
+        for f in sorted {
+            let lower = f.to_ascii_lowercase();
+            if lower == "resource.toml"
+                || FX_MANIFEST_FILE_NAMES.contains(&lower.as_str())
+                || lower.ends_with(".sig.json")
+                || ignore.iter().any(|g| glob_matches(g, f))
+            {
+                continue;
+            }
+            if glob_matches(&entry, f) && !out.contains(f) {
+                out.push(f.clone());
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expand_against_matches_server_rules() {
+        let files: Vec<String> = [
+            "resource.toml",
+            "lib/b.lua",
+            "lib/a.lua",
+            "client/main.lua",
+            "web/index.html",
+            "web/fonts/x.ttf",
+            "web/locales/en.json",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            expand_against(&["lib/**/*.lua".into()], &[], &files),
+            vec!["lib/a.lua", "lib/b.lua"]
+        );
+        assert_eq!(
+            expand_against(&["web/**".into()], &[], &files),
+            vec!["web/fonts/x.ttf", "web/index.html", "web/locales/en.json"]
+        );
+        assert_eq!(
+            expand_against(&["client/main.lua".into(), "client/*.lua".into()], &[], &files),
+            vec!["client/main.lua"]
+        );
+        assert!(expand_against(&["../x/*.lua".into()], &[], &files).is_empty());
+        assert!(expand_against(&["**".into()], &["web/**".into()], &files)
+            .iter()
+            .all(|f| !f.starts_with("web/") && f != "resource.toml"));
+    }
 
     #[test]
     fn braces_and_brackets() {

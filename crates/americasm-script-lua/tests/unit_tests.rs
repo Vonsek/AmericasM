@@ -5767,8 +5767,9 @@ fn ems_cpr_client(target: &str, completed: bool) -> (bool, Vec<ScriptEvent>) {
     // Simulate the NUI reply for the exact progress operation the resource opened.
     let mut started = false;
     for ev in host.drain_outbound_events() {
+        // The client asks for its downed state once at start; that is not a revive request.
         assert!(
-            !matches!(ev, OutboundEvent::Server { .. }),
+            !matches!(&ev, OutboundEvent::Server { name, .. } if name != "cta:death:syncRequest"),
             "request before CPR finished"
         );
         if let OutboundEvent::Local { name, args, .. } = ev
@@ -8632,6 +8633,85 @@ end)
 
     let mut server = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
     server.set_player_language(Some("pl-PL"));
+    server.load_resource(&bundle, &host).unwrap();
+    assert_eq!(probe(&mut server), "absent", "client only");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn screen_fade_is_drawn_until_the_session_resets_it() {
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_fade_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("lua")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"fade\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"lua/client.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("lua/client.lua"),
+        "exports('out', function() DoScreenFadeOut(0) end)\nexports('state', function() return IsScreenFadedIn() end)\n",
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    client.load_resource(&bundle, &host).unwrap();
+    client.call_export("fade", "out", vec![], &host).unwrap();
+    // The black box is drawn every frame, also frames where no script draws anything.
+    assert_eq!(client.take_draw_frame().items.len(), 1);
+    assert_eq!(client.take_draw_frame().items.len(), 1);
+    client.reset_screen_fade();
+    assert!(client.take_draw_frame().is_empty(), "a reset fade draws nothing");
+    assert_eq!(
+        client.call_export("fade", "state", vec![], &host).unwrap(),
+        ScriptValue::Bool(true)
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn local_player_ready_follows_the_host_and_is_client_only() {
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_ready_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("lua")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"ready\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"lua/client.lua\"]\nserver = [\"lua/server.lua\"]\n",
+    )
+    .unwrap();
+    let script = "exports('probe', function() if IsLocalPlayerReady == nil then return 'absent' end return tostring(IsLocalPlayerReady()) end)\n";
+    fs::write(dir.join("lua/client.lua"), script).unwrap();
+    fs::write(dir.join("lua/server.lua"), script).unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let probe = |rt: &mut LuaScriptRuntime| match rt
+        .call_export("ready", "probe", vec![], &host)
+        .unwrap()
+    {
+        ScriptValue::Str(s) => s,
+        other => panic!("probe: {other:?}"),
+    };
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    client.load_resource(&bundle, &host).unwrap();
+    assert_eq!(probe(&mut client), "false", "not ready before the event");
+    client.set_local_player_ready(true);
+    assert_eq!(probe(&mut client), "true");
+    client.set_local_player_ready(false);
+    assert_eq!(probe(&mut client), "false", "a disconnect clears it");
+    let mut server = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
     server.load_resource(&bundle, &host).unwrap();
     assert_eq!(probe(&mut server), "absent", "client only");
     let _ = fs::remove_dir_all(dir);

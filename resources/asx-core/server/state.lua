@@ -126,18 +126,30 @@ end
 
 -- Callers --------------------------------------------------------------------------------------
 
+-- Only the asx resources that ship with the platform are trusted by name; a resource that merely
+-- calls itself "asx-something" is not. Anything else goes through ASXConfig.trustedResources.
+local SHIPPED_ASX = {}
+for _, name in ipairs({
+    "asx-banking", "asx-billing", "asx-compat-esx", "asx-core", "asx-ems", "asx-garages",
+    "asx-gathering", "asx-housing", "asx-identity", "asx-integration", "asx-inventory", "asx-jobs",
+    "asx-livecheck", "asx-mechanic", "asx-multichar", "asx-police", "asx-radiostation", "asx-shops",
+    "asx-society", "asx-vehicles",
+}) do
+    SHIPPED_ASX[name] = true
+end
+
 local trusted = {}
 for _, name in ipairs(ASXConfig.trustedResources or {}) do
     trusted[name] = true
 end
 
---- True when the export was called by asx-core itself, an asx-* resource or a trusted resource.
+--- True when the export was called by asx-core itself, a shipped asx resource or a trusted resource.
 function ASX.trustedCaller()
     local invoker = type(GetInvokingResource) == "function" and GetInvokingResource() or nil
     if invoker == nil or invoker == GetCurrentResourceName() then
         return true
     end
-    return invoker:sub(1, 4) == "asx-" or trusted[invoker] == true
+    return SHIPPED_ASX[invoker] == true or trusted[invoker] == true
 end
 
 -- Players --------------------------------------------------------------------------------------

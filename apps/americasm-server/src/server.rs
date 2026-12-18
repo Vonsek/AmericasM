@@ -8290,6 +8290,20 @@ impl Server {
                         self.pending_state_bag_deltas
                             .insert((delta.target, delta.key.clone()), delta);
                     }
+                    // Alive again: the spawn manager must not keep treating the death as open.
+                    if matches!(
+                        self.state_bags
+                            .get(BagTarget::Player(target_id), "spawn:alive"),
+                        Some(BagValue::Bool(false))
+                    ) && let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                        BagTarget::Player(target_id),
+                        "spawn:alive",
+                        BagValue::Bool(true),
+                        true,
+                    ) {
+                        self.pending_state_bag_deltas
+                            .insert((delta.target, delta.key.clone()), delta);
+                    }
                     if let Some(client) = self.clients.get_mut(&target_id) {
                         client
                             .guard
@@ -9807,7 +9821,9 @@ impl Server {
         let mut affected = BTreeSet::new();
         let removed = if let Ok(ip) = target.parse::<IpAddr>() {
             for ban in self.bans.entries() {
-                if ban.ip.map(canonicalize_ip) == Some(canonicalize_ip(ip))
+                if ban
+                    .ip
+                    .is_some_and(|banned| crate::bans::same_ban_net(banned, ip))
                     && let Some(id) = &ban.identity_id
                 {
                     affected.insert(id.clone());
@@ -11912,6 +11928,10 @@ impl Server {
             return;
         }
 
+        // Scripts see the cleaned nickname. It can still change at join: `finalize_client_join`
+        // gives it a numeric suffix when it is reserved or already in use.
+        let nickname = sanitize_nickname(&nickname);
+
         // Dispatch `playerConnecting` deferral hook before finalizing join!
         let token = self.next_connecting_token;
         self.next_connecting_token = self.next_connecting_token.wrapping_add(1).max(1);
@@ -12263,21 +12283,48 @@ impl Server {
             return;
         };
 
-        let nickname = if nickname.trim().is_empty() {
+        let nickname = sanitize_nickname(&nickname);
+        let nickname = if nickname.is_empty() {
             format!("Player-{player_id}")
         } else {
             nickname
         };
+        let nickname = unique_nickname(nickname, |name| {
+            let name = nickname_key(name);
+            self.clients
+                .values()
+                .map(|c| c.nickname.as_str())
+                .chain(self.bots.values().map(|b| b.nickname.as_str()))
+                .any(|n| nickname_key(n) == name)
+        });
 
         let identity_id = pending.identity_id;
         let persisted_char = self
             .character_store
             .get(identity_id.as_str())
             .map(|r| r.appearance.clone());
+        // The Hello model goes through the same policy as character creation. The player is not
+        // in `clients` yet, so group permissions cannot be checked here: a locked group model is
+        // refused at join and can still be picked in the Creator. A refused model becomes 0
+        // (no model yet), the same as a client that sent none.
+        let hello_ped_model = if ped_model != 0
+            && let Some(reason) = self.character_model_refusal(player_id, ped_model)
+        {
+            tracing::warn!(
+                security_event = "hello_model_refused",
+                %player_id,
+                ped_model = format_args!("0x{ped_model:016x}"),
+                %reason,
+                "ignored Hello ped_model refused by the character model policy"
+            );
+            0
+        } else {
+            ped_model
+        };
         let effective_ped_model = persisted_char
             .as_ref()
             .filter(|a| a.ped_model != 0)
-            .map_or(ped_model, |a| a.ped_model);
+            .map_or(hello_ped_model, |a| a.ped_model);
 
         let initial_bucket =
             if self.config.isolate_character_creator_bucket && persisted_char.is_none() {
@@ -14456,6 +14503,19 @@ impl Server {
                     );
                     return;
                 }
+                // Same model policy as character creation: a refused model is neither stored
+                // nor broadcast, so the player keeps the current model. Server scripts change
+                // models through `apply_script_appearance`, not through this message.
+                if let Some(reason) = self.character_model_refusal(client_id, ped_model) {
+                    tracing::warn!(
+                        security_event = "set_model_refused",
+                        %client_id,
+                        ped_model = format_args!("0x{ped_model:016x}"),
+                        %reason,
+                        "rejected SetModel by the character model policy"
+                    );
+                    return;
+                }
                 if let Some(client) = self.clients.get_mut(&client_id) {
                     client.ped_model = ped_model;
                     client.latest_state.ped_model = ped_model;
@@ -14532,8 +14592,18 @@ impl Server {
                     self.apply_client_strike_action(client_id, "chat flood", action);
                     return;
                 }
-                let trimmed = message.trim();
-                if let Some(rest) = trimmed.strip_prefix('/') {
+                // Escapes and hidden characters never reach the log or other players, and an
+                // empty message is dropped.
+                let cleaned = strip_hidden_text(&message);
+                let trimmed = cleaned.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                // A command name must follow the slash directly: "/ foo" is chat, not `foo`.
+                if let Some(rest) = trimmed
+                    .strip_prefix('/')
+                    .filter(|rest| !rest.starts_with(char::is_whitespace))
+                {
                     let mut parts = rest.split_whitespace();
                     if let Some(cmd) = parts.next() {
                         let args: Vec<String> = parts.map(str::to_owned).collect();
@@ -14570,6 +14640,7 @@ impl Server {
                         return;
                     }
                 }
+                let message = trimmed.to_owned();
                 tracing::info!(%client_id, %sender_name, %message, "[Chat]");
                 let mut recipients: Vec<PlayerId> = self.clients.keys().collect();
                 self.player_blocks.filter_text_recipients(
@@ -15109,6 +15180,12 @@ impl Server {
                                 ScriptValue::Float(f64::from(victim_pos[2])),
                             ],
                         );
+                        self.dispatch_baseevents_death(
+                            ack.victim_id,
+                            Some(client_id),
+                            ack.weapon_hash,
+                            victim_pos,
+                        );
                         self.flush_script_outputs(now);
                     }
                     // Re-read shooter bucket after `playerDied` hook + `flush_script_outputs` (B11).
@@ -15191,6 +15268,8 @@ impl Server {
                     );
                     return;
                 }
+                // A kill already announced this life (PvP path) is not a second FiveM death.
+                let first_report_this_life = last_death_gen != Some(life_gen);
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.last_self_death_report = Some(now);
                     c.last_death_life_gen = Some(c.life_generation);
@@ -15230,6 +15309,9 @@ impl Server {
                             ScriptValue::Float(f64::from(death_pos[2])),
                         ],
                     );
+                    if first_report_this_life {
+                        self.dispatch_baseevents_death(client_id, None, 0, death_pos);
+                    }
                     self.flush_script_outputs(now);
                 }
                 let _ = self.try_drop_weapon_on_death(client_id, life_gen, death_pos, now);
@@ -16671,6 +16753,18 @@ impl Server {
             return;
         }
 
+        // `baseevents:*` deaths come from the server's own death detection only. In FiveM the
+        // client sends them, so a client copy here would be a forged death or kill report.
+        if name_lc.starts_with("baseevents:") {
+            tracing::warn!(
+                security_event = "baseevents_spoof",
+                %sender_id,
+                event = %name,
+                "dropped client NetEvent in the server-only baseevents namespace"
+            );
+            return;
+        }
+
         // Authenticate ALL `admin:*` events case-insensitively (`SEC-22`) via admin_identities or ACE!
         if name_lc.starts_with("admin:") {
             let Some((identity_id, src_ip)) = self
@@ -16713,6 +16807,18 @@ impl Server {
                 .is_some_and(|c| !std::mem::replace(&mut c.player_ready, true));
             if first {
                 tracing::info!(%sender_id, "player ready");
+                // `IsPlayerReady(src)` reads this after the one-time hook has passed.
+                let target = BagTarget::Player(sender_id);
+                if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                    target,
+                    americasm_proto::spawn_control::PLAYER_READY_BAG_KEY,
+                    BagValue::Bool(true),
+                    false,
+                ) && delta.replicated
+                {
+                    self.pending_state_bag_deltas
+                        .insert((target, delta.key.clone()), delta);
+                }
                 self.sync_script_snapshot();
                 // A local hook (like `playerJoining`): the player id is its first argument and
                 // `source`, so no resource has to register it as a net event.
@@ -17714,12 +17820,15 @@ impl Server {
             {
                 continue;
             }
-            *affected.entry(pid).or_insert(false) |= key == "player:downed";
+            // A spawn hold or invincibility left behind is only released, never a respawn.
+            if crate::resource_mgr::RESPAWN_FLAGS.contains(&key) {
+                *affected.entry(pid).or_insert(false) |= key == "player:downed";
+            }
             if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
                 target,
                 key,
                 BagValue::Bool(false),
-                key == "player:downed",
+                key != "death:respawnPending",
             ) && delta.replicated
             {
                 self.pending_state_bag_deltas
@@ -17752,6 +17861,55 @@ impl Server {
             // The death hook may still be on the stack. Its fallback must not run twice.
             self.script_revived_in_hook.insert(pid);
         }
+    }
+
+    /// FiveM `baseevents` for server scripts, with `source` = the victim:
+    /// `baseevents:onPlayerKilled(killerId, data)` for a kill by another player, otherwise
+    /// `baseevents:onPlayerDied(killerType = -1, { x, y, z })`. As in FiveM (where the client
+    /// sends them) they reach handlers registered with `RegisterNetEvent`.
+    fn dispatch_baseevents_death(
+        &mut self,
+        victim: PlayerId,
+        killer: Option<PlayerId>,
+        weapon_hash: u32,
+        pos: [f32; 3],
+    ) {
+        let coords = |p: [f32; 3]| {
+            ScriptValue::Array(p.iter().map(|v| ScriptValue::Float(f64::from(*v))).collect())
+        };
+        let (name, args) = match killer.filter(|k| *k != victim) {
+            Some(killer) => {
+                let killer_pos = self
+                    .clients
+                    .get(&killer)
+                    .filter(|c| c.has_state)
+                    .map_or(pos, |c| c.latest_state.pos);
+                let mut data = BTreeMap::new();
+                data.insert("killertype".to_owned(), ScriptValue::Int(1));
+                data.insert(
+                    "weaponhash".to_owned(),
+                    ScriptValue::Int(i64::from(weapon_hash)),
+                );
+                data.insert("killerinveh".to_owned(), ScriptValue::Bool(false));
+                data.insert("killervehseat".to_owned(), ScriptValue::Int(0));
+                data.insert("killervehname".to_owned(), ScriptValue::Str(String::new()));
+                data.insert("killerpos".to_owned(), coords(killer_pos));
+                (
+                    "baseevents:onPlayerKilled",
+                    vec![
+                        ScriptValue::Int(i64::from(killer.raw())),
+                        ScriptValue::Map(data),
+                    ],
+                )
+            }
+            None => (
+                "baseevents:onPlayerDied",
+                vec![ScriptValue::Int(-1), coords(pos)],
+            ),
+        };
+        let _ = self
+            .resource_mgr
+            .dispatch_server_hook(name, Some(victim), args);
     }
 
     fn trigger_server_respawn(&mut self, player_id: PlayerId, now: Instant) {
@@ -19547,6 +19705,7 @@ impl Server {
         if !self.discover_global_bucket.allow(1.0, now) {
             return false;
         }
+        let ip = crate::security::ip_limit_key(ip);
         if self.discover_ip_buckets.len() >= 1024 && !self.discover_ip_buckets.contains_key(&ip) {
             self.discover_ip_buckets.retain(|_, (_, last)| {
                 now.saturating_duration_since(*last) < Duration::from_secs(60)
@@ -22010,6 +22169,137 @@ fn script_appearance_model_change(prev_model: u64, next_model: u64) -> Option<u6
     (next_model != prev_model).then_some(next_model)
 }
 
+/// Longest player nickname the server keeps, in characters.
+const MAX_NICKNAME_CHARS: usize = 32;
+
+/// Names the server itself speaks as; a player who asks for one gets a numbered variant.
+const RESERVED_NICKNAMES: [&str; 4] = ["System", "Server", "Console", "Admin"];
+
+/// Whether `c` is invisible or changes how the text around it reads: control characters, bidi
+/// embeddings, overrides, isolates and marks, zero-width characters and joiners, line and
+/// paragraph separators, the soft hyphen, interlinear annotation and tag characters.
+/// [`strip_hidden_text`] still keeps a joiner that sits between two visible characters.
+fn is_hidden_text_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
+/// `raw` without terminal escape sequences (CSI and OSC, whole) and without hidden characters
+/// ([`is_hidden_text_char`]), so player text cannot restyle a console or log, or read
+/// differently from what it is.
+fn strip_hidden_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        let csi = match c {
+            '\u{1B}' => match chars.next() {
+                Some('[') => true,
+                Some(']') => {
+                    // OSC runs to BEL or to ESC '\'.
+                    loop {
+                        match chars.next() {
+                            None | Some('\u{7}') => break,
+                            Some('\u{1B}') => {
+                                let _ = chars.next();
+                                break;
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            },
+            '\u{9B}' => true,
+            // Line breaks and tabs separate words: they become a space, not nothing.
+            '\n' | '\r' | '\t' => {
+                out.push(' ');
+                continue;
+            }
+            _ => false,
+        };
+        if csi {
+            // Parameters and intermediates up to the final byte (0x40..=0x7E).
+            for n in chars.by_ref() {
+                if ('\u{40}'..='\u{7E}').contains(&n) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if is_joiner(c) {
+            // ZWNJ and ZWJ shape some scripts (Persian names) and join emoji sequences: keep one
+            // only between two visible characters.
+            let visible = |ch: char| !ch.is_whitespace() && !is_hidden_text_char(ch);
+            if out.chars().next_back().is_some_and(visible)
+                && chars.clone().next().is_some_and(visible)
+            {
+                out.push(c);
+            }
+            continue;
+        }
+        if !is_hidden_text_char(c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Zero-width non-joiner and zero-width joiner.
+fn is_joiner(c: char) -> bool {
+    matches!(c, '\u{200C}' | '\u{200D}')
+}
+
+/// How two nicknames are compared for reserved names and duplicates: lower case, joiners
+/// ignored, so a joiner cannot make a lookalike of a taken name.
+fn nickname_key(name: &str) -> String {
+    name.chars().filter(|c| !is_joiner(*c)).collect::<String>().to_lowercase()
+}
+
+/// A client nickname as the server keeps it: hidden characters and escapes removed, trimmed and
+/// cut to [`MAX_NICKNAME_CHARS`]. May be empty; the caller picks the fallback.
+fn sanitize_nickname(raw: &str) -> String {
+    let cleaned = strip_hidden_text(raw);
+    let cut: String = cleaned.trim().chars().take(MAX_NICKNAME_CHARS).collect();
+    cut.trim_end().to_owned()
+}
+
+/// `base`, or `base-2`, `base-3`, ... (still within [`MAX_NICKNAME_CHARS`]) when `base` is a
+/// [`RESERVED_NICKNAMES`] entry or `taken` by a connected player. The reserved check uses
+/// [`nickname_key`]; `taken` should compare the same way.
+fn unique_nickname(base: String, taken: impl Fn(&str) -> bool) -> String {
+    let free = |name: &str| {
+        let key = nickname_key(name);
+        !RESERVED_NICKNAMES
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(&key))
+            && !taken(name)
+    };
+    if free(&base) {
+        return base;
+    }
+    (2u32..)
+        .map(|n| {
+            let suffix = format!("-{n}");
+            let keep = MAX_NICKNAME_CHARS.saturating_sub(suffix.len());
+            let head: String = base.chars().take(keep).collect();
+            format!("{}{suffix}", head.trim_end())
+        })
+        .find(|name| free(name))
+        .unwrap_or(base)
+}
+
 /// Sanitizes a client-reported `PlayerDied` event before bucket broadcast and Lua dispatch:
 /// enforces the sender's `player_id`, substitutes the server's last known position (falling back
 /// to finite client coords or `[0, 0, 0]`), and strips client-supplied `killer_id` / `weapon_hash`
@@ -23045,6 +23335,51 @@ fn format_resource_config_convar_value(val: &americasm_resources::ConfigValue) -
 }
 
 #[cfg(test)]
+mod nickname_tests {
+    use super::{sanitize_nickname, strip_hidden_text, unique_nickname};
+
+    #[test]
+    fn nickname_drops_escapes_bidi_and_zero_width() {
+        assert_eq!(sanitize_nickname("  \u{1B}[31mRed\u{1B}[0m  "), "Red");
+        assert_eq!(sanitize_nickname("Bob\u{202E}nimdA"), "BobnimdA");
+        assert_eq!(sanitize_nickname("Ad\u{200B}m\u{FEFF}in"), "Admin");
+        // Joiners stay between visible characters only.
+        assert_eq!(sanitize_nickname("\u{645}\u{200C}\u{6CC}"), "\u{645}\u{200C}\u{6CC}");
+        assert_eq!(
+            strip_hidden_text("\u{1F468}\u{200D}\u{1F4BB}"),
+            "\u{1F468}\u{200D}\u{1F4BB}"
+        );
+        assert_eq!(sanitize_nickname("\u{200D}Neo\u{200C}"), "Neo");
+        assert_eq!(strip_hidden_text("a\u{200D} b"), "a b");
+        assert_eq!(strip_hidden_text("a\u{200D}\u{200D}b"), "a\u{200D}b");
+        assert_eq!(sanitize_nickname("a\nb\tc\u{7}"), "a b c");
+        assert_eq!(strip_hidden_text("one\r\ntwo"), "one  two");
+        assert_eq!(sanitize_nickname("\u{1B}]0;title\u{7}Neo"), "Neo");
+        assert_eq!(sanitize_nickname(" \u{2066}\u{200B} "), "");
+        assert_eq!(sanitize_nickname("Ana María"), "Ana María");
+        let long = "x".repeat(100);
+        assert_eq!(sanitize_nickname(&long).chars().count(), 32);
+        assert_eq!(strip_hidden_text("\u{9B}2Jok"), "ok");
+    }
+
+    #[test]
+    fn nickname_reserved_and_taken_names_get_a_suffix() {
+        let none = |_: &str| false;
+        assert_eq!(unique_nickname("Rosa".to_owned(), none), "Rosa");
+        assert_eq!(unique_nickname("admin".to_owned(), none), "admin-2");
+        assert_eq!(unique_nickname("SYSTEM".to_owned(), none), "SYSTEM-2");
+        assert_eq!(unique_nickname("Ad\u{200D}min".to_owned(), none), "Ad\u{200D}min-2");
+        let taken = |n: &str| ["rosa", "rosa-2"].contains(&n.to_lowercase().as_str());
+        assert_eq!(unique_nickname("Rosa".to_owned(), taken), "Rosa-3");
+        let long = "y".repeat(32);
+        let long_taken = |n: &str| n == long;
+        let renamed = unique_nickname(long.clone(), long_taken);
+        assert_eq!(renamed.chars().count(), 32);
+        assert!(renamed.ends_with("-2"));
+    }
+}
+
+#[cfg(test)]
 mod chat_name_tests {
     use super::chat_character_name;
 
@@ -23826,6 +24161,104 @@ mod tests {
     }
 
     #[test]
+    fn deaths_reach_fivem_baseevents_handlers_with_the_victim_as_source() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm_baseevents_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let dir = root.join("be-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("resource.toml"),
+            "[resource]\nname = \"be-test\"\nversion = \"1.0.0\"\napi_version = 2\n\n[scripts]\nserver = [\"server.lua\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("server.lua"),
+            r#"
+-- FiveM scripts register both as net events (FiveM's baseevents sends them from the client).
+local died, killed = 0, 0
+RegisterNetEvent("baseevents:onPlayerDied", function(killerType, coords)
+    died = died + 1
+    GlobalState.died = died
+    GlobalState.died_src = tonumber(source)
+    GlobalState.died_type = killerType
+    GlobalState.died_z = coords[3]
+end)
+RegisterNetEvent("baseevents:onPlayerKilled")
+AddEventHandler("baseevents:onPlayerKilled", function(killerId, data)
+    killed = killed + 1
+    GlobalState.killed = killed
+    GlobalState.killed_src = tonumber(source)
+    GlobalState.killer = killerId
+    GlobalState.killed_weapon = data.weaponhash
+end)
+"#,
+        )
+        .unwrap();
+        let mut server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            asset_http_bind: None,
+            web_panel_bind: None,
+            resources_dir: root.clone(),
+            ensured_resources: vec!["be-test".to_owned()],
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        let (victim, _v) = review_connect(&mut server);
+        let (killer, _k) = review_connect(&mut server);
+        let int = |s: &Server, key: &str| match s.state_bags.get(BagTarget::Global, key) {
+            Some(BagValue::Int(n)) => Some(*n),
+            Some(BagValue::Float(f)) => Some(*f as i64),
+            _ => None,
+        };
+        // A fall: the game's own death report.
+        let now = Instant::now();
+        server.handle_client_reliable(
+            victim,
+            ReliableMsg::PlayerDied(PlayerDied {
+                player_id: victim,
+                killer_id: None,
+                weapon_hash: 0,
+                pos: [1.0, 2.0, 30.0],
+            }),
+            now,
+        );
+        server.flush_script_outputs(now);
+        assert_eq!(int(&server, "died"), Some(1));
+        assert_eq!(int(&server, "died_src"), Some(i64::from(victim.raw())));
+        assert_eq!(int(&server, "died_type"), Some(-1));
+        assert!(int(&server, "died_z").is_some());
+        assert_eq!(int(&server, "killed"), None);
+
+        server.dispatch_baseevents_death(victim, Some(killer), 0x1b06_d571, [1.0, 2.0, 30.0]);
+        server.flush_script_outputs(now);
+        assert_eq!(int(&server, "killed"), Some(1));
+        assert_eq!(int(&server, "killed_src"), Some(i64::from(victim.raw())));
+        assert_eq!(int(&server, "killer"), Some(i64::from(killer.raw())));
+        assert_eq!(int(&server, "killed_weapon"), Some(0x1b06_d571));
+        assert_eq!(int(&server, "died"), Some(1));
+
+        // A client cannot forge either event: only the server's dispatch reaches handlers.
+        for name in ["baseevents:onPlayerDied", "baseevents:onPlayerKilled"] {
+            let payload = encode_script_args(&[
+                ScriptValue::Int(i64::from(killer.raw())),
+                ScriptValue::Map(BTreeMap::new()),
+            ])
+            .unwrap();
+            server.handle_net_event(victim, EventTarget::Server, name.to_owned(), payload, now);
+            server.flush_script_outputs(now);
+        }
+        assert_eq!(int(&server, "died"), Some(1));
+        assert_eq!(int(&server, "killed"), Some(1));
+        assert!(server.clients.contains_key(&victim), "no kick for a dropped event");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn review_large_resource_catalog_allows_join() {
         let mut server = review_server();
         server.resources = (0..MAX_RESOURCES_IN_WELCOME)
@@ -24147,6 +24580,143 @@ mod tests {
         );
     }
 
+    /// A server running the real `americasm-death-respawn` resource from this repository.
+    fn life_cycle_server(convars: &[(&str, &str)]) -> Server {
+        let mut server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            asset_http_bind: None,
+            web_panel_bind: None,
+            enable_anticheat: true,
+            resources_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources"),
+            convars: convars
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        server.ensure_resource("americasm-death-respawn").unwrap();
+        server
+    }
+
+    /// The server's own death hook, as a lethal hit runs it.
+    fn life_cycle_kill(server: &mut Server, pid: PlayerId) {
+        server.lag_comp.set_player_health(pid, 0.0);
+        server.sync_script_snapshot();
+        server
+            .resource_mgr
+            .dispatch_server_hook(
+                "playerDied",
+                None,
+                vec![
+                    ScriptValue::Int(i64::from(pid.raw())),
+                    ScriptValue::Int(0),
+                    ScriptValue::Int(0),
+                    ScriptValue::Float(1.0),
+                    ScriptValue::Float(2.0),
+                    ScriptValue::Float(30.0),
+                ],
+            )
+            .unwrap();
+        server.flush_script_outputs(Instant::now());
+    }
+
+    fn life_flag(server: &Server, pid: PlayerId, key: &str) -> Option<BagValue> {
+        server.state_bags.get(BagTarget::Player(pid), key).cloned()
+    }
+
+    #[test]
+    fn stopping_death_respawn_brings_a_downed_player_back_alive() {
+        use americasm_scripting::ScriptHostApi;
+        let mut server = life_cycle_server(&[]);
+        let (pid, _client) = review_connect(&mut server);
+        // americasm-spawnmanager marks every death like this.
+        server
+            .resource_mgr
+            .host()
+            .set_state_bag(
+                "americasm-spawnmanager",
+                BagTarget::Player(pid),
+                "spawn:alive",
+                BagValue::Bool(false),
+                true,
+            )
+            .unwrap();
+        life_cycle_kill(&mut server, pid);
+        assert_eq!(life_flag(&server, pid, "player:downed"), Some(BagValue::Bool(true)));
+        assert!(server.lag_comp.is_dead(pid));
+
+        // The real onResourceStop handler runs here.
+        assert!(server.stop_resource("americasm-death-respawn").unwrap());
+        for _ in 0..5 {
+            server.step(Instant::now());
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(life_flag(&server, pid, "player:downed"), Some(BagValue::Bool(false)));
+        assert_ne!(
+            life_flag(&server, pid, "death:respawnPending"),
+            Some(BagValue::Bool(true))
+        );
+        assert_eq!(
+            life_flag(&server, pid, "player:recoveryPending"),
+            Some(BagValue::Bool(false))
+        );
+        assert_eq!(life_flag(&server, pid, "spawn:alive"), Some(BagValue::Bool(true)));
+        assert!(!server.lag_comp.is_dead(pid), "still dead after the stop");
+        assert!(!server.has_pending_respawn(pid));
+    }
+
+    #[test]
+    fn death_respawn_start_drops_expired_downed_records() {
+        use americasm_scripting::{KvpValue, ScriptHostApi};
+        let mut server = life_cycle_server(&[]);
+        let res = "americasm-death-respawn";
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let host = server.resource_mgr.host();
+        let put = |key: &str, value: String| {
+            host.set_resource_kvp(res, key, KvpValue::String(value)).unwrap();
+        };
+        put("downed:cta:fresh", format!("{},10,60", now - 60));
+        put("downed:cta:old", format!("{},10,60", now - 2 * 24 * 60 * 60));
+        put("downed:cta:junk", "not a record".to_owned());
+        put("other:key", "kept".to_owned());
+        server.restart_resource(res).unwrap();
+        server.flush_script_outputs(Instant::now());
+        let host = server.resource_mgr.host();
+        let has = |key: &str| host.get_resource_kvp(res, key).unwrap().is_some();
+        assert!(has("downed:cta:fresh"));
+        assert!(!has("downed:cta:old"));
+        assert!(!has("downed:cta:junk"));
+        assert!(has("other:key"));
+    }
+
+    #[test]
+    fn restarting_death_respawn_leaves_no_one_stuck_and_downs_again_later() {
+        let mut server = life_cycle_server(&[]);
+        let (pid, _client) = review_connect(&mut server);
+        life_cycle_kill(&mut server, pid);
+        assert_eq!(life_flag(&server, pid, "player:downed"), Some(BagValue::Bool(true)));
+        server
+            .restart_resource("americasm-death-respawn")
+            .unwrap();
+        server.flush_script_outputs(Instant::now());
+        assert_eq!(life_flag(&server, pid, "player:downed"), Some(BagValue::Bool(false)));
+        assert!(!server.lag_comp.is_dead(pid));
+        // The restarted resource owns the next death, with a newer generation.
+        let before = life_flag(&server, pid, "player:recoveryGen");
+        life_cycle_kill(&mut server, pid);
+        assert_eq!(life_flag(&server, pid, "player:downed"), Some(BagValue::Bool(true)));
+        let generation = |v: Option<BagValue>| match v {
+            Some(BagValue::Int(n)) => n,
+            Some(BagValue::Float(f)) => f as i64,
+            _ => 0,
+        };
+        assert!(generation(life_flag(&server, pid, "player:recoveryGen")) > generation(before));
+    }
+
     #[test]
     fn abandoned_respawn_timers_recover_once_without_affecting_a_live_owner() {
         use americasm_proto::WorldSyncEvent;
@@ -24232,6 +24802,39 @@ mod tests {
     }
 
     #[test]
+    fn spawn_hold_and_invincibility_end_with_the_resource_that_set_them() {
+        use americasm_proto::spawn_control::{INVINCIBLE_BAG_KEY, SPAWN_HOLD_BAG_KEY};
+        use americasm_scripting::ScriptHostApi;
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        let (other, _other_client) = review_connect(&mut server);
+        let host = server.resource_mgr.host();
+        for key in [SPAWN_HOLD_BAG_KEY, INVINCIBLE_BAG_KEY] {
+            host.set_state_bag("loader", BagTarget::Player(pid), key, BagValue::Bool(true), true)
+                .unwrap();
+            host.set_state_bag("keeper", BagTarget::Player(other), key, BagValue::Bool(true), true)
+                .unwrap();
+        }
+        server.flush_script_outputs(Instant::now());
+        assert_eq!(life_flag(&server, pid, SPAWN_HOLD_BAG_KEY), Some(BagValue::Bool(true)));
+        server.resource_mgr.host().dispose_resource("loader");
+        server.flush_script_outputs(Instant::now());
+        for key in [SPAWN_HOLD_BAG_KEY, INVINCIBLE_BAG_KEY] {
+            assert_eq!(life_flag(&server, pid, key), Some(BagValue::Bool(false)), "{key}");
+            assert_eq!(life_flag(&server, other, key), Some(BagValue::Bool(true)), "{key}");
+            // Clients must hear the release.
+            assert!(
+                server
+                    .pending_state_bag_deltas
+                    .contains_key(&(BagTarget::Player(pid), key.to_owned()))
+            );
+        }
+        // Released, not respawned.
+        assert!(!server.script_revived_in_hook.contains(&pid));
+        assert!(!server.lag_comp.is_dead(pid));
+    }
+
+    #[test]
     fn abandoned_respawn_timers_close_the_patients_prompt_after_the_last_script_message() {
         use americasm_proto::ClientEvent;
         use americasm_scripting::ScriptHostApi;
@@ -24280,6 +24883,32 @@ mod tests {
     }
 
     #[test]
+    fn native_revive_marks_the_player_alive_for_the_spawn_manager() {
+        use americasm_scripting::ScriptHostApi;
+        let mut server = review_server();
+        let (pid, _client) = review_connect(&mut server);
+        server.lag_comp.set_player_health(pid, 0.0);
+        let host = server.resource_mgr.host();
+        host.set_state_bag(
+            "americasm-spawnmanager",
+            BagTarget::Player(pid),
+            "spawn:alive",
+            BagValue::Bool(false),
+            true,
+        )
+        .unwrap();
+        server.flush_script_outputs(Instant::now());
+        server
+            .resource_mgr
+            .host()
+            .revive_player("admin", pid, 100.0)
+            .unwrap();
+        server.flush_script_outputs(Instant::now());
+        assert_eq!(life_flag(&server, pid, "spawn:alive"), Some(BagValue::Bool(true)));
+        assert!(!server.lag_comp.is_dead(pid));
+    }
+
+    #[test]
     fn abandoned_respawn_timers_do_not_override_a_replacement_or_disabled_policy() {
         use americasm_scripting::ScriptHostApi;
         let mut server = review_server();
@@ -24311,6 +24940,81 @@ mod tests {
         server.flush_script_outputs(Instant::now());
         assert!(!server.script_owns_respawn(id));
         assert_eq!(server.lag_comp.health(id), 51.0);
+    }
+
+    #[test]
+    fn leaving_while_downed_downs_the_player_again_after_the_next_join() {
+        use americasm_proto::identity::PlayerIdentity;
+        let mut server = life_cycle_server(&[("amdeath_persist_downed", "on")]);
+        let identity = PlayerIdentity::generate().unwrap();
+        let connect = |server: &mut Server| {
+            let mut client = americasm_proto::ClientTransport::new();
+            client.set_identity(identity.clone());
+            client
+                .connect(&server.local_addr().to_string(), "Tester", 1)
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while client.local_player_id().is_none() && Instant::now() < deadline {
+                server.step(Instant::now());
+                client.poll();
+                thread::sleep(Duration::from_millis(2));
+            }
+            (client.local_player_id().unwrap(), client)
+        };
+        let ready = |server: &mut Server, pid: PlayerId| {
+            server.sync_script_snapshot();
+            server
+                .resource_mgr
+                .dispatch_server_hook(
+                    americasm_proto::spawn_control::PLAYER_READY_EVENT,
+                    None,
+                    vec![ScriptValue::Int(i64::from(pid.raw()))],
+                )
+                .unwrap();
+            server.flush_script_outputs(Instant::now());
+        };
+        let (pid, client) = connect(&mut server);
+        life_cycle_kill(&mut server, pid);
+        assert_eq!(life_flag(&server, pid, "player:downed"), Some(BagValue::Bool(true)));
+        drop(client);
+        server.remove_client(pid, "quit", Instant::now());
+        server.flush_script_outputs(Instant::now());
+
+        let (again, _client) = connect(&mut server);
+        server.lag_comp.reset_player_health(again, 100.0);
+        ready(&mut server, again);
+        assert_eq!(life_flag(&server, again, "player:downed"), Some(BagValue::Bool(true)));
+        assert_eq!(life_flag(&server, again, "spawn:alive"), Some(BagValue::Bool(false)));
+        assert!(server.lag_comp.is_dead(again), "the escape left the player alive");
+        // The game's own death report for that kill is already owned by the downed state:
+        // no second playerDied / baseevents:onPlayerDied for the same death.
+        let now = Instant::now();
+        server.handle_client_reliable(
+            again,
+            ReliableMsg::PlayerDied(PlayerDied {
+                player_id: again,
+                killer_id: None,
+                weapon_hash: 0,
+                pos: [1.0, 2.0, 30.0],
+            }),
+            now,
+        );
+        server.flush_script_outputs(now);
+        let client = server.clients.get(&again).unwrap();
+        assert!(client.last_self_death_report.is_none(), "death hooks ran again");
+        assert!(client.last_death_life_gen.is_none());
+
+        // Used once: a restart brings the player back, and readiness does not down them again.
+        server
+            .restart_resource("americasm-death-respawn")
+            .unwrap();
+        server.flush_script_outputs(Instant::now());
+        assert!(!server.lag_comp.is_dead(again));
+        ready(&mut server, again);
+        assert_eq!(
+            life_flag(&server, again, "player:downed"),
+            Some(BagValue::Bool(false))
+        );
     }
 
     #[test]
@@ -26008,6 +26712,37 @@ mod tests {
                 _ => {}
             }
         }
+        server.shutdown();
+    }
+
+    #[test]
+    fn set_model_refused_by_character_policy_is_not_stored() {
+        use americasm_proto::ped_catalog::CREATOR_BODIES;
+        let mut server = review_server();
+        let (pid, _c1) = review_connect(&mut server);
+        // The Hello model 1 is not a player body, so the join keeps no model.
+        assert_eq!(server.clients.get(&pid).unwrap().ped_model, 0);
+        let now = server.started_at + Duration::from_secs(1);
+        server.handle_client_reliable(
+            pid,
+            ReliableMsg::SetModel {
+                player_id: pid,
+                ped_model: 0xdead_beef_cafe_babe,
+            },
+            now,
+        );
+        assert_eq!(server.clients.get(&pid).unwrap().ped_model, 0);
+        server.handle_client_reliable(
+            pid,
+            ReliableMsg::SetModel {
+                player_id: pid,
+                ped_model: CREATOR_BODIES[2],
+            },
+            now + Duration::from_secs(1),
+        );
+        let c = server.clients.get(&pid).unwrap();
+        assert_eq!(c.ped_model, CREATOR_BODIES[2]);
+        assert_eq!(c.latest_state.ped_model, CREATOR_BODIES[2]);
         server.shutdown();
     }
 
@@ -27945,7 +28680,7 @@ mod tests {
         assert!(other_models.is_empty());
 
         // Model swap emits SetModel immediately to same-bucket peer only.
-        let new_model = 0x3333_4444;
+        let new_model = americasm_proto::ped_catalog::PED_MODELS[10].key;
         server.apply_script_appearance(
             target,
             &AppearancePatch {
@@ -28588,6 +29323,48 @@ mod tests {
         assert!(server.scratch_resends.is_empty(), "poll refilled the budget");
         server.step(server.next_broadcast_at());
         assert_eq!(server.scratch_resends.len(), 3);
+    }
+
+    #[test]
+    fn servernet_chat_is_cleaned_and_empty_or_spaced_slash_is_not_a_command() {
+        use americasm_proto::ClientEvent;
+        let mut server = review_server();
+        let (sender, mut sender_cli) = review_connect(&mut server);
+        let (_peer, mut peer_cli) = review_connect(&mut server);
+        servernet_pump(&mut server, &mut [&mut sender_cli, &mut peer_cli]);
+        let _ = peer_cli.poll();
+        for (i, text) in ["  \u{1B}[31mhi\u{202E}  ", " \u{200B}\t ", "/ foo"]
+            .into_iter()
+            .enumerate()
+        {
+            server.handle_client_reliable(
+                sender,
+                ReliableMsg::Chat {
+                    sender_id: sender,
+                    sender_name: String::new(),
+                    message: text.to_owned(),
+                },
+                Instant::now() + Duration::from_secs(5 * i as u64),
+            );
+        }
+        let mut seen = Vec::new();
+        let until = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < until {
+            server.step(Instant::now());
+            let _ = sender_cli.poll();
+            for ev in peer_cli.poll().events {
+                if let ClientEvent::Chat {
+                    sender_id, message, ..
+                } = ev
+                    && sender_id == sender
+                {
+                    seen.push(message);
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(seen, vec!["hi".to_owned(), "/ foo".to_owned()]);
+        server.shutdown();
     }
 
     #[test]

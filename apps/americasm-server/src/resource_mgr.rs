@@ -7,14 +7,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use americasm_proto::{
     AsiReleaseSignature, BagTarget, BagValue, PlayerId, PlayerIdentity, ShopZone, StateBagStore,
     decode_ed25519_pubkey_hex, sign_asi_bytes, verify_asi_bytes,
 };
 use americasm_resources::{
-    ManifestDiff, ResourceBundle, ResourceCatalog, ResourceError, Semver, parse_resource_toml,
+    ManifestDiff, ResourceBundle, ResourceCatalog, ResourceError, Semver,
 };
 use americasm_script_js::{JsSandboxConfig, JsScriptRuntime};
 use americasm_script_lua::LuaScriptRuntime;
@@ -57,6 +57,13 @@ pub const EVENT_RESOURCE_STOPPED: &str = "cta:resource_stopped";
 
 /// Player flags by which a script takes responsibility for bringing a dead player back.
 pub(crate) const RESPAWN_FLAGS: [&str; 2] = ["player:downed", "death:respawnPending"];
+
+/// Player flags a script sets and must release itself (`SetPlayerSpawnHold`,
+/// `SetPlayerInvincible`). The server clears them when the owning resource stops or crashes.
+pub(crate) const HELD_PLAYER_FLAGS: [&str; 2] = [
+    americasm_proto::spawn_control::SPAWN_HOLD_BAG_KEY,
+    americasm_proto::spawn_control::INVINCIBLE_BAG_KEY,
+];
 
 /// Result of flushing script side-effects at a tick or command boundary.
 #[derive(Default)]
@@ -316,6 +323,9 @@ pub struct ResourceManager {
     typed_events: TypedEventRegistry,
     /// Resources unloaded since the last `drain_flush()` (used to cancel F11 presentations).
     unloaded_resources: Vec<String>,
+    /// Last time a client event with an undecodable payload was logged, and how many were
+    /// dropped without a log line since then.
+    bad_payload_log: (Option<Instant>, u64),
 }
 
 /// The server's file cache next to its resources folder: `<server>\cache\files\hashes.tsv`.
@@ -338,6 +348,7 @@ impl ResourceManager {
     pub fn new(resources_dir: impl Into<PathBuf>, sandbox: LuaSandboxConfig) -> Self {
         let host = InMemoryHostApi::new();
         host.watch_player_flags(&RESPAWN_FLAGS);
+        host.watch_player_flags(&HELD_PLAYER_FLAGS);
         let resources_dir: PathBuf = resources_dir.into();
         let node_for_typescript = Arc::default();
         let typescript = TypeScriptStep::new(
@@ -365,6 +376,7 @@ impl ResourceManager {
             signed_version_floor_path: None,
             typed_events: TypedEventRegistry::new(),
             unloaded_resources: Vec::new(),
+            bad_payload_log: (None, 0),
         }
     }
 
@@ -710,12 +722,15 @@ impl ResourceManager {
         // the ones just verified, not the copy parsed at refresh time.
         let manifest_bytes = std::fs::read(root_dir.join("resource.toml"))
             .map_err(|e| fail(format!("failed to read resource.toml: {e}")))?;
-        let manifest_in_tree =
-            entries.get("resource.toml") == Some(blake3::hash(&manifest_bytes).as_bytes());
-        let signed_manifest = std::str::from_utf8(&manifest_bytes)
-            .ok()
-            .and_then(|text| parse_resource_toml(text).ok());
-        if !manifest_in_tree || signed_manifest.as_ref() != Some(&bundle.manifest) {
+        let manifest_hash = blake3::hash(&manifest_bytes);
+        let manifest_in_tree = entries.get("resource.toml") == Some(manifest_hash.as_bytes());
+        // Compare the bytes the bundle was loaded from, not a re-parse: the loaded manifest has
+        // its globs and `[stream].dirs` expanded, so a structural compare always failed for them.
+        let indexed_matches = bundle
+            .files
+            .get("resource.toml")
+            .is_some_and(|f| f.blake3_hex == manifest_hash.to_hex().as_str());
+        if !manifest_in_tree || !indexed_matches {
             return Err(fail(
                 "resource.toml changed after it was loaded and no longer matches the signed bundle; run refresh and start it again"
                     .to_owned(),
@@ -1494,6 +1509,32 @@ impl ResourceManager {
         });
     }
 
+    /// Debug log for a dropped undecodable client event, at most one line per 10 s.
+    fn note_bad_client_payload(
+        &mut self,
+        sender_id: PlayerId,
+        name: &str,
+        bytes: usize,
+        err: &ScriptError,
+    ) {
+        let now = Instant::now();
+        let (last, suppressed) = &mut self.bad_payload_log;
+        if last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(10)) {
+            *suppressed = suppressed.saturating_add(1);
+            return;
+        }
+        tracing::debug!(
+            %sender_id,
+            event = %name,
+            bytes,
+            %err,
+            suppressed = *suppressed,
+            "dropped client NetEvent whose payload is not encoded script arguments"
+        );
+        *last = Some(now);
+        *suppressed = 0;
+    }
+
     /// Dispatches a client->server NetEvent to all loaded VMs listening via `RegisterNetEvent`.
     ///
     /// If `name` is declared as a typed event in any running resource's `resource.toml`, the
@@ -1506,16 +1547,14 @@ impl ResourceManager {
         name: &str,
         payload: &[u8],
     ) -> Result<(), ScriptError> {
+        // Script clients always send encoded arguments (an empty payload decodes to none). A
+        // payload that does not decode is dropped: handing it over as one raw string or byte
+        // argument would let a client feed handlers a shape they never expect.
         let args = match decode_script_args(payload) {
             Ok(decoded) => decoded,
-            Err(_) => {
-                if payload.is_empty() {
-                    Vec::new()
-                } else if let Ok(s) = std::str::from_utf8(payload) {
-                    vec![ScriptValue::Str(s.to_owned())]
-                } else {
-                    vec![ScriptValue::Bytes(payload.to_vec())]
-                }
+            Err(err) => {
+                self.note_bad_client_payload(sender_id, name, payload.len(), &err);
+                return Ok(());
             }
         };
         let host = &self.host;
@@ -2482,6 +2521,29 @@ end)
         assert!(mgr.restart("evil").is_err());
         assert!(!mgr.catalog().is_running("evil"));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn signed_bundle_with_script_globs_and_stream_dirs_starts() {
+        let root = make_temp_bundle_root("globs");
+        let res_dir = root.join("signed_demo");
+        std::fs::create_dir_all(res_dir.join("stream")).unwrap();
+        std::fs::write(res_dir.join("server/extra.lua"), "print('extra')\n").unwrap();
+        std::fs::write(res_dir.join("stream/car.ytd"), b"not a real texture").unwrap();
+        std::fs::write(
+            res_dir.join("resource.toml"),
+            "[resource]\nname = \"signed_demo\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server/**/*.lua\"]\n[stream]\ndirs = [\"stream\"]\n",
+        )
+        .unwrap();
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+        sign_resource_bundle(&res_dir, "1.0.0", &signer).unwrap();
+        let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        mgr.set_signed_resource_policy(true, std::slice::from_ref(&pubkey_hex));
+        let _ = mgr.refresh();
+        mgr.start("signed_demo")
+            .expect("a signed bundle using globs and stream dirs must start");
         let _ = std::fs::remove_dir_all(&root);
     }
 

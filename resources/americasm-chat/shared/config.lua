@@ -17,6 +17,10 @@ ChatConfig = {
     },
 }
 
+function IsChatCommandLine(text)
+    return type(text) == "string" and string.sub(text, 1, 1) == "/"
+end
+
 function SanitizeChatText(text)
     if type(text) ~= "string" then
         return ""

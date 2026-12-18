@@ -59,7 +59,24 @@ local function groupRankOf(pid)
     return GROUP_RANK[group]
 end
 
+local function isPlayerOnline(pid)
+    if type(GetPlayers) ~= "function" then
+        return true
+    end
+    for _, raw in ipairs(GetPlayers()) do
+        if tonumber(raw) == pid then
+            return true
+        end
+    end
+    return false
+end
+
 local function canActOnTarget(src, tid)
+    -- Never act on an id that is not connected: no stale state bags, bans or "kicked" broadcasts.
+    if not isPlayerOnline(tid) then
+        replyAdmin(src, "[DENIED] Player #" .. tostring(tid) .. " is not online.")
+        return false
+    end
     if src == 0 or src == tid or exports["americasm-permissions"] == nil then
         return true
     end
@@ -257,7 +274,29 @@ RegisterCommand("givecash", function(src, args)
     end
     local adjusted = false
     local errMsg = nil
-    if amt > 0 and type(AddPlayerMoney) == "function" then
+    local econ = nil
+    if type(exports) == "table" and type(GetResourceState) == "function"
+        and GetResourceState("americasm-economy") == "started" then
+        econ = exports["americasm-economy"]
+    end
+    local viaEconomy = false
+    if econ ~= nil then
+        -- The economy resource owns balances, state bags and client sync: go through it first.
+        local fn = amt > 0 and econ.AddMoney or econ.RemoveMoney
+        if type(fn) == "function" then
+            local ok, res = pcall(fn, econ, tid, "cash", math.abs(amt))
+            if ok then
+                viaEconomy = true
+                adjusted = res == true or (type(res) == "table" and res.ok == true)
+                if not adjusted then
+                    errMsg = type(res) == "table" and res.error and tostring(res.error) or nil
+                end
+            end
+        end
+    end
+    if viaEconomy then
+        -- done
+    elseif amt > 0 and type(AddPlayerMoney) == "function" then
         local ok, res = pcall(AddPlayerMoney, tid, "cash", amt)
         adjusted = ok and res == true
         if not adjusted then
@@ -268,15 +307,6 @@ RegisterCommand("givecash", function(src, args)
         adjusted = ok and res == true
         if not adjusted then
             errMsg = tostring(res)
-        end
-    elseif type(exports) == "table" and exports["americasm-economy"] ~= nil then
-        local econ = exports["americasm-economy"]
-        if amt > 0 and type(econ.AddMoney) == "function" then
-            local ok, res = pcall(econ.AddMoney, econ, tid, "cash", amt)
-            adjusted = ok and (res == true or (type(res) == "table" and res.ok == true))
-        elseif amt < 0 and type(econ.RemoveMoney) == "function" then
-            local ok, res = pcall(econ.RemoveMoney, econ, tid, "cash", -amt)
-            adjusted = ok and (res == true or (type(res) == "table" and res.ok == true))
         end
     end
     if not adjusted then

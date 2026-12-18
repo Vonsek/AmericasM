@@ -150,6 +150,27 @@ if type(RegisterNUICallback) == "function" then
             end
             return
         end
+        if string.sub(cleaned, 1, 1) == "/" then
+            -- A slash line is a command, never public chat. Run it through the command bridge when
+            -- the engine offers one; otherwise tell the player instead of broadcasting it.
+            local ran = false
+            if type(ExecuteCommand) == "function" then
+                -- The compat stub returns false (unsupported): only a real `true` counts as run.
+                local okCall, res = pcall(ExecuteCommand, string.sub(cleaned, 2))
+                ran = okCall and res == true
+            end
+            if not ran and type(SendNUIMessage) == "function" then
+                pcall(SendNUIMessage, {
+                    type = "chat:message",
+                    sender = "System",
+                    text = "Commands cannot be run from this chat window.",
+                })
+            end
+            if type(cb) == "function" then
+                cb({ ok = ran, delivered = false, command = true })
+            end
+            return
+        end
         if type(TriggerServerEvent) == "function" then
             pcall(TriggerServerEvent, "cta:chat:say", cleaned)
         end

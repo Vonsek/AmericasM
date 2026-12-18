@@ -142,6 +142,7 @@ lib = {}
 ---@field SetVehicleDirtLevel fun(netId: integer, level: number): boolean Sets a server vehicle's dirt (0.0-15.0, clamped) and syncs it to all clients, including late joiners.
 ---@field SetVehicleNumberPlateText fun(netId: integer, text: string): boolean Stores a cleaned plate (8 of A-Z, 0-9, space, '-') in the vehicle's replicated veh:plate state bag.
 ---@field StateGetterKinds fun(): table Name -> real (answered from tracked state) or default (not tracked: logs once, answers FiveM's nothing-set value).
+---@field TryCompat fun(name: string, ...: any): table Calls the server compat function `name` with errors caught: { ok, value | err } (for tests).
 
 ---@class AmericasmExports_americasm_compat_framework
 ---@field AddItem fun(src: integer, item: string, count?: integer): boolean Gives items (through americasm-inventory when it runs).
@@ -354,10 +355,15 @@ lib = {}
 ---@field purchaseItem fun(playerId: integer, itemId: string, qty?: integer): table Authoritatively verifies proximity, RP lock, and debits economy cash for a shop purchase.
 
 ---@class AmericasmExports_americasm_spawnmanager
+---@field forceRespawn fun(): nil FiveM spawnmanager compatibility. Asks the server to respawn the dead local player at a configured spawn point (same rules as cta:spawn:requestRespawn).
 ---@field getLastSpawn fun(): table? Returns the most recent ServerRespawn directive received by the client.
 ---@field getSpawnPoints fun(): table[] Returns all configured Harbor/Westside spawn point definitions.
+---@field isAutoSpawnEnabled fun(): boolean The last value given to setAutoSpawn (true by default).
 ---@field pickSpawnPoint fun(requestedId?: string): table Selects a requested or round-robin spawn point.
 ---@field requestRespawn fun(playerId: integer, requestedSpawnId?: string): table? Authoritatively respawns a player at the chosen spawn point.
+---@field setAutoSpawn fun(enabled: boolean): nil FiveM spawnmanager compatibility. Remembered only: the server (and americasm-death-respawn) always decides when a dead player respawns.
+---@field setAutoSpawnCallback fun(cb: function): nil FiveM spawnmanager compatibility. Accepted and ignored: the callback is never called, the server owns respawns.
+---@field spawnPlayer fun(spawn?: integer|string|table, cb?: function): nil FiveM spawnmanager compatibility. A dead player is respawned by the server at a configured spawn point (a spawn id string or a table with an id picks one; coordinates from the client are never used). A living player stays where the server placed them. `cb(spawn)` runs and `playerSpawned` fires once the server answers.
 
 ---@class AmericasmExports_americasm_target
 ---@field AddBoxZone fun(name: string, center: vector3, length: number, width: number, zoneOptions: table, targetOptions: table): integer qb-target: a box zone (heading, minZ, maxZ in zoneOptions).
@@ -719,15 +725,20 @@ function SetStateBag(bagName, key, value, replicated) end
 ---@param isPrivate boolean? Defaults to true; false sends the key to every client again.
 function SetPlayerStatePrivate(playerId, key, isPrivate) end
 
---- [server] Holds a player at the spawn until you release them: their character stays frozen, takes and deals no damage (also after a character model swap), and the server's loading page stays up. Use it from `playerJoining` to keep a player out of the world while your scripts load their character, then release them after `americasm:playerReady`. Writes the server-only player State Bag `player:spawnHold`; a reconnect starts unheld.
+--- [server] Holds a player at the spawn until you release them: their character stays frozen, takes and deals no damage (also after a character model swap), and the server's loading page stays up. Use it from `playerJoining` to keep a player out of the world while your scripts load their character, then release them after `americasm:playerReady`. Writes the server-only player State Bag `player:spawnHold`; a reconnect starts unheld, and the hold is released when the resource that set it stops or crashes.
 ---@param playerId integer The player's server id.
 ---@param held boolean true holds the player, false lets them go.
 function SetPlayerSpawnHold(playerId, held) end
 
---- [server] Makes a player take no damage (from other players and from the game), or take damage again. It stays on the player's character after a model swap. Writes the server-only player State Bag `player:invincible`; a reconnect starts with it off.
+--- [server] Makes a player take no damage (from other players and from the game), or take damage again. It stays on the player's character after a model swap. Writes the server-only player State Bag `player:invincible`; a reconnect starts with it off, and it is switched off when the resource that set it stops or crashes.
 ---@param playerId integer The player's server id.
 ---@param invincible boolean true for no damage.
 function SetPlayerInvincible(playerId, invincible) end
+
+--- [server] Returns true once the player is fully in the world on this connection (they sent `americasm:playerReady`). The `americasm:playerReady` event fires only once; use this to ask later, for example after a resource restart. False for an unknown id; a reconnect starts false.
+---@param playerId integer The player's server id.
+---@return boolean
+function IsPlayerReady(playerId) end
 
 --- [shared] Returns true while a server script holds the player at the spawn (SetPlayerSpawnHold). On a client, no id means the local player.
 ---@param playerId integer? The player's server id (client: defaults to the local player).
@@ -756,6 +767,10 @@ function GetLocalPlayerServerId() end
 ---@param y number World Y.
 ---@return number?
 function GetGroundZAt(x, y) end
+
+--- [client] `true` once `americasm:playerReady` went out for this connection: the player is in the world, on the server's spawn, as their saved character with no swap left. `false` again after a disconnect. Use it in a resource that starts later than the event (a restart) instead of waiting for an event that already fired.
+---@return boolean
+function IsLocalPlayerReady() end
 
 --- [client] Returns the player's language as a BCP 47 tag from their Windows settings, such as `pl-PL` or `pt-BR`, or `en-US` (English) when it cannot be read. Use it to pick a translation; it is the player's own setting, not the server's.
 ---@return string
@@ -1338,7 +1353,7 @@ function IsPrincipalAceAllowed(principal, ace) end
 ---@return integer
 function NetworkGetEntityOwner(entity) end
 
---- [server] Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item).
+--- [server] Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item). Returns false, and changes nothing, for a model that is not one of the playable characters (a misspelt name).
 ---@param src integer Player id.
 ---@param patch table Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories.
 ---@return boolean
@@ -2393,6 +2408,30 @@ function EndTextCommandGetWidth(font) end
 ---@param b integer Blue 0-255.
 ---@param a integer Alpha 0-255.
 function DrawRect(x, y, width, height, r, g, b, a) end
+
+--- [client] Fades the screen to black over `ms` and keeps it black until a fade in. There is one fade for the whole client: a fade one resource starts, any other resource can end with `DoScreenFadeIn` and see with `IsScreenFadedOut`. Script drawing and pages stay on top of it.
+---@param ms? integer Fade time in milliseconds; 0 or nothing is instant.
+function DoScreenFadeOut(ms) end
+
+--- [client] Fades the screen back in from black over `ms` (the client's one fade, whichever resource started it).
+---@param ms? integer Fade time in milliseconds; 0 or nothing is instant.
+function DoScreenFadeIn(ms) end
+
+--- [client] `true` while the client's screen fade is fully black.
+---@return boolean
+function IsScreenFadedOut() end
+
+--- [client] `true` while the client's screen fade is fully clear.
+---@return boolean
+function IsScreenFadedIn() end
+
+--- [client] `true` while the client's screen fade is on its way to black.
+---@return boolean
+function IsScreenFadingOut() end
+
+--- [client] `true` while the client's screen fade is on its way back to clear.
+---@return boolean
+function IsScreenFadingIn() end
 
 --- [client] Where a world point is on the screen with the live game camera (also `GetScreenCoordFromWorldCoord`): `onScreen, x, y` normalized. Behind the camera: `false, -1, -1`; in front but off screen: `false` with the coordinates. Text and boxes drawn at exactly the returned `x` (and `y`, or a little below it) follow the point smoothly between script ticks.
 ---@param x number World X (or a vector3).

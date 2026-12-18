@@ -478,10 +478,7 @@ struct TrackedHttpBucket {
 
 /// Limiter / lockout table key: IPv4 as-is, IPv6 aggregated to its /64 prefix.
 pub(crate) fn limiter_key(ip: IpAddr) -> IpAddr {
-    match crate::bans::canonicalize_ip(ip) {
-        IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from((u128::from(v6) >> 64) << 64)),
-        v4 => v4,
-    }
+    crate::security::ip_limit_key(ip)
 }
 
 struct PendingHttpConn {

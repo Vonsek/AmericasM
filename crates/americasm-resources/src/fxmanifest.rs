@@ -85,14 +85,11 @@ const DEPENDENCY_ALIASES: &[(&str, &str, &[(&str, &str)])] = &[
             ("ComboZone.lua", "ComboZone.lua"),
         ],
     ),
+    ("spawnmanager", "americasm-spawnmanager", &[]),
 ];
 
 /// FiveM resources with no drop-in replacement, and what to use instead.
 const UNAVAILABLE_DEPENDENCY_HINTS: &[(&str, &str)] = &[
-    (
-        "spawnmanager",
-        "use americasm-spawnmanager (exports requestRespawn / getSpawnPoints)",
-    ),
     (
         "chat",
         "use americasm-chat (TriggerClientEvent 'cta:ui:chatMessage')",
@@ -1202,7 +1199,8 @@ pub fn convert_fxmanifest(
     // NUI page, loading screen and static files.
     let mut files_raw = fx.values_of(&["file", "files"]);
     if let Some(page) = fx.last_value(&["ui_page"]) {
-        let page = page.trim().to_owned();
+        // `./html/index.html` and `html\index.html` are common in FiveM manifests.
+        let page = page.trim().trim_start_matches("./").replace('\\', "/");
         if page.contains("://") {
             notes.push(format!(
                 "ui_page '{page}' is a remote URL; AmericasM only serves NUI pages from the resource folder"
@@ -1218,7 +1216,7 @@ pub fn convert_fxmanifest(
         }
     }
     if let Some(ls) = fx.last_value(&["loadscreen"]) {
-        let ls = ls.trim().to_owned();
+        let ls = ls.trim().trim_start_matches("./").replace('\\', "/");
         if ls.contains("://") {
             notes.push(format!("loadscreen '{ls}' is a remote URL and was skipped"));
         } else {
@@ -1649,12 +1647,67 @@ pub fn import_fxmanifest_dir(
             source,
         })?;
     }
-    let text = render_resource_toml(&conv.manifest, conv.runtime, &generated_header(&conv));
-    fs::write(&target, text).map_err(|source| ResourceError::Io {
+    fs::write(&target, stamped_generated_toml(&conv)).map_err(|source| ResourceError::Io {
         path: target.display().to_string(),
         source,
     })?;
     Ok(conv)
+}
+
+/// Header line that records the BLAKE3 of the rest of a generated `resource.toml`. While the
+/// file still matches it, nobody edited the file, so it can follow `fxmanifest.lua` changes.
+const GENERATED_HASH_PREFIX: &str = "# generated-hash: ";
+
+fn stamped_generated_toml(conv: &FxConversion) -> String {
+    let body = render_resource_toml(&conv.manifest, conv.runtime, &generated_header(conv));
+    let hash = blake3::hash(body.as_bytes()).to_hex();
+    format!("{body}{GENERATED_HASH_PREFIX}{hash}\n")
+}
+
+/// The body of an unedited generated `resource.toml` (its last line, the hash line, still
+/// matches the rest), else `None`.
+fn unedited_generated_body(text: &str) -> Option<&str> {
+    let at = text.rfind(GENERATED_HASH_PREFIX)?;
+    let (body, line) = text.split_at(at);
+    let hash = line.strip_prefix(GENERATED_HASH_PREFIX)?.trim();
+    (blake3::hash(body.as_bytes()).to_hex().as_str() == hash).then_some(body)
+}
+
+/// Regenerates a `resource.toml` that AmericasM generated from `fxmanifest.lua` and nobody edited
+/// since, so edits to the FiveM manifest and new or renamed files (hashed web build output) are
+/// picked up on refresh. An edited or hand-written `resource.toml` is never touched. Returns
+/// whether the file was rewritten.
+pub fn refresh_generated_toml(root_dir: &Path, resource_name: &str) -> Result<bool, ResourceError> {
+    let target = root_dir.join("resource.toml");
+    let Ok(current) = fs::read_to_string(&target) else {
+        return Ok(false);
+    };
+    let Some(old_body) = unedited_generated_body(&current) else {
+        return Ok(false);
+    };
+    let conv = convert_fxmanifest_dir(root_dir, resource_name)?;
+    let fresh = stamped_generated_toml(&conv);
+    if unedited_generated_body(&fresh) == Some(old_body) {
+        return Ok(false);
+    }
+    for (rel, contents) in &conv.generated_files {
+        let path = root_dir.join(rel);
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(ResourceError::UnsafePath(rel.clone()));
+        }
+        fs::write(&path, contents).map_err(|source| ResourceError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+    }
+    if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(ResourceError::UnsafePath("resource.toml".to_owned()));
+    }
+    fs::write(&target, fresh).map_err(|source| ResourceError::Io {
+        path: target.display().to_string(),
+        source,
+    })?;
+    Ok(true)
 }
 
 /// Returns `true` if `dir` holds a FiveM-style manifest.

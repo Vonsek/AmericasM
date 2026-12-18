@@ -205,6 +205,50 @@ pub fn refuse_script_thread(
         || (block_story && (STORY_DENY_HASHES.contains(&prog_hash) || extra.contains(&prog_hash)))
 }
 
+/// Starts per program (open addressing, hash 0 = free). Programs past its size are not counted.
+static STARTS_BY_HASH: [(AtomicU32, AtomicU32); 256] =
+    [const { (AtomicU32::new(0), AtomicU32::new(0)) }; 256];
+static REPEATED_START_LOGGED: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
+
+/// Counts one start of `prog_hash` and returns the starts so far (0 when not counted).
+fn count_script_start(prog_hash: u32) -> u32 {
+    if prog_hash == 0 {
+        return 0;
+    }
+    let n = STARTS_BY_HASH.len();
+    let first = prog_hash.wrapping_mul(0x9E37_79B9) as usize % n;
+    for k in 0..n {
+        let (hash, count) = &STARTS_BY_HASH[(first + k) % n];
+        let cur = hash.load(Ordering::Relaxed);
+        if cur == prog_hash
+            || (cur == 0
+                && hash
+                    .compare_exchange(0, prog_hash, Ordering::Relaxed, Ordering::Relaxed)
+                    .map_or_else(|now| now == prog_hash, |_| true))
+        {
+            return count.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        }
+    }
+    0
+}
+
+/// Logs the first refusal of each program (up to 16 programs).
+fn log_repeated_start_refusal(prog_hash: u32, starts: u32) {
+    for slot in &REPEATED_START_LOGGED {
+        match slot.compare_exchange(0, prog_hash, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => {
+                crate::diag_log::log(
+                    "story_scripts",
+                    &format!("refused repeated start prog_hash=0x{prog_hash:08x} starts={starts}"),
+                );
+                return;
+            }
+            Err(cur) if cur == prog_hash => return,
+            Err(_) => {}
+        }
+    }
+}
+
 /// Strips low 4-bit host engine pointer tags (`ptr & !0x0f`).
 #[inline]
 pub const fn untag_ptr(ptr: u64) -> usize {
@@ -2838,6 +2882,10 @@ pub struct AsiRuntime {
     /// True once a one-shot post-connect protagonist model re-swap has been queued for a returning
     /// MP-base player whose boot ped ran before Story Lucia/Jason `+0x1C0/+0x1D8` pointers were ready.
     boot_protagonist_reswap_done: bool,
+    /// Saved character models the game does not know as a ped (a bad name a server script
+    /// saved), with when that was found: not swapped to again until [`MISSING_MODEL_RETRY`]
+    /// passes, and `americasm:playerReady` does not wait for them.
+    missing_local_models: HashMap<u64, Instant>,
     state_send: state_send::StateSendPacer,
     last_voice_mix: Instant,
     last_blip_sweep: Instant,
@@ -3685,7 +3733,9 @@ impl AsiRuntime {
         self.move_keeper.reset();
         self.seat_keeper.reset();
         self.boot_protagonist_reswap_done = false;
+        self.missing_local_models.clear();
         self.player_ready_sent = false;
+        self.resources.set_local_player_ready(false);
         self.spawn_hold_ped = 0;
         self.world_env_at = None;
         self.local_health = 100.0;
@@ -3918,6 +3968,7 @@ impl AsiRuntime {
             native_invoker: None,
             boot_machine: None,
             boot_protagonist_reswap_done: false,
+            missing_local_models: HashMap::new(),
             state_send: state_send::StateSendPacer::new(now),
             last_voice_mix: now,
             last_blip_sweep: now,
@@ -5463,6 +5514,11 @@ pub fn leave_on_window_close() {
     static SENT: AtomicBool = AtomicBool::new(false);
     if SENT.swap(true, Ordering::AcqRel) {
         return;
+    }
+    // The host may end the process hard after this (no DllMain detach), so the session is
+    // marked as ended normally here, first (crash_dump::write_exit_mark).
+    if crate::crash::exit_looks_clean(crate::crash::tick_ms()) {
+        crate::crash_dump::write_exit_mark();
     }
     crate::process_audio::shutdown_and_restore_sync(Duration::from_millis(500));
     crate::game_volume::shutdown_and_restore_sync(Duration::from_millis(500));
@@ -8784,6 +8840,7 @@ fn run_script_tick_inner(paused: bool) {
             if rt.transport.status() == ConnectionStatus::Connected {
                 crate::boot_guard::mark(crate::boot_guard::Stage::InWorld);
             }
+            crate::crash::reassert_unhandled_filter();
             let _ = rt.world_ready_since.get_or_insert(now);
             rt.world_ready_at = Some(now);
             crate::diag_log::log(
@@ -10602,6 +10659,7 @@ fn run_script_tick_inner(paused: bool) {
                         rt.boot_protagonist_reswap_done,
                         rt.first_local_swap_done,
                     )
+                    && local_model_swap_allowed(&mut rt, &title, saved_model, now)
                 {
                     if lp.ped_model == saved_model {
                         rt.boot_protagonist_reswap_done = true;
@@ -10710,18 +10768,27 @@ fn run_script_tick_inner(paused: bool) {
             }
 
             if !rt.player_ready_sent {
+                // A saved model the game does not have never arrives: the player goes in as
+                // the ped they have.
                 let wanted_model = if rt.character_locked {
                     rt.transport
                         .character()
                         .map(|c| c.ped_model)
-                        .filter(|&m| m != 0)
+                        .filter(|&m| m != 0 && !rt.missing_local_models.contains_key(&m))
                 } else {
                     None
                 };
                 if player_ready_now(&PlayerReadyInputs {
                     world_ready: rt.world_ready,
+                    entered_world: rt.entered_world_notified,
+                    session_reset_pending: rt.pending_local_session_reset,
+                    resources_unapplied: rt.resources.sync_downloaded(),
                     landing_pending: rt.landing_guard.is_some(),
-                    creator_pending: creator_open || rt.pending_open_creator,
+                    creator_pending: creator_holds_player_ready(
+                        creator_open,
+                        rt.pending_open_creator,
+                        creator_waits_for_server(&rt),
+                    ),
                     swap_pending: rt.world_sync.has_pending_local_model_swap(),
                     wanted_model,
                     ped_model: lp.ped_model,
@@ -10978,6 +11045,8 @@ fn run_script_tick_inner(paused: bool) {
                 }
                 None => crate::diag_log::log("perf_30s", &perf),
             }
+            // The game registers its own crash handler late; keep ours first (crash::).
+            crate::crash::reassert_unhandled_filter();
             crate::diag_log::log(
                 "health_30s",
                 &format!(
@@ -13118,6 +13187,26 @@ extern "C" fn on_create_thread(regs: *mut HookRegs, _user: usize) {
     ffi_guard("asi::on_create_thread", (), || {
         SCRIPT_THREAD_SEEN.store(true, Ordering::Relaxed);
         SCRIPT_THREADS_ASKED.fetch_add(1, Ordering::Relaxed);
+        if regs.is_null() {
+            return;
+        }
+        // Programs JustNoScript stops anyway, started again and again (#278-#287).
+        {
+            // SAFETY: `regs` is our valid 16-byte aligned HookRegs frame.
+            let r = unsafe { &mut *regs };
+            let prog_hash = r.rcx as u32;
+            let starts = count_script_start(prog_hash);
+            if crate::crash_fixes::script_restart::refuse_repeated_start(
+                starts,
+                crate::boot_spawn::is_allowlisted_script(prog_hash),
+                crate::boot_spawn::suppressed_script_count() > 0,
+            ) {
+                SCRIPT_THREADS_REFUSED.fetch_add(1, Ordering::Relaxed);
+                r.rcx = 0;
+                log_repeated_start_refusal(prog_hash, starts);
+                return;
+            }
+        }
         let block_story = BLOCK_STORY_SCRIPTS.load(Ordering::Relaxed);
         let story_on = crate::boot_spawn::story_script_wanted();
         if (!block_story && !story_on) || regs.is_null() {
@@ -14042,6 +14131,13 @@ fn creator_waits(deferred: Option<&BagValue>, active: Option<&BagValue>) -> bool
     matches!(deferred, Some(BagValue::Bool(true))) && !matches!(active, Some(BagValue::Bool(true)))
 }
 
+/// Whether the Creator keeps `americasm:playerReady` back: it is open, or about to open. A
+/// Creator the gamemode deferred and has not begun (`waits_for_server`) may never open for this
+/// player (asx-identity begins it only after its own flow), so it holds nothing.
+fn creator_holds_player_ready(open: bool, pending_open: bool, waits_for_server: bool) -> bool {
+    open || (pending_open && !waits_for_server)
+}
+
 /// The longest a server loading page waits for `americasm:playerReady` once the world is
 /// ready, unless a spawn hold keeps it up.
 const PLAYER_READY_LONGEST: Duration = Duration::from_secs(90);
@@ -14059,6 +14155,15 @@ fn own_spawn_guard(rt: &AsiRuntime) -> SpawnGuard {
 #[derive(Clone, Copy)]
 struct PlayerReadyInputs {
     world_ready: bool,
+    /// The loading page is down for this connection (`entered_world_notified`).
+    entered_world: bool,
+    /// The local session reset after a disconnect has not run yet (a reconnect without a game
+    /// restart: the ped still carries the old server's state).
+    session_reset_pending: bool,
+    /// The server's client resources are downloaded and wait for the next in-world tick to
+    /// start (their handlers would miss the event). A download still running does not count:
+    /// a player who joined past a stalled download ("join anyway") is not held for it.
+    resources_unapplied: bool,
     /// The landing guard still holds the player on the spawn spot.
     landing_pending: bool,
     /// The Creator is open or about to open.
@@ -14071,10 +14176,15 @@ struct PlayerReadyInputs {
     ped_model: u64,
 }
 
-/// The player is fully in: the world is ready, the player stands on the server's spawn, and
-/// the ped is the saved character (no swap left). Resources get `americasm:playerReady` then.
+/// The player is fully in: the world is ready and entered for this connection (after a
+/// reconnect the session reset has run and the server's resources are started, so their handlers
+/// hear the event), the player stands on the server's spawn, and the ped is the saved character
+/// (no swap left). Resources get `americasm:playerReady` then.
 fn player_ready_now(i: &PlayerReadyInputs) -> bool {
     i.world_ready
+        && i.entered_world
+        && !i.session_reset_pending
+        && !i.resources_unapplied
         && !i.landing_pending
         && !i.creator_pending
         && !i.swap_pending
@@ -14106,6 +14216,8 @@ fn send_player_ready(rt: &mut AsiRuntime, pos: [f32; 3], heading: f32, model: u6
             pos[0], pos[1], pos[2]
         ),
     );
+    // Before the event: its handlers (and anything they start) already read `true`.
+    rt.resources.set_local_player_ready(true);
     let flush = rt.resources.dispatch_local_event(
         PLAYER_READY_EVENT,
         vec![
@@ -14121,6 +14233,49 @@ fn send_player_ready(rt: &mut AsiRuntime, pos: [f32; 3], heading: f32, model: u6
     {
         report_script_event_refused(PLAYER_READY_EVENT, payload.len(), &err);
     }
+}
+
+/// How long a saved model the game did not know waits before it is looked up again. Only a
+/// cheap safety net (one lookup, one log line): the game's model list does not grow during a
+/// session today, and add-on ped models streamed by servers are not supported.
+const MISSING_MODEL_RETRY: Duration = Duration::from_secs(30);
+
+/// Whether the per-tick swap to the saved character may queue `model`: `false` for a model the
+/// game does not have as a ped (it would fail and be queued again every tick, and
+/// `americasm:playerReady` would wait for it forever). Such a model is remembered, logged once
+/// and tried again after [`MISSING_MODEL_RETRY`].
+fn local_model_swap_allowed(
+    rt: &mut AsiRuntime,
+    title: &DiscoveredTitle,
+    model: u64,
+    now: Instant,
+) -> bool {
+    if let Some(&at) = rt.missing_local_models.get(&model) {
+        if now.saturating_duration_since(at) < MISSING_MODEL_RETRY {
+            return false;
+        }
+        rt.missing_local_models.remove(&model);
+    }
+    let Some(ws) = title.world_sync.as_ref() else {
+        return true;
+    };
+    // SAFETY: main script tick thread, addresses resolved from this title; the same lookup the
+    // swap itself makes first.
+    let found = unsafe { crate::world_sync::engine_get_model_info_from_hash(title.base, ws, model) };
+    let known = local_model_is_ped(found.map(|(_, _, kind)| kind));
+    if !known {
+        rt.missing_local_models.insert(model, now);
+        crate::diag_log::log(
+            "local_swap_missing_model",
+            &format!("model=0x{model:016x} not a ped model of this game; keeping the current ped"),
+        );
+    }
+    known
+}
+
+/// The model lookup found a ped model (`kind` is the model type, `None` when not found).
+fn local_model_is_ped(kind: Option<u8>) -> bool {
+    kind == Some(crate::world_sync::MODEL_TYPE_PED)
 }
 
 /// Returns `true` when a returning `character_locked` player needs a local model swap:
@@ -14157,6 +14312,24 @@ mod tests {
             americasm_proto::AppearanceSetting::list_to_text(&parsed.settings),
             "4:700,5:-200,6:-200"
         );
+    }
+
+    #[test]
+    fn only_a_found_ped_model_is_swapped_to() {
+        assert!(local_model_is_ped(Some(crate::world_sync::MODEL_TYPE_PED)));
+        assert!(!local_model_is_ped(None), "not found");
+        assert!(!local_model_is_ped(Some(crate::world_sync::MODEL_TYPE_PED + 1)), "not a ped");
+    }
+
+    #[test]
+    fn a_deferred_creator_not_begun_does_not_hold_player_ready() {
+        // Deferred by the gamemode and not begun: the player is in and gets playerReady.
+        assert!(!creator_holds_player_ready(false, true, true));
+        // About to open (not deferred, or begun by the server), or open: held.
+        assert!(creator_holds_player_ready(false, true, false));
+        assert!(creator_holds_player_ready(true, false, false));
+        assert!(creator_holds_player_ready(true, false, true));
+        assert!(!creator_holds_player_ready(false, false, false));
     }
 
     #[test]
@@ -18035,6 +18208,9 @@ mod f06_production_wiring_tests {
     fn player_ready_waits_for_landing_creator_and_the_saved_character() {
         let ready = PlayerReadyInputs {
             world_ready: true,
+            entered_world: true,
+            session_reset_pending: false,
+            resources_unapplied: false,
             landing_pending: false,
             creator_pending: false,
             swap_pending: false,
@@ -18048,6 +18224,26 @@ mod f06_production_wiring_tests {
         }));
         assert!(!player_ready_now(&PlayerReadyInputs {
             landing_pending: true,
+            ..ready
+        }));
+        // A reconnect without a game restart: the world is still ready from the last server,
+        // but the loading page, the session reset and the new server's resources come first.
+        assert!(!player_ready_now(&PlayerReadyInputs {
+            entered_world: false,
+            ..ready
+        }));
+        assert!(!player_ready_now(&PlayerReadyInputs {
+            session_reset_pending: true,
+            ..ready
+        }));
+        assert!(!player_ready_now(&PlayerReadyInputs {
+            resources_unapplied: true,
+            ..ready
+        }));
+        // Joined past a stalled download: the download still runs, but nothing waits to start,
+        // so the player is ready (the inputs above with everything else in).
+        assert!(player_ready_now(&PlayerReadyInputs {
+            resources_unapplied: false,
             ..ready
         }));
         assert!(!player_ready_now(&PlayerReadyInputs {

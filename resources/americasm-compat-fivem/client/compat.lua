@@ -7,10 +7,11 @@ Compat.IS_SERVER = false
 
 -- The host knows bags by player id, so the local player's bag follows our server id.
 Compat.LocalPlayerState = Compat.MakeStateBagProxy(function()
-    return "player:" .. tostring(Compat.LocalServerId())
+    local id = Compat.LocalServerId()
+    return id > 0 and ("player:" .. tostring(id)) or nil
 end)
 
---- The local player's server ID (falls back to 1 before the host reports it).
+--- The local player's server ID, or 0 (FiveM's invalid handle) until the host reports it.
 function Compat.LocalServerId()
     if type(GetLocalPlayerServerId) == "function" then
         local id = math.tointeger(tonumber(GetLocalPlayerServerId()))
@@ -18,7 +19,13 @@ function Compat.LocalServerId()
             return id
         end
     end
-    return 1
+    return 0
+end
+
+--- True when `id` is our own handle: the known server id, or 0 while the host has not told us
+--- yet (what PlayerPedId() hands out then). Never player 1 by default, never nil.
+function Compat.IsLocalServerId(id)
+    return id ~= nil and id == Compat.LocalServerId()
 end
 
 --- Ped handles are player server IDs: omitted / -1 / PlayerId() -> the local player's ped,
@@ -39,7 +46,7 @@ function Compat.GetEntityCoords(playerId)
     if type(GetPlayerCoords) ~= "function" then
         return 0.0, 0.0, 0.0
     end
-    if playerId == nil or playerId == -1 or playerId == Compat.LocalServerId() then
+    if playerId == nil or playerId == -1 or Compat.IsLocalServerId(playerId) then
         local x, y, z = GetPlayerCoords()
         return x or 0.0, y or 0.0, z or 0.0
     end
@@ -67,7 +74,7 @@ end
 
 local function isLocalPed(ped)
     local n = tonumber(ped)
-    return n == nil or n == -1 or n == Compat.LocalServerId()
+    return n == nil or n == -1 or Compat.IsLocalServerId(n)
 end
 
 --- `TaskPlayAnim(ped, dict, clip, blendIn, blendOut, duration, flag, ...)` for the local ped:
@@ -331,7 +338,7 @@ function Compat.IsEntityDead(entity)
         return false
     end
     eid = math.floor(eid)
-    if eid == Compat.LocalServerId() then
+    if Compat.IsLocalServerId(eid) then
         if Compat.LocalPlayerState.isDead == true then
             return true
         end
@@ -378,7 +385,7 @@ end
 -- ============================================================================
 
 local function knownPlayer(pid)
-    if pid == Compat.LocalServerId() then
+    if pid > 0 and Compat.IsLocalServerId(pid) then
         return true
     end
     if type(GetPlayerCoords) == "function" then
@@ -414,6 +421,9 @@ end
 --- Players this client knows about (local player first), as integers.
 function Compat.GetActivePlayers()
     local out = { Compat.LocalServerId() }
+    if out[1] == 0 then
+        out[1] = nil
+    end
     if type(GetPlayers) == "function" then
         for _, id in ipairs(GetPlayers() or {}) do
             local pid = math.tointeger(tonumber(id))
@@ -479,7 +489,7 @@ function Compat.GetVehiclePedIsIn(ped, lastVehicle)
     end
     local pid = pedPlayer(ped)
     local net = math.tointeger(GetPlayerVehicle(pid)) or 0
-    local isLocal = pid == Compat.LocalServerId()
+    local isLocal = Compat.IsLocalServerId(pid)
     if net > 0 then
         if isLocal then
             lastLocalVehicle = net
@@ -663,7 +673,7 @@ end
 --- Control: the local ped, or a vehicle the local player is driving.
 function Compat.HasControlOf(entity)
     if Compat.IsEntityAVehicle(entity) then
-        return Compat.GetPedInVehicleSeat(entity, -1) == Compat.LocalServerId()
+        return Compat.IsLocalServerId(Compat.GetPedInVehicleSeat(entity, -1))
     end
     return isLocalPed(entity)
 end
@@ -728,7 +738,7 @@ function Compat.GetEntityCoordsVec(entity)
     if st then
         return Compat.vector3(st.x or 0.0, st.y or 0.0, st.z or 0.0)
     end
-    local x, y, z = Compat.GetEntityCoords(entity == Compat.LocalServerId() and -1 or entity)
+    local x, y, z = Compat.GetEntityCoords(Compat.IsLocalServerId(entity) and -1 or entity)
     return Compat.vector3(x, y, z)
 end
 
@@ -743,7 +753,7 @@ function Compat.GetEntityHeading(entity)
     end
     local pid = math.tointeger(tonumber(entity))
     local rad
-    if pid == nil or pid == Compat.LocalServerId() then
+    if pid == nil or Compat.IsLocalServerId(pid) then
         rad = GetPlayerHeading()
     else
         rad = GetPlayerHeading(pid)
@@ -760,7 +770,7 @@ function Compat.GetEntityHealth(entity)
     end
     local pid = math.tointeger(tonumber(entity))
     local hp
-    if pid == nil or pid == Compat.LocalServerId() then
+    if pid == nil or Compat.IsLocalServerId(pid) then
         hp = GetPlayerHealth()
     else
         hp = GetPlayerHealth(pid)
@@ -772,7 +782,7 @@ end
 -- `ped:armor` state bag; only the local player's armor can be set.
 function Compat.GetPedArmour(ped)
     local pid = math.tointeger(tonumber(ped))
-    if pid == nil or pid == Compat.LocalServerId() then
+    if pid == nil or Compat.IsLocalServerId(pid) then
         return type(GetPlayerArmour) == "function" and math.floor(tonumber(GetPlayerArmour()) or 0) or 0
     end
     local v = type(GetStateBag) == "function" and GetStateBag("player:" .. pid, "ped:armor") or nil
@@ -781,7 +791,7 @@ end
 
 function Compat.SetPedArmour(ped, amount)
     local pid = math.tointeger(tonumber(ped))
-    if (pid ~= nil and pid ~= Compat.LocalServerId()) or type(SetPlayerArmour) ~= "function" then
+    if (pid ~= nil and not Compat.IsLocalServerId(pid)) or type(SetPlayerArmour) ~= "function" then
         return
     end
     SetPlayerArmour(tonumber(amount) or 0)
@@ -796,7 +806,7 @@ function Compat.IsPedInAnyVehicle(ped, _atGetIn)
         return false
     end
     local pid = math.tointeger(tonumber(ped))
-    if pid == nil or pid == Compat.LocalServerId() then
+    if pid == nil or Compat.IsLocalServerId(pid) then
         return IsPlayerInVehicle() == true
     end
     return IsPlayerInVehicle(pid) == true
@@ -925,7 +935,7 @@ end
 
 --- `GetOffsetFromEntityInWorldCoords(entity, x, y, z)`: x to the ped's right, y ahead, z up.
 function Compat.GetOffsetFromEntityInWorldCoords(entity, ox, oy, oz)
-    local px, py, pz = Compat.GetEntityCoords(entity == Compat.LocalServerId() and -1 or entity)
+    local px, py, pz = Compat.GetEntityCoords(Compat.IsLocalServerId(entity) and -1 or entity)
     local h = headingRad(entity)
     local s, c = math.sin(h), math.cos(h)
     ox, oy, oz = tonumber(ox) or 0.0, tonumber(oy) or 0.0, tonumber(oz) or 0.0
@@ -975,7 +985,7 @@ function Compat.GetEntityVelocity(entity)
     if not Compat.DoesEntityExist(pid) then
         return Compat.vector3(0.0, 0.0, 0.0)
     end
-    local x, y, z = Compat.GetEntityCoords(pid == Compat.LocalServerId() and -1 or pid)
+    local x, y, z = Compat.GetEntityCoords(Compat.IsLocalServerId(pid) and -1 or pid)
     local m = Compat.MotionStep(motion[pid], x, y, z, now_ms())
     motion[pid] = m
     return Compat.vector3(m.vx, m.vy, m.vz)
@@ -1153,14 +1163,26 @@ function Compat.SendNuiMessage(message)
     return SendNUIMessage(message)
 end
 
--- Screen fades: a black box drawn over the whole screen, every frame while it shows.
+-- Screen fades. The runtime keeps one fade for the whole client (host `DoScreenFadeOut` and
+-- friends), so a fade one resource starts another resource can end and query. Only without
+-- those host natives (an older runtime) does this resource keep a fade of its own: a black box
+-- drawn over the whole screen, every frame while it shows.
+local hostFade = {}
+for _, name in ipairs({ "DoScreenFadeOut", "DoScreenFadeIn", "IsScreenFadedOut", "IsScreenFadedIn",
+    "IsScreenFadingOut", "IsScreenFadingIn" }) do
+    local fn = rawget(_G, name)
+    if type(fn) == "function" and fn ~= Compat[name] then
+        hostFade[name] = fn
+    end
+end
+
 local fade = { alpha = 0.0, from = 0.0, to = 0.0, start = 0, ms = 0, drawing = false }
 
 local function fadeNow()
     return tonumber(Compat.GetGameTimer()) or 0
 end
 
---- Fade alpha (0 clear .. 1 black) at time `now`.
+--- Fade alpha (0 clear .. 1 black) at time `now` (this resource's own fade only).
 function Compat.FadeAlphaAt(now)
     if fade.ms <= 0 then
         return fade.to
@@ -1195,29 +1217,85 @@ end
 
 --- `DoScreenFadeOut(ms)` / `DoScreenFadeIn(ms)`.
 function Compat.DoScreenFadeOut(duration)
+    if hostFade.DoScreenFadeOut then
+        return hostFade.DoScreenFadeOut(duration)
+    end
     startFade(1.0, duration)
 end
 
 function Compat.DoScreenFadeIn(duration)
+    if hostFade.DoScreenFadeIn then
+        return hostFade.DoScreenFadeIn(duration)
+    end
     startFade(0.0, duration)
 end
 
 function Compat.IsScreenFadedOut()
+    if hostFade.IsScreenFadedOut then
+        return hostFade.IsScreenFadedOut()
+    end
     return Compat.FadeAlphaAt(fadeNow()) >= 1.0
 end
 
 function Compat.IsScreenFadedIn()
+    if hostFade.IsScreenFadedIn then
+        return hostFade.IsScreenFadedIn()
+    end
     return Compat.FadeAlphaAt(fadeNow()) <= 0.0
 end
 
 function Compat.IsScreenFadingOut()
+    if hostFade.IsScreenFadingOut then
+        return hostFade.IsScreenFadingOut()
+    end
     local a = Compat.FadeAlphaAt(fadeNow())
     return fade.to >= 1.0 and a < 1.0
 end
 
 function Compat.IsScreenFadingIn()
+    if hostFade.IsScreenFadingIn then
+        return hostFade.IsScreenFadingIn()
+    end
     local a = Compat.FadeAlphaAt(fadeNow())
     return fade.to <= 0.0 and a > 0.0
+end
+
+--- `NetworkResurrectLocalPlayer(x, y, z, heading, ...)` (or `(vector3, heading, ...)`):
+--- ambulance scripts call it on the client after the server decided to revive the player. The
+--- server owns the downed state (a local revive alone is undone by it), so this asks the server
+--- to revive the player where they are (see amcompat_client_revive on the server). The server
+--- never moves the player to coordinates a client sent: once its revive is done, the player is
+--- placed at `x, y, z` facing `heading` here, the way a client script moves its own player.
+function Compat.NetworkResurrectLocalPlayer(x, y, z, heading)
+    if (type(x) == "table" or type(x) == "userdata") and tonumber(x.x) ~= nil then
+        x, y, z, heading = x.x, x.y, x.z, y
+    end
+    x, y, z, heading = tonumber(x), tonumber(y), tonumber(z), tonumber(heading)
+    Compat.TriggerServerEvent(Compat.RESURRECT_EVENT)
+    local function finite(v)
+        return v ~= nil and v == v and v > -1e6 and v < 1e6
+    end
+    if not (finite(x) and finite(y) and finite(z)) or type(SetEntityCoords) ~= "function" then
+        return
+    end
+    Compat.CreateThread(function()
+        local bag = "player:" .. tostring(Compat.LocalServerId())
+        local deadline = (tonumber(Compat.GetGameTimer()) or 0) + 10000
+        while (tonumber(Compat.GetGameTimer()) or 0) < deadline do
+            -- Revived (or never held down): let the server's in-place respawn land first.
+            if type(GetStateBag) ~= "function" or GetStateBag(bag, "player:downed") ~= true then
+                Compat.Wait(300)
+                local ped = Compat.PlayerPedId()
+                SetEntityCoords(ped, x, y, z, false, false, false, false)
+                if finite(heading) and type(SetEntityHeading) == "function" then
+                    SetEntityHeading(ped, heading)
+                end
+                return
+            end
+            Compat.Wait(100)
+        end
+        -- Still down after 10 s: the server refused the revive; the player stays where they are.
+    end)
 end
 
 -- Register non-destructive client global aliases for Compat.InstallGlobals()
@@ -1238,6 +1316,7 @@ Compat._registerSideInstaller(function(installIfMissing)
         { "SetPedArmour", Compat.SetPedArmour },
         { "AddArmourToPed", Compat.AddArmourToPed },
         { "IsEntityDead", Compat.IsEntityDead },
+        { "NetworkResurrectLocalPlayer", Compat.NetworkResurrectLocalPlayer },
         { "IsPedDeadOrDying", Compat.IsPedDeadOrDying },
         { "IsPedFatallyInjured", Compat.IsPedDeadOrDying },
         { "IsPlayerDead", Compat.IsPlayerDead },
@@ -1458,7 +1537,7 @@ end
 
 function Compat.MumbleAddVoiceTargetPlayerByServerId(target, serverId)
     local id = serverIdOf(serverId)
-    if not id or id == Compat.LocalServerId() then
+    if not id or Compat.IsLocalServerId(id) then
         return
     end
     local players, t = targetPlayers(target)
@@ -1490,7 +1569,7 @@ function Compat.MumbleIsPlayerTalking(player)
     if id ~= nil and M.talkOverride ~= nil and M.talkOverride[id] then
         return true
     end
-    if id == nil or id == Compat.LocalServerId() then
+    if id == nil or Compat.IsLocalServerId(id) then
         return M.localTalking
     end
     return M.talking[id] == true
@@ -1605,7 +1684,7 @@ function Compat.MumbleGetVoiceChannelFromServerId(serverId)
     if not id then
         return -1
     end
-    if id == Compat.LocalServerId() then
+    if Compat.IsLocalServerId(id) then
         return M.channel
     end
     return Compat.GetPlayerFromServerId(id) ~= -1 and id or -1
@@ -1728,11 +1807,11 @@ local function toEntity(value)
         return value
     end
     local n = math.tointeger(tonumber(value))
-    if not n or n <= 0 then
+    if not n or n < 0 or (n == 0 and Compat.LocalServerId() ~= 0) then
         return nil
     end
     local h
-    if n == Compat.LocalServerId() then
+    if Compat.IsLocalServerId(n) then
         h = nativeHandle(PLAYER_PED_ID)
     elseif n > Compat.VEHICLE_HANDLE_BASE then
         -- Any synced car the client shows (parked, other players', ours).
@@ -2064,4 +2143,12 @@ if type(exports) == "function" or type(exports) == "table" then
     exports("HasControlOf", Compat.HasControlOf)
     exports("SafeExport", Compat.SafeExport)
     exports("SelfTest", Compat.SelfTest)
+    -- Any client compat function by name, for the resource's own tests.
+    exports("CallCompat", function(name, ...)
+        local f = Compat[name]
+        if type(f) ~= "function" then
+            error("no compat function " .. tostring(name))
+        end
+        return f(...)
+    end)
 end

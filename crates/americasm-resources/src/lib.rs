@@ -42,6 +42,7 @@ pub use fxmanifest::MAX_MANIFEST_BYTES as MAX_FXMANIFEST_BYTES;
 pub use graph::resolve_start_order;
 pub use manifest::MAX_MANIFEST_BYTES as MAX_RESOURCE_TOML_BYTES;
 pub use index::{
+    CLIENT_MAX_FILE_BYTES, CLIENT_MAX_FILES_PER_RESOURCE,
     is_typescript,
     CompiledScripts, FileKind, IndexedFile, ManifestDiff, PrepareBundle, ResourceBundle,
     ResourceCatalog, is_category_dir_name,

@@ -121,6 +121,11 @@ fn index() -> &'static [(u64, u16)] {
     })
 }
 
+/// Whether `key` can be a player's character: a Creator player body or a listed game character.
+pub fn is_playable(key: u64) -> bool {
+    is_creator_body(key) || ped_model_info(key).is_some()
+}
+
 /// The playable model with this key.
 pub fn ped_model_info(key: u64) -> Option<&'static PedModelInfo> {
     let idx = index();

@@ -1,7 +1,7 @@
 -- New-character registration and first spawn. The interface sends what the player typed; asx-core
 -- validates it. Spawn points come from americasm-spawnmanager by id, never as client coordinates.
 
-local pending = {} -- [src] = { citizenid, first } created this session and not spawned yet
+local pending = {} -- [src] = { citizenid } created this session and not spawned yet
 
 local function core(name, ...)
     return ASX.core(name, ...)
@@ -24,6 +24,57 @@ local function spawnPoints()
     return list
 end
 
+local DEFERRED_BAG = "americasm:creator_deferred"
+
+-- Whether the player already has their platform character (the look the platform creator
+-- locks once per identity), read from the bags the server publishes for it.
+local function platformCharacterLocked(src)
+    if type(GetStateBag) ~= "function" then
+        return false
+    end
+    local bag = "player:" .. tostring(src)
+    if GetStateBag(bag, "character:rp_locked") == true then
+        return true
+    end
+    local appearance = GetStateBag(bag, "character:appearance")
+    return type(appearance) == "string" and #appearance > 2
+end
+
+-- While this resource runs the platform creator waits for it (see DEFERRED_BAG below), so the
+-- player only leaves the story character once a session begins here. That happens for every
+-- player without a locked platform character, whether they made a new ASX character or picked
+-- an existing one, not only for an identity's first character.
+local function beginPlatformCreator(src)
+    local ok, begun = pcall(function()
+        local creator = exports["americasm-character-creator"]
+        if not creator:IsEnabled() then
+            return false
+        end
+        if not creator:IsCharacterLocked(src) then
+            creator:BeginCreator(src)
+        end
+        return true
+    end)
+    if ok and begun then
+        return
+    end
+    -- Without the creator add-on (stopped, or `enabled = false` in its config) the platform's
+    -- own creator still runs: let it open by marking the session begun ourselves.
+    if not platformCharacterLocked(src) and type(SetStateBag) == "function" then
+        SetStateBag("player:" .. tostring(src), "creator:active", true, true)
+    end
+end
+
+-- A character picked on the selection screen (asx-multichar) loads without this resource; a new
+-- one loads from asx:identity:spawn, which begins the creator after the selection has ended.
+AddEventHandler("asx:playerLoaded", function(src, snap)
+    local new = pending[src]
+    if new ~= nil and type(snap) == "table" and snap.citizenid == new.citizenid then
+        return
+    end
+    beginPlatformCreator(src)
+end)
+
 lib.callback.register("asx:identity:create", function(src, data)
     if not lib.throttle("asx:identity", src, 6, 1) then
         return { ok = false, error = "slow down" }
@@ -38,10 +89,7 @@ lib.callback.register("asx:identity:create", function(src, data)
     if not ok then
         return { ok = false, error = res }
     end
-    local okCount, count = pcall(function()
-        return exports["asx-multichar"]:CharacterCount(src)
-    end)
-    pending[src] = { citizenid = res, first = okCount and count == 0 }
+    pending[src] = { citizenid = res }
     local spawns = {}
     for i, sp in ipairs(spawnPoints()) do
         spawns[i] = { id = sp.id, label = sp.label, region = sp.region }
@@ -71,15 +119,7 @@ lib.callback.register("asx:identity:spawn", function(src, spawnId)
     pcall(function()
         exports["asx-multichar"]:EndSelection(src)
     end)
-    -- The platform look editor runs once per identity, for its first character.
-    if new.first then
-        pcall(function()
-            local creator = exports["americasm-character-creator"]
-            if creator:IsEnabled() and not creator:IsCharacterLocked(src) then
-                creator:BeginCreator(src)
-            end
-        end)
-    end
+    beginPlatformCreator(src)
     return { ok = true }
 end)
 
@@ -94,7 +134,6 @@ end)
 
 -- While this resource runs, the platform creator waits for the identity form: the client opens
 -- it only once BeginCreator starts the session above, not straight on join over the selection.
-local DEFERRED_BAG = "americasm:creator_deferred"
 
 AddEventHandler("onResourceStart", function(name)
     if name == GetCurrentResourceName() then

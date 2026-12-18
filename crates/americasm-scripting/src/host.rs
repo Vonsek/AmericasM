@@ -1263,7 +1263,7 @@ impl Default for InMemoryHostApi {
 impl InMemoryHostApi {
     /// Queues a server world op, refusing once 512 are pending this tick.
     fn push_world_op(&self, op: ServerWorldOp) -> Result<bool, ScriptError> {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !st.world_ops_room() {
             return Ok(false);
         }
@@ -1278,7 +1278,7 @@ impl InMemoryHostApi {
         net_id: NetEntityId,
         op: ServerWorldOp,
     ) -> Result<bool, ScriptError> {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let owns = st
             .ownership
             .handles_for(resource)
@@ -1367,18 +1367,18 @@ impl InMemoryHostApi {
 
     /// Returns the shared [`AceEngine`] handle for direct server/CLI configuration and persistence.
     pub fn ace(&self) -> Arc<Mutex<AceEngine>> {
-        self.inner.lock().expect("host lock").ace.clone()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).ace.clone()
     }
 
     /// Replaces the shared [`AceEngine`] instance.
     pub fn set_ace_engine(&self, ace: Arc<Mutex<AceEngine>>) {
-        self.inner.lock().expect("host lock").ace = ace;
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).ace = ace;
     }
 
     /// Sets the server-level [`CapabilityPolicy`] (Http/AceMutate allowlists apply to every
     /// `api_version`; declarations are required only for `api_version >= 2`).
     pub fn set_capability_policy(&self, policy: CapabilityPolicy) {
-        self.inner.lock().expect("host lock").capability_policy = policy;
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).capability_policy = policy;
     }
 
     /// Registers a resource's manifest API version and declared [`CapabilitiesManifest`].
@@ -1390,7 +1390,7 @@ impl InMemoryHostApi {
     ) {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .resource_capabilities
             .insert(resource.to_owned(), (api_version, caps));
     }
@@ -1399,7 +1399,7 @@ impl InMemoryHostApi {
     pub fn register_owned_handle(&self, resource: &str, kind: OwnedKind) -> OwnedHandle {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .ownership
             .register(resource, kind)
     }
@@ -1408,7 +1408,7 @@ impl InMemoryHostApi {
     pub fn acquire_nui_focus(&self, resource: &str) -> OwnedHandle {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .ownership
             .acquire_nui_focus(resource)
     }
@@ -1417,7 +1417,7 @@ impl InMemoryHostApi {
     pub fn release_nui_focus(&self, resource: &str) -> bool {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .ownership
             .release_nui_focus(resource)
     }
@@ -1426,7 +1426,7 @@ impl InMemoryHostApi {
     pub fn nui_focus_owner(&self) -> Option<String> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .ownership
             .nui_focus_owner()
             .map(str::to_owned)
@@ -1436,7 +1436,7 @@ impl InMemoryHostApi {
     pub fn owned_handle_count(&self, resource: &str) -> usize {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .ownership
             .count_for(resource)
     }
@@ -1445,7 +1445,7 @@ impl InMemoryHostApi {
     pub fn total_owned_handles(&self) -> usize {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .ownership
             .total_handles()
     }
@@ -1454,73 +1454,73 @@ impl InMemoryHostApi {
     pub fn registered_server_callbacks(&self) -> BTreeMap<String, String> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .server_callbacks
             .clone()
     }
 
     /// Returns active client NUI callbacks `(callback_name -> owner_resource)`.
     pub fn registered_nui_callbacks(&self) -> BTreeMap<String, String> {
-        self.inner.lock().expect("host lock").nui_callbacks.clone()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).nui_callbacks.clone()
     }
 
     /// Drains queued outbound `SendNUIMessage` payloads emitted by client Lua scripts.
     /// Loading screen requests from client scripts, oldest first: `(resource, op)`.
     pub fn drain_loading_screen_ops(&self) -> Vec<(String, LoadingScreenOp)> {
-        std::mem::take(&mut self.inner.lock().expect("host lock").loading_screen_ops)
+        std::mem::take(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()).loading_screen_ops)
     }
 
     pub fn drain_nui_messages(&self) -> Vec<NuiOutboundMessage> {
-        std::mem::take(&mut self.inner.lock().expect("host lock").nui_messages)
+        std::mem::take(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()).nui_messages)
     }
 
     /// Drains queued `SetNuiFocus` transitions emitted by client Lua scripts or resource teardown.
     pub fn drain_nui_focus_updates(&self) -> Vec<NuiFocusUpdate> {
-        std::mem::take(&mut self.inner.lock().expect("host lock").nui_focus_updates)
+        std::mem::take(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()).nui_focus_updates)
     }
 
     /// Drains queued `SetNuiFocusKeepInput` transitions emitted by client Lua scripts.
     pub fn drain_nui_keep_input_updates(&self) -> Vec<NuiFocusKeepInputUpdate> {
-        std::mem::take(&mut self.inner.lock().expect("host lock").nui_keep_input_updates)
+        std::mem::take(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()).nui_keep_input_updates)
     }
 
     /// Drains queued `SetNuiZindex` changes (resource, z-index) from client Lua scripts.
     pub fn drain_nui_zindex_updates(&self) -> Vec<(String, u32)> {
-        std::mem::take(&mut self.inner.lock().expect("host lock").nui_zindex_updates)
+        std::mem::take(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()).nui_zindex_updates)
     }
 
     /// Sets the host-level current resource context name (for non-VM direct host calls).
     pub fn set_current_resource_name(&self, name: Option<String>) {
-        self.inner.lock().expect("host lock").current_resource_name = name;
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).current_resource_name = name;
     }
 
     /// Attaches (or clears) a host SQLite [`DbBridge`] exposed to server-side Lua scripts.
     pub fn set_db_bridge(&self, bridge: Option<Arc<dyn DbBridge>>) {
-        self.inner.lock().expect("host lock").db_bridge = bridge;
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).db_bridge = bridge;
     }
 
     /// Attaches (or clears) an SSRF-safe outbound [`HttpBridge`] for server-side `PerformHttpRequest`.
     pub fn set_http_bridge(&self, bridge: Option<Arc<dyn HttpBridge>>) {
-        self.inner.lock().expect("host lock").http_bridge = bridge;
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).http_bridge = bridge;
     }
 
     /// Attaches (or clears) a server-authoritative [`EconomyBridge`] for server-side Lua economy natives.
     pub fn set_economy_bridge(&self, bridge: Option<Arc<dyn EconomyBridge>>) {
-        self.inner.lock().expect("host lock").economy_bridge = bridge;
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).economy_bridge = bridge;
     }
 
     /// Attaches (or clears) a restart-safe [`PersistentTaskBridge`] for server-side F13 tasks.
     pub fn set_persistent_task_bridge(&self, bridge: Option<Arc<dyn PersistentTaskBridge>>) {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .persistent_task_bridge = bridge;
     }
 
     /// Sets the active originating player for synchronous chat attribution (`M2-F06-01`),
     /// returning the previous value so callers can restore nested contexts cleanly.
     pub fn set_active_origin_player(&self, origin: Option<PlayerId>) -> Option<PlayerId> {
-        let mut inner = self.inner.lock().expect("host lock");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::replace(&mut inner.active_origin_player, origin)
     }
 
@@ -1529,7 +1529,7 @@ impl InMemoryHostApi {
         let mut out = Vec::new();
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .instance_env_ops
             .drain_into(&mut out);
         out
@@ -1540,7 +1540,7 @@ impl InMemoryHostApi {
         let mut out = Vec::new();
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .instance_var_ops
             .drain_into(&mut out);
         out
@@ -1548,7 +1548,7 @@ impl InMemoryHostApi {
 
     /// Updates the read-through F10 instance variable cache visible to `GetInstanceVar`.
     pub fn sync_instance_var(&self, bucket: u32, key: &str, value: Option<BagValue>) {
-        let mut inner = self.inner.lock().expect("host lock");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match value {
             Some(v) if !matches!(v, BagValue::Null) => {
                 inner.instance_vars.insert((bucket, key.to_owned()), v);
@@ -1563,7 +1563,7 @@ impl InMemoryHostApi {
     pub fn clear_instance_vars_bucket(&self, bucket: u32) {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .instance_vars
             .retain(|(b, _), _| *b != bucket);
     }
@@ -1573,7 +1573,7 @@ impl InMemoryHostApi {
         let bridge = self
             .inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .presentation_bridge
             .clone();
         bridge.drain_ops()
@@ -1584,12 +1584,12 @@ impl InMemoryHostApi {
         &self,
         bridge: Option<Arc<dyn crate::player_blocks_api::PlayerBlockQueryBridge>>,
     ) {
-        self.inner.lock().expect("host lock").player_block_query = bridge;
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).player_block_query = bridge;
     }
 
     /// Attaches a persistent per-resource [`KvpBridge`] (or resets to [`InMemoryKvpStore`] when `None`).
     pub fn set_kvp_bridge(&self, bridge: Option<Arc<dyn KvpBridge>>) {
-        self.inner.lock().expect("host lock").kvp_bridge =
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).kvp_bridge =
             bridge.unwrap_or_else(|| Arc::new(InMemoryKvpStore::default()));
     }
 
@@ -1602,7 +1602,7 @@ impl InMemoryHostApi {
     ) -> Result<(), ScriptError> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .convars
             .set_scoped(name, value, scope)
     }
@@ -1616,7 +1616,7 @@ impl InMemoryHostApi {
     ) -> Result<(), ScriptError> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .convars
             .set(name, value, replicated)
     }
@@ -1625,7 +1625,7 @@ impl InMemoryHostApi {
     pub fn get_convar_value(&self, name: &str) -> Option<String> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .convars
             .get(name)
             .map(str::to_owned)
@@ -1635,7 +1635,7 @@ impl InMemoryHostApi {
     pub fn replicated_convars(&self) -> Vec<(String, String)> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .convars
             .replicated_snapshot()
     }
@@ -1644,46 +1644,46 @@ impl InMemoryHostApi {
     pub fn scoped_convars(&self) -> Vec<(String, String, ConVarScope)> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .convars
             .snapshot_scoped()
     }
 
     /// Drains queued `playerConnecting` deferral actions emitted during the last event/tick.
     pub fn drain_deferral_actions(&self) -> Vec<DeferralAction> {
-        std::mem::take(&mut self.inner.lock().expect("host lock").deferral_actions)
+        std::mem::take(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()).deferral_actions)
     }
 
     pub fn set_player_snapshot(&self, players: BTreeMap<PlayerId, [f32; 3]>) {
-        self.inner.lock().expect("host lock").players = players;
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).players = players;
     }
 
     /// Replaces the world clock and weather server scripts read (`GetWorldTime`, `GetWorldWeather`).
     pub fn set_world_env_snapshot(&self, env: WorldEnvView) {
-        self.inner.lock().expect("host lock").world_env = Some(env);
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).world_env = Some(env);
     }
 
     /// Clears the world clock and weather snapshot on disconnect or when the server does not
     /// control time/weather so stale values never leak across server switches (P2-2 / #103).
     pub fn clear_world_env_snapshot(&self) {
-        self.inner.lock().expect("host lock").world_env = None;
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).world_env = None;
     }
 
     /// Takes the DUI changes client scripts made since the last call, with their resource.
     pub fn drain_dui_ops(&self) -> Vec<(String, DuiOp)> {
-        std::mem::take(&mut self.inner.lock().expect("host lock").dui_ops)
+        std::mem::take(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()).dui_ops)
     }
 
     /// Replaces the connected `PlayerId -> cta:<hex>` identity map exposed to server Lua `GetPlayerIdentifier`.
     pub fn set_player_identifiers(&self, ids: BTreeMap<PlayerId, String>) {
-        self.inner.lock().expect("host lock").player_identifiers = ids;
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).player_identifiers = ids;
     }
 
     /// Binds a single connected player's cryptographic `cta:<hex>` identity.
     pub fn set_player_identifier(&self, player_id: PlayerId, cta_id: String) {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .player_identifiers
             .insert(player_id, cta_id);
     }
@@ -1692,13 +1692,13 @@ impl InMemoryHostApi {
     pub fn set_player_federated_identities(&self, federated: BTreeMap<PlayerId, Vec<String>>) {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .player_federated_identities = federated;
     }
 
     /// Returns all verified identifiers for `player_id`: primary `cta:<hex>` plus any federated tokens.
     pub fn player_identifiers_for(&self, player_id: PlayerId) -> Vec<String> {
-        let st = self.inner.lock().expect("host lock");
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         crate::identifiers::identifier_list(
             st.player_identifiers.get(&player_id).map(String::as_str),
             st.player_federated_identities
@@ -1710,22 +1710,22 @@ impl InMemoryHostApi {
     }
 
     pub fn set_player_routing_buckets(&self, buckets: BTreeMap<PlayerId, u32>) {
-        self.inner.lock().expect("host lock").player_buckets = buckets;
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).player_buckets = buckets;
     }
 
     pub fn drain_routing_bucket_ops(&self) -> Vec<RoutingBucketOp> {
-        std::mem::take(&mut self.inner.lock().expect("host lock").routing_bucket_ops)
+        std::mem::take(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()).routing_bucket_ops)
     }
 
     /// Synchronizes the monotonic next vehicle/entity ID hint from the authoritative server.
     pub fn set_next_entity_id_hint(&self, next_id: u32) {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.next_entity_id = st.next_entity_id.max(next_id.max(1));
     }
 
     /// Drains queued server-authoritative combat, vehicle, and world-door ops emitted by Lua.
     pub fn drain_world_ops(&self) -> Vec<ServerWorldOp> {
-        std::mem::take(&mut self.inner.lock().expect("host lock").world_ops)
+        std::mem::take(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()).world_ops)
     }
 
     /// Updates optional per-player heading, health, and vehicle occupancy telemetry.
@@ -1736,7 +1736,7 @@ impl InMemoryHostApi {
         health: f32,
         in_vehicle: bool,
     ) {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if heading.is_finite() {
             st.player_headings.insert(player_id, heading);
         }
@@ -1748,7 +1748,7 @@ impl InMemoryHostApi {
 
     /// Updates the local client player telemetry snapshot used by 0-arg client Lua natives.
     pub fn set_local_player_snapshot(&self, snapshot: LocalPlayerSnapshot) {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if snapshot.player_id.is_valid() {
             st.players.insert(snapshot.player_id, snapshot.pos);
             st.player_headings
@@ -1764,7 +1764,7 @@ impl InMemoryHostApi {
     pub fn blips(&self) -> Vec<ScriptBlip> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .blips
             .values()
             .cloned()
@@ -1775,7 +1775,7 @@ impl InMemoryHostApi {
     pub fn world_markers(&self) -> Vec<ScriptWorldMarker> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .world_markers
             .values()
             .cloned()
@@ -1786,7 +1786,7 @@ impl InMemoryHostApi {
     pub fn world_texts(&self) -> Vec<ScriptWorldText> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .world_texts
             .values()
             .cloned()
@@ -1795,12 +1795,12 @@ impl InMemoryHostApi {
 
     /// Drains queued client-side world operations (`PlayEmote`, `StopEmote`, `SubmitShopAppearance`).
     pub fn drain_client_world_ops(&self) -> Vec<ClientWorldOp> {
-        std::mem::take(&mut self.inner.lock().expect("host lock").client_world_ops)
+        std::mem::take(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()).client_world_ops)
     }
 
     /// Updates the current tick's edge-triggered pressed gameplay controls and focus suppression flag.
     pub fn set_control_input_state(&self, pressed: BTreeSet<String>, suppressed: bool) {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.pressed_controls = pressed
             .into_iter()
             .map(|k| normalize_control_name(&k))
@@ -1810,16 +1810,16 @@ impl InMemoryHostApi {
     }
 
     pub fn drain_hud_notices(&self) -> Vec<ScriptHudNotice> {
-        std::mem::take(&mut self.inner.lock().expect("host lock").hud_notices)
+        std::mem::take(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()).hud_notices)
     }
 
     /// The settings tab changes client resources queued, as (resource, change), in order.
     pub fn drain_settings_tab_ops(&self) -> Vec<(String, crate::settings_tabs::TabOp)> {
-        std::mem::take(&mut self.inner.lock().expect("host lock").settings_tab_ops)
+        std::mem::take(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()).settings_tab_ops)
     }
 
     pub fn set_shop_zones(&self, zones: Vec<ShopZone>) {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.shop_zones != zones {
             st.shop_zones = zones;
             st.shop_zones_version = st.shop_zones_version.wrapping_add(1).max(1);
@@ -1827,7 +1827,7 @@ impl InMemoryHostApi {
     }
 
     pub fn sync_state_bags_from(&self, store: &StateBagStore) {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let HostState {
             state_bags,
             state_bags_synced_from_store,
@@ -1862,13 +1862,13 @@ impl InMemoryHostApi {
     }
 
     pub fn drain_outbound_events(&self) -> Vec<OutboundEvent> {
-        std::mem::take(&mut self.inner.lock().expect("host lock").outbound_events)
+        std::mem::take(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()).outbound_events)
     }
 
     /// Track which resource currently holds a temporary player flag. The last writer
     /// takes responsibility even when the value is unchanged on the wire.
     pub fn watch_player_flags(&self, keys: &[&'static str]) {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for key in keys {
             st.player_flag_owners.entry(key).or_default();
         }
@@ -1877,7 +1877,7 @@ impl InMemoryHostApi {
     /// Call after draining writes. Quarantine can dispose the VM before its last
     /// queued writes arrive, so decide which flags it left set only at this point.
     pub fn drain_abandoned_player_flags(&self) -> Vec<(PlayerId, &'static str)> {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.disposed_flag_writers.is_empty() {
             return Vec::new();
         }
@@ -1897,13 +1897,13 @@ impl InMemoryHostApi {
     }
 
     pub fn drain_dirty_state_bags(&self) -> Vec<(BagTarget, String, BagValue, bool)> {
-        self.inner.lock().expect("host lock").dirty_bags.drain()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).dirty_bags.drain()
     }
 
     /// `(player, key, private)` from `SetPlayerStatePrivate`. Drain and apply it together with
     /// [`Self::drain_dirty_state_bags`]: a value written in the same tick relies on it.
     pub fn drain_private_state_keys(&self) -> Vec<(PlayerId, String, bool)> {
-        std::mem::take(&mut self.inner.lock().expect("host lock").private_state_keys)
+        std::mem::take(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()).private_state_keys)
             .into_iter()
             .map(|((player_id, key), private)| (player_id, key, private))
             .collect()
@@ -1912,7 +1912,7 @@ impl InMemoryHostApi {
     pub fn commands(&self) -> Vec<ScriptCommand> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .commands
             .values()
             .cloned()
@@ -1920,11 +1920,11 @@ impl InMemoryHostApi {
     }
 
     pub fn key_mappings(&self) -> Vec<ScriptKeyMapping> {
-        self.inner.lock().expect("host lock").key_mappings.clone()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).key_mappings.clone()
     }
 
     pub fn drain_logs(&self) -> Vec<(String, String)> {
-        std::mem::take(&mut self.inner.lock().expect("host lock").logs)
+        std::mem::take(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()).logs)
     }
 
     /// Deterministically disposes every registration, handle, focus lease, and ephemeral ACE rule
@@ -1944,7 +1944,7 @@ impl ScriptHostApi for InMemoryHostApi {
         let _ = validate_script_args(&args)?;
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .outbound_events
             .push(OutboundEvent::Server {
                 resource: resource.to_owned(),
@@ -1961,7 +1961,7 @@ impl ScriptHostApi for InMemoryHostApi {
         target: EventTarget,
         mut args: Vec<ScriptValue>,
     ) -> Result<(), ScriptError> {
-        let mut inner = self.inner.lock().expect("host lock");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         crate::player_blocks_api::ensure_chat_message_sender_arg(
             name,
             &mut args,
@@ -1986,7 +1986,7 @@ impl ScriptHostApi for InMemoryHostApi {
         let _ = validate_script_args(&args)?;
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .outbound_events
             .push(OutboundEvent::Local {
                 resource: resource.to_owned(),
@@ -2009,7 +2009,7 @@ impl ScriptHostApi for InMemoryHostApi {
             )));
         }
         let cmd_lc = trimmed.to_ascii_lowercase();
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.commands.insert(
             cmd_lc.clone(),
             ScriptCommand {
@@ -2034,7 +2034,7 @@ impl ScriptHostApi for InMemoryHostApi {
         mapper: &str,
         key: &str,
     ) -> Result<(), ScriptError> {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.key_mappings.push(ScriptKeyMapping {
             resource: resource.to_owned(),
             command: command.to_owned(),
@@ -2053,7 +2053,7 @@ impl ScriptHostApi for InMemoryHostApi {
     }
 
     fn get_state_bag(&self, target: BagTarget, key: &str) -> Option<BagValue> {
-        let st = self.inner.lock().expect("host lock");
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((pending_val, _)) = st.dirty_bags.get_pending(target, key) {
             return if matches!(pending_val, BagValue::Null) {
                 None
@@ -2072,7 +2072,7 @@ impl ScriptHostApi for InMemoryHostApi {
         value: BagValue,
         replicated: bool,
     ) -> Result<(), ScriptError> {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let BagTarget::Player(pid) = target
             && let Some(owners) = st.player_flag_owners.get_mut(key)
         {
@@ -2103,38 +2103,38 @@ impl ScriptHostApi for InMemoryHostApi {
     ) -> Result<(), ScriptError> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .private_state_keys
             .insert((player_id, key.to_owned()), private);
         Ok(())
     }
 
     fn player_count(&self) -> usize {
-        self.inner.lock().expect("host lock").players.len()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).players.len()
     }
 
     fn player_pos(&self, player_id: PlayerId) -> Option<[f32; 3]> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .players
             .get(&player_id)
             .copied()
     }
 
     fn local_player_snapshot(&self) -> Option<LocalPlayerSnapshot> {
-        self.inner.lock().expect("host lock").local_player.clone()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).local_player.clone()
     }
 
     fn world_env(&self) -> Option<WorldEnvView> {
-        self.inner.lock().expect("host lock").world_env.clone()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).world_env.clone()
     }
 
     fn set_world_env(&self, _resource: &str, patch: WorldEnvPatch) -> Result<bool, ScriptError> {
         if patch == WorldEnvPatch::default() {
             return Ok(false);
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::SetWorldEnv(patch));
             return Ok(true);
@@ -2143,7 +2143,7 @@ impl ScriptHostApi for InMemoryHostApi {
     }
 
     fn dui_op(&self, resource: &str, op: DuiOp) {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.dui_ops.len() < 4096 {
             st.dui_ops.push((resource.to_owned(), op));
         }
@@ -2152,7 +2152,7 @@ impl ScriptHostApi for InMemoryHostApi {
     fn player_heading(&self, player_id: PlayerId) -> Option<f32> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .player_headings
             .get(&player_id)
             .copied()
@@ -2161,7 +2161,7 @@ impl ScriptHostApi for InMemoryHostApi {
     fn player_health(&self, player_id: PlayerId) -> Option<f32> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .player_healths
             .get(&player_id)
             .copied()
@@ -2170,7 +2170,7 @@ impl ScriptHostApi for InMemoryHostApi {
     fn is_player_in_vehicle(&self, player_id: PlayerId) -> bool {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .player_in_vehicle
             .get(&player_id)
             .copied()
@@ -2188,7 +2188,7 @@ impl ScriptHostApi for InMemoryHostApi {
                 "AddBlipForCoord coordinates must be finite".to_owned(),
             ));
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let existing_for_res = st.blips.values().filter(|b| b.resource == resource).count();
         if existing_for_res >= MAX_BLIPS_PER_RESOURCE {
             return Ok(0);
@@ -2236,7 +2236,7 @@ impl ScriptHostApi for InMemoryHostApi {
                 "AddBlipForCoord coordinates must be finite".to_owned(),
             ));
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let existing_for_res = st.blips.values().filter(|b| b.resource == resource).count();
         let assigned = if blip_id == 0 {
             if existing_for_res >= MAX_BLIPS_PER_RESOURCE {
@@ -2289,7 +2289,7 @@ impl ScriptHostApi for InMemoryHostApi {
                 "RegisterWorldMarker requires finite coordinates, scale, and drawDist".to_owned(),
             ));
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let existing_for_res = st
             .world_markers
             .values()
@@ -2335,11 +2335,11 @@ impl ScriptHostApi for InMemoryHostApi {
     }
 
     fn next_world_marker_id_hint(&self) -> u32 {
-        self.inner.lock().expect("host lock").next_marker_id.max(1)
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).next_marker_id.max(1)
     }
 
     fn remove_world_marker(&self, resource: &str, marker_id: u32) -> bool {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st
             .world_markers
             .get(&marker_id)
@@ -2375,7 +2375,7 @@ impl ScriptHostApi for InMemoryHostApi {
         if clean_text.is_empty() {
             return Ok(0);
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let existing_for_res = st
             .world_texts
             .values()
@@ -2417,13 +2417,13 @@ impl ScriptHostApi for InMemoryHostApi {
     fn next_world_text_id_hint(&self) -> u32 {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .next_world_text_id
             .max(1)
     }
 
     fn remove_world_text(&self, resource: &str, text_id: u32) -> bool {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st
             .world_texts
             .get(&text_id)
@@ -2453,7 +2453,7 @@ impl ScriptHostApi for InMemoryHostApi {
         if dict_hash == 0 || clip_hash == 0 {
             return Ok(false);
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.client_world_ops.len() < 128 {
             st.client_world_ops.push(ClientWorldOp::PlayEmote {
                 dict_hash,
@@ -2470,7 +2470,7 @@ impl ScriptHostApi for InMemoryHostApi {
         _resource: &str,
         anim: americasm_proto::facet::PedAnim,
     ) -> Result<bool, ScriptError> {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.client_world_ops.len() >= 128 {
             return Ok(false);
         }
@@ -2479,7 +2479,7 @@ impl ScriptHostApi for InMemoryHostApi {
     }
 
     fn stop_emote(&self, _resource: &str) -> Result<bool, ScriptError> {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.client_world_ops.len() < 128 {
             st.client_world_ops.push(ClientWorldOp::StopEmote);
         }
@@ -2487,7 +2487,7 @@ impl ScriptHostApi for InMemoryHostApi {
     }
 
     fn select_weapon(&self, _resource: &str, item: u32) -> Result<bool, ScriptError> {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.client_world_ops.len() < 128 {
             st.client_world_ops
                 .push(ClientWorldOp::SelectWeapon { item });
@@ -2496,7 +2496,7 @@ impl ScriptHostApi for InMemoryHostApi {
     }
 
     fn set_armour(&self, _resource: &str, value: f32) -> Result<bool, ScriptError> {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.client_world_ops.len() < 128 {
             st.client_world_ops.push(ClientWorldOp::SetArmour { value });
         }
@@ -2508,7 +2508,7 @@ impl ScriptHostApi for InMemoryHostApi {
         _resource: &str,
         op: DiscordPresenceOp,
     ) -> Result<(), ScriptError> {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.client_world_ops.len() < 128 {
             st.client_world_ops.push(ClientWorldOp::DiscordPresence(op));
         }
@@ -2516,7 +2516,7 @@ impl ScriptHostApi for InMemoryHostApi {
     }
 
     fn audio_stream(&self, resource: &str, op: AudioStreamOp) -> Result<(), ScriptError> {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.client_world_ops.len() < 128 {
             st.client_world_ops.push(ClientWorldOp::AudioStream {
                 resource: resource.to_owned(),
@@ -2534,7 +2534,7 @@ impl ScriptHostApi for InMemoryHostApi {
         if req.shop_id.trim().is_empty() || req.shop_id.len() > 64 {
             return Ok(false);
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.client_world_ops.len() < 128 {
             st.client_world_ops
                 .push(ClientWorldOp::SubmitShopAppearance(req));
@@ -2547,7 +2547,7 @@ impl ScriptHostApi for InMemoryHostApi {
         if key.is_empty() {
             return false;
         }
-        let st = self.inner.lock().expect("host lock");
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.control_input_suppressed {
             return false;
         }
@@ -2555,11 +2555,11 @@ impl ScriptHostApi for InMemoryHostApi {
     }
 
     fn next_blip_id_hint(&self) -> u32 {
-        self.inner.lock().expect("host lock").next_blip_id.max(1)
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).next_blip_id.max(1)
     }
 
     fn remove_blip(&self, resource: &str, blip_id: u32) -> bool {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st
             .blips
             .get(&blip_id)
@@ -2582,7 +2582,7 @@ impl ScriptHostApi for InMemoryHostApi {
         if !blip.pos.iter().all(|v| v.is_finite()) {
             return false;
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match st.blips.get_mut(&blip.id) {
             Some(cur) if cur.resource == blip.resource => {
                 let label = crate::blips::clean_blip_name(&blip.label);
@@ -2598,7 +2598,7 @@ impl ScriptHostApi for InMemoryHostApi {
         if clean.is_empty() {
             return Ok(());
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.hud_notices.len() < 128 {
             st.hud_notices.push(ScriptHudNotice {
                 resource: resource.to_owned(),
@@ -2617,7 +2617,7 @@ impl ScriptHostApi for InMemoryHostApi {
         if n.is_empty() {
             return Ok(());
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.hud_notices.len() < 128 {
             st.hud_notices.push(ScriptHudNotice {
                 resource: resource.to_owned(),
@@ -2636,7 +2636,7 @@ impl ScriptHostApi for InMemoryHostApi {
         if clean.is_empty() {
             return Ok(());
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.hud_notices.len() < 128 {
             st.hud_notices.push(ScriptHudNotice {
                 resource: resource.to_owned(),
@@ -2655,7 +2655,7 @@ impl ScriptHostApi for InMemoryHostApi {
         resource: &str,
         op: crate::settings_tabs::TabOp,
     ) -> Result<(), ScriptError> {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.settings_tab_ops.len() < 256 {
             st.settings_tab_ops.push((resource.to_owned(), op));
         }
@@ -2665,7 +2665,7 @@ impl ScriptHostApi for InMemoryHostApi {
     fn get_player_routing_bucket(&self, player_id: PlayerId) -> u32 {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .player_buckets
             .get(&player_id)
             .copied()
@@ -2679,7 +2679,7 @@ impl ScriptHostApi for InMemoryHostApi {
         bucket: u32,
     ) -> Result<(), ScriptError> {
         self.check_capability(resource, ResourceCapability::RoutingBuckets)?;
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.player_buckets.insert(player_id, bucket);
         if st.routing_bucket_ops.len() < 256 {
             st.routing_bucket_ops
@@ -2695,7 +2695,7 @@ impl ScriptHostApi for InMemoryHostApi {
         bucket: u32,
     ) -> Result<(), ScriptError> {
         self.check_capability(resource, ResourceCapability::RoutingBuckets)?;
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.routing_bucket_ops.len() < 256 {
             st.routing_bucket_ops
                 .push(RoutingBucketOp::Entity(net_id, bucket));
@@ -2713,7 +2713,7 @@ impl ScriptHostApi for InMemoryHostApi {
             return Ok(false);
         }
         let clamped = health.clamp(1.0, 200.0);
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::RevivePlayer {
                 target_id,
@@ -2733,7 +2733,7 @@ impl ScriptHostApi for InMemoryHostApi {
         if !target_id.is_valid() || !crate::valid_teleport_target(pos, heading) {
             return Ok(false);
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::TeleportPlayer {
                 target_id,
@@ -2763,7 +2763,7 @@ impl ScriptHostApi for InMemoryHostApi {
         } else {
             clean.trim().to_owned()
         };
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::DropPlayer {
                 target_id,
@@ -2781,7 +2781,7 @@ impl ScriptHostApi for InMemoryHostApi {
         headers: Vec<(String, String)>,
         body: Vec<u8>,
     ) -> Result<bool, ScriptError> {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.world_ops.len() >= 512 {
             return Ok(false);
         }
@@ -2814,7 +2814,7 @@ impl ScriptHostApi for InMemoryHostApi {
         } else {
             clean.trim().to_owned()
         };
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::BanPlayer {
                 target_id,
@@ -2834,7 +2834,7 @@ impl ScriptHostApi for InMemoryHostApi {
             return Ok(false);
         }
         let clamped = health.clamp(0.0, 200.0);
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.player_healths.insert(target_id, clamped);
         if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::SetPlayerHealth {
@@ -2855,7 +2855,7 @@ impl ScriptHostApi for InMemoryHostApi {
         if !target_id.is_valid() || weapon_hash == 0 {
             return Ok(false);
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::GivePlayerWeapon {
                 target_id,
@@ -2875,7 +2875,7 @@ impl ScriptHostApi for InMemoryHostApi {
         if !target_id.is_valid() || weapon_hash == 0 {
             return Ok(false);
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::RemovePlayerWeapon {
                 target_id,
@@ -2931,7 +2931,7 @@ impl ScriptHostApi for InMemoryHostApi {
         } else {
             1000.0
         };
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let assigned = if net_id.is_valid() {
             net_id
         } else {
@@ -2960,7 +2960,7 @@ impl ScriptHostApi for InMemoryHostApi {
     }
 
     fn next_entity_id_hint(&self) -> u32 {
-        self.inner.lock().expect("host lock").next_entity_id.max(1)
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).next_entity_id.max(1)
     }
 
     fn delete_server_vehicle(
@@ -2972,7 +2972,7 @@ impl ScriptHostApi for InMemoryHostApi {
         if !net_id.is_valid() {
             return Ok(false);
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let _ = st.ownership.remove_matching(
             resource,
             |k| matches!(k, OwnedKind::EphemeralVehicle(id) if *id == net_id),
@@ -2993,7 +2993,7 @@ impl ScriptHostApi for InMemoryHostApi {
         if !net_id.is_valid() || !level.is_finite() {
             return Ok(false);
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::SetVehicleDirt {
                 net_id,
@@ -3018,7 +3018,7 @@ impl ScriptHostApi for InMemoryHostApi {
         } else {
             0.0
         };
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.world_ops_room() {
             st.world_ops.push(ServerWorldOp::SetDoorState {
                 door_hash,
@@ -3057,7 +3057,7 @@ impl ScriptHostApi for InMemoryHostApi {
             ));
         }
         opts.meta_json = truncate_utf8(opts.meta_json.trim(), 1024).to_owned();
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let assigned = if net_id.is_valid() {
             net_id
         } else {
@@ -3090,7 +3090,7 @@ impl ScriptHostApi for InMemoryHostApi {
         if !net_id.is_valid() {
             return Ok(false);
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let _ = st.ownership.remove_matching(
             resource,
             |k| matches!(k, OwnedKind::WorldProp(id) if *id == net_id),
@@ -3133,7 +3133,7 @@ impl ScriptHostApi for InMemoryHostApi {
         opts.damageable = self
             .check_capability(resource, ResourceCapability::PedDamage)
             .is_ok();
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let assigned = if net_id.is_valid() {
             net_id
         } else {
@@ -3164,7 +3164,7 @@ impl ScriptHostApi for InMemoryHostApi {
         if !net_id.is_valid() {
             return Ok(false);
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let _ = st.ownership.remove_matching(
             resource,
             |k| matches!(k, OwnedKind::ServerPed(id) if *id == net_id),
@@ -3343,7 +3343,7 @@ impl ScriptHostApi for InMemoryHostApi {
         if !net_id.is_valid() {
             return Ok(());
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.world_ops_room() {
             st.world_ops
                 .push(ServerWorldOp::SetEntityOrphanMode { net_id, mode });
@@ -3360,7 +3360,7 @@ impl ScriptHostApi for InMemoryHostApi {
         if !target_id.is_valid() || patch.is_empty() {
             return Ok(false);
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !st.world_ops_room() {
             return Ok(false);
         }
@@ -3370,35 +3370,35 @@ impl ScriptHostApi for InMemoryHostApi {
     }
 
     fn shop_zones(&self) -> Vec<ShopZone> {
-        self.inner.lock().expect("host lock").shop_zones.clone()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).shop_zones.clone()
     }
 
     fn shop_zones_version(&self) -> Option<u64> {
-        Some(self.inner.lock().expect("host lock").shop_zones_version)
+        Some(self.inner.lock().unwrap_or_else(|e| e.into_inner()).shop_zones_version)
     }
 
     fn db_bridge(&self) -> Option<Arc<dyn DbBridge>> {
-        self.inner.lock().expect("host lock").db_bridge.clone()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).db_bridge.clone()
     }
 
     fn net_event_limiter(&self) -> Option<Arc<crate::NetEventLimiter>> {
         Some(Arc::clone(
-            &self.inner.lock().expect("host lock").net_event_limiter,
+            &self.inner.lock().unwrap_or_else(|e| e.into_inner()).net_event_limiter,
         ))
     }
 
     fn http_bridge(&self) -> Option<Arc<dyn HttpBridge>> {
-        self.inner.lock().expect("host lock").http_bridge.clone()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).http_bridge.clone()
     }
 
     fn economy_bridge(&self) -> Option<Arc<dyn EconomyBridge>> {
-        self.inner.lock().expect("host lock").economy_bridge.clone()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).economy_bridge.clone()
     }
 
     fn persistent_task_bridge(&self) -> Option<Arc<dyn PersistentTaskBridge>> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .persistent_task_bridge
             .clone()
     }
@@ -3408,7 +3408,7 @@ impl ScriptHostApi for InMemoryHostApi {
         resource: &str,
         op: crate::instance_world_api::InstanceEnvOp,
     ) -> Result<bool, ScriptError> {
-        let mut inner = self.inner.lock().expect("host lock");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (api_version, caps) = inner
             .resource_capabilities
             .get(resource)
@@ -3426,7 +3426,7 @@ impl ScriptHostApi for InMemoryHostApi {
         resource: &str,
         op: crate::instance_world_api::InstanceVarOp,
     ) -> Result<bool, ScriptError> {
-        let mut inner = self.inner.lock().expect("host lock");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (api_version, caps) = inner
             .resource_capabilities
             .get(resource)
@@ -3461,7 +3461,7 @@ impl ScriptHostApi for InMemoryHostApi {
     fn get_instance_var(&self, bucket: u32, key: &str) -> Option<BagValue> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .instance_vars
             .get(&(bucket, key.to_owned()))
             .cloned()
@@ -3471,7 +3471,7 @@ impl ScriptHostApi for InMemoryHostApi {
         Some(
             self.inner
                 .lock()
-                .expect("host lock")
+                .unwrap_or_else(|e| e.into_inner())
                 .presentation_bridge
                 .clone(),
         )
@@ -3482,13 +3482,13 @@ impl ScriptHostApi for InMemoryHostApi {
     ) -> Option<Arc<dyn crate::player_blocks_api::PlayerBlockQueryBridge>> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .player_block_query
             .clone()
     }
 
     fn push_deferral_action(&self, action: DeferralAction) {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.deferral_actions.len() < 512 {
             st.deferral_actions.push(action);
         }
@@ -3497,7 +3497,7 @@ impl ScriptHostApi for InMemoryHostApi {
     fn get_convar(&self, name: &str) -> Option<String> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .convars
             .get(name)
             .map(str::to_owned)
@@ -3512,7 +3512,7 @@ impl ScriptHostApi for InMemoryHostApi {
     ) -> Result<(), ScriptError> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .convars
             .set(name, value, replicated)
     }
@@ -3526,29 +3526,29 @@ impl ScriptHostApi for InMemoryHostApi {
     ) -> Result<(), ScriptError> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .convars
             .set_scoped(name, value, scope)
     }
 
     fn convars_snapshot(&self) -> Vec<(String, String, bool)> {
-        self.inner.lock().expect("host lock").convars.snapshot()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).convars.snapshot()
     }
 
     fn convars_scoped_snapshot(&self) -> Vec<(String, String, ConVarScope)> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .convars
             .snapshot_scoped()
     }
 
     fn kvp_bridge(&self) -> Option<Arc<dyn KvpBridge>> {
-        Some(self.inner.lock().expect("host lock").kvp_bridge.clone())
+        Some(self.inner.lock().unwrap_or_else(|e| e.into_inner()).kvp_bridge.clone())
     }
 
     fn get_resource_kvp(&self, resource: &str, key: &str) -> Result<Option<KvpValue>, ScriptError> {
-        let bridge = self.inner.lock().expect("host lock").kvp_bridge.clone();
+        let bridge = self.inner.lock().unwrap_or_else(|e| e.into_inner()).kvp_bridge.clone();
         bridge.get_kvp(resource, key)
     }
 
@@ -3558,21 +3558,21 @@ impl ScriptHostApi for InMemoryHostApi {
         key: &str,
         value: KvpValue,
     ) -> Result<(), ScriptError> {
-        let bridge = self.inner.lock().expect("host lock").kvp_bridge.clone();
+        let bridge = self.inner.lock().unwrap_or_else(|e| e.into_inner()).kvp_bridge.clone();
         bridge.set_kvp(resource, key, value)
     }
 
     fn delete_resource_kvp(&self, resource: &str, key: &str) -> Result<bool, ScriptError> {
-        let bridge = self.inner.lock().expect("host lock").kvp_bridge.clone();
+        let bridge = self.inner.lock().unwrap_or_else(|e| e.into_inner()).kvp_bridge.clone();
         bridge.delete_kvp(resource, key)
     }
 
     fn start_find_kvp(&self, resource: &str, prefix: &str) -> Result<i64, ScriptError> {
-        let bridge = self.inner.lock().expect("host lock").kvp_bridge.clone();
+        let bridge = self.inner.lock().unwrap_or_else(|e| e.into_inner()).kvp_bridge.clone();
         let keys = bridge.list_kvp_keys(resource, prefix)?;
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .kvp_find_handles
             .start_find(resource, keys)
     }
@@ -3581,7 +3581,7 @@ impl ScriptHostApi for InMemoryHostApi {
         Ok(self
             .inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .kvp_find_handles
             .next_key(resource, handle))
     }
@@ -3590,13 +3590,13 @@ impl ScriptHostApi for InMemoryHostApi {
         Ok(self
             .inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .kvp_find_handles
             .end_find(resource, handle))
     }
 
     fn synced_state_bags_snapshot(&self) -> Option<Vec<(BagTarget, String, BagValue, bool)>> {
-        let st = self.inner.lock().expect("host lock");
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !st.state_bags_synced_from_store {
             return None;
         }
@@ -3609,7 +3609,7 @@ impl ScriptHostApi for InMemoryHostApi {
     }
 
     fn synced_state_bags_epoch(&self) -> Option<u64> {
-        let st = self.inner.lock().expect("host lock");
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !st.state_bags_synced_from_store {
             return None;
         }
@@ -3625,7 +3625,7 @@ impl ScriptHostApi for InMemoryHostApi {
     fn player_identifier(&self, player_id: PlayerId) -> Option<String> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .player_identifiers
             .get(&player_id)
             .cloned()
@@ -3634,7 +3634,7 @@ impl ScriptHostApi for InMemoryHostApi {
     fn player_identifiers_snapshot(&self) -> Vec<(PlayerId, String)> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .player_identifiers
             .iter()
             .map(|(&pid, id)| (pid, id.clone()))
@@ -3646,7 +3646,7 @@ impl ScriptHostApi for InMemoryHostApi {
     }
 
     fn check_capability(&self, resource: &str, cap: ResourceCapability) -> Result<(), ScriptError> {
-        let st = self.inner.lock().expect("host lock");
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(&(api_version, caps)) = st.resource_capabilities.get(resource) else {
             return Ok(());
         };
@@ -3657,13 +3657,13 @@ impl ScriptHostApi for InMemoryHostApi {
     fn capability_policy(&self) -> CapabilityPolicy {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .capability_policy
             .clone()
     }
 
     fn ace_engine(&self) -> Option<Arc<Mutex<AceEngine>>> {
-        Some(self.inner.lock().expect("host lock").ace.clone())
+        Some(self.inner.lock().unwrap_or_else(|e| e.into_inner()).ace.clone())
     }
 
     fn is_player_ace_allowed(&self, player_id: PlayerId, object: &str) -> bool {
@@ -3671,7 +3671,7 @@ impl ScriptHostApi for InMemoryHostApi {
             return true;
         }
         let (cta_id, ace_arc) = {
-            let st = self.inner.lock().expect("host lock");
+            let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             (
                 st.player_identifiers.get(&player_id).cloned(),
                 st.ace.clone(),
@@ -3682,7 +3682,7 @@ impl ScriptHostApi for InMemoryHostApi {
         };
         ace_arc
             .lock()
-            .expect("ace lock")
+            .unwrap_or_else(|e| e.into_inner())
             .is_identity_allowed(&id, object)
     }
 
@@ -3694,10 +3694,10 @@ impl ScriptHostApi for InMemoryHostApi {
         allow: bool,
     ) -> Result<(), ScriptError> {
         self.check_capability(resource, ResourceCapability::AceMutate)?;
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.ace
             .lock()
-            .expect("ace lock")
+            .unwrap_or_else(|e| e.into_inner())
             .add_ace(principal, object, allow, Some(resource))?;
         let p_norm = principal.trim().to_ascii_lowercase();
         let o_norm = object.trim().to_ascii_lowercase();
@@ -3725,11 +3725,11 @@ impl ScriptHostApi for InMemoryHostApi {
         object: &str,
     ) -> Result<bool, ScriptError> {
         self.check_capability(resource, ResourceCapability::AceMutate)?;
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let removed =
             st.ace
                 .lock()
-                .expect("ace lock")
+                .unwrap_or_else(|e| e.into_inner())
                 .remove_ace(principal, object, Some(resource));
         if removed {
             let p_norm = principal.trim().to_ascii_lowercase();
@@ -3752,11 +3752,11 @@ impl ScriptHostApi for InMemoryHostApi {
         parent: &str,
     ) -> Result<bool, ScriptError> {
         self.check_capability(resource, ResourceCapability::AceMutate)?;
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let added =
             st.ace
                 .lock()
-                .expect("ace lock")
+                .unwrap_or_else(|e| e.into_inner())
                 .add_principal(child, parent, Some(resource))?;
         if added {
             st.ownership.register(
@@ -3777,11 +3777,11 @@ impl ScriptHostApi for InMemoryHostApi {
         parent: &str,
     ) -> Result<bool, ScriptError> {
         self.check_capability(resource, ResourceCapability::AceMutate)?;
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let removed =
             st.ace
                 .lock()
-                .expect("ace lock")
+                .unwrap_or_else(|e| e.into_inner())
                 .remove_principal(child, parent, Some(resource));
         if removed {
             let c_norm = child.trim().to_ascii_lowercase();
@@ -3808,7 +3808,7 @@ impl ScriptHostApi for InMemoryHostApi {
                 "invalid server callback name '{name}'"
             )));
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.server_callbacks
             .insert(trimmed.to_owned(), resource.to_owned());
         let _ = st.ownership.remove_matching(
@@ -3826,7 +3826,7 @@ impl ScriptHostApi for InMemoryHostApi {
         resource: &str,
         watcher_id: u64,
     ) -> Result<OwnedHandle, ScriptError> {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.state_bag_watchers
             .insert(watcher_id, resource.to_owned());
         let handle = st
@@ -3836,7 +3836,7 @@ impl ScriptHostApi for InMemoryHostApi {
     }
 
     fn remove_state_bag_change_handler(&self, resource: &str, watcher_id: u64) -> bool {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let owned = st
             .state_bag_watchers
             .get(&watcher_id)
@@ -3855,7 +3855,7 @@ impl ScriptHostApi for InMemoryHostApi {
     fn get_current_resource_name(&self) -> Option<String> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .current_resource_name
             .clone()
     }
@@ -3877,7 +3877,7 @@ impl ScriptHostApi for InMemoryHostApi {
                 "invalid NUI callback name '{name}'"
             )));
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.nui_callbacks
             .insert(trimmed.to_owned(), resource.to_owned());
         let _ = st.ownership.remove_matching(
@@ -3901,7 +3901,7 @@ impl ScriptHostApi for InMemoryHostApi {
                 ));
             }
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.loading_screen_ops.len() < MAX_LOADING_SCREEN_OPS {
             st.loading_screen_ops.push((resource.to_owned(), op));
         }
@@ -3929,7 +3929,7 @@ impl ScriptHostApi for InMemoryHostApi {
                 "SendNUIMessage payload must serialize to a JSON object or array".to_owned(),
             ));
         }
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.nui_messages.len() < 256 {
             st.nui_messages.push(NuiOutboundMessage {
                 resource: resource.to_owned(),
@@ -3942,7 +3942,7 @@ impl ScriptHostApi for InMemoryHostApi {
     fn nui_focus_holders(&self) -> Vec<Arc<str>> {
         self.inner
             .lock()
-            .expect("host lock")
+            .unwrap_or_else(|e| e.into_inner())
             .ownership
             .nui_focus_holders()
     }
@@ -3954,7 +3954,7 @@ impl ScriptHostApi for InMemoryHostApi {
         has_cursor: bool,
     ) -> Result<(), ScriptError> {
         self.check_capability(resource, ResourceCapability::Nui)?;
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if has_focus || has_cursor {
             let _ = st.ownership.acquire_nui_focus(resource);
         } else {
@@ -3972,7 +3972,7 @@ impl ScriptHostApi for InMemoryHostApi {
 
     fn set_nui_zindex(&self, resource: &str, z_index: u32) -> Result<(), ScriptError> {
         self.check_capability(resource, ResourceCapability::Nui)?;
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.nui_zindex_updates.retain(|(r, _)| r != resource);
         if st.nui_zindex_updates.len() < 64 {
             st.nui_zindex_updates.push((resource.to_owned(), z_index));
@@ -3986,7 +3986,7 @@ impl ScriptHostApi for InMemoryHostApi {
         keep_input: bool,
     ) -> Result<(), ScriptError> {
         self.check_capability(resource, ResourceCapability::Nui)?;
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.nui_keep_input_updates.len() < 64 {
             st.nui_keep_input_updates.push(NuiFocusKeepInputUpdate {
                 resource: resource.to_owned(),
@@ -3997,7 +3997,7 @@ impl ScriptHostApi for InMemoryHostApi {
     }
 
     fn dispose_resource(&self, resource: &str) -> DisposalReport {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let report = st.ownership.dispose_resource(resource);
         if !st.player_flag_owners.is_empty() {
             st.disposed_flag_writers.insert(resource.to_owned());
@@ -4016,7 +4016,7 @@ impl ScriptHostApi for InMemoryHostApi {
         st.kvp_find_handles.clear_resource(resource);
         st.net_event_limiter.remove_resource(resource);
         st.resource_capabilities.remove(resource);
-        let _ = st.ace.lock().expect("ace lock").revoke_resource(resource);
+        let _ = st.ace.lock().unwrap_or_else(|e| e.into_inner()).revoke_resource(resource);
         for (_, kind) in &report.disposed {
             match kind {
                 OwnedKind::EphemeralVehicle(net_id) if st.world_ops_room() => {
@@ -4049,7 +4049,7 @@ impl ScriptHostApi for InMemoryHostApi {
     }
 
     fn log(&self, resource: &str, message: &str) {
-        let mut st = self.inner.lock().expect("host lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.logs.len() >= MAX_LOGS_PER_TICK {
             drop(st);
             warn_dropped("script print/log line", MAX_LOGS_PER_TICK, "too many prints in one tick");
