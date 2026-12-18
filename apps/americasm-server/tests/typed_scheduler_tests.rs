@@ -401,6 +401,13 @@ exports("last", function() return seen end)
         OutboundEvent::Client { name, .. } if name == "legacy:pong"
     ));
 
+    // A payload that is not encoded script arguments never reaches the handler.
+    for raw in [&b"\xffhello"[..], &[0xff, 0x00, 0x9c][..]] {
+        mgr.dispatch_client_net_event(player, "legacy:ping", raw)
+            .expect("undecodable payload is dropped quietly");
+        assert!(mgr.drain_flush().outbound_events.is_empty());
+    }
+
     // Also test standalone JsScriptRuntime client-side TriggerTypedServerEvent validation + generated JS helpers.
     let mut catalog = ResourceCatalog::new(&root);
     let _ = catalog.refresh();
