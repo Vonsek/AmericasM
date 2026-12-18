@@ -1227,6 +1227,7 @@ fn hero(st: &mut State, g: &mut Gfx, r: R) {
     }
     // One flat, uniform scrim over the whole image: no stacked bands, so no hard edges at any width.
     g.fill(r, BG_RAIL.a(0.62));
+    g.dither(r, 1.0);
     // Subtle logo-green bottom edge accent bar across the hero seam.
     g.fill(
         R::new(r.x, r.bottom() - 2.0, r.w, 2.0),
