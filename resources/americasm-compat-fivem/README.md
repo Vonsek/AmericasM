@@ -52,7 +52,7 @@ If a ported script expects `Citizen`, `Player(src).state`, `Entity(netId).state`
 Compat.InstallGlobals()
 ```
 
-`Compat.InstallGlobals()` **never overwrites** an existing native AmericasM global; it only populates slots that are `nil`.
+`Compat.InstallGlobals()` **never overwrites** an existing native AmericasM global with a different meaning; it only populates slots that are `nil`. Exceptions are wrapped, not replaced: `AddStateBagChangeHandler` / `RemoveStateBagChangeHandler` (a handler on a plain key also sees client writes, which live under `custom:`), and on the server `GetPlayerIdentifiers`, `GetNumPlayerIdentifiers` and `GetPlayerIdentifier(src, index)` (the list gains `license:` and `license2:`).
 
 On the client it also installs about 2,100 named game natives from `client/natives_named.lua` (for example `SetEntityVisible`, `IsVehicleTyreBurst`, `GetActualScreenResolution`), after the hand-written shims so those keep their names. They follow FiveM's calling rules: a vector parameter takes a `vector3` or three numbers, a hash parameter takes a name or a number, and out-parameters are left out of the call and returned after the result. Entity parameters take handles that natives return, plus `PlayerPedId()` and the car the local player is in; any other compat number is passed as no entity. Regenerate the table with `python3 tools/gen_named_natives.py <natives.json>`.
 

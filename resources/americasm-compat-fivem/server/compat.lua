@@ -156,7 +156,7 @@ function Compat.TriggerClientEvent(eventName, target, ...)
     if type(eventName) ~= "string" or eventName == "" or type(TriggerClientEvent) ~= "function" then
         return false
     end
-    -- Only a literal -1 broadcasts; a missing or garbage target is a bug in the caller (as in FiveM),
+    -- Only a literal -1 broadcasts; a missing or garbage target is a bug in the caller (stricter than FiveM, which silently drops a garbage string),
     -- never an event to everyone.
     local to = math.tointeger(tonumber(target))
     if to == nil then
