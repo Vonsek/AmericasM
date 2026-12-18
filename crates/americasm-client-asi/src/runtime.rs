@@ -10624,6 +10624,9 @@ fn run_script_tick_inner(paused: bool) {
                 };
                 if player_ready_now(&PlayerReadyInputs {
                     world_ready: rt.world_ready,
+                    entered_world: rt.entered_world_notified,
+                    session_reset_pending: rt.pending_local_session_reset,
+                    resources_syncing: rt.resources.is_syncing(),
                     landing_pending: rt.landing_guard.is_some(),
                     creator_pending: creator_holds_player_ready(
                         creator_open,
@@ -13991,6 +13994,13 @@ fn own_spawn_guard(rt: &AsiRuntime) -> SpawnGuard {
 #[derive(Clone, Copy)]
 struct PlayerReadyInputs {
     world_ready: bool,
+    /// The loading page is down for this connection (`entered_world_notified`).
+    entered_world: bool,
+    /// The local session reset after a disconnect has not run yet (a reconnect without a game
+    /// restart: the ped still carries the old server's state).
+    session_reset_pending: bool,
+    /// The server's client resources are still downloading or not started yet.
+    resources_syncing: bool,
     /// The landing guard still holds the player on the spawn spot.
     landing_pending: bool,
     /// The Creator is open or about to open.
@@ -14003,10 +14013,15 @@ struct PlayerReadyInputs {
     ped_model: u64,
 }
 
-/// The player is fully in: the world is ready, the player stands on the server's spawn, and
-/// the ped is the saved character (no swap left). Resources get `americasm:playerReady` then.
+/// The player is fully in: the world is ready and entered for this connection (after a
+/// reconnect the session reset has run and the server's resources are started, so their handlers
+/// hear the event), the player stands on the server's spawn, and the ped is the saved character
+/// (no swap left). Resources get `americasm:playerReady` then.
 fn player_ready_now(i: &PlayerReadyInputs) -> bool {
     i.world_ready
+        && i.entered_world
+        && !i.session_reset_pending
+        && !i.resources_syncing
         && !i.landing_pending
         && !i.creator_pending
         && !i.swap_pending
@@ -18027,6 +18042,9 @@ mod f06_production_wiring_tests {
     fn player_ready_waits_for_landing_creator_and_the_saved_character() {
         let ready = PlayerReadyInputs {
             world_ready: true,
+            entered_world: true,
+            session_reset_pending: false,
+            resources_syncing: false,
             landing_pending: false,
             creator_pending: false,
             swap_pending: false,
@@ -18040,6 +18058,20 @@ mod f06_production_wiring_tests {
         }));
         assert!(!player_ready_now(&PlayerReadyInputs {
             landing_pending: true,
+            ..ready
+        }));
+        // A reconnect without a game restart: the world is still ready from the last server,
+        // but the loading page, the session reset and the new server's resources come first.
+        assert!(!player_ready_now(&PlayerReadyInputs {
+            entered_world: false,
+            ..ready
+        }));
+        assert!(!player_ready_now(&PlayerReadyInputs {
+            session_reset_pending: true,
+            ..ready
+        }));
+        assert!(!player_ready_now(&PlayerReadyInputs {
+            resources_syncing: true,
             ..ready
         }));
         assert!(!player_ready_now(&PlayerReadyInputs {
