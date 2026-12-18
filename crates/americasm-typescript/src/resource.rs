@@ -188,10 +188,19 @@ impl ResourceCompiler {
 
     /// The Lua file for one script, what the compiler said, and whether both were already here.
     fn one(&self, input: &Input) -> Result<(PathBuf, Output, bool), String> {
-        let json = serde_json::to_string(input).map_err(|e| e.to_string())?;
+        struct Blake3Writer<'a>(&'a mut blake3::Hasher);
+        impl io::Write for Blake3Writer<'_> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.update(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
         let mut key = blake3::Hasher::new();
         key.update(crate::compiler_fingerprint().as_bytes());
-        key.update(json.as_bytes());
+        serde_json::to_writer(Blake3Writer(&mut key), input).map_err(|e| e.to_string())?;
         let key = key.finalize().to_hex();
         let path = self.dir.join(format!("{}.lua", &key[..32]));
         let notes = self.dir.join(format!("{}.json", &key[..32]));
@@ -268,6 +277,16 @@ fn read_sources(root: &Path) -> Result<BTreeMap<String, String>, String> {
             let kind = entry.file_type().map_err(fail)?;
             if name.starts_with('.') || name == "node_modules" || kind.is_symlink() {
                 continue;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if let Ok(meta) = fs::symlink_metadata(entry.path())
+                    && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    continue;
+                }
             }
             let rel = format!("{prefix}{name}");
             let path = entry.path();
