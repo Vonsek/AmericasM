@@ -27930,7 +27930,7 @@ mod tests {
         assert!(other_models.is_empty());
 
         // Model swap emits SetModel immediately to same-bucket peer only.
-        let new_model = 0x3333_4444;
+        let new_model = americasm_proto::ped_catalog::PED_MODELS[10].key;
         server.apply_script_appearance(
             target,
             &AppearancePatch {

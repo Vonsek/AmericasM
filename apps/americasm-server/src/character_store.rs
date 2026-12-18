@@ -460,7 +460,19 @@ impl CharacterStore {
         };
         let before = rec.appearance.clone();
         let app = &mut rec.appearance;
-        if let Some(v) = patch.ped_model.filter(|m| *m != 0) {
+        // A model the game has no playable character for (a misspelt name hashes to one) would
+        // be saved and the player's client could never swap to it: such a model is left out,
+        // the rest of the change still applies.
+        if let Some(v) = patch.ped_model.filter(|m| *m != 0 && !script_model_is_playable(*m)) {
+            tracing::warn!(
+                model = format_args!("0x{v:016x}"),
+                "SetPlayerAppearance: not a playable character model; the model is left unchanged"
+            );
+        }
+        if let Some(v) = patch
+            .ped_model
+            .filter(|m| *m != 0 && script_model_is_playable(*m))
+        {
             // An outfit belongs to one model: a new model starts in its own default outfit.
             if app.ped_model != v {
                 app.outfit = 0;
@@ -959,9 +971,52 @@ fn unquote_json(s: &str) -> String {
     }
 }
 
+/// Whether a server script may make `model` a player's character: one of the Creator's player
+/// bodies or a game character in the playable catalog.
+fn script_model_is_playable(model: u64) -> bool {
+    americasm_proto::ped_catalog::is_creator_body(model)
+        || americasm_proto::ped_catalog::ped_model_info(model).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn script_appearance_leaves_out_a_model_that_is_not_playable() {
+        let mut store = CharacterStore::new();
+        let cta = "cta:00000000000000000000000000000bad";
+        let body = americasm_proto::ped_catalog::CREATOR_BODIES[0];
+        let create = CharacterCreateRequest {
+            appearance: CharacterAppearance {
+                first_name: "Ann".to_owned(),
+                last_name: "Lee".to_owned(),
+                ped_model: body,
+                ..CharacterAppearance::default()
+            },
+        };
+        assert!(store.create_character(cta, &create).accepted);
+        // A misspelt model name hashes to a model the game does not have: the model stays, the
+        // clothes in the same change still apply.
+        let bad = AppearancePatch {
+            ped_model: Some(0x3333_4444),
+            top: Some(7),
+            ..Default::default()
+        };
+        let r = store.apply_script_appearance(cta, &bad);
+        let app = r.appearance.expect("appearance");
+        assert!(r.accepted);
+        assert_eq!(app.ped_model, body, "unknown model left out");
+        assert_eq!(app.top_drawable, 7, "the rest applies");
+        // A game character from the catalog is taken.
+        let other = americasm_proto::ped_catalog::PED_MODELS[10].key;
+        let good = AppearancePatch {
+            ped_model: Some(other),
+            ..Default::default()
+        };
+        let r = store.apply_script_appearance(cta, &good);
+        assert_eq!(r.appearance.expect("appearance").ped_model, other);
+    }
 
     #[test]
     fn permanent_lock_and_shop_zone_gating() {
