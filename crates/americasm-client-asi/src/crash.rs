@@ -696,6 +696,7 @@ pub fn install_veh_crash_handler(data_mp_dir: &Path) -> PathBuf {
         install_unhandled_filter();
     }
     install_panic_hook();
+    crate::crash_dump::prepare(data_mp_dir);
 
     log_path
 }
@@ -789,6 +790,8 @@ fn record_panic(info: &std::panic::PanicHookInfo<'_>) {
             // The first frames are the std panic machinery, so capture more than are useful.
             // SAFETY: only queries module and stack information of the current thread.
             unsafe { write_backtrace_frames(&mut w, b"  stack:\n", 1, 24, base, size) };
+            let at = w.pos;
+            w.pos = at + crate::crash_context::write_context_line(&mut w.buf[at..]);
             w.pos
         };
         let mut path_scratch = [0u16; MAX_CRASH_PATH_U16];
@@ -1001,6 +1004,19 @@ const fn is_candidate_user_addr(addr: usize) -> bool {
 #[cfg(all(windows, target_arch = "x86_64"))]
 const fn in_span(addr: usize, base: usize, size: usize) -> bool {
     base != 0 && addr >= base && addr < base.saturating_add(size)
+}
+
+/// True when the 11 bytes at `addr` are inside the title image and in one readable region.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn is_title_code_readable(addr: usize, base: usize, size: usize) -> bool {
+    let len = crate::crash_context::HANG_KILL_BYTES.len();
+    in_span(addr, base, size)
+        && in_span(addr + len - 1, base, size)
+        && query_region(addr).is_some_and(|r| {
+            r.committed
+                && crate::discovery::is_readable_protect(r.protect)
+                && addr + len <= r.end
+        })
 }
 
 /// One `VirtualQuery` answer.
@@ -1307,7 +1323,21 @@ unsafe fn build_report(
     }
     w.push_bytes(b" title_base=0x");
     w.push_hex(base as u64, 16);
+    let at = w.pos;
+    w.pos = at + crate::crash_context::write_title_build_field(&mut w.buf[at..]);
     w.push_bytes(b"\n");
+    if matches!(fault, Some((1, 0))) && is_title_code_readable(rip as usize, base, size) {
+        // SAFETY: the 11 bytes at rip lie inside a committed, readable region of the title.
+        let code = unsafe {
+            core::slice::from_raw_parts(
+                rip as usize as *const u8,
+                crate::crash_context::HANG_KILL_BYTES.len(),
+            )
+        };
+        if crate::crash_context::is_hang_kill(code, true) {
+            w.push_bytes(crate::crash_context::HANG_KILL_VERDICT);
+        }
+    }
 
     if let Some(c) = ctx {
         let regs: [(&[u8], u64); 16] = [
@@ -1353,6 +1383,9 @@ unsafe fn build_report(
     } else {
         w.pos = spare_start + n;
     }
+    // Last line: build, last resource and last native (read by the launcher's crash ID).
+    let at = w.pos;
+    w.pos = at + crate::crash_context::write_context_line(&mut w.buf[at..]);
 }
 
 /// Takes the shared report buffer. Waits up to `wait_ms` for another thread, never for its own.
@@ -1468,6 +1501,8 @@ unsafe extern "system" fn unhandled_filter(
             let rec = unsafe { &*rec_ptr };
             let ctx = unsafe { ctx_ptr.as_ref() };
             unsafe { write_full_report(rec, ctx, b"UNHANDLED process terminating") };
+            // A small local dump the player can choose to send (see `crash_dump`).
+            unsafe { crate::crash_dump::write_dump(info.cast()) };
             leave_report_section();
         }
     }

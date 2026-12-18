@@ -1147,7 +1147,7 @@ pub fn convert_fxmanifest(
     } else {
         if js_count > 0 {
             notes.push(format!(
-                "{js_count} JavaScript script(s) next to Lua scripts: server JS runs with Node.js once the server owner lists '{resource_name}' in allow_node_resources; client scripts must be Lua"
+                "{js_count} JavaScript script(s) next to Lua scripts: server JS runs with Node.js once the server owner lists '{resource_name}' in allow_node_resources; client JS runs in the game's built-in JavaScript engine"
             ));
         }
         None
@@ -1194,6 +1194,7 @@ pub fn convert_fxmanifest(
         // FiveM-style globals first, so converted scripts find `Citizen`, `json`, `vector3`...
         push_dep(COMPAT_RESOURCE.to_owned(), &mut notes, &mut deps);
         imports_shared.push(format!("@{COMPAT_RESOURCE}/shared/compat.lua"));
+        imports_shared.push(format!("@{COMPAT_RESOURCE}/shared/cfxlua.lua"));
         imports_server.push(format!("@{COMPAT_RESOURCE}/server/compat.lua"));
         imports_server.push(format!("@{COMPAT_RESOURCE}/server/install.lua"));
         imports_client.push(format!("@{COMPAT_RESOURCE}/client/compat.lua"));

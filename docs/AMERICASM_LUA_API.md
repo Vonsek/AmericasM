@@ -1016,7 +1016,7 @@ if IsInputDisabled(2) then print('keyboard') end
 
 ### `GetFrameTime() -> number` (`client`)
 
-Seconds between the last two script ticks (scripts run at 20 Hz, so about 0.05): scale per-iteration movement by it.
+Seconds between the last two script ticks (client scripts run every frame, so about 0.016 at 60 fps): scale per-iteration movement by it.
 
 ```lua
 heading = heading + 90.0 * GetFrameTime()
@@ -1328,6 +1328,38 @@ Runs a list of MySQL-dialect statements as one transaction on the server databas
 
 ```lua
 MySqlTransaction({ { 'UPDATE users SET money = money - ? WHERE id = ?', { 50, a } }, { 'UPDATE users SET money = money + ? WHERE id = ?', { 50, b } } })
+```
+
+## Debugging
+
+### `ProfilerEnterScope(name: string) -> nil` (`shared`)
+
+Starts a named span for `profiler record` (console or F8); end it with ProfilerExitScope. Costs nothing while no recording runs.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `name` | `string` | What the span measures, shown in the saved trace. |
+
+```lua
+ProfilerEnterScope('rebuild blips')
+rebuildBlips()
+ProfilerExitScope()
+```
+
+### `ProfilerExitScope() -> nil` (`shared`)
+
+Ends the span the last ProfilerEnterScope started.
+
+```lua
+ProfilerExitScope()
+```
+
+### `ProfilerIsRecording() -> boolean` (`shared`)
+
+True while `profiler record` runs, so a script can add detail only then.
+
+```lua
+if ProfilerIsRecording() then print('profiling') end
 ```
 
 ## Discord
@@ -1823,7 +1855,7 @@ SetNetEventRateLimit('shop:buy', 3, 10000)
 
 ### `AddEventHandler(eventName: string, handler: fun(...: any)) -> nil` (`shared`)
 
-Registers a handler function for a local, engine-originated, or registered network event. Built-in server events include `playerConnecting`, `playerJoining`, `playerDropped`, `playerDied`, `OnWeaponDamage`, `onNetEventRateLimited(player, eventName)` (see `SetNetEventRateLimit`), and `americasm:shotFired(source, data)` where `data` is `{ source, weaponHash, x, y, z, hit, victimId, count }` (coalesced to <= ~10 events/s per player via `count`).
+Registers a handler function for a local, engine-originated, or registered network event. Built-in server events include `playerConnecting`, `playerJoining`, `playerDropped`, `playerDied`, `OnWeaponDamage`, `americasm:playerReady` (once per connection, with `source`, when the player is in the world on the server's spawn as their saved character; clients get it too, with `x, y, z, heading`), `onNetEventRateLimited(player, eventName)` (see `SetNetEventRateLimit`), and `americasm:shotFired(source, data)` where `data` is `{ source, weaponHash, x, y, z, hit, victimId, count }` (coalesced to <= ~10 events/s per player via `count`).
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -2534,6 +2566,57 @@ RemovePrincipal('group.admin', 'group.mod')
 ```
 
 ## Players
+
+### `SetPlayerSpawnHold(playerId: integer, held: boolean) -> nil` (`server`)
+
+Holds a player at the spawn until you release them: their character stays frozen, takes and deals no damage (also after a character model swap), and the server's loading page stays up. Use it from `playerJoining` to keep a player out of the world while your scripts load their character, then release them after `americasm:playerReady`. Writes the server-only player State Bag `player:spawnHold`; a reconnect starts unheld.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `playerId` | `integer` | The player's server id. |
+| `held` | `boolean` | true holds the player, false lets them go. |
+
+```lua
+AddEventHandler('playerJoining', function() SetPlayerSpawnHold(source, true) end)
+AddEventHandler('americasm:playerReady', function() SetPlayerCoords(source, 100.0, 200.0, 12.0) SetPlayerSpawnHold(source, false) end)
+```
+
+### `SetPlayerInvincible(playerId: integer, invincible: boolean) -> nil` (`server`)
+
+Makes a player take no damage (from other players and from the game), or take damage again. It stays on the player's character after a model swap. Writes the server-only player State Bag `player:invincible`; a reconnect starts with it off.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `playerId` | `integer` | The player's server id. |
+| `invincible` | `boolean` | true for no damage. |
+
+```lua
+SetPlayerInvincible(source, true)
+```
+
+### `IsPlayerSpawnHeld(playerId: integer?) -> boolean` (`shared`)
+
+Returns true while a server script holds the player at the spawn (SetPlayerSpawnHold). On a client, no id means the local player.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `playerId` | `integer?` | The player's server id (client: defaults to the local player). |
+
+```lua
+if IsPlayerSpawnHeld() then DisableAllControlActions(0) end
+```
+
+### `IsPlayerInvincible(playerId: integer?) -> boolean` (`shared`)
+
+Returns true while a server script made the player invincible (SetPlayerInvincible). On a client, no id means the local player.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `playerId` | `integer?` | The player's server id (client: defaults to the local player). |
+
+```lua
+print(IsPlayerInvincible(source))
+```
 
 ### `GetPlayersCount() -> integer` (`shared`)
 

@@ -1143,7 +1143,7 @@ declare function IsUsingKeyboard(this: void, padIndex: number): boolean;
 declare function IsInputDisabled(this: void, padIndex: number): boolean;
 
 /**
- * Seconds between the last two script ticks (scripts run at 20 Hz, so about 0.05): scale per-iteration movement by it.
+ * Seconds between the last two script ticks (client scripts run every frame, so about 0.016 at 60 fps): scale per-iteration movement by it.
  */
 declare function GetFrameTime(this: void): number;
 
@@ -1448,3 +1448,8 @@ declare function DoesNativeExist(this: void, hash: number | string): boolean;
  * How many game natives InvokeNative can call (0 until the table is built, a moment after start).
  */
 declare function GetNativeCount(this: void): number;
+
+interface AmericasmBuiltinEvents {
+  /** The local player is in the world, on the server's spawn, as their saved character with no swap left. Once per connection. */
+  'americasm:playerReady': (this: void, x: number, y: number, z: number, heading: number) => void;
+}

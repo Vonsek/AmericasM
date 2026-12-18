@@ -1477,6 +1477,11 @@ pub struct ResolvedStabilityHooks {
     pub g_fwtimer_req_menu_pause: Option<usize>,
     // Xbox Scarlett "Controller Disconnected" popup & gameplay-input lockout suppression.
     pub controller_disconnected_check_site: Option<usize>,
+    /// `comp37_handle_to_index` (#258): picks the right copy of the relay call-site templates.
+    pub comp37_handle_to_index: Option<usize>,
+    /// Hook sites found in code from `comp37_handle_to_index` (see [`Self::find_listener_sites`]).
+    pub comp37_relay_broadcast_site: Option<usize>,
+    pub comp37_relay_deferred_site: Option<usize>,
 }
 
 impl ResolvedStabilityHooks {
@@ -1500,7 +1505,42 @@ impl ResolvedStabilityHooks {
             fn_fwtimer_end_user_pause: get("fn_fwtimer_end_user_pause"),
             g_fwtimer_req_menu_pause: get("g_fwtimer_req_menu_pause"),
             controller_disconnected_check_site: get("controller_disconnected_check_site"),
+            comp37_handle_to_index: get("comp37_handle_to_index"),
+            comp37_relay_broadcast_site: None,
+            comp37_relay_deferred_site: None,
         }
+    }
+
+    /// Finds the two #258 relay call sites in `text` (the template copies whose earlier call goes
+    /// to `comp37_handle_to_index`). Leaves them `None` when that symbol or a unique copy is missing.
+    pub fn find_listener_sites(&mut self, text: &[u8], text_rva: usize) {
+        use crate::crash_fixes::listener_list as l;
+        let Some(callee) = self.comp37_handle_to_index else {
+            return;
+        };
+        self.comp37_relay_broadcast_site = l::find_site(
+            text,
+            text_rva,
+            l::BROADCAST_TEMPLATE,
+            l::BROADCAST_CALLEE_AT,
+            l::BROADCAST_HOOK_AT,
+            callee,
+        );
+        self.comp37_relay_deferred_site = l::find_site(
+            text,
+            text_rva,
+            l::DEFERRED_TEMPLATE,
+            l::DEFERRED_CALLEE_AT,
+            l::DEFERRED_HOOK_AT,
+            callee,
+        );
+        crate::diag_log::log(
+            "listener_sites",
+            &format!(
+                "broadcast={:?} deferred={:?}",
+                self.comp37_relay_broadcast_site, self.comp37_relay_deferred_site
+            ),
+        );
     }
 
     /// Resolves V2 stability hook symbols from a `americasm-signatures.toml` document against `text`.
@@ -2474,10 +2514,27 @@ pub unsafe fn validate_mapped_candidate(
     let text_slice =
         unsafe { std::slice::from_raw_parts(text_addr as *const u8, pe.text_virtual_size) };
     let dll_dir = current_asi_dll_dir();
-    let toml_text = load_external_signatures_toml(dll_dir.as_deref())?;
+    let Some(toml_text) = load_external_signatures_toml(dll_dir.as_deref()) else {
+        // Discovery retries every 250 ms: tell the launcher once.
+        static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::crash_context::record_last_error(
+                &crate::isolation::resolve_data_dir(dll_dir.as_deref()),
+                "signatures_missing",
+                "AmericasM couldn't find its file americasm-signatures.toml, so multiplayer \
+                 could not start. Open AmericasM Setup and choose Repair.",
+            );
+        }
+        return None;
+    };
     report_missing_signatures(&toml_text);
     let pe_identity = americasm_aob::read_pe_identity(header).ok();
     let cache_data_mp = crate::isolation::resolve_data_dir(dll_dir.as_deref());
+    if let Some(id) = pe_identity {
+        let build = crate::crash_context::title_build_id(id.time_date_stamp, id.size_of_image);
+        crate::crash_context::set_title_build(&build);
+        crate::crash_context::persist_title_build(&cache_data_mp, &build);
+    }
     let (mut toml_map, _sig_cache_hit) = resolve_symbol_map_with_cache(
         &toml_text,
         text_slice,
@@ -2497,7 +2554,8 @@ pub unsafe fn validate_mapped_candidate(
     let combat_veh_sync = ResolvedCombatVehicleSync::from_symbol_map(&toml_map);
     let world_3d_sync = ResolvedWorld3dSync::from_symbol_map(&toml_map);
     let save_free_boot = ResolvedSaveFreeBoot::from_symbol_map(&toml_map);
-    let stability_hooks = ResolvedStabilityHooks::from_symbol_map(&toml_map);
+    let mut stability_hooks = ResolvedStabilityHooks::from_symbol_map(&toml_map);
+    stability_hooks.find_listener_sites(text_slice, pe.text_rva);
     let stream_content = ResolvedStreamContent::from_symbol_map(&toml_map);
     let settings_tabs = ResolvedSettingsTabs::from_symbol_map(&toml_map);
     if settings_tabs.is_none() {

@@ -2182,6 +2182,16 @@ offset = 28
 tier = "sync"
 
 [[signatures]]
+# #258: ped component-37 handle -> index helper. Its callers pick out the two event-relay call
+# sites (templates in crash_fixes/listener_list.rs) whose listener list gets dead entries dropped.
+# 1/1 on Series X 1.0.2.1 (0x5006B00); the 0x25 byte is component 37.
+name = "comp37_handle_to_index"
+pattern = "89 C8 25 00 00 3E 00 3D 00 00 06 00 75 ?? 81 E1 FF FF 01 00 0F AF 0D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 83 C1 25 0F B7 0C 48"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
 name = "fwtimer_update_lock_site"
 pattern = "7C 24 40 C5 F8 29 74 24 30 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 35 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 48 C7 05 ?? ?? ?? ?? 00 00 00 00 48 85 C0 74 6E"
 resolve = "direct"
