@@ -156,12 +156,41 @@ local function radioRequiresItem()
     return raw == "true" or raw == "1" or raw == "yes" or raw == "on"
 end
 
--- Fails closed: with the switch on, an unreachable inventory counts as no radio.
+-- Asks each inventory in turn whether the player holds a radio item and ORs the answers.
+-- Fails closed: an inventory that is not running, or whose call errors, counts as no radio.
 local function playerHasRadioItem(pid)
-    local ok, has = pcall(function()
-        return exports["americasm-inventory"]:HasItem(pid, VoiceUiConfig.radioItem or "radio_handset", 1)
+    local items = VoiceUiConfig.radioItems
+    if type(items) ~= "table" or #items == 0 then
+        items = { "radio_handset" }
+    end
+    local function anyItem(check)
+        for i = 1, #items do
+            local ok, has = pcall(check, items[i])
+            if ok and has == true then
+                return true
+            end
+        end
+        return false
+    end
+    -- americasm-inventory: HasItem(src, item, qty)
+    if anyItem(function(item)
+        return exports["americasm-inventory"]:HasItem(pid, item, 1)
+    end) then
+        return true
+    end
+    -- asx-inventory: pockets id from PlayerInventoryId(src), then GetItemCount(invId, item)
+    local okInv, invId = pcall(function()
+        return exports["asx-inventory"]:PlayerInventoryId(pid)
     end)
-    return ok and has == true
+    if okInv and invId ~= nil and anyItem(function(item)
+        return (tonumber(exports["asx-inventory"]:GetItemCount(invId, item)) or 0) > 0
+    end) then
+        return true
+    end
+    -- americasm-oxinventory: GetItemCount(src, item)
+    return anyItem(function(item)
+        return (tonumber(exports["americasm-oxinventory"]:GetItemCount(pid, item)) or 0) > 0
+    end)
 end
 
 -- checkAccess = true for player-initiated changes; server exports may assign any channel.
