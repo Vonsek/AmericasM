@@ -172,25 +172,11 @@ fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Reads a top-level string field from a small flat JSON object, unescaping `\"`, `\\` and `\/`.
+/// Reads a top-level string field from a JSON object (full escape decoding, never matches
+/// inside another value).
 fn json_string_field(body: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let after_key = &body[body.find(&needle)? + needle.len()..];
-    let after_colon = after_key.trim_start().strip_prefix(':')?.trim_start();
-    let mut chars = after_colon.strip_prefix('"')?.chars();
-    let mut out = String::new();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                other => out.push(other),
-            },
-            c => out.push(c),
-        }
-    }
-    None
+    let value: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    value.as_object()?.get(key)?.as_str().map(str::to_owned)
 }
 
 /// The player list for a report: real names only when the owner chose to publish them, else
@@ -406,6 +392,22 @@ impl ServerInfoScheduler {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn json_string_field_decodes_unicode_and_ignores_values() {
+        assert_eq!(
+            super::json_string_field(r#"{"error":"caf\u00e9 \"x\""}"#, "error").as_deref(),
+            Some("caf\u{e9} \"x\"")
+        );
+        // The key name inside another value must not match.
+        assert_eq!(
+            super::json_string_field(r#"{"msg":"\"error\": \"fake\"","error":"real"}"#, "error")
+                .as_deref(),
+            Some("real")
+        );
+        assert_eq!(super::json_string_field(r#"{"msg":"\"error\": \"fake\""}"#, "error"), None);
+        assert_eq!(super::json_string_field("not json", "error"), None);
+    }
+
     use super::*;
 
     fn resp(status: u16, body: &str) -> MasterlistResponse {
