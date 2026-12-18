@@ -786,6 +786,8 @@ local function spawnVehicle(playerId, rawPlate, rawGarageId)
     return true, veh
 end
 
+local LOCK_REACH = 15.0
+
 local function toggleLock(playerId, rawPlate)
     local pid, ctaId = resolvePlayerIdentity(playerId)
     local plate = SanitizePlate(rawPlate)
@@ -810,13 +812,36 @@ local function toggleLock(playerId, rawPlate)
     if veh == nil then
         return false, "vehicle not found"
     end
+    -- Locking works on the car standing next to you, never on a stored one or from across the map.
+    if veh.stored or veh.state == "stored" then
+        return false, "vehicle is stored"
+    end
+    local netId = spawnedNetIds[plate]
+    if netId == nil or type(GetPlayerCoords) ~= "function" then
+        return false, "vehicle is not in the world"
+    end
+    -- The live position is synced once per server tick; until then the garage spot it came out of.
+    local live = type(GetSpawnedVehicleState) == "function" and GetSpawnedVehicleState(netId) or nil
+    if live == nil or type(live.pos) ~= "table" then
+        live = { pos = GarageConfig.garages[veh.garageId or ""] }
+    end
+    if type(live.pos) ~= "table" then
+        return false, "vehicle is not in the world"
+    end
+    local px, py, pz = GetPlayerCoords(pid)
+    if not (isFiniteNumber(px) and isFiniteNumber(py) and isFiniteNumber(pz)) then
+        return false, "player coordinates unavailable"
+    end
+    local dx, dy, dz = px - (live.pos.x or 0), py - (live.pos.y or 0), pz - (live.pos.z or 0)
+    if dx * dx + dy * dy + dz * dz > LOCK_REACH * LOCK_REACH then
+        return false, "you are too far from the vehicle"
+    end
     local prevLocked = veh.locked
     veh.locked = not prevLocked
     if not persistVehicleState(veh) then
         veh.locked = prevLocked
         return false, "garage database write failed"
     end
-    local netId = spawnedNetIds[plate]
     if netId ~= nil then
         SetStateBag("entity:" .. tostring(netId), "vehicle:locked", veh.locked, true)
         -- The server enforces locks from the authoritative "veh:locked" bag (seat and ownership claims).
