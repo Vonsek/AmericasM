@@ -4012,16 +4012,14 @@ end)
         bans_path: Some(legacy_bans_path.clone()),
         resources_dir: resources_dir.clone(),
         ensured_resources: vec!["mod_b".to_owned(), "mod_a".to_owned()],
-        // Both resources run SQLite calls in onResourceStart. Under the 2 ms default a runner
-        // that preempts the thread mid-handler trips the watchdog and rolls the start back
-        // (#277); this test checks persistence and isolation, not timing.
-        lua_sandbox: americasm_script_lua::sandbox::LuaSandboxConfig {
-            hard_budget_us: 200_000,
-            ..Default::default()
-        },
         ..ServerConfig::default()
     };
     cfg.sanitize();
+    // This test checks DB import and isolation, not script speed. With the 2 ms default the
+    // watchdog stopped mod_b when its first SQLite writes ran slow on a busy CI runner (macOS,
+    // Linux), so `is_running("mod_b")` failed. A budget of 100 us reproduces it every time.
+    // Watchdog policy itself is docs/GATE.md R4 / base plan E5.
+    cfg.lua_sandbox.hard_budget_us = 250_000;
     let mut server = Server::bind(cfg).unwrap();
     let addr = server.local_addr();
 
@@ -4152,10 +4150,6 @@ end)
         bind: "127.0.0.1:0".to_owned(),
         db_path: Some(db_path.clone()),
         resources_dir: resources_dir.clone(),
-        lua_sandbox: americasm_script_lua::sandbox::LuaSandboxConfig {
-            hard_budget_us: 200_000,
-            ..Default::default()
-        },
         ..ServerConfig::default()
     };
     let mut server2 = Server::bind(cfg2).unwrap();
