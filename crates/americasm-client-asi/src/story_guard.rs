@@ -193,7 +193,10 @@ pub const GUARDED: &[Guarded] = &[
     watch("set_perschar_schedule", 0x513A_2986_E782_9A0C),
     watch("reset_perschar_schedule", 0x6D32_BF93_74BB_D8C5),
     watch("revive_perschar", 0x687E_ADEA_B657_3D32),
-    watch("initiate_screen_fade_out", 0xF9D8_9F59_6FC8_A650),
+    // The story's own screen fades: in multiplayer its timed start fades the screen out and
+    // never back in (black screen on reconnect, SixLife report 2026-12-17). Fades a resource
+    // asks for are the client's own calls and are not guarded.
+    skip("initiate_screen_fade_out", 0xF9D8_9F59_6FC8_A650, false),
     watch("revoke_screen_fade_out", 0x4CEE_DCC2_4AA1_0604),
     watch("enable_ambient_road_population", 0x1ADD_715E_436F_420B),
     watch("instantly_fill_vehicle_population", 0xCFD9_4ED0_E00F_F24B),
@@ -433,6 +436,7 @@ fn on_guarded_native(regs: &mut americasm_hook::HookRegs, index: usize) {
     if v == Verdict::Skip
         && acts_on_one_entity(g.name)
         && !others_held()
+        && !names_old_player(&cells[..n])
         && let Ok(local_ref) = LOCAL_REF.lock().map(|r| *r)
         && story_call_spares_player(
             g.name,
@@ -450,7 +454,7 @@ fn on_guarded_native(regs: &mut americasm_hook::HookRegs, index: usize) {
         Verdict::Skip => {
             regs.skip_call = 1;
             SKIPPED.fetch_add(1, Ordering::Relaxed);
-            if is_respawn_native(g.name) {
+            if is_respawn_native(g.name) || g.name == "resurrect_ped" {
                 LAST_RESPAWN_TRY_MS.store(guard_ms(), Ordering::Relaxed);
             }
         }
@@ -542,8 +546,51 @@ pub fn set_local_player_slot(addr: usize) {
 pub fn note_local_swap() {
     LAST_LOCAL_SWAP_MS.store(guard_ms().max(1), Ordering::Relaxed);
     if let Ok(mut r) = LOCAL_REF.lock() {
+        if r.1 != [0, 0] {
+            remember_old_ref(r.1);
+        }
         *r = (0, [0; 2]);
     }
+}
+
+/// References of the player's earlier characters, destroyed by model swaps. The story script
+/// still holds the first one as its protagonist and, half a minute after the swap, plays its
+/// death on it (`resurrect_ped` on the old reference, red death look, fade): SixLife report
+/// 2026-12-18. Calls on these are calls on the player.
+static OLD_REFS: Mutex<Vec<[u64; 2]>> = Mutex::new(Vec::new());
+const MAX_OLD_REFS: usize = 16;
+
+fn remember_old_ref(cells: [u64; 2]) {
+    if let Ok(mut v) = OLD_REFS.lock()
+        && !v.contains(&cells)
+    {
+        if v.len() >= MAX_OLD_REFS {
+            v.remove(0);
+        }
+        v.push(cells);
+    }
+}
+
+/// True when the first two cells name one of the player's earlier characters.
+fn names_old_player(cells: &[u64]) -> bool {
+    match (cells.first(), cells.get(1)) {
+        (Some(&a), Some(&b)) => OLD_REFS.lock().is_ok_and(|v| v.contains(&[a, b])),
+        _ => false,
+    }
+}
+
+/// Forgets the earlier characters' references (new session).
+pub fn forget_old_refs() {
+    if let Ok(mut v) = OLD_REFS.lock() {
+        v.clear();
+    }
+}
+
+/// How long ago the story script last tried to bring the player back to life (a dropped
+/// `resurrect_ped` on the player or a respawn native); `None`: never. Its death look follows.
+pub fn ms_since_story_respawn_try() -> Option<u64> {
+    let last = LAST_RESPAWN_TRY_MS.load(Ordering::Relaxed);
+    (last != 0).then(|| guard_ms().saturating_sub(last))
 }
 
 /// True when the player's character changed in the last few seconds.
@@ -1014,6 +1061,27 @@ pub unsafe fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_players_old_characters_stay_the_player_after_a_swap() {
+        let old = [0x1111_2222_3333_4444, 0x2_0000_0000_0001];
+        set_local_ref(0x10, old);
+        note_local_swap();
+        assert!(names_old_player(&[old[0], old[1], 5]));
+        assert!(!names_old_player(&[old[0], old[1] + 1]));
+        assert!(!names_old_player(&[old[0]]));
+        forget_old_refs();
+        assert!(!names_old_player(&[old[0], old[1]]));
+    }
+
+    #[test]
+    fn the_story_never_fades_the_screen_out() {
+        let g = GUARDED
+            .iter()
+            .find(|g| g.name == "initiate_screen_fade_out")
+            .expect("guarded");
+        assert_eq!(g.rule, Rule::Skip);
+    }
 
     #[test]
     fn story_moves_of_its_own_characters_run_but_never_the_players() {
