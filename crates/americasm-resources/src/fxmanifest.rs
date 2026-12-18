@@ -1163,7 +1163,8 @@ pub fn convert_fxmanifest(
     // NUI page, loading screen and static files.
     let mut files_raw = fx.values_of(&["file", "files"]);
     if let Some(page) = fx.last_value(&["ui_page"]) {
-        let page = page.trim().to_owned();
+        // `./html/index.html` and `html\index.html` are common in FiveM manifests.
+        let page = page.trim().trim_start_matches("./").replace('\\', "/");
         if page.contains("://") {
             notes.push(format!(
                 "ui_page '{page}' is a remote URL; AmericasM only serves NUI pages from the resource folder"
@@ -1179,7 +1180,7 @@ pub fn convert_fxmanifest(
         }
     }
     if let Some(ls) = fx.last_value(&["loadscreen"]) {
-        let ls = ls.trim().to_owned();
+        let ls = ls.trim().trim_start_matches("./").replace('\\', "/");
         if ls.contains("://") {
             notes.push(format!("loadscreen '{ls}' is a remote URL and was skipped"));
         } else {
