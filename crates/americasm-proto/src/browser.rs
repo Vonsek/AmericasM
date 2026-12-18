@@ -984,7 +984,7 @@ fn parse_listing_object(
     {
         tags.push("whitelisted".to_owned());
     }
-        if private {
+    if private {
         endpoint = join_url.as_deref().and_then(&accept_link).unwrap_or_default();
     }
     let meta = ServerMetadata {
