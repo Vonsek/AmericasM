@@ -6840,4 +6840,23 @@ mod tests {
         assert!(!BUILTIN_PANEL_JS.contains("innerHTML"));
         assert!(!BUILTIN_PANEL_JS.to_ascii_lowercase().contains("gradient("));
     }
+
+    #[test]
+    fn validate_upload_path_rejects_empty_after_trim_and_extension_bypasses() {
+        for bad in [
+            "...",
+            "a/ . /b.lua",
+            "a/.. /b.lua",
+            "a/   /b.lua",
+            "evil.exe.",
+            "evil.exe ",
+            "a:stream.lua",
+        ] {
+            assert!(
+                validate_upload_path(bad).is_err(),
+                "expected upload path '{bad}' to be rejected"
+            );
+        }
+        assert_eq!(validate_upload_path("client/main.lua").unwrap(), "client/main.lua");
+    }
 }
