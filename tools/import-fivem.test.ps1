@@ -9,6 +9,26 @@ try {
     foreach ($name in @('americasm-cli.exe', 'americasm-server.exe')) {
         New-Item -ItemType File -Path (Join-Path $trusted $name) | Out-Null
     }
+    # Both Windows archives need a double-click entry point beside the CLI.
+    foreach ($workflow in @('ci-release', 'experimental')) {
+        $path = Join-Path $PSScriptRoot "..\.github\workflows\$workflow.yml"
+        $contents = Get-Content -LiteralPath $path -Raw
+        $zip = $contents.IndexOf('Compress-Archive -Path "$dist\*"')
+        foreach ($command in @(
+            'Copy-Item "tools\import-fivem.ps1" "$dist\tools\import-fivem.ps1"',
+            'Copy-Item "tools\Import FiveM Server.cmd" "$dist\Import FiveM Server.cmd"'
+        )) {
+            $copy = $contents.IndexOf($command)
+            if ($copy -lt 0 -or $copy -gt $zip) { throw "$workflow archive missing $command" }
+        }
+    }
+    # Exercise the actual entry point with a harmless picker in a path containing spaces.
+    $entry = Join-Path $trusted 'Import FiveM Server.cmd'
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Import FiveM Server.cmd') -Destination $entry
+    $tools = New-Item -ItemType Directory -Path (Join-Path $trusted 'tools')
+    Set-Content -LiteralPath (Join-Path $tools.FullName 'import-fivem.ps1') -Value 'Write-Output "picker reached"' -Encoding Ascii
+    $result = & $entry
+    if ($LASTEXITCODE -ne 0 -or $result -notcontains 'picker reached') { throw 'Launcher did not reach the bundled picker' }
     $dump = Join-Path $source 'explicit dump.sql'
     New-Item -ItemType File -Path $dump | Out-Null
     $plan = & $scriptPath -Source $source -Output $dest -AmericasMRoot $trusted -Sql $dump -NonInteractive -DryRun
