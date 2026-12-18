@@ -8650,14 +8650,12 @@ fn local_player_ready_follows_the_host_and_is_client_only() {
     fs::create_dir_all(dir.join("lua")).unwrap();
     fs::write(
         dir.join("resource.toml"),
-        "[resource]\nname = \"ready\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"lua/main.lua\"]\nserver = [\"lua/main.lua\"]\n",
+        "[resource]\nname = \"ready\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"lua/client.lua\"]\nserver = [\"lua/server.lua\"]\n",
     )
     .unwrap();
-    fs::write(
-        dir.join("lua/main.lua"),
-        "exports('probe', function() if IsLocalPlayerReady == nil then return 'absent' end return tostring(IsLocalPlayerReady()) end)\n",
-    )
-    .unwrap();
+    let script = "exports('probe', function() if IsLocalPlayerReady == nil then return 'absent' end return tostring(IsLocalPlayerReady()) end)\n";
+    fs::write(dir.join("lua/client.lua"), script).unwrap();
+    fs::write(dir.join("lua/server.lua"), script).unwrap();
     let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
     let host = InMemoryHostApi::new();
     let probe = |rt: &mut LuaScriptRuntime| match rt
