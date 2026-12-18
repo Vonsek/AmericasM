@@ -699,6 +699,11 @@ impl<'a> JsonParser<'a> {
             ScriptError::InvalidPayload("truncated \\uXXXX escape".to_owned())
         })?;
         self.pos += 4;
+        if !slice.iter().all(u8::is_ascii_hexdigit) {
+            return Err(ScriptError::InvalidPayload(
+                "invalid hex in \\uXXXX".to_owned(),
+            ));
+        }
         let hex = std::str::from_utf8(slice)
             .map_err(|_| ScriptError::InvalidPayload("invalid hex in \\uXXXX".to_owned()))?;
         u16::from_str_radix(hex, 16)
@@ -847,6 +852,9 @@ mod tests {
         assert!(ScriptValue::from_json(r#""\uD800""#).is_err());
         assert!(ScriptValue::from_json(r#""\uDC00""#).is_err());
         assert!(ScriptValue::from_json(r#""\uD83D\u0041""#).is_err());
+        assert!(ScriptValue::from_json(r#""\u+041""#).is_err());
+        assert!(ScriptValue::from_json(r#""\u-041""#).is_err());
+        assert!(ScriptValue::from_json(r#""\u 041""#).is_err());
         assert_eq!(
             ScriptValue::from_json(r#""\uD83D\uDE00""#).unwrap(),
             ScriptValue::Str("😀".to_owned())
