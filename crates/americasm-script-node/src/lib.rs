@@ -61,10 +61,15 @@ const MAX_STDOUT_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STDERR_LINE_BYTES: usize = 16 * 1024;
 
 /// Reads one newline-terminated line, keeping at most `max_bytes` (the remainder of an
-/// oversized line is discarded up to `\n`). Returns `Ok(None)` at EOF.
-fn read_line_bounded(reader: &mut impl BufRead, max_bytes: usize) -> std::io::Result<Option<(String, bool)>> {
+/// oversized line is discarded up to `\n`). A single trailing `\r` before `\n` is stripped
+/// without counting against `max_bytes`. Returns `Ok(None)` at EOF.
+fn read_line_bounded(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+) -> std::io::Result<Option<(String, bool)>> {
     let mut buf = Vec::new();
     let mut truncated = false;
+    let mut pending_cr = false;
     loop {
         let avail = match reader.fill_buf() {
             Ok(b) => b,
@@ -72,6 +77,13 @@ fn read_line_bounded(reader: &mut impl BufRead, max_bytes: usize) -> std::io::Re
             Err(e) => return Err(e),
         };
         if avail.is_empty() {
+            if pending_cr && !truncated {
+                if buf.len() < max_bytes {
+                    buf.push(b'\r');
+                } else {
+                    truncated = true;
+                }
+            }
             if buf.is_empty() && !truncated {
                 return Ok(None);
             }
@@ -79,23 +91,40 @@ fn read_line_bounded(reader: &mut impl BufRead, max_bytes: usize) -> std::io::Re
         }
         let nl = avail.iter().position(|&b| b == b'\n');
         let take = nl.map_or(avail.len(), |i| i + 1);
-        let chunk = nl.map_or(avail, |i| &avail[..i]);
+        let mut chunk = nl.map_or(avail, |i| &avail[..i]);
         if !truncated {
-            let room = max_bytes.saturating_sub(buf.len());
-            if chunk.len() <= room {
-                buf.extend_from_slice(chunk);
+            if nl.is_some() && chunk.is_empty() && pending_cr {
+                pending_cr = false;
             } else {
-                buf.extend_from_slice(&chunk[..room]);
-                truncated = true;
+                if pending_cr {
+                    pending_cr = false;
+                    if buf.len() < max_bytes {
+                        buf.push(b'\r');
+                    } else {
+                        truncated = true;
+                    }
+                }
+                if nl.is_some() && chunk.last() == Some(&b'\r') {
+                    chunk = &chunk[..chunk.len() - 1];
+                } else if nl.is_none() && chunk.last() == Some(&b'\r') {
+                    chunk = &chunk[..chunk.len() - 1];
+                    pending_cr = true;
+                }
+                if !truncated {
+                    let room = max_bytes.saturating_sub(buf.len());
+                    if chunk.len() <= room {
+                        buf.extend_from_slice(chunk);
+                    } else {
+                        buf.extend_from_slice(&chunk[..room]);
+                        truncated = true;
+                    }
+                }
             }
         }
         reader.consume(take);
         if nl.is_some() {
             break;
         }
-    }
-    if !truncated && buf.last() == Some(&b'\r') {
-        buf.pop();
     }
     Ok(Some((String::from_utf8_lossy(&buf).into_owned(), truncated)))
 }
@@ -691,6 +720,8 @@ impl NodeResource {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let stderr_pipe = child.stderr.take().ok_or("no stderr")?;
+        let stderr = Arc::new(Mutex::new(VecDeque::new()));
+        let out_err_sink = stderr.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name(format!("node-out-{resource}"))
@@ -700,7 +731,14 @@ impl NodeResource {
                     read_line_bounded(&mut reader, MAX_STDOUT_LINE_BYTES)
                 {
                     if truncated {
-                        continue;
+                        let mut q = locked(&out_err_sink);
+                        if q.len() >= MAX_STDERR_LINES {
+                            q.pop_front();
+                        }
+                        q.push_back(format!(
+                            "bridge stdout frame exceeded {MAX_STDOUT_LINE_BYTES} bytes; closing bridge"
+                        ));
+                        break;
                     }
                     if tx.send(line).is_err() {
                         break;
@@ -708,7 +746,6 @@ impl NodeResource {
                 }
             })
             .map_err(|e| e.to_string())?;
-        let stderr = Arc::new(Mutex::new(VecDeque::new()));
         let sink = stderr.clone();
         std::thread::Builder::new()
             .name(format!("node-err-{resource}"))
@@ -866,5 +903,59 @@ mod tests {
             Some(("world".to_owned(), false))
         );
         assert_eq!(read_line_bounded(&mut reader, 8).unwrap(), None);
+    }
+
+    #[test]
+    fn read_line_bounded_allows_exact_cap_crlf_line_even_when_split() {
+        let data = b"01234567\r\n";
+        let mut reader = Cursor::new(&data[..]);
+        assert_eq!(
+            read_line_bounded(&mut reader, 8).unwrap(),
+            Some(("01234567".to_owned(), false))
+        );
+        assert_eq!(read_line_bounded(&mut reader, 8).unwrap(), None);
+
+        // Force `\r` and `\n` into separate `fill_buf()` slices.
+        struct ByteByByte<'a>(&'a [u8]);
+        impl std::io::Read for ByteByByte<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() {
+                    return Ok(0);
+                }
+                buf[0] = self.0[0];
+                self.0 = &self.0[1..];
+                Ok(1)
+            }
+        }
+        let mut slow = BufReader::with_capacity(1, ByteByByte(data));
+        assert_eq!(
+            read_line_bounded(&mut slow, 8).unwrap(),
+            Some(("01234567".to_owned(), false))
+        );
+        assert_eq!(read_line_bounded(&mut slow, 8).unwrap(), None);
+    }
+
+    #[test]
+    fn bootstrap_dec_keeps_proto_as_own_enumerable_data_property() {
+        let start = BOOTSTRAP.find("function dec(v) {").expect("dec exists");
+        let rest = &BOOTSTRAP[start..];
+        let end = rest.find("\n}").expect("end of dec") + 2;
+        let dec_src = &rest[..end];
+        let script = format!(
+            "{dec_src}\n\
+             const o = dec(JSON.parse('{{\"__proto__\":{{\"polluted\":1}},\"ok\":2}}'));\n\
+             if (Object.getPrototypeOf(o) !== Object.prototype) process.exit(2);\n\
+             if (!Object.prototype.hasOwnProperty.call(o, '__proto__')) process.exit(3);\n\
+             const d = Object.getOwnPropertyDescriptor(o, '__proto__');\n\
+             if (!d || !d.enumerable || !d.writable || !d.configurable) process.exit(4);\n\
+             if (o.polluted !== undefined || o.ok !== 2) process.exit(5);\n\
+             if ({{}}.polluted !== undefined) process.exit(6);"
+        );
+        let status = match Command::new("node").args(["-e", &script]).status() {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => panic!("failed to run node: {e}"),
+        };
+        assert!(status.success(), "node __proto__ check exited with {status}");
     }
 }
