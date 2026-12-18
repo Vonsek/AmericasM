@@ -16724,6 +16724,18 @@ impl Server {
                 .is_some_and(|c| !std::mem::replace(&mut c.player_ready, true));
             if first {
                 tracing::info!(%sender_id, "player ready");
+                // `IsPlayerReady(src)` reads this after the one-time hook has passed.
+                let target = BagTarget::Player(sender_id);
+                if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                    target,
+                    americasm_proto::spawn_control::PLAYER_READY_BAG_KEY,
+                    BagValue::Bool(true),
+                    false,
+                ) && delta.replicated
+                {
+                    self.pending_state_bag_deltas
+                        .insert((target, delta.key.clone()), delta);
+                }
                 self.sync_script_snapshot();
                 // A local hook (like `playerJoining`): the player id is its first argument and
                 // `source`, so no resource has to register it as a net event.
