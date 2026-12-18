@@ -1079,8 +1079,8 @@ mod win_impl {
     use std::thread;
 
     use windows_sys::Win32::Foundation::{
-        E_NOINTERFACE, ERROR_INSUFFICIENT_BUFFER, FreeLibrary, GetLastError, HMODULE, HWND,
-        LPARAM, LRESULT, RECT, S_OK, WPARAM,
+        E_FAIL, E_NOINTERFACE, ERROR_INSUFFICIENT_BUFFER, FreeLibrary, GetLastError, HMODULE,
+        HWND, LPARAM, LRESULT, RECT, S_OK, WPARAM,
     };
     use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -1897,7 +1897,10 @@ mod win_impl {
 
         unsafe extern "system" fn invoke(this: *mut c_void, a: A, b: B) -> HResult {
             let me = unsafe { &mut *(this as *mut Self) };
-            (me.func)(a, b)
+            // WebView2 calls this from native code: a panic in the handler must never unwind
+            // into it. Report failure to the runtime instead.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (me.func)(a, b)))
+                .unwrap_or(E_FAIL)
         }
     }
 
@@ -2698,19 +2701,45 @@ mod win_impl {
         pt
     }
 
+    /// Runs `f` on the runtime unless it is already mutably borrowed (a nested message pump
+    /// delivered a message while a call into the runtime was still on the stack). Returns `None`
+    /// when busy so the caller can retry instead of panicking inside a window procedure.
+    fn with_runtime_if_idle<T, R>(cell: &RefCell<T>, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        cell.try_borrow_mut().ok().map(|mut rt| f(&mut rt))
+    }
+
+    /// The STA window procedure. A panic must never unwind into `DispatchMessageW`/the OS, so
+    /// anything that panics falls back to the default window procedure.
     unsafe extern "system" fn sta_wndproc(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        std::panic::catch_unwind(|| sta_wndproc_inner(hwnd, msg, wparam, lparam))
+            // SAFETY: plain default handling of the message this procedure received.
+            .unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
+    }
+
+    fn sta_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match msg {
             WM_APP_NUI_CMD => {
-                TLS_STA.with(|cell| {
-                    if let Some(rt) = cell.borrow().as_ref() {
-                        let _ = rt.borrow_mut().drain_commands();
-                    }
+                let busy = TLS_STA.with(|cell| {
+                    cell.borrow().as_ref().is_some_and(|rt| {
+                        with_runtime_if_idle(rt, |rt| {
+                            let _ = rt.drain_commands();
+                        })
+                        .is_none()
+                    })
                 });
+                if busy {
+                    // A nested pump re-entered while the runtime was mid-call: its commands
+                    // are still queued, so wake this window again once the call has returned.
+                    // SAFETY: posts to our own window.
+                    unsafe {
+                        let _ = PostMessageW(hwnd, WM_APP_NUI_CMD, 0, 0);
+                    }
+                }
                 0
             }
             WM_TIMER if wparam == FOLLOW_TIMER_ID => {
@@ -3684,6 +3713,36 @@ mod win_impl {
         }
         unsafe { com_release(obj) };
     }
+
+        #[test]
+        fn a_panicking_handler_fails_the_call_instead_of_unwinding_into_com() {
+            use windows_sys::Win32::Foundation::E_FAIL;
+            let obj = CallbackHandler::<i32, i32>::into_com_ptr(IID_TEST_HANDLER, |a, _b| {
+                if a == 1 {
+                    panic!("synthetic handler panic");
+                }
+                S_OK
+            });
+            let invoke = |a: i32| unsafe {
+                let vtbl = *(obj as *const *const super::CallbackHandlerVtbl<i32, i32>);
+                ((*vtbl).invoke)(obj, a, 0)
+            };
+            assert_eq!(invoke(1), E_FAIL);
+            // The handler stays usable after a failed call.
+            assert_eq!(invoke(0), S_OK);
+            unsafe { com_release(obj) };
+        }
+
+        #[test]
+        fn the_runtime_is_skipped_not_double_borrowed_when_a_nested_pump_re_enters() {
+            use std::cell::RefCell;
+            let cell = RefCell::new(0u32);
+            assert_eq!(super::with_runtime_if_idle(&cell, |v| { *v += 1; *v }), Some(1));
+            let held = cell.borrow_mut();
+            assert_eq!(super::with_runtime_if_idle(&cell, |v| { *v += 1; *v }), None);
+            drop(held);
+            assert_eq!(super::with_runtime_if_idle(&cell, |v| { *v += 1; *v }), Some(2));
+        }
     }
 }
 
