@@ -146,6 +146,19 @@ local function spawn(src, plate, x, y, z, heading)
 end
 
 local tempSeq = 0
+-- Temp plates carry a code for this server run, so a plate from before a restart never matches the
+-- trunk or glovebox that was saved under it.
+local tempRun
+do
+    local base = #PLATE_CHARS
+    local n, out = os.time() % (base * base * base), {}
+    for i = 3, 1, -1 do
+        local k = n % base
+        out[i] = PLATE_CHARS:sub(k + 1, k + 1)
+        n = n // base
+    end
+    tempRun = table.concat(out)
+end
 
 --- Service vehicle for a job garage: spawned and tracked, never written to asx_vehicles.
 local function spawnTemp(src, model, x, y, z, heading)
@@ -154,8 +167,11 @@ local function spawnTemp(src, model, x, y, z, heading)
     if xPlayer == nil or def == nil then
         return false, "invalid vehicle"
     end
-    tempSeq = tempSeq + 1
-    local plate = ("SV%05d"):format(tempSeq % 100000)
+    local plate
+    repeat
+        tempSeq = tempSeq + 1
+        plate = ("T%s%04d"):format(tempRun, tempSeq % 10000)
+    until spawned[plate] == nil
     local bucket = type(GetPlayerRoutingBucket) == "function" and GetPlayerRoutingBucket(src) or 0
     local okSpawn, netId = pcall(SpawnServerVehicle, def.hash, x, y, z, math.rad(heading or 0), {
         plate = plate, locked = false, owner_identity = xPlayer.citizenid, routing_bucket = bucket, persist = false,
