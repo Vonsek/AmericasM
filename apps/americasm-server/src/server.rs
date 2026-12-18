@@ -1542,21 +1542,30 @@ impl ClientTable {
         self.slots.iter_mut()
     }
 
-    /// Splits all `ClientSlot`s into up to `max_chunks` contiguous owned chunks in order
-    /// for 100% safe parallel fanout over [`FanoutWorkerPool`].
-    fn take_chunks(&mut self, max_chunks: usize) -> Vec<Vec<ClientSlot>> {
-        let total = self.slots.len();
+    /// Splits `slots` into up to `max_chunks` contiguous owned chunks in order from the tail so
+    /// each element moves once instead of shifting left per chunk.
+    fn split_chunks_tail<T>(slots: &mut Vec<T>, max_chunks: usize) -> Vec<Vec<T>> {
+        let total = slots.len();
         if total == 0 {
             return Vec::new();
         }
         let n_chunks = max_chunks.max(1).min(total);
         let chunk_size = total.div_ceil(n_chunks);
         let mut out = Vec::with_capacity(n_chunks);
-        while !self.slots.is_empty() {
-            let take = chunk_size.min(self.slots.len());
-            out.push(self.slots.drain(..take).collect());
+        while !slots.is_empty() {
+            let rem = slots.len() % chunk_size;
+            let take = if rem == 0 { chunk_size } else { rem };
+            let start = slots.len() - take;
+            out.push(slots.split_off(start));
         }
+        out.reverse();
         out
+    }
+
+    /// Splits all `ClientSlot`s into up to `max_chunks` contiguous owned chunks in order
+    /// for 100% safe parallel fanout over [`FanoutWorkerPool`].
+    fn take_chunks(&mut self, max_chunks: usize) -> Vec<Vec<ClientSlot>> {
+        Self::split_chunks_tail(&mut self.slots, max_chunks)
     }
 
     /// Restores chunks previously taken via [`Self::take_chunks`]. If every slot returned in
@@ -1645,11 +1654,27 @@ struct CompactActorBuffers {
     near_first_slim_spans: Vec<(u32, u32)>,
     /// Length of the shortest record, so a budget in bytes gives the most records that fit.
     min_record_len: usize,
+    /// Dense `PlayerId::raw() -> meta index` table (`u32::MAX` = absent) for O(1) scoped fanout.
+    id_to_idx: Vec<u32>,
+    /// Active actor count in routing bucket 0 (fast path without hashing).
+    default_bucket_count: usize,
+    /// Active actor counts for non-zero routing buckets.
+    other_bucket_counts: HashMap<u32, usize>,
 }
 
 impl CompactActorBuffers {
     fn clear(&mut self) {
         self.min_record_len = usize::MAX;
+        for &(pid, ..) in &self.meta {
+            let raw = usize::from(pid.raw());
+            if raw < self.id_to_idx.len() {
+                self.id_to_idx[raw] = u32::MAX;
+            }
+        }
+        self.default_bucket_count = 0;
+        if !self.other_bucket_counts.is_empty() {
+            self.other_bucket_counts.clear();
+        }
         self.meta.clear();
         self.near_steady.clear();
         self.near_steady_spans.clear();
@@ -1663,6 +1688,31 @@ impl CompactActorBuffers {
         self.far_steady_slim_spans.clear();
         self.near_first_slim.clear();
         self.near_first_slim_spans.clear();
+    }
+
+    #[inline]
+    fn index_of(&self, raw_sid: u32) -> Option<usize> {
+        let idx = *self.id_to_idx.get(raw_sid as usize)?;
+        (idx != u32::MAX).then_some(idx as usize)
+    }
+
+    #[inline]
+    fn has_other_actor_in_bucket(&self, exclude_id: PlayerId, bucket: u32) -> bool {
+        let count = if bucket == DEFAULT_ROUTING_BUCKET {
+            self.default_bucket_count
+        } else {
+            self.other_bucket_counts.get(&bucket).copied().unwrap_or(0)
+        };
+        if count == 0 {
+            return false;
+        }
+        if count > 1 {
+            return true;
+        }
+        match self.index_of(u32::from(exclude_id.raw())) {
+            Some(idx) => self.meta[idx].3 != bucket,
+            None => true,
+        }
     }
 
     fn push_actor(
@@ -1749,6 +1799,7 @@ impl CompactActorBuffers {
         let fss_end = self.far_steady_slim.len() as u32;
         let nfs_end = self.near_first_slim.len() as u32;
 
+        let meta_idx = self.meta.len() as u32;
         self.meta.push((
             state.player_id,
             state.pos,
@@ -1757,6 +1808,16 @@ impl CompactActorBuffers {
             last_changed_tick,
             state.veh_net_id,
         ));
+        let raw_pid = usize::from(state.player_id.raw());
+        if raw_pid >= self.id_to_idx.len() {
+            self.id_to_idx.resize(raw_pid + 1, u32::MAX);
+        }
+        self.id_to_idx[raw_pid] = meta_idx;
+        if routing_bucket == DEFAULT_ROUTING_BUCKET {
+            self.default_bucket_count += 1;
+        } else {
+            *self.other_bucket_counts.entry(routing_bucket).or_insert(0) += 1;
+        }
         self.min_record_len = self
             .min_record_len
             .min((ns_end - ns_start).min(fs_end - fs_start) as usize)
@@ -1831,11 +1892,26 @@ struct CompactVehicleBuffers {
     near_first_spans: Vec<(u32, u32)>,
     /// Length of the shortest record, so a budget in bytes bounds how many candidates need order.
     min_record_len: usize,
+    /// Dense `net_id_raw -> meta index` table for IDs `< DENSE_VID_LIMIT` (`u32::MAX` = absent).
+    dense_vid_to_idx: Vec<u32>,
+    /// Fallback `net_id_raw -> meta index` map for IDs `>= DENSE_VID_LIMIT`.
+    sparse_vid_to_idx: HashMap<u32, u32>,
 }
+
+const DENSE_VID_LIMIT: usize = 16_384;
 
 impl CompactVehicleBuffers {
     fn clear(&mut self) {
         self.min_record_len = usize::MAX;
+        for m in &self.meta {
+            let raw = m.net_id_raw as usize;
+            if raw < self.dense_vid_to_idx.len() {
+                self.dense_vid_to_idx[raw] = u32::MAX;
+            }
+        }
+        if !self.sparse_vid_to_idx.is_empty() {
+            self.sparse_vid_to_idx.clear();
+        }
         self.meta.clear();
         self.inputs.clear();
         self.near_steady.clear();
@@ -1844,6 +1920,17 @@ impl CompactVehicleBuffers {
         self.far_steady_spans.clear();
         self.near_first.clear();
         self.near_first_spans.clear();
+    }
+
+    #[inline]
+    fn index_of(&self, raw_vid: u32) -> Option<usize> {
+        let raw = raw_vid as usize;
+        if raw < DENSE_VID_LIMIT {
+            let idx = *self.dense_vid_to_idx.get(raw)?;
+            (idx != u32::MAX).then_some(idx as usize)
+        } else {
+            self.sparse_vid_to_idx.get(&raw_vid).map(|&i| i as usize)
+        }
     }
 
     fn push_vehicle(&mut self, veh: &VehicleState, delivery: VehicleDelivery, routing_bucket: u32) {
@@ -1878,14 +1965,25 @@ impl CompactVehicleBuffers {
         } else {
             0.0
         };
+        let meta_idx = self.meta.len() as u32;
+        let net_id_raw = veh.net_id.raw();
         self.meta.push(CompactVehicleMeta {
-            net_id_raw: veh.net_id.raw(),
+            net_id_raw,
             pos: veh.pos,
             speed_mps,
             occupied: !veh.seat_occupants.is_empty(),
             delivery,
             routing_bucket,
         });
+        let raw = net_id_raw as usize;
+        if raw < DENSE_VID_LIMIT {
+            if raw >= self.dense_vid_to_idx.len() {
+                self.dense_vid_to_idx.resize(raw + 1, u32::MAX);
+            }
+            self.dense_vid_to_idx[raw] = meta_idx;
+        } else {
+            self.sparse_vid_to_idx.insert(net_id_raw, meta_idx);
+        }
         self.min_record_len = self
             .min_record_len
             .min((ns_end - ns_start).min(fs_end - fs_start) as usize);
@@ -21889,24 +21987,63 @@ fn send_compact_snapshots_for_client(
     let blip_divisor = u32::from(tick_rate_hz).max(1);
 
     candidates.clear();
-    for (idx, &(sid, _spos, is_dirty, actor_bucket, actor_changed_tick, _veh_net_id)) in
-        actors.meta.iter().enumerate()
-    {
-        if sid == id || actor_bucket != recipient_bucket {
-            continue;
-        }
-        let raw_sid = u32::from(sid.raw());
-        let first_sync = !client.seen_peers.contains(raw_sid);
-        let phase = server_tick.wrapping_sub(recipient_raw.wrapping_add(raw_sid));
-
-        // Single unified `SpatialHashGrid` gate: actors inside the observer's active scope
-        // replicate at their LOD tier (`Near`/`Mid`/`Far`); out-of-scope actors are gated out
-        // unless `blip_mode == BlipMode::Global` (1 Hz lightweight distant blip cadence).
-        if let Ok(scope_idx) = client
-            .scoped_actors
-            .binary_search_by_key(&raw_sid, |&(eid, _)| eid)
+    if blip_mode == BlipMode::Global {
+        for (idx, &(sid, _spos, is_dirty, actor_bucket, actor_changed_tick, _veh_net_id)) in
+            actors.meta.iter().enumerate()
         {
-            let lod = client.scoped_actors[scope_idx].1;
+            if sid == id || actor_bucket != recipient_bucket {
+                continue;
+            }
+            let raw_sid = u32::from(sid.raw());
+            let first_sync = !client.seen_peers.contains(raw_sid);
+            let phase = server_tick.wrapping_sub(recipient_raw.wrapping_add(raw_sid));
+
+            // Single unified `SpatialHashGrid` gate: actors inside the observer's active scope
+            // replicate at their LOD tier (`Near`/`Mid`/`Far`); out-of-scope actors are gated out
+            // unless `blip_mode == BlipMode::Global` (1 Hz lightweight distant blip cadence).
+            if let Ok(scope_idx) = client
+                .scoped_actors
+                .binary_search_by_key(&raw_sid, |&(eid, _)| eid)
+            {
+                let lod = client.scoped_actors[scope_idx].1;
+                let tier = lod.to_interest_tier();
+                let is_near = lod == LodTier::Near;
+                let entry = client.peer_priority.get_or_insert_default(raw_sid);
+                let Some(prio) = entry.priority_for_tick(
+                    first_sync,
+                    is_dirty,
+                    actor_changed_tick,
+                    ack,
+                    tier,
+                    phase,
+                ) else {
+                    continue;
+                };
+                candidates.push((idx, raw_sid, prio, first_sync, is_near));
+            } else if first_sync || phase.is_multiple_of(blip_divisor) {
+                candidates.push((
+                    idx,
+                    raw_sid,
+                    if first_sync { 50.0 } else { 1.0 },
+                    first_sync,
+                    false,
+                ));
+            }
+        }
+    } else {
+        // Under Scoped/Off blip mode, iterate only the observer's capped active scope (`<= 64`)
+        // with O(1) lookup into `actors.meta` instead of scanning all 1024+ actors per client.
+        for &(raw_sid, lod) in &client.scoped_actors {
+            let Some(idx) = actors.index_of(raw_sid) else {
+                continue;
+            };
+            let (sid, _spos, is_dirty, actor_bucket, actor_changed_tick, _veh_net_id) =
+                actors.meta[idx];
+            if sid == id || actor_bucket != recipient_bucket {
+                continue;
+            }
+            let first_sync = !client.seen_peers.contains(raw_sid);
+            let phase = server_tick.wrapping_sub(recipient_raw.wrapping_add(raw_sid));
             let tier = lod.to_interest_tier();
             let is_near = lod == LodTier::Near;
             let entry = client.peer_priority.get_or_insert_default(raw_sid);
@@ -21921,10 +22058,6 @@ fn send_compact_snapshots_for_client(
                 continue;
             };
             candidates.push((idx, raw_sid, prio, first_sync, is_near));
-        } else if blip_mode == BlipMode::Global
-            && (first_sync || phase.is_multiple_of(blip_divisor))
-        {
-            candidates.push((idx, raw_sid, if first_sync { 50.0 } else { 1.0 }, first_sync, false));
         }
     }
 
@@ -22500,16 +22633,12 @@ fn send_compact_vehicles_for_client(
     let recipient_raw = u32::from(client.player_id.raw());
     let recipient_bucket = client.routing_bucket;
     let limited = max_egress_bps > 0;
-    let actor_reserve = if limited
-        && actors
-            .meta
-            .iter()
-            .any(|m| m.0 != client.player_id && m.3 == recipient_bucket)
-    {
-        f64::from(max_egress_bps) * dt_secs * ACTOR_EGRESS_RESERVE_SHARE
-    } else {
-        0.0
-    };
+    let actor_reserve =
+        if limited && actors.has_other_actor_in_bucket(client.player_id, recipient_bucket) {
+            f64::from(max_egress_bps) * dt_secs * ACTOR_EGRESS_RESERVE_SHARE
+        } else {
+            0.0
+        };
     let own_veh_raw = if (client.latest_state.flags & player_flags::IN_VEHICLE) != 0
         || client.latest_state.seat_idx >= 0
     {
@@ -22520,21 +22649,8 @@ fn send_compact_vehicles_for_client(
     let obs_pos = client.latest_state.pos;
 
     candidates.clear();
-    for (idx, meta) in vehicles.meta.iter().enumerate() {
-        if meta.routing_bucket != recipient_bucket {
-            continue;
-        }
+    let mut push_vehicle_candidate = |idx: usize, meta: &CompactVehicleMeta, lod: LodTier| {
         let raw_vid = meta.net_id_raw;
-        // Single unified `SpatialHashGrid` gate for vehicles: out-of-scope vehicles are skipped
-        // under `BlipMode::Scoped`/`Off`, or replicated at `Far` LOD under `BlipMode::Global`.
-        let lod = match client
-            .scoped_vehicles
-            .binary_search_by_key(&raw_vid, |&(eid, _)| eid)
-        {
-            Ok(scope_idx) => client.scoped_vehicles[scope_idx].1,
-            Err(_) if blip_mode == BlipMode::Global => LodTier::Far,
-            Err(_) => continue,
-        };
         let tier = lod.to_interest_tier();
         let is_near = lod == LodTier::Near;
         let first_sync = !client.seen_vehicles.contains(raw_vid);
@@ -22546,12 +22662,12 @@ fn send_compact_vehicles_for_client(
             && !first_sync
             && !phase.is_multiple_of(VEHICLE_MODEL_REFRESH_DIVISOR)
         {
-            continue;
+            return;
         }
         let due = meta.delivery.due(first_sync, tier, phase);
         let entry = client.vehicle_priority.get_or_insert_default(raw_vid);
         if !due && !entry.deferred {
-            continue;
+            return;
         }
 
         let dx = meta.pos[0] - obs_pos[0];
@@ -22607,6 +22723,34 @@ fn send_compact_vehicles_for_client(
             is_near,
             phase,
         });
+    };
+    if blip_mode == BlipMode::Global {
+        for (idx, meta) in vehicles.meta.iter().enumerate() {
+            if meta.routing_bucket != recipient_bucket {
+                continue;
+            }
+            let lod = match client
+                .scoped_vehicles
+                .binary_search_by_key(&meta.net_id_raw, |&(eid, _)| eid)
+            {
+                Ok(scope_idx) => client.scoped_vehicles[scope_idx].1,
+                Err(_) => LodTier::Far,
+            };
+            push_vehicle_candidate(idx, meta, lod);
+        }
+    } else {
+        // Under Scoped/Off blip mode, iterate only the observer's capped active scope (`<= 64`)
+        // with O(1) lookup into `vehicles.meta` instead of scanning all vehicles per client.
+        for &(raw_vid, lod) in &client.scoped_vehicles {
+            let Some(idx) = vehicles.index_of(raw_vid) else {
+                continue;
+            };
+            let meta = &vehicles.meta[idx];
+            if meta.routing_bucket != recipient_bucket {
+                continue;
+            }
+            push_vehicle_candidate(idx, meta, lod);
+        }
     }
 
     if candidates.is_empty() {
@@ -32307,6 +32451,479 @@ end)
             [2100.0, 700.0, 20.0],
         ];
         run_t009_crowded_soak(256, &clusters, "crowded_256p");
+    }
+
+    #[test]
+    #[ignore = "1024-player compact fanout microbenchmark; run with --release -- --ignored --nocapture"]
+    fn bench_1024p_compact_fanout() {
+        const PLAYERS: usize = 1024;
+        const VEHICLES: usize = 1000;
+        const SCOPED: usize = 64;
+        const TICKS: u32 = 20;
+
+        let (mut server, pid, _rx, _peer) = servernet_capture_client();
+        let cap = crate::config::DEFAULT_MAX_EGRESS_BYTES_PER_SEC;
+        let client = server.clients.get_mut(&pid).unwrap();
+        client.negotiated_lmp3_caps = Lmp3Capabilities::V3_SCOPED_STATE_BAGS;
+
+        let mut actors = CompactActorBuffers::default();
+        let mut vehicles = CompactVehicleBuffers::default();
+        let mut tx = Vec::with_capacity(MAX_PACKET_SIZE);
+        let mut tx_alt = Vec::with_capacity(MAX_PACKET_SIZE);
+        let mut wire = Vec::with_capacity(MAX_WIRE_PACKET_SIZE);
+        let mut p_cands = Vec::with_capacity(128);
+        let mut v_cands = Vec::with_capacity(128);
+        let mut sent = 0u64;
+
+        let mut actor_states: Vec<PlayerState> = (1..=PLAYERS)
+            .map(|i| PlayerState {
+                player_id: PlayerId(i as u16),
+                pos: [(i % 32) as f32 * 25.0, (i / 32) as f32 * 25.0, 20.0],
+                vel: [4.0, 1.0, 0.0],
+                flags: player_flags::SPRINTING,
+                ped_model: 0x705E_61F2,
+                ..PlayerState::default()
+            })
+            .collect();
+        let mut veh_states: Vec<VehicleState> = (1..=VEHICLES)
+            .map(|i| VehicleState {
+                net_id: NetEntityId(i as u32),
+                owner: PlayerId(((i - 1) % PLAYERS + 1) as u16),
+                model: 0x1234,
+                pos: [(i % 32) as f32 * 25.0, (i / 32) as f32 * 25.0, 20.0],
+                vel: [10.0, 0.0, 0.0],
+                rot_quat: [0.0, 0.0, 0.0, 1.0],
+                seat_occupants: vec![(0, PlayerId(((i - 1) % PLAYERS + 1) as u16))],
+                ..VehicleState::default()
+            })
+            .collect();
+
+        let scopes_a: Vec<Vec<(u32, LodTier)>> = (0..PLAYERS)
+            .map(|c| {
+                let start = (c * 7) % (PLAYERS - SCOPED);
+                let mut v: Vec<(u32, LodTier)> = (start..start + SCOPED)
+                    .map(|j| {
+                        let tier = if j - start < 16 {
+                            LodTier::Near
+                        } else if j - start < 40 {
+                            LodTier::Mid
+                        } else {
+                            LodTier::Far
+                        };
+                        ((j + 1) as u32, tier)
+                    })
+                    .collect();
+                v.sort_unstable_by_key(|&(id, _)| id);
+                v
+            })
+            .collect();
+        let scopes_v: Vec<Vec<(u32, LodTier)>> = (0..PLAYERS)
+            .map(|c| {
+                let start = (c * 11) % (VEHICLES - SCOPED);
+                let mut v: Vec<(u32, LodTier)> = (start..start + SCOPED)
+                    .map(|j| {
+                        let tier = if j - start < 16 {
+                            LodTier::Near
+                        } else if j - start < 40 {
+                            LodTier::Mid
+                        } else {
+                            LodTier::Far
+                        };
+                        ((j + 1) as u32, tier)
+                    })
+                    .collect();
+                v.sort_unstable_by_key(|&(id, _)| id);
+                v
+            })
+            .collect();
+
+        let mut actor_build_us = Vec::with_capacity(TICKS as usize);
+        let mut veh_build_us = Vec::with_capacity(TICKS as usize);
+        let mut actor_fanout_us = Vec::with_capacity(TICKS as usize);
+        let mut veh_fanout_us = Vec::with_capacity(TICKS as usize);
+
+        for tick in 1..=TICKS {
+            for (i, st) in actor_states.iter_mut().enumerate() {
+                st.pos[0] += 0.1 * ((i % 3 + 1) as f32);
+            }
+            for (i, v) in veh_states.iter_mut().enumerate() {
+                v.pos[0] += 0.25 * ((i % 3 + 1) as f32);
+            }
+
+            let t0 = Instant::now();
+            actors.clear();
+            for st in &actor_states {
+                actors.push_actor(st, true, 0, tick);
+            }
+            actor_build_us.push(t0.elapsed().as_secs_f64() * 1e6);
+
+            let t1 = Instant::now();
+            vehicles.clear();
+            for v in &veh_states {
+                vehicles.push_vehicle(v, VehicleDelivery::Changed, 0);
+            }
+            veh_build_us.push(t1.elapsed().as_secs_f64() * 1e6);
+
+            // Warm seen_peers/seen_vehicles on tick 1 so steady-state ticks mirror live play.
+            let t2 = Instant::now();
+            for c_idx in 0..PLAYERS {
+                client.player_id = PlayerId((c_idx + 1) as u16);
+                client.egress_budget_bytes = f64::from(cap) * 0.04;
+                client.scoped_actors.clear();
+                client.scoped_actors.extend_from_slice(&scopes_a[c_idx]);
+                send_compact_snapshots_for_client(
+                    client,
+                    &actors,
+                    tick,
+                    tick * 40,
+                    25,
+                    BlipMode::Scoped,
+                    cap,
+                    &server.socket,
+                    &mut tx,
+                    &mut tx_alt,
+                    &mut wire,
+                    &mut p_cands,
+                    &mut sent,
+                );
+            }
+            actor_fanout_us.push(t2.elapsed().as_secs_f64() * 1e6);
+
+            let t3 = Instant::now();
+            for c_idx in 0..PLAYERS {
+                client.player_id = PlayerId((c_idx + 1) as u16);
+                client.egress_budget_bytes = f64::from(cap) * 0.04;
+                client.scoped_vehicles.clear();
+                client.scoped_vehicles.extend_from_slice(&scopes_v[c_idx]);
+                send_compact_vehicles_for_client(
+                    client,
+                    &vehicles,
+                    &actors,
+                    tick,
+                    BlipMode::Scoped,
+                    cap,
+                    0.04,
+                    &server.socket,
+                    &mut tx,
+                    &mut wire,
+                    &mut v_cands,
+                    &mut sent,
+                );
+            }
+            veh_fanout_us.push(t3.elapsed().as_secs_f64() * 1e6);
+        }
+
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        eprintln!(
+            "[bench_1024p] players={PLAYERS} vehicles={VEHICLES} scoped={SCOPED} ticks={TICKS} \
+             actor_build_p50={:.1}us veh_build_p50={:.1}us \
+             actor_fanout_p50={:.1}us veh_fanout_p50={:.1}us \
+             total_fanout_p50={:.1}us sent_pkts={sent}",
+            median(&mut actor_build_us),
+            median(&mut veh_build_us),
+            median(&mut actor_fanout_us),
+            median(&mut veh_fanout_us),
+            median(&mut actor_fanout_us) + median(&mut veh_fanout_us),
+        );
+        server.shutdown();
+    }
+
+    #[test]
+    fn client_table_take_chunks_preserves_order_and_sizes() {
+        for (total, max_chunks) in [
+            (0usize, 8usize),
+            (1, 8),
+            (2, 8),
+            (7, 3),
+            (10, 3),
+            (10, 4),
+            (1024, 8),
+        ] {
+            let mut got_src: Vec<u16> = (1..=total as u16).collect();
+            let mut want_src = got_src.clone();
+            let got = ClientTable::split_chunks_tail(&mut got_src, max_chunks);
+            assert!(got_src.is_empty());
+            let mut want = Vec::new();
+            if total > 0 {
+                let n_chunks = max_chunks.max(1).min(total);
+                let chunk_size = total.div_ceil(n_chunks);
+                while !want_src.is_empty() {
+                    let take = chunk_size.min(want_src.len());
+                    want.push(want_src.drain(..take).collect::<Vec<_>>());
+                }
+            }
+            assert_eq!(got, want, "total={total} max_chunks={max_chunks}");
+        }
+    }
+
+    #[test]
+    fn compact_buffers_index_and_bucket_counts_match_linear_scan() {
+        let mut actors = CompactActorBuffers::default();
+        let p1 = PlayerState {
+            player_id: PlayerId(1),
+            pos: [1.0, 2.0, 3.0],
+            ped_model: 0x705E_61F2,
+            ..PlayerState::default()
+        };
+        let p2 = PlayerState {
+            player_id: PlayerId(2),
+            pos: [4.0, 5.0, 6.0],
+            ped_model: 0x705E_61F2,
+            ..PlayerState::default()
+        };
+        let p1024 = PlayerState {
+            player_id: PlayerId(1024),
+            pos: [7.0, 8.0, 9.0],
+            ped_model: 0x705E_61F2,
+            ..PlayerState::default()
+        };
+        actors.push_actor(&p1, true, 0, 1);
+        assert_eq!(actors.index_of(1), Some(0));
+        assert_eq!(actors.index_of(2), None);
+        assert!(!actors.has_other_actor_in_bucket(PlayerId(1), 0));
+        assert!(actors.has_other_actor_in_bucket(PlayerId(2), 0));
+        assert!(!actors.has_other_actor_in_bucket(PlayerId(1), 7));
+
+        actors.push_actor(&p2, true, 0, 1);
+        actors.push_actor(&p1024, true, 7, 1);
+        assert_eq!(actors.index_of(2), Some(1));
+        assert_eq!(actors.index_of(1024), Some(2));
+        assert!(actors.has_other_actor_in_bucket(PlayerId(1), 0));
+        assert!(!actors.has_other_actor_in_bucket(PlayerId(1024), 7));
+        assert!(actors.has_other_actor_in_bucket(PlayerId(1), 7));
+
+        actors.clear();
+        assert_eq!(actors.index_of(1), None);
+        assert_eq!(actors.index_of(1024), None);
+        assert!(!actors.has_other_actor_in_bucket(PlayerId(1), 0));
+        assert!(!actors.has_other_actor_in_bucket(PlayerId(1), 7));
+
+        let mut vehicles = CompactVehicleBuffers::default();
+        let v_dense = VehicleState {
+            net_id: NetEntityId(42),
+            model: 0x1234,
+            rot_quat: [0.0, 0.0, 0.0, 1.0],
+            ..VehicleState::default()
+        };
+        let v_sparse = VehicleState {
+            net_id: NetEntityId(DENSE_VID_LIMIT as u32 + 77),
+            model: 0x1234,
+            rot_quat: [0.0, 0.0, 0.0, 1.0],
+            ..VehicleState::default()
+        };
+        vehicles.push_vehicle(&v_dense, VehicleDelivery::Changed, 0);
+        vehicles.push_vehicle(&v_sparse, VehicleDelivery::Changed, 0);
+        assert_eq!(vehicles.index_of(42), Some(0));
+        assert_eq!(vehicles.index_of(DENSE_VID_LIMIT as u32 + 77), Some(1));
+        assert_eq!(vehicles.index_of(999), None);
+        vehicles.clear();
+        assert_eq!(vehicles.index_of(42), None);
+        assert_eq!(vehicles.index_of(DENSE_VID_LIMIT as u32 + 77), None);
+    }
+
+    #[test]
+    #[ignore = "1024-player before-vs-after hot-path microbenchmark; run with --release --lib -- --ignored --nocapture"]
+    fn bench_1024p_before_vs_after_hot_paths() {
+        const PLAYERS: usize = 1024;
+        const VEHICLES: usize = 1000;
+        const SCOPED: usize = 64;
+        const TICKS: usize = 20;
+
+        let mut actors = CompactActorBuffers::default();
+        let mut vehicles = CompactVehicleBuffers::default();
+        for i in 1..=PLAYERS {
+            let st = PlayerState {
+                player_id: PlayerId(i as u16),
+                pos: [(i % 32) as f32 * 25.0, (i / 32) as f32 * 25.0, 20.0],
+                vel: [4.0, 1.0, 0.0],
+                flags: player_flags::SPRINTING,
+                ped_model: 0x705E_61F2,
+                ..PlayerState::default()
+            };
+            actors.push_actor(&st, true, 0, 1);
+        }
+        for i in 1..=VEHICLES {
+            let v = VehicleState {
+                net_id: NetEntityId(i as u32),
+                owner: PlayerId(((i - 1) % PLAYERS + 1) as u16),
+                model: 0x1234,
+                pos: [(i % 32) as f32 * 25.0, (i / 32) as f32 * 25.0, 20.0],
+                vel: [10.0, 0.0, 0.0],
+                rot_quat: [0.0, 0.0, 0.0, 1.0],
+                seat_occupants: vec![(0, PlayerId(((i - 1) % PLAYERS + 1) as u16))],
+                ..VehicleState::default()
+            };
+            vehicles.push_vehicle(&v, VehicleDelivery::Changed, 0);
+        }
+        let scopes_a: Vec<Vec<(u32, LodTier)>> = (0..PLAYERS)
+            .map(|c| {
+                let start = (c * 7) % (PLAYERS - SCOPED);
+                let mut v: Vec<(u32, LodTier)> = (start..start + SCOPED)
+                    .map(|j| ((j + 1) as u32, LodTier::Near))
+                    .collect();
+                v.sort_unstable_by_key(|&(id, _)| id);
+                v
+            })
+            .collect();
+        let scopes_v: Vec<Vec<(u32, LodTier)>> = (0..PLAYERS)
+            .map(|c| {
+                let start = (c * 11) % (VEHICLES - SCOPED);
+                let mut v: Vec<(u32, LodTier)> = (start..start + SCOPED)
+                    .map(|j| ((j + 1) as u32, LodTier::Near))
+                    .collect();
+                v.sort_unstable_by_key(|&(id, _)| id);
+                v
+            })
+            .collect();
+
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+
+        let mut actor_before = Vec::with_capacity(TICKS);
+        let mut actor_after = Vec::with_capacity(TICKS);
+        let mut veh_before = Vec::with_capacity(TICKS);
+        let mut veh_after = Vec::with_capacity(TICKS);
+        let mut reserve_before = Vec::with_capacity(TICKS);
+        let mut reserve_after = Vec::with_capacity(TICKS);
+        let mut sink = std::hint::black_box(0usize);
+
+        for _ in 0..TICKS {
+            let t0 = Instant::now();
+            for (c_idx, scope) in scopes_a.iter().enumerate() {
+                let id = PlayerId((c_idx + 1) as u16);
+                for (idx, &(sid, _spos, _d, b, ..)) in actors.meta.iter().enumerate() {
+                    if sid == id || b != 0 {
+                        continue;
+                    }
+                    let raw_sid = u32::from(sid.raw());
+                    if scope.binary_search_by_key(&raw_sid, |&(eid, _)| eid).is_ok() {
+                        sink = sink.wrapping_add(idx);
+                    }
+                }
+            }
+            actor_before.push(t0.elapsed().as_secs_f64() * 1e6);
+
+            let t1 = Instant::now();
+            for (c_idx, scope) in scopes_a.iter().enumerate() {
+                let id = PlayerId((c_idx + 1) as u16);
+                for &(raw_sid, _lod) in scope {
+                    let Some(idx) = actors.index_of(raw_sid) else {
+                        continue;
+                    };
+                    let (sid, _spos, _d, b, ..) = actors.meta[idx];
+                    if sid == id || b != 0 {
+                        continue;
+                    }
+                    sink = sink.wrapping_add(idx);
+                }
+            }
+            actor_after.push(t1.elapsed().as_secs_f64() * 1e6);
+
+            let t2 = Instant::now();
+            for scope in &scopes_v {
+                for (idx, meta) in vehicles.meta.iter().enumerate() {
+                    if meta.routing_bucket != 0 {
+                        continue;
+                    }
+                    if scope
+                        .binary_search_by_key(&meta.net_id_raw, |&(eid, _)| eid)
+                        .is_ok()
+                    {
+                        sink = sink.wrapping_add(idx);
+                    }
+                }
+            }
+            veh_before.push(t2.elapsed().as_secs_f64() * 1e6);
+
+            let t3 = Instant::now();
+            for scope in &scopes_v {
+                for &(raw_vid, _lod) in scope {
+                    let Some(idx) = vehicles.index_of(raw_vid) else {
+                        continue;
+                    };
+                    if vehicles.meta[idx].routing_bucket != 0 {
+                        continue;
+                    }
+                    sink = sink.wrapping_add(idx);
+                }
+            }
+            veh_after.push(t3.elapsed().as_secs_f64() * 1e6);
+
+            let t4 = Instant::now();
+            for c_idx in 0..PLAYERS {
+                let pid = PlayerId((c_idx + 1) as u16);
+                if actors.meta.iter().any(|m| m.0 != pid && m.3 == 0) {
+                    sink = sink.wrapping_add(1);
+                }
+            }
+            reserve_before.push(t4.elapsed().as_secs_f64() * 1e6);
+
+            let t5 = Instant::now();
+            for c_idx in 0..PLAYERS {
+                let pid = PlayerId((c_idx + 1) as u16);
+                if actors.has_other_actor_in_bucket(pid, 0) {
+                    sink = sink.wrapping_add(1);
+                }
+            }
+            reserve_after.push(t5.elapsed().as_secs_f64() * 1e6);
+        }
+
+        // Compare `take_chunks` drain-left vs tail `split_off` + `reverse` on 1024-element vecs of ClientSlot-sized items.
+        let mut split_before = Vec::with_capacity(TICKS);
+        let mut split_after = Vec::with_capacity(TICKS);
+        let slot_len = std::mem::size_of::<ClientSlot>();
+        let make_vec = || (0..PLAYERS).map(|i| [i as u8; 1024]).collect::<Vec<[u8; 1024]>>();
+        for _ in 0..TICKS {
+            let mut v = make_vec();
+            let t0 = Instant::now();
+            let chunk_size = v.len().div_ceil(8);
+            let mut out = Vec::with_capacity(8);
+            while !v.is_empty() {
+                let take = chunk_size.min(v.len());
+                out.push(v.drain(..take).collect::<Vec<_>>());
+            }
+            split_before.push(t0.elapsed().as_secs_f64() * 1e6);
+            sink = sink.wrapping_add(out.len());
+
+            let mut v = make_vec();
+            let t1 = Instant::now();
+            let chunk_size = v.len().div_ceil(8);
+            let mut out = Vec::with_capacity(8);
+            while !v.is_empty() {
+                let rem = v.len() % chunk_size;
+                let take = if rem == 0 { chunk_size } else { rem };
+                let start = v.len() - take;
+                out.push(v.split_off(start));
+            }
+            out.reverse();
+            split_after.push(t1.elapsed().as_secs_f64() * 1e6);
+            sink = sink.wrapping_add(out.len());
+        }
+
+        let ab = median(&mut actor_before);
+        let aa = median(&mut actor_after);
+        let vb = median(&mut veh_before);
+        let va = median(&mut veh_after);
+        let rb = median(&mut reserve_before);
+        let ra = median(&mut reserve_after);
+        let sb = median(&mut split_before);
+        let sa = median(&mut split_after);
+        eprintln!(
+            "[bench_1024p_cmp] slot_bytes={slot_len} sink={sink}\n  \
+             actor_gather: {ab:.1}us -> {aa:.1}us ({:.1}x)\n  \
+             veh_gather:   {vb:.1}us -> {va:.1}us ({:.1}x)\n  \
+             actor_resv:   {rb:.1}us -> {ra:.1}us ({:.1}x)\n  \
+             take_chunks:  {sb:.1}us -> {sa:.1}us ({:.1}x) (1024B elem)",
+            ab / aa.max(0.001),
+            vb / va.max(0.001),
+            rb / ra.max(0.001),
+            sb / sa.max(0.001),
+        );
     }
 }
 
