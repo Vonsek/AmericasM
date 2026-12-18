@@ -14965,6 +14965,12 @@ impl Server {
                                 ScriptValue::Float(f64::from(victim_pos[2])),
                             ],
                         );
+                        self.dispatch_baseevents_death(
+                            ack.victim_id,
+                            Some(client_id),
+                            ack.weapon_hash,
+                            victim_pos,
+                        );
                         self.flush_script_outputs(now);
                     }
                     // Re-read shooter bucket after `playerDied` hook + `flush_script_outputs` (B11).
@@ -15047,6 +15053,8 @@ impl Server {
                     );
                     return;
                 }
+                // A kill already announced this life (PvP path) is not a second FiveM death.
+                let first_report_this_life = last_death_gen != Some(life_gen);
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.last_self_death_report = Some(now);
                     c.last_death_life_gen = Some(c.life_generation);
@@ -15086,6 +15094,9 @@ impl Server {
                             ScriptValue::Float(f64::from(death_pos[2])),
                         ],
                     );
+                    if first_report_this_life {
+                        self.dispatch_baseevents_death(client_id, None, 0, death_pos);
+                    }
                     self.flush_script_outputs(now);
                 }
                 let _ = self.try_drop_weapon_on_death(client_id, life_gen, death_pos, now);
@@ -17566,6 +17577,55 @@ impl Server {
             // The death hook may still be on the stack. Its fallback must not run twice.
             self.script_revived_in_hook.insert(pid);
         }
+    }
+
+    /// FiveM `baseevents` for server scripts, with `source` = the victim:
+    /// `baseevents:onPlayerKilled(killerId, data)` for a kill by another player, otherwise
+    /// `baseevents:onPlayerDied(killerType = -1, { x, y, z })`. As in FiveM (where the client
+    /// sends them) they reach handlers registered with `RegisterNetEvent`.
+    fn dispatch_baseevents_death(
+        &mut self,
+        victim: PlayerId,
+        killer: Option<PlayerId>,
+        weapon_hash: u32,
+        pos: [f32; 3],
+    ) {
+        let coords = |p: [f32; 3]| {
+            ScriptValue::Array(p.iter().map(|v| ScriptValue::Float(f64::from(*v))).collect())
+        };
+        let (name, args) = match killer.filter(|k| *k != victim) {
+            Some(killer) => {
+                let killer_pos = self
+                    .clients
+                    .get(&killer)
+                    .filter(|c| c.has_state)
+                    .map_or(pos, |c| c.latest_state.pos);
+                let mut data = BTreeMap::new();
+                data.insert("killertype".to_owned(), ScriptValue::Int(1));
+                data.insert(
+                    "weaponhash".to_owned(),
+                    ScriptValue::Int(i64::from(weapon_hash)),
+                );
+                data.insert("killerinveh".to_owned(), ScriptValue::Bool(false));
+                data.insert("killervehseat".to_owned(), ScriptValue::Int(0));
+                data.insert("killervehname".to_owned(), ScriptValue::Str(String::new()));
+                data.insert("killerpos".to_owned(), coords(killer_pos));
+                (
+                    "baseevents:onPlayerKilled",
+                    vec![
+                        ScriptValue::Int(i64::from(killer.raw())),
+                        ScriptValue::Map(data),
+                    ],
+                )
+            }
+            None => (
+                "baseevents:onPlayerDied",
+                vec![ScriptValue::Int(-1), coords(pos)],
+            ),
+        };
+        let _ = self
+            .resource_mgr
+            .dispatch_server_hook(name, Some(victim), args);
     }
 
     fn trigger_server_respawn(&mut self, player_id: PlayerId, now: Instant) {
@@ -23806,6 +23866,90 @@ mod tests {
         assert!(
             matches!(pending.front(), Some(ReliableMsg::ResourceManifest(m)) if m.resource == "other")
         );
+    }
+
+    #[test]
+    fn deaths_reach_fivem_baseevents_handlers_with_the_victim_as_source() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm_baseevents_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let dir = root.join("be-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("resource.toml"),
+            "[resource]\nname = \"be-test\"\nversion = \"1.0.0\"\napi_version = 2\n\n[scripts]\nserver = [\"server.lua\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("server.lua"),
+            r#"
+-- FiveM scripts register both as net events (FiveM's baseevents sends them from the client).
+local died, killed = 0, 0
+RegisterNetEvent("baseevents:onPlayerDied", function(killerType, coords)
+    died = died + 1
+    GlobalState.died = died
+    GlobalState.died_src = tonumber(source)
+    GlobalState.died_type = killerType
+    GlobalState.died_z = coords[3]
+end)
+RegisterNetEvent("baseevents:onPlayerKilled")
+AddEventHandler("baseevents:onPlayerKilled", function(killerId, data)
+    killed = killed + 1
+    GlobalState.killed = killed
+    GlobalState.killed_src = tonumber(source)
+    GlobalState.killer = killerId
+    GlobalState.killed_weapon = data.weaponhash
+end)
+"#,
+        )
+        .unwrap();
+        let mut server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            asset_http_bind: None,
+            web_panel_bind: None,
+            resources_dir: root.clone(),
+            ensured_resources: vec!["be-test".to_owned()],
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        let (victim, _v) = review_connect(&mut server);
+        let (killer, _k) = review_connect(&mut server);
+        let int = |s: &Server, key: &str| match s.state_bags.get(BagTarget::Global, key) {
+            Some(BagValue::Int(n)) => Some(*n),
+            Some(BagValue::Float(f)) => Some(*f as i64),
+            _ => None,
+        };
+        // A fall: the game's own death report.
+        let now = Instant::now();
+        server.handle_client_reliable(
+            victim,
+            ReliableMsg::PlayerDied(PlayerDied {
+                player_id: victim,
+                killer_id: None,
+                weapon_hash: 0,
+                pos: [1.0, 2.0, 30.0],
+            }),
+            now,
+        );
+        server.flush_script_outputs(now);
+        assert_eq!(int(&server, "died"), Some(1));
+        assert_eq!(int(&server, "died_src"), Some(i64::from(victim.raw())));
+        assert_eq!(int(&server, "died_type"), Some(-1));
+        assert!(int(&server, "died_z").is_some());
+        assert_eq!(int(&server, "killed"), None);
+
+        server.dispatch_baseevents_death(victim, Some(killer), 0x1b06_d571, [1.0, 2.0, 30.0]);
+        server.flush_script_outputs(now);
+        assert_eq!(int(&server, "killed"), Some(1));
+        assert_eq!(int(&server, "killed_src"), Some(i64::from(victim.raw())));
+        assert_eq!(int(&server, "killer"), Some(i64::from(killer.raw())));
+        assert_eq!(int(&server, "killed_weapon"), Some(0x1b06_d571));
+        assert_eq!(int(&server, "died"), Some(1));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
