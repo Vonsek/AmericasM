@@ -284,7 +284,7 @@ What txAdmin does for FiveM is built into the web panel: players, kick and ban, 
 ## 11. Natives
 
 - The functions most scripts use (players, entities, vehicles, blips, controls, timers, KVP, hashes, markers) are built in. The full list with signatures is [AMERICASM_LUA_API.md](AMERICASM_LUA_API.md).
-- Converted resources also get 2,100+ named game natives on clients (`AbsolvePedFromWitnesses`, `WouldEntityBeOccluded`, ...). This game's natives differ from FiveM's, so natives that only exist in GTA V are missing. Their signatures are in `sdk/americasm_named_natives.lua`.
+- Converted resources also get 2,100+ named game natives on clients (`AbsolvePedFromWitnesses`, `WouldEntityBeOccluded`, ...). This game's natives differ from FiveM's, so natives that only exist in FiveM are missing. Their signatures are in `sdk/americasm_named_natives.lua`.
 - Out parameters are not passed. `local ok, coords = WaypointRecordingGetCoord(rec, i)` instead of passing a pointer.
 - Vector parameters take three numbers or one `vector3`.
 - A player's ped is that player's server id (`PlayerPedId()`, `GetPlayerPed(id)`), and a player's ped is also its own network id.

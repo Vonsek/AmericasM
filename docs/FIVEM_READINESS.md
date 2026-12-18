@@ -186,7 +186,7 @@ RAGE9 dresses player characters from wardrobe slots, not FiveM numbered componen
 
 | FiveM call | Changes |
 |---|---|
-| `SetPlayerModel(player, model)` | The character model. Pass the name (`"mp_m_freemode_01"`) or a `GetHashKey("name")` result. `mp_m_freemode_01` and `mp_f_freemode_01` map to the male and female player bases. A bare GTA V hash number has no RAGE9 model and is ignored with a warning. |
+| `SetPlayerModel(player, model)` | The character model. Pass the name (`"mp_m_freemode_01"`) or a `GetHashKey("name")` result. `mp_m_freemode_01` and `mp_f_freemode_01` map to the male and female player bases. A bare FiveM hash number has no RAGE9 model and is ignored with a warning. |
 | `SetPedComponentVariation(ped, component, drawable, ...)` | Component 2 hair, 4 pants, 6 shoes, 7 accessories, 11 top. Drawable `d` picks the slot's item `d + 1`. Other components (masks, bags, armour) have no slot and are ignored. |
 | `SetPedHeadOverlay(ped, overlay, index, ...)` | Overlay 1 beard, 2 eyebrows; index 255 removes it. |
 | `SetPedHairColor(ped, color, ...)` | Hair colour. |
