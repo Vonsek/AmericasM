@@ -62,6 +62,15 @@ const CONN_DEADLINE: Duration = Duration::from_secs(2);
 /// it, so a slow link can take as long as it needs while a stalled one is still dropped.
 const ASSET_IO_DEADLINE: Duration = Duration::from_secs(10);
 
+/// Largest request body a resource's `SetHttpHandler` gets (64 KiB).
+pub const MAX_SCRIPT_HTTP_BODY_BYTES: usize = 64 * 1024;
+
+/// How long a request may wait for its resource's `SetHttpHandler` answer before it gets 504.
+pub const SCRIPT_HTTP_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Paths the server answers itself; a resource of the same name gets no HTTP handler there.
+const RESERVED_HTTP_PREFIXES: &[&str] = &["asset", "resources", "manifest", "v1"];
+
 /// Chunk size used by the off-tick asset reader when streaming & hashing files (64 KiB).
 const ASSET_READ_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -447,6 +456,10 @@ enum ConnPhase {
         job_id: u64,
     },
     WritingResponse,
+    /// Handed to a resource's `SetHttpHandler`; answered by [`AssetHttpServer::answer_script_request`].
+    WaitingScript {
+        id: u64,
+    },
     StreamingAsset {
         file: File,
         remaining: u64,
@@ -508,6 +521,9 @@ pub struct AssetHttpServer {
     io_tx: SyncSender<AssetWorkerJob>,
     io_rx: Receiver<(u64, AssetWorkerResult)>,
     next_job_id: u64,
+    /// Requests for resources' `SetHttpHandler` functions, taken by the server each tick.
+    script_requests: Vec<americasm_scripting::HttpServerRequest>,
+    next_script_id: u64,
 }
 
 impl AssetHttpServer {
@@ -571,6 +587,8 @@ impl AssetHttpServer {
             io_tx,
             io_rx,
             next_job_id: 1,
+            script_requests: Vec::new(),
+            next_script_id: 1,
         })
     }
 
@@ -626,6 +644,35 @@ impl AssetHttpServer {
             None => None,
         };
         Ok(())
+    }
+
+    /// Requests for resources' `SetHttpHandler` functions that came in since the last call.
+    pub fn take_script_requests(&mut self) -> Vec<americasm_scripting::HttpServerRequest> {
+        std::mem::take(&mut self.script_requests)
+    }
+
+    /// Writes a resource's answer to request `id`; `false` when that request is gone (answered
+    /// already, timed out or disconnected).
+    pub fn answer_script_request(
+        &mut self,
+        id: u64,
+        status: u16,
+        headers: &[(String, String)],
+        body: &[u8],
+        now: Instant,
+    ) -> bool {
+        let Some(conn) = self
+            .pending
+            .iter_mut()
+            .find(|c| matches!(c.phase, ConnPhase::WaitingScript { id: waiting } if waiting == id))
+        else {
+            return false;
+        };
+        conn.resp_buf = build_script_response(status, headers, body);
+        conn.resp_written = 0;
+        conn.phase = ConnPhase::WritingResponse;
+        conn.deadline = now + ASSET_IO_DEADLINE;
+        true
     }
 
     pub fn pending_count(&self) -> usize {
@@ -740,9 +787,23 @@ impl AssetHttpServer {
         let mut idx = 0usize;
         while idx < self.pending.len() {
             if now >= self.pending[idx].deadline {
-                let _ = self.pending[idx].stream.shutdown(Shutdown::Both);
-                self.pending.swap_remove(idx);
-                continue;
+                if matches!(self.pending[idx].phase, ConnPhase::WaitingScript { .. }) {
+                    // The resource never answered: say so instead of dropping the connection.
+                    let conn = &mut self.pending[idx];
+                    conn.resp_buf = build_http_response(
+                        "504 Gateway Timeout",
+                        "text/plain",
+                        &[],
+                        b"the resource did not answer in time",
+                    );
+                    conn.resp_written = 0;
+                    conn.phase = ConnPhase::WritingResponse;
+                    conn.deadline = now + ASSET_IO_DEADLINE;
+                } else {
+                    let _ = self.pending[idx].stream.shutdown(Shutdown::Both);
+                    self.pending.swap_remove(idx);
+                    continue;
+                }
             }
 
             let mut done = false;
@@ -771,7 +832,10 @@ impl AssetHttpServer {
                                 && let Some(hdr_end) =
                                     conn.req_buf.windows(4).position(|w| w == b"\r\n\r\n")
                             {
-                                match inspect_public_body_framing(&conn.req_buf[..hdr_end]) {
+                                match inspect_public_body_framing(
+                                    &conn.req_buf[..hdr_end],
+                                    |path| script_resource(path, catalog).is_some(),
+                                ) {
                                     Ok(Some(content_len)) => {
                                         let total = hdr_end
                                             .saturating_add(4)
@@ -843,8 +907,15 @@ impl AssetHttpServer {
                             .as_ref()
                             .and_then(|card| route_connect_page(&conn.req_buf, card))
                     });
+                    let script = match page {
+                        Some(_) => None,
+                        None => script_request(&self.pending[idx].req_buf, conn.ip, catalog),
+                    };
                     let decision = match page {
                         Some(resp) => RouteDecision::Immediate(resp),
+                        None if script.is_some() => {
+                            RouteDecision::Script(script.expect("checked just above"))
+                        }
                         None if self.pending[idx].page_only => RouteDecision::Immediate(
                             build_http_response("404 Not Found", "text/plain", &[], b"not found"),
                         ),
@@ -860,6 +931,14 @@ impl AssetHttpServer {
                             self.pending[idx].resp_buf = resp;
                             self.pending[idx].resp_written = 0;
                             self.pending[idx].phase = ConnPhase::WritingResponse;
+                        }
+                        RouteDecision::Script(mut request) => {
+                            let id = self.next_script_id;
+                            self.next_script_id = self.next_script_id.wrapping_add(1).max(1);
+                            request.id = id;
+                            self.script_requests.push(request);
+                            self.pending[idx].phase = ConnPhase::WaitingScript { id };
+                            self.pending[idx].deadline = now + SCRIPT_HTTP_DEADLINE;
                         }
                         RouteDecision::PublicWhitelist {
                             method,
@@ -1102,6 +1181,8 @@ impl AssetHttpServer {
 
 enum RouteDecision {
     Immediate(Vec<u8>),
+    /// For a resource's `SetHttpHandler`.
+    Script(americasm_scripting::HttpServerRequest),
     PublicWhitelist {
         method: String,
         path: String,
@@ -1128,6 +1209,7 @@ fn is_public_whitelist_post_path(path: &str) -> bool {
 
 fn inspect_public_body_framing(
     header_bytes: &[u8],
+    is_script_path: impl Fn(&str) -> bool,
 ) -> Result<Option<usize>, (&'static str, &'static str)> {
     let Ok(hdrs) = std::str::from_utf8(header_bytes) else {
         return Err(("400 Bad Request", r#"{"error":"invalid UTF-8 headers"}"#));
@@ -1135,9 +1217,21 @@ fn inspect_public_body_framing(
     let mut first = hdrs.lines().next().unwrap_or("").split_whitespace();
     let method = first.next().unwrap_or("");
     let path = first.next().unwrap_or("").split('?').next().unwrap_or("");
-    if method != "POST" || !is_public_whitelist_post_path(path) {
+    let whitelist = method == "POST" && is_public_whitelist_post_path(path);
+    if !whitelist && !is_script_path(path) {
         return Ok(None);
     }
+    let (limit, too_large) = if whitelist {
+        (
+            MAX_PUBLIC_WHITELIST_BODY_BYTES,
+            r#"{"error":"whitelist request body exceeds 32 KiB limit"}"#,
+        )
+    } else {
+        (
+            MAX_SCRIPT_HTTP_BODY_BYTES,
+            r#"{"error":"request body exceeds 64 KiB limit"}"#,
+        )
+    };
     let mut seen_cl: Option<usize> = None;
     for line in hdrs.lines().skip(1) {
         let trimmed = line.trim_end_matches('\r');
@@ -1165,16 +1259,121 @@ fn inspect_public_body_framing(
                     r#"{"error":"invalid Content-Length header"}"#,
                 )
             })?;
-            if parsed > MAX_PUBLIC_WHITELIST_BODY_BYTES {
-                return Err((
-                    "413 Payload Too Large",
-                    r#"{"error":"whitelist request body exceeds 32 KiB limit"}"#,
-                ));
+            if parsed > limit {
+                return Err(("413 Payload Too Large", too_large));
             }
             seen_cl = Some(parsed);
         }
     }
     Ok(Some(seen_cl.unwrap_or(0)))
+}
+
+/// The running resource a request path names (`/<resource>/...`), if it is not one of the
+/// server's own paths.
+fn script_resource<'a>(path: &'a str, catalog: &ResourceCatalog) -> Option<&'a str> {
+    let name = path.strip_prefix('/')?.split('/').next()?;
+    if name.is_empty() || RESERVED_HTTP_PREFIXES.contains(&name) {
+        return None;
+    }
+    catalog.running().contains_key(name).then_some(name)
+}
+
+/// The request for a resource's `SetHttpHandler` when `req_buf` (headers and body) is under
+/// `/<resource>/`; the id is set by the caller.
+fn script_request(
+    req_buf: &[u8],
+    ip: IpAddr,
+    catalog: &ResourceCatalog,
+) -> Option<americasm_scripting::HttpServerRequest> {
+    let hdr_end = req_buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&req_buf[..hdr_end]).ok()?;
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next()?.split_whitespace();
+    let method = first.next()?;
+    let target = first.next()?;
+    let path_only = target.split('?').next().unwrap_or("");
+    let resource = script_resource(path_only, catalog)?;
+    let rest = &target[1 + resource.len()..];
+    let path = if rest.is_empty() || rest.starts_with('?') {
+        format!("/{rest}")
+    } else {
+        rest.to_owned()
+    };
+    let headers = lines
+        .filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            Some((k.trim().to_owned(), v.trim().to_owned()))
+        })
+        .collect();
+    let body = req_buf[hdr_end + 4..].to_vec();
+    Some(americasm_scripting::HttpServerRequest {
+        id: 0,
+        resource: resource.to_owned(),
+        method: method.to_owned(),
+        path,
+        headers,
+        address: ip.to_string(),
+        body,
+    })
+}
+
+/// A status line for a script's answer: `404 Not Found`, `418 Status`, ...
+fn script_status_line(code: u16) -> String {
+    let code = if (100..=599).contains(&code) { code } else { 500 };
+    let reason = match code {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Status",
+    };
+    format!("{code} {reason}")
+}
+
+/// A script's answer as an HTTP response. Headers the server sets itself (length, connection)
+/// and malformed ones are left out; `Content-Type` defaults to plain text.
+fn build_script_response(status: u16, headers: &[(String, String)], body: &[u8]) -> Vec<u8> {
+    const OWN: &[&str] = &[
+        "content-length",
+        "connection",
+        "transfer-encoding",
+        "x-content-type-options",
+        "content-type",
+    ];
+    let token = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    };
+    let clean = |s: &str| s.len() <= 4096 && !s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0);
+    let content_type = headers
+        .iter()
+        .find(|(k, v)| k.eq_ignore_ascii_case("content-type") && clean(v))
+        .map_or("text/plain; charset=utf-8", |(_, v)| v.as_str());
+    let extra: Vec<(&str, &str)> = headers
+        .iter()
+        .filter(|(k, v)| {
+            token(k) && clean(v) && !OWN.iter().any(|own| k.eq_ignore_ascii_case(own))
+        })
+        .take(32)
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    build_http_response(&script_status_line(status), content_type, &extra, body)
 }
 
 fn http_status_line(code: u16) -> &'static str {
@@ -1873,6 +2072,32 @@ fn build_http_response(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_script_answer_keeps_its_headers_but_never_the_servers_own_or_broken_ones() {
+        let headers = vec![
+            ("Content-Type".to_owned(), "application/json".to_owned()),
+            ("X-Ok".to_owned(), "1".to_owned()),
+            ("Content-Length".to_owned(), "999".to_owned()),
+            ("Connection".to_owned(), "keep-alive".to_owned()),
+            ("X-Split".to_owned(), "a\r\nSet-Cookie: evil=1".to_owned()),
+            ("Bad Name".to_owned(), "x".to_owned()),
+        ];
+        let resp = super::build_script_response(404, &headers, b"{}");
+        let text = String::from_utf8(resp).unwrap();
+        assert!(text.starts_with("HTTP/1.1 404 Not Found\r\n"), "{text}");
+        assert!(text.contains("Content-Type: application/json\r\n"));
+        assert!(text.contains("X-Ok: 1\r\n"));
+        assert!(text.contains("Content-Length: 2\r\n"));
+        assert!(!text.contains("999") && !text.contains("keep-alive"));
+        assert!(!text.contains("evil") && !text.contains("Bad Name"));
+        assert!(text.ends_with("\r\n\r\n{}"));
+        // No Content-Type from the script: plain text; a status out of range: 500.
+        let text = String::from_utf8(super::build_script_response(0, &[], b"x")).unwrap();
+        assert!(text.starts_with("HTTP/1.1 500 Internal Server Error\r\n"), "{text}");
+        assert!(text.contains("Content-Type: text/plain; charset=utf-8\r\n"));
+        assert_eq!(super::script_status_line(418), "418 Status");
+    }
 
     #[test]
     fn an_unchanged_asset_is_not_hashed_again_and_a_changed_one_is() {

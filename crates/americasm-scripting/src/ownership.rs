@@ -33,6 +33,19 @@ pub enum OwnedKind {
     EphemeralAce { principal: String, object: String },
     EphemeralPrincipal { child: String, parent: String },
     VfsMount(String),
+    // Client kinds (4.0 E7). A client module that creates one of these registers it, so
+    // stopping the resource disposes it in the one dispose loop.
+    Camera(u32),
+    Prompt(String),
+    ScriptAudio(String),
+    Radio(String),
+    HudWidget(String),
+    Dui(String),
+    DrawLoop(String),
+    ScriptBlip(u32),
+    Notification(u32),
+    PaletteEntry(String),
+    LocalKeybind(String),
 }
 
 /// Deterministic report returned by [`ResourceOwnershipRegistry::dispose_resource`].
@@ -270,5 +283,52 @@ impl ResourceOwnershipRegistry {
     /// Returns total active handles across all resources.
     pub fn total_handles(&self) -> usize {
         self.entries.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn every_kind() -> Vec<OwnedKind> {
+        vec![
+            OwnedKind::Command("c".into()),
+            OwnedKind::Blip(1),
+            OwnedKind::NuiFrame("f".into()),
+            OwnedKind::NuiFocusLease,
+            OwnedKind::VfsMount("v".into()),
+            OwnedKind::Camera(1),
+            OwnedKind::Prompt("p".into()),
+            OwnedKind::ScriptAudio("a".into()),
+            OwnedKind::Radio("r".into()),
+            OwnedKind::HudWidget("h".into()),
+            OwnedKind::Dui("d".into()),
+            OwnedKind::DrawLoop("l".into()),
+            OwnedKind::ScriptBlip(2),
+            OwnedKind::Notification(3),
+            OwnedKind::PaletteEntry("e".into()),
+            OwnedKind::LocalKeybind("k".into()),
+        ]
+    }
+
+    /// Leak test (E7): start and stop a resource 50 times; the ledger returns to zero and NUI
+    /// focus is free every time, and a neighbouring resource is never touched.
+    #[test]
+    fn start_stop_50_times_leaves_no_handles_and_no_focus() {
+        let mut reg = ResourceOwnershipRegistry::new();
+        reg.register("neighbour", OwnedKind::Camera(9));
+        for _ in 0..50 {
+            for kind in every_kind() {
+                reg.register("res", kind);
+            }
+            assert_eq!(reg.count_for("res"), every_kind().len());
+            let report = reg.dispose_resource("res");
+            assert_eq!(report.total_disposed(), every_kind().len());
+            assert!(report.released_nui_focus);
+            assert_eq!(reg.count_for("res"), 0);
+            assert_eq!(reg.nui_focus_owner(), None);
+            assert_eq!(reg.total_handles(), 1);
+        }
+        assert_eq!(reg.count_for("neighbour"), 1);
     }
 }

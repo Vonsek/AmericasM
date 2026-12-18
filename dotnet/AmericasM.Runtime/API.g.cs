@@ -100,6 +100,10 @@ public static class ServerNatives
     /// <summary>The network ids of every car the script side knows about: on a client the cars in its snapshot, on the server every world car.</summary>
     public static object? GetKnownVehicles() => Natives.Call<object>("GetKnownVehicles");
 
+    /// <summary>Returns the value of a script limit by name (for example `event_payload`, `runaway_server`, `memory_hard`), or nil for an unknown name. The full list is docs/LIMITS.md.</summary>
+    /// <param name="name">Limit name from docs/LIMITS.md.</param>
+    public static long? GetLimit(string name) => Natives.Call<long?>("GetLimit", name);
+
     /// <summary>Returns how many identifiers `GetPlayerIdentifiers` lists for a connected player (0 when unknown).</summary>
     /// <param name="playerId">Connected player ID (`1..=65535`); a numeric string is accepted.</param>
     public static long GetNumPlayerIdentifiers(long playerId) => Natives.Call<long>("GetNumPlayerIdentifiers", playerId)!;
@@ -128,12 +132,12 @@ public static class ServerNatives
     /// <param name="source">Player server id.</param>
     public static double? GetPlayerGameVolume(long source) => Natives.Call<double?>("GetPlayerGameVolume", source);
 
-    /// <summary>Returns a connected player's first identifier of one type, whole (`discord:123...`), or nil. Types: `cta`, `discord`, `steam`, `github`, `sso`, `ip`; `license`/`license2` give the `cta:` identity under that name.</summary>
+    /// <summary>Returns a connected player's first identifier of one type, whole (`steam:1100001...`), or nil when the player has none of that type. Types: `cta`, `steam`, `discord`, `github`, `sso`, `ip`, with or without the colon; `license`/`license2` give the `cta:` identity under that name, so `GetPlayerIdentifierByType(source, 'license')` works in `playerJoining`.</summary>
     /// <param name="playerId">Connected player ID (`1..=65535`); a numeric string is accepted.</param>
     /// <param name="type">Identifier type, without the colon (case ignored).</param>
     public static string? GetPlayerIdentifierByType(long playerId, string type) => Natives.Call<string>("GetPlayerIdentifierByType", playerId, type);
 
-    /// <summary>Returns an array of every identifier of a connected player, each `type:value`: the primary `cta:&lt;hex&gt;` Ed25519 identity, then any verified federated tokens (`discord:...`, `steam:...`, `github:...`, `sso:...`), then `ip:&lt;address&gt;` when the server sets `script_player_ips = true`. Players have identifiers from `playerJoining` on; in `playerConnecting` the `cta:` identity is the handler's second argument.</summary>
+    /// <summary>Returns an array of every identifier of a connected player, each `type:value`, always in this order: the `cta:&lt;hex&gt;` Ed25519 identity, `steam:&lt;hex SteamID64&gt;` (when the server has a `steam_webApiKey` and checked the player's Steam login), `discord:&lt;user id&gt;` (the account logged in to the player's Discord app, when it is running), other verified types (`github:`, `sso:`), and `ip:&lt;address&gt;` last when the server sets `script_player_ips = true`. Missing ones are left out, none twice. `cta:` (and `ip:`) are there from `playerJoining` on; `steam:` and `discord:` come a few seconds later, once checked, and are gone with the session. In `playerConnecting` the `cta:` identity is the handler's second argument. The same list in Lua and JavaScript.</summary>
     /// <param name="playerId">Connected player ID (`1..=65535`); a numeric string is accepted.</param>
     public static object? GetPlayerIdentifiers(long playerId) => Natives.Call<object>("GetPlayerIdentifiers", playerId);
 

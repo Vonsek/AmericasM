@@ -35,6 +35,10 @@ Environment variables read once when `americasm.asi` attaches:
 | `AMERICASM_PAUSE_MOUSE=0` | on | Turns off the mouse on the pause menu's entry list. |
 | `AMERICASM_PAUSE_MOUSE_ROWS=n` | 2 when trimmed, else 6 | How many entries the pause menu mouse maps (1 to 16). |
 
+### Steam status
+
+While multiplayer runs, Steam shows the player as in game in "Source SDK Base 2006" (Steam app 215, a free tool every Steam account has), so Steam friends see they are playing. The client loads the installed Steam client's own `steamclient64.dll` (found through the registry), so nothing from Steam is shipped, and it works on a background thread: when Steam is closed it looks again every 30 seconds, and if Steam is missing or anything fails it writes one `steam_presence` line to the client log and the game carries on. The status ends when the client quits. It stays off when the process already runs as a Steam app or Steam started it. Set the environment variable `AMERICASM_STEAM_PRESENCE=0` (or `off`) before starting the game to turn it off.
+
 ### Runtime signature profile (`americasm-signatures.toml`)
 
 The root [americasm-signatures.toml](../americasm-signatures.toml) lists 56 masked x86-64 AOB patterns using generic symbol names and `??` wildcards for rel32/disp32 operands. `americasm-aob::SignatureProfile::from_toml_file` parses the profile and validates every pattern before scanning.

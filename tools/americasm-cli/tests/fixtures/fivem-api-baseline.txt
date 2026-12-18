@@ -284,6 +284,7 @@ SetDuiUrl
 SetEntityOrphanMode
 SetEntityRoutingBucket
 SetGameType
+SetHttpHandler
 SetKeyMappingHideResources
 SetManualShutdownLoadingScreenNui
 SetMapName

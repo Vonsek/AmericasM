@@ -269,6 +269,7 @@ dependencies = [
  "americasm-resources",
  "serde_json",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -292,6 +293,7 @@ dependencies = [
  "mlua",
  "rusqlite",
  "rustls",
+ "serde_json",
  "sha2",
  "tracing",
  "tracing-subscriber",

@@ -386,6 +386,10 @@ webapi_info = true
 webapi_players = true
 webapi_dynamic = true
 # webapi_players_token = "a-long-random-string"
+# Steam identifiers for scripts (GetPlayerIdentifiers), optional. The key stays on the server:
+# players and scripts never see it (server.cfg: setr steam_webApiKey "KEY_HERE"). Discord
+# identifiers need no setup: they come from the player's Discord app.
+# steam_web_api_key = "KEY_HERE"
 # PNG (64 KiB at most, 96x96 works best) sent in /info.json as Base64.
 # server_icon = "icon.png"
 
@@ -1471,10 +1475,10 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 /// Minimum allowed `[scripting] watchdog_hard_us` value in `server.toml` (2 ms).
-pub const MIN_WATCHDOG_HARD_US: u64 = americasm_script_lua::sandbox::DEFAULT_HARD_BUDGET_US;
+pub const MIN_WATCHDOG_HARD_US: u64 = americasm_script_lua::sandbox::MIN_HARD_BUDGET_US;
 
-/// Maximum allowed `[scripting] watchdog_hard_us` value in `server.toml` (20 ms).
-pub const MAX_WATCHDOG_HARD_US: u64 = 20_000;
+/// Maximum allowed `[scripting] watchdog_hard_us` value in `server.toml` (60 s).
+pub const MAX_WATCHDOG_HARD_US: u64 = 60_000_000;
 
 pub(crate) const KNOWN_CHARACTERS_KEYS: &[&str] = &["game_characters", "locked_groups"];
 
@@ -1635,6 +1639,7 @@ pub(crate) const KNOWN_SERVER_TOML_KEYS: &[&str] = &[
     "require_signed_resources",
     "resource_signing_pubkeys",
     "script_player_ips",
+    "steam_web_api_key",
     "masterlist_v2_enabled",
     "masterlist_v2",
     "masterlist_region",
@@ -2851,6 +2856,10 @@ pub struct ServerConfig {
     /// List each player's `ip:<address>` in server Lua `GetPlayerIdentifiers` (default `false`:
     /// player addresses stay out of scripts).
     pub script_player_ips: bool,
+    /// Steam Web API key (`steam_web_api_key`, server.cfg `setr steam_webApiKey`): with it the
+    /// server checks the Steam login ticket a player's game sends and lists `steam:<hex>` in
+    /// `GetPlayerIdentifiers`. Server only: never replicated or readable by scripts.
+    pub steam_web_api_key: Option<String>,
     /// Trusted Ed25519 64-hex public keys allowed to sign resources when `require_signed_resources = true`.
     pub resource_signing_pubkeys: Vec<String>,
     /// Enable Masterlist v2 `SignedServerHeartbeat` emission when `masterlist_url` is configured.
@@ -2878,8 +2887,8 @@ pub struct ServerConfig {
     /// `character.group.<name>` (default none).
     pub locked_character_groups: Vec<americasm_proto::ped_catalog::PedGroup>,
     /// Lua sandbox limits (memory, CPU watchdog) for every server resource. `[scripting]
-    /// watchdog_hard_us` in `server.toml` sets `hard_budget_us` (default 2000, valid range
-    /// 2000..=20000); embedders and behaviour tests on shared CI machines may still override
+    /// watchdog_hard_us` in `server.toml` sets `hard_budget_us` (default 5000000, valid range
+    /// 2000..=60000000); embedders and behaviour tests on shared CI machines may still override
     /// `lua_sandbox` directly.
     pub lua_sandbox: americasm_script_lua::sandbox::LuaSandboxConfig,
 }
@@ -2947,6 +2956,10 @@ impl fmt::Debug for ServerConfig {
             .field(
                 "admin_api_token",
                 &self.admin_api_token.as_ref().map(|_| "***"),
+            )
+            .field(
+                "steam_web_api_key",
+                &self.steam_web_api_key.as_ref().map(|_| "***"),
             )
             .field(
                 "webpanel_delegation_token",
@@ -3064,6 +3077,7 @@ impl Default for ServerConfig {
             anticheat: AntiCheatConfig::default(),
             require_signed_resources: false,
             script_player_ips: false,
+            steam_web_api_key: None,
             resource_signing_pubkeys: Vec::new(),
             masterlist_v2_enabled: false,
             masterlist_region: "US".to_owned(),
@@ -3880,6 +3894,10 @@ impl ServerConfig {
                         cfg.script_player_ips = b;
                     }
                 }
+                "steam_web_api_key" => {
+                    cfg.steam_web_api_key =
+                        Some(unquoted.trim().to_owned()).filter(|k| !k.is_empty());
+                }
                 "masterlist_v2_enabled" | "masterlist_v2" => {
                     if let Some(b) = parse_bool(unquoted) {
                         cfg.masterlist_v2_enabled = b;
@@ -4027,6 +4045,41 @@ impl ServerConfig {
     }
 
     /// Clamps configurable numeric fields to safe bounds.
+    /// Reads the Steam key from `AMERICASM_STEAM_WEB_API_KEY` when the config leaves it out, drops
+    /// a key that cannot be right (with a warning), and tells players' games which identifiers
+    /// this server lists: `identity_steam = true` (with a key) and always
+    /// `identity_discord = app:<built-in application id>` as replicated convars. The key itself
+    /// stays here.
+    pub fn prepare_identity_checks(&mut self) {
+        let env = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+        if self.steam_web_api_key.is_none() {
+            self.steam_web_api_key = env("AMERICASM_STEAM_WEB_API_KEY");
+        }
+        use crate::identity::{CONVAR_DISCORD, CONVAR_STEAM, DISCORD_APP_ID, is_steam_web_api_key};
+        match self.steam_web_api_key.as_deref() {
+            None => tracing::info!(
+                "Steam identifiers are off: add setr steam_webApiKey \"KEY_HERE\" to server.cfg (or steam_web_api_key in server.toml) to list players' steam: identifiers"
+            ),
+            Some(key) if !is_steam_web_api_key(key) => {
+                tracing::warn!(
+                    "steam_webApiKey does not look like a Steam Web API key (32 hexadecimal characters); Steam identifiers are off"
+                );
+                self.steam_web_api_key = None;
+            }
+            Some(_) => {
+                self.replicated_convars
+                    .insert(CONVAR_STEAM.to_owned(), "true".to_owned());
+            }
+        }
+        self.replicated_convars
+            .insert(CONVAR_DISCORD.to_owned(), format!("app:{DISCORD_APP_ID}"));
+    }
+
     pub fn sanitize(&mut self) {
         self.max_players = self.max_players.clamp(1, MAX_ALLOWED_PLAYERS);
         self.tick_rate_hz = self.tick_rate_hz.clamp(5, 120);
@@ -5443,5 +5496,32 @@ sv_privacy_join_epoch 7
             .expect_err("missing '=' must fail");
         assert_eq!(missing_eq.line, 2);
         assert_eq!(missing_eq.column, 1);
+    }
+
+    #[test]
+    fn identity_checks_always_list_discord_and_steam_only_with_a_key() {
+        let mut cfg = ServerConfig {
+            steam_web_api_key: Some("not-a-key".to_owned()),
+            ..ServerConfig::default()
+        };
+        cfg.prepare_identity_checks();
+        assert_eq!(
+            cfg.replicated_convars.get("identity_discord").map(String::as_str),
+            Some("app:1582400241007726684")
+        );
+        assert!(cfg.steam_web_api_key.is_none());
+        assert!(!cfg.replicated_convars.contains_key("identity_steam"));
+
+        let mut cfg = ServerConfig {
+            steam_web_api_key: Some("0123456789ABCDEF0123456789abcdef".to_owned()),
+            ..ServerConfig::default()
+        };
+        cfg.prepare_identity_checks();
+        assert_eq!(
+            cfg.replicated_convars.get("identity_steam").map(String::as_str),
+            Some("true")
+        );
+        // The key itself is never replicated.
+        assert!(!cfg.replicated_convars.values().any(|v| v.contains("0123456789ABCDEF")));
     }
 }

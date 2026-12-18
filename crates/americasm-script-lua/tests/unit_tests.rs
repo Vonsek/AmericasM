@@ -35,6 +35,14 @@ fn make_resource(label: &str, name: &str, server_lua: &str) -> (PathBuf, Resourc
 /// The sandbox defaults with a roomy watchdog, for tests that check behaviour rather than
 /// timing: the 2 ms default trips on a busy shared CI machine. Tests of the watchdog itself
 /// keep the real budget.
+/// The pre-4.0 2 ms hard budget, so runaway-loop tests stay fast in debug builds.
+fn fast_dog() -> LuaSandboxConfig {
+    LuaSandboxConfig {
+        hard_budget_us: 2_000,
+        ..LuaSandboxConfig::default()
+    }
+}
+
 fn roomy_config() -> LuaSandboxConfig {
     LuaSandboxConfig {
         hard_budget_us: 200_000,
@@ -770,9 +778,9 @@ RegisterNetEvent("pat:test", function()
     end)
     GlobalState.bt_blocked = not ok_bt
 
-    -- Oversized pattern (>128 bytes) -> blocked immediately!
+    -- Oversized pattern (>1024 bytes) -> blocked immediately!
     local ok_len = pcall(function()
-        return string.gsub("hello world", string.rep("a", 200), "x")
+        return string.gsub("hello world", string.rep("a", 2000), "x")
     end)
     GlobalState.len_blocked = not ok_len
 
@@ -1562,7 +1570,7 @@ end)
     );
 
     let host = InMemoryHostApi::new();
-    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, fast_dog());
     rt.load_resource(&bundle, &host).unwrap();
 
     // 40ms elapsed: nothing fired yet.
@@ -1668,7 +1676,7 @@ end)
     );
 
     let host = InMemoryHostApi::new();
-    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, fast_dog());
     rt.load_resource(&bundle_good, &host).unwrap();
     rt.load_resource(&bundle_bad, &host).unwrap();
 
@@ -1926,7 +1934,7 @@ GlobalState.gsub_blocked = (not ok_gsub and string.find(tostring(err_gsub), "exc
     );
 
     let host = InMemoryHostApi::new();
-    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, fast_dog());
     rt.load_resource(&bundle, &host).unwrap();
 
     assert_eq!(
@@ -2077,7 +2085,7 @@ end)
         .unwrap();
     assert_eq!((pre1, pre2), (1, 2));
 
-    let mut brt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    let mut brt = LuaScriptRuntime::new(ScriptSide::Server, fast_dog());
     brt.load_resource(&bbundle, &bhost).unwrap();
     brt.dispatch_event(
         &ScriptEvent {
@@ -2131,7 +2139,7 @@ end)
 "#,
     );
     let ehost = InMemoryHostApi::new();
-    let mut ert = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    let mut ert = LuaScriptRuntime::new(ScriptSide::Server, fast_dog());
     ert.load_resource(&ebundle_a, &ehost).unwrap();
     ert.load_resource(&ebundle_b, &ehost).unwrap();
     let ev = ScriptEvent {
@@ -2170,7 +2178,7 @@ end)
 "#,
     );
     let xhost = InMemoryHostApi::new();
-    let mut xrt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    let mut xrt = LuaScriptRuntime::new(ScriptSide::Server, fast_dog());
     xrt.load_resource(&xbundle_callee, &xhost).unwrap();
     xrt.load_resource(&xbundle_caller, &xhost).unwrap();
 
@@ -2232,9 +2240,9 @@ end)
 GlobalState.gsub_fn_blocked = (not ok_gsub_fn)
 GlobalState.gsub_tbl_blocked = (not ok_gsub_tbl)
 
--- 4. Pattern ReDoS guards: haystack > 4096, > 1 wildcard quantifier, consecutive quantifiers, > 4 captures!
+-- 4. Pattern ReDoS guards: haystack > 65536, > 1 wildcard quantifier, consecutive quantifiers, > 4 captures!
 local ok_big_hay = pcall(function()
-    return string.find(string.rep("a", 5000), "a+")
+    return string.find(string.rep("a", 70000), "a+")
 end)
 local ok_multi_wild = pcall(function()
     return string.match("hello world test", ".*world.*")
@@ -2305,7 +2313,7 @@ end
 "#,
     );
     let host = InMemoryHostApi::new();
-    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, fast_dog());
     rt.load_resource(&bundle, &host).unwrap();
 
     let started = std::time::Instant::now();
@@ -2342,7 +2350,7 @@ GlobalState.ev_cap_ok = (not ok_129th_ev)
 "#,
     );
     let chost = InMemoryHostApi::new();
-    let mut crt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    let mut crt = LuaScriptRuntime::new(ScriptSide::Server, fast_dog());
     crt.load_resource(&cbundle, &chost).unwrap();
     assert_eq!(
         chost.get_state_bag(BagTarget::Global, "tick_cap_ok"),
@@ -4138,7 +4146,7 @@ assert(DropPlayer(0, "invalid") == false)
     .unwrap();
 
     let host = InMemoryHostApi::new();
-    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, fast_dog());
     let bundle = ResourceBundle::load_from_dir(&admin_dir).unwrap();
     rt.load_resource(&bundle, &host).unwrap();
     let ops = host.drain_world_ops();
@@ -4627,10 +4635,10 @@ fn pattern_guard_bounds_polynomial_backtracking_but_keeps_bundled_patterns() {
         r#"
 local function rejected(s, p) return not pcall(string.find, s, p) end
 -- n^3 / n^4 C-level backtracking (no hook fires inside the matcher) must be refused.
-GlobalState.two_q_rejected = rejected(string.rep("a", 1000), "a*.a*b")
-GlobalState.three_q_rejected = rejected(string.rep("a", 100), "a*.a*.a*b")
-GlobalState.gmatch_rejected = not pcall(string.gmatch, string.rep("a", 1000), "a*.a*b")
-GlobalState.gsub_rejected = not pcall(string.gsub, string.rep("a", 1000), "a*.a*b", "")
+GlobalState.two_q_rejected = rejected(string.rep("a", 2000), "a*.a*b")
+GlobalState.three_q_rejected = rejected(string.rep("a", 400), "a*.a*.a*b")
+GlobalState.gmatch_rejected = not pcall(string.gmatch, string.rep("a", 2000), "a*.a*b")
+GlobalState.gsub_rejected = not pcall(string.gsub, string.rep("a", 2000), "a*.a*b", "")
 -- Patterns used by the bundled resources keep working on the largest allowed input.
 local big = string.rep("ab ", 1365) -- 4095 bytes of ordinary text
 local ok = true
@@ -5006,7 +5014,7 @@ fn watchdog_meters_every_thread_after_coroutines_are_created() {
     ] {
         let (dir, bundle) = make_resource(tag, tag, &src);
         let host = InMemoryHostApi::new();
-        let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+        let mut rt = LuaScriptRuntime::new(ScriptSide::Server, fast_dog());
         rt.load_resource(&bundle, &host).unwrap();
         let t = std::time::Instant::now();
         let res = rt.tick(16, &host);
@@ -8121,7 +8129,7 @@ RegisterServerCallback("loop:exports", function(_src)
 end)
 "#,
     );
-    let mut rt2 = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    let mut rt2 = LuaScriptRuntime::new(ScriptSide::Server, fast_dog());
     rt2.load_resource(&callee_bundle, &host).unwrap();
     rt2.load_resource(&caller_bundle, &host).unwrap();
 

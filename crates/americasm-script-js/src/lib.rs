@@ -41,12 +41,14 @@ pub struct JsScriptRuntime {
     vms: BTreeMap<String, JsResourceVm>,
     metrics: BTreeMap<String, ResourceMetrics>,
     typed_events: TypedEventRegistry,
+    canceled_any: bool,
 }
 
 impl JsScriptRuntime {
     pub fn new(side: ScriptSide, config: JsSandboxConfig) -> Self {
         Self {
             side,
+            canceled_any: false,
             config,
             vms: BTreeMap::new(),
             metrics: BTreeMap::new(),
@@ -188,6 +190,19 @@ impl JsScriptRuntime {
         self.dispatch_to(Some(resource), ev, host, None)
     }
 
+    /// Dispatches `ev` to every JS resource and returns `true` when a handler called
+    /// `CancelEvent()` (FiveM parity, used to veto `onResourceStarting`).
+    pub fn dispatch_event_cancellable(
+        &mut self,
+        ev: &ScriptEvent,
+        host: &dyn ScriptHostApi,
+        bridge: Option<&mut dyn ExportBridge>,
+    ) -> Result<bool, ScriptError> {
+        self.canceled_any = false;
+        self.dispatch_to(None, ev, host, bridge)?;
+        Ok(std::mem::take(&mut self.canceled_any))
+    }
+
     fn dispatch_to(
         &mut self,
         target: Option<&str>,
@@ -278,6 +293,7 @@ impl JsScriptRuntime {
             };
 
             let start = Instant::now();
+            vm.event_canceled = false;
             for func in handlers {
                 if let Err(e) = vm.call_func(&func, js_args.clone(), host, &mut bridge) {
                     first_err.get_or_insert(e);
@@ -289,6 +305,9 @@ impl JsScriptRuntime {
                     first_err.get_or_insert(e);
                     break;
                 }
+            }
+            if vm.event_canceled {
+                self.canceled_any = true;
             }
             let elapsed_us = start.elapsed().as_micros() as u64;
             if let Some(m) = self.metrics.get_mut(&rname) {
@@ -680,6 +699,26 @@ mod tests {
     }
 
     #[test]
+    fn cancel_event_is_reported_to_the_dispatcher() {
+        let script = r#"
+            AddEventHandler("starting", function(name) { if (name === "bad") { CancelEvent(); } });
+            AddEventHandler("check", function() { if (WasEventCanceled()) { print("stale"); } });
+        "#;
+        let (root, bundle) = make_temp_js_resource("js_cancel", script);
+        let host = InMemoryHostApi::new();
+        let mut rt = JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default());
+        rt.load_resource(&bundle, &host).unwrap();
+        let ev = |arg: &str| ScriptEvent {
+            name: "starting".to_owned(),
+            source: None,
+            args: vec![ScriptValue::Str(arg.to_owned())],
+        };
+        assert!(rt.dispatch_event_cancellable(&ev("bad"), &host, None).unwrap());
+        assert!(!rt.dispatch_event_cancellable(&ev("good"), &host, None).unwrap());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn js_step_budget_bounds_cpu_for_large_live_values() {
         // A 4 MiB string and a ~160k-node nested array stay live. Reading them, scanning them
         // and popping scopes next to them must not cost O(size) per interpreter step.
@@ -694,7 +733,11 @@ mod tests {
         "#;
         let (root, bundle) = make_temp_js_resource("js_cpu_bound", script);
         let host = InMemoryHostApi::new();
-        let mut rt = JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default());
+        let cfg = JsSandboxConfig {
+            step_budget: 100_000,
+            ..JsSandboxConfig::default()
+        };
+        let mut rt = JsScriptRuntime::new(ScriptSide::Server, cfg);
         rt.load_resource(&bundle, &host).unwrap();
         for name in ["spin:read", "spin:len", "spin:scope"] {
             let start = Instant::now();

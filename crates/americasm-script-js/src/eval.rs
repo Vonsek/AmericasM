@@ -50,16 +50,16 @@ pub struct JsSandboxConfig {
     pub step_budget: u64,
     /// Soft time budget in microseconds reported in watchdog errors.
     pub hard_budget_us: u64,
-    /// Hard memory ceiling per VM in bytes (default `16 MiB`).
+    /// Hard memory ceiling per VM in bytes (default `256 MiB`).
     pub max_memory_bytes: usize,
 }
 
 impl Default for JsSandboxConfig {
     fn default() -> Self {
         Self {
-            step_budget: 100_000,
-            hard_budget_us: 2_000,
-            max_memory_bytes: 16 * 1024 * 1024,
+            step_budget: 20_000_000,
+            hard_budget_us: 5_000_000,
+            max_memory_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -277,6 +277,8 @@ pub struct JsResourceVm {
     pub net_events: BTreeMap<String, Vec<JsFunc>>,
     pub typed_net_events: BTreeMap<String, Vec<JsFunc>>,
     pub local_events: BTreeMap<String, Vec<JsFunc>>,
+    /// Set by `CancelEvent()`; the runtime clears it before each event and reads it after.
+    pub event_canceled: bool,
     pub exports: BTreeMap<String, JsFunc>,
     pub typed_events: TypedEventsManifest,
     steps_used: u64,
@@ -320,6 +322,7 @@ impl JsResourceVm {
             net_events: BTreeMap::new(),
             typed_net_events: BTreeMap::new(),
             local_events: BTreeMap::new(),
+            event_canceled: false,
             exports: BTreeMap::new(),
             typed_events: TypedEventsManifest::default(),
             steps_used: 0,
@@ -1420,6 +1423,11 @@ impl JsResourceVm {
                     return Ok(self.builtin_clear_timer(&args));
                 }
                 "GetCurrentResourceName" => return Ok(JsValue::Str(self.resource.as_str().into())),
+                "CancelEvent" => {
+                    self.event_canceled = true;
+                    return Ok(JsValue::Null);
+                }
+                "WasEventCanceled" => return Ok(JsValue::Bool(self.event_canceled)),
                 "RegisterNetEvent" => return self.builtin_register_event(args, true),
                 "SetNetEventRateLimit" => {
                     return self.builtin_set_net_event_rate_limit(args, host);
@@ -1438,6 +1446,12 @@ impl JsResourceVm {
                     return self.builtin_trigger_typed_server_event(args, host);
                 }
                 "exports" => return self.builtin_register_export(args),
+                "GetPlayerIdentifiers"
+                | "GetNumPlayerIdentifiers"
+                | "GetPlayerIdentifier"
+                | "GetPlayerIdentifierByType" => {
+                    return self.builtin_player_identifiers(name, &args, host);
+                }
                 // ConVars API
                 "GetConvar" => return self.builtin_get_convar(args, host),
                 "GetConvarInt" => return self.builtin_get_convar_int(args, host),
@@ -2023,6 +2037,58 @@ impl JsResourceVm {
         }
         self.exports.insert(name.to_string(), func.clone());
         Ok(JsValue::Null)
+    }
+
+    /// `GetPlayerIdentifiers(src)`, `GetNumPlayerIdentifiers(src)`, `GetPlayerIdentifier(src, i)`
+    /// (from 0) and `GetPlayerIdentifierByType(src, type)`, all from the one list the Lua
+    /// runtime uses too. `src` may be a number or a string of one.
+    fn builtin_player_identifiers(
+        &mut self,
+        name: &str,
+        args: &[JsValue],
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        let whole = |v: Option<&JsValue>| -> Option<i64> {
+            match v? {
+                JsValue::Int(n) => Some(*n),
+                JsValue::Float(f) if f.is_finite() && f.fract() == 0.0 && f.abs() < 9.0e15 => {
+                    Some(*f as i64)
+                }
+                JsValue::Str(s) => s.trim().parse().ok(),
+                _ => None,
+            }
+        };
+        let player = whole(args.first())
+            .and_then(|n| u16::try_from(n).ok())
+            .map(PlayerId);
+        let ids = player.map_or_else(Vec::new, |p| host.player_identifier_list(p));
+        let out = match name {
+            "GetNumPlayerIdentifiers" => JsValue::Int(ids.len() as i64),
+            "GetPlayerIdentifier" => {
+                let index = match args.get(1) {
+                    None | Some(JsValue::Null) => Some(0),
+                    v => whole(v),
+                };
+                index
+                    .and_then(|i| usize::try_from(i).ok())
+                    .and_then(|i| ids.get(i))
+                    .map_or(JsValue::Null, |id| JsValue::Str(id.as_str().into()))
+            }
+            "GetPlayerIdentifierByType" => match args.get(1) {
+                Some(JsValue::Str(kind)) => {
+                    americasm_scripting::identifiers::identifier_by_type(&ids, kind)
+                        .map_or(JsValue::Null, |id| JsValue::Str(id.into()))
+                }
+                _ => JsValue::Null,
+            },
+            _ => {
+                self.charge_alloc(ids.iter().map(String::len).sum())?;
+                JsValue::Array(Arc::new(
+                    ids.into_iter().map(|id| JsValue::Str(id.into())).collect(),
+                ))
+            }
+        };
+        Ok(out)
     }
 
     fn builtin_get_convar(

@@ -85,6 +85,7 @@ const CFG_NAME_ALIASES: &[(&str, &str)] = &[
     ("sv_maxclients", "max_players"),
     ("endpoint_add_udp", "bind"),
     ("sv_whitelist", "whitelist_only"),
+    ("steam_webapikey", "steam_web_api_key"),
 ];
 
 /// Settings `set <name> <value>` changes too, instead of storing a convar: the whitelist switch,
@@ -102,6 +103,8 @@ pub fn set_changes_setting(name: &str) -> bool {
         "sv_privacy",
         "sv_privacy_player",
         "sv_privacy_join_epoch",
+        "steam_webApiKey",
+        "steam_web_api_key",
     ]
     .iter()
     .any(|n| n.eq_ignore_ascii_case(name.trim()))
@@ -884,6 +887,9 @@ webapi_info true
 webapi_players true
 webapi_dynamic true
 # webapi_players_token "a-long-random-string"
+# Steam identifiers for scripts (GetPlayerIdentifiers), optional. The key stays on the server
+# (also with setr): players and scripts never see it. Discord identifiers need no setup.
+# setr steam_webApiKey "KEY_HERE"
 # PNG (64 KiB at most, 96x96 works best) sent in /info.json as Base64:
 # server_icon "icon.png"
 # Hardware tier: high (64 default slots) or standard (32 default slots).
@@ -1245,6 +1251,7 @@ mod tests {
             anticheat,
             require_signed_resources,
             script_player_ips,
+            steam_web_api_key,
             resource_signing_pubkeys,
             masterlist_v2_enabled,
             masterlist_region,
@@ -1287,7 +1294,8 @@ mod tests {
             enabled_resources_explicit, disabled_resources, hot_reload, ace_principals,
             ace_rules, allow_http_resources, allow_ace_mutate_resources, allow_csharp_resources,
             allow_node_resources, node_path, has_capabilities_section, anticheat,
-            require_signed_resources, script_player_ips, resource_signing_pubkeys,
+            require_signed_resources, script_player_ips, steam_web_api_key,
+            resource_signing_pubkeys,
             masterlist_v2_enabled, masterlist_region, masterlist_language, masterlist_tags,
             pcap_dir, backup_dir, loading_screen, shop_zones, game_characters,
             locked_character_groups, lua_sandbox,
@@ -1612,6 +1620,24 @@ mod tests {
             assert_eq!(
                 cfg.webapi_players_token.as_deref(),
                 Some("TOKEN_0123456789"),
+                "{line}"
+            );
+            assert!(cfg.convars.is_empty(), "{line}");
+            assert!(cfg.replicated_convars.is_empty(), "{line}");
+            assert!(cfg.server_info_convars.is_empty(), "{line}");
+        }
+        // The Steam key and the Discord secret never become convars scripts or players could read.
+        for line in [
+            "set steam_webApiKey \"0123456789ABCDEF0123456789abcdef\"",
+            "setr steam_webApiKey 0123456789ABCDEF0123456789abcdef",
+            "sets steam_webApiKey 0123456789ABCDEF0123456789abcdef",
+            "steam_webApiKey 0123456789ABCDEF0123456789abcdef",
+            "set steam_web_api_key 0123456789ABCDEF0123456789abcdef",
+        ] {
+            let cfg = load_cfg_text("server.cfg", &format!("{line}\n"), None).config;
+            assert_eq!(
+                cfg.steam_web_api_key.as_deref(),
+                Some("0123456789ABCDEF0123456789abcdef"),
                 "{line}"
             );
             assert!(cfg.convars.is_empty(), "{line}");

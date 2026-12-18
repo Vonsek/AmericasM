@@ -512,6 +512,15 @@ impl DiscordIpcClient {
     /// Connects to the first available `\\.\pipe\discord-ipc-0..9` pipe and completes the
     /// version-1 IPC handshake. Fails fast (`PipeUnavailable`) when Discord is not running.
     pub fn connect(client_id: &str) -> Result<Self, DiscordIpcError> {
+        // Drain initial handshake ACK frame (best-effort; some builds queue asynchronously).
+        Self::connect_with_first_frame(client_id).map(|(client, _)| client)
+    }
+
+    /// [`Self::connect`], but hands back the first reply frame when one was already waiting
+    /// right after the handshake (often the `READY` dispatch) instead of dropping it.
+    pub fn connect_with_first_frame(
+        client_id: &str,
+    ) -> Result<(Self, Option<(IpcOpcode, String)>), DiscordIpcError> {
         let handshake = encode_handshake_json(client_id)?;
         let frame = encode_ipc_frame(IpcOpcode::Handshake, &handshake)?;
 
@@ -523,9 +532,8 @@ impl DiscordIpcClient {
                 nonce_seq: 1,
             };
             client.write_all_pipe(&frame)?;
-            // Drain initial handshake ACK frame (best-effort; some builds queue asynchronously).
-            let _ = client.try_read_frame();
-            Ok(client)
+            let first = client.try_read_frame().ok();
+            Ok((client, first))
         }
         #[cfg(not(windows))]
         {
@@ -563,6 +571,19 @@ impl DiscordIpcClient {
         self.write_all_pipe(&frame)?;
         let _ = self.drain_pending_replies(8);
         Ok(())
+    }
+
+    /// Reads one reply frame when a whole one is waiting, without blocking. `Ok(None)`: nothing
+    /// complete yet. An error means the pipe is closed or broken.
+    pub fn poll_frame(&mut self) -> Result<Option<(IpcOpcode, String)>, DiscordIpcError> {
+        #[cfg(windows)]
+        {
+            self.read_ready_frame()
+        }
+        #[cfg(not(windows))]
+        {
+            Err(DiscordIpcError::PipeUnavailable)
+        }
     }
 
     /// Non-blockingly drains up to `max_frames` complete reply frames from the Discord IPC pipe.
@@ -632,6 +653,14 @@ impl DiscordIpcClient {
 
     #[cfg(windows)]
     fn try_read_frame(&mut self) -> Result<(IpcOpcode, String), DiscordIpcError> {
+        self.read_ready_frame()?
+            .ok_or(DiscordIpcError::TruncatedFrame)
+    }
+
+    /// One whole frame when it is buffered (`Ok(None)` when not yet); an error when the pipe
+    /// is closed or the frame is corrupt.
+    #[cfg(windows)]
+    fn read_ready_frame(&mut self) -> Result<Option<(IpcOpcode, String)>, DiscordIpcError> {
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn PeekNamedPipe(
@@ -668,11 +697,14 @@ impl DiscordIpcClient {
                 core::ptr::null_mut(),
             )
         };
-        if peek_ok == 0 || peeked < 8 {
-            return Err(DiscordIpcError::TruncatedFrame);
+        if peek_ok == 0 {
+            return Err(DiscordIpcError::IoFailed("pipe closed".to_owned()));
+        }
+        if peeked < 8 {
+            return Ok(None);
         }
         let Some(payload_len) = nonblocking_frame_ready_len(&hdr[..peeked as usize], avail)? else {
-            return Err(DiscordIpcError::TruncatedFrame);
+            return Ok(None);
         };
         let total_len = 8 + payload_len;
         let mut full = vec![0u8; total_len];
@@ -696,7 +728,7 @@ impl DiscordIpcClient {
             got += n as usize;
         }
         let (op, text, _) = decode_ipc_frame(&full)?;
-        Ok((op, text))
+        Ok(Some((op, text)))
     }
 }
 

@@ -29,6 +29,8 @@ pub mod events;
 pub mod json_api;
 pub mod shapes;
 pub mod named_natives;
+pub mod node_api;
+pub mod page_api;
 pub mod ts_for_lua;
 
 /// Typed `[exports]` metadata extracted from a single `resource.toml` manifest.

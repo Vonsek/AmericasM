@@ -16,6 +16,7 @@ mod audio_lua;
 mod blip_lua;
 pub mod cfx_syntax;
 pub mod hash_literals;
+pub mod limits;
 mod natives_lua;
 mod discord_lua;
 mod gearbox_lua;
@@ -155,8 +156,14 @@ const MAX_DB_CALLS_ON_LOAD: usize = 64;
 fn take_db_call(regs: &Mutex<LocalReg>) -> mlua::Result<()> {
     let mut r = regs.lock_recover();
     if r.db_calls_remaining == 0 {
+        // The allowance in force: larger while the resource file loads than in later turns.
+        let limit = if r.db_calls_limit == 0 {
+            MAX_DB_CALLS_PER_TURN
+        } else {
+            r.db_calls_limit
+        };
         return Err(mlua::Error::RuntimeError(format!(
-            "maximum DB calls per tick ({MAX_DB_CALLS_PER_TURN}) exceeded"
+            "maximum DB calls per tick ({limit}) exceeded"
         )));
     }
     r.db_calls_remaining -= 1;
@@ -494,6 +501,8 @@ struct BridgeState {
     deferral_actions: Vec<DeferralAction>,
     ace_ops: Vec<AceOp>,
     server_callback_regs: Vec<(Arc<str>, String)>,
+    /// Answers of `SetHttpHandler` functions: resource, request id, status, headers, body.
+    http_responses: Vec<HttpReply>,
     nui_callback_regs: Vec<(Arc<str>, String)>,
     nui_messages: Vec<(Arc<str>, String)>,
     loading_screen_ops: Vec<(Arc<str>, americasm_scripting::LoadingScreenOp)>,
@@ -597,6 +606,7 @@ impl Default for BridgeState {
             deferral_actions: Vec::new(),
             ace_ops: Vec::new(),
             server_callback_regs: Vec::new(),
+            http_responses: Vec::new(),
             nui_callback_regs: Vec::new(),
             nui_messages: Vec::new(),
             loading_screen_ops: Vec::new(),
@@ -662,6 +672,12 @@ impl BridgeState {
         } else if self.pending_bag_changes.len() < MAX_PENDING_OPS {
             self.pending_bag_changes
                 .push((target, key.to_owned(), val, rep));
+        } else {
+            americasm_scripting::warn_dropped(
+                "state bag change",
+                MAX_PENDING_OPS,
+                "too many different state bag keys changed in one tick; the change was not sent",
+            );
         }
     }
 
@@ -933,6 +949,7 @@ impl BridgeState {
             && self.deferral_actions.is_empty()
             && self.ace_ops.is_empty()
             && self.server_callback_regs.is_empty()
+            && self.http_responses.is_empty()
             && self.nui_callback_regs.is_empty()
             && self.nui_messages.is_empty()
             && self.loading_screen_ops.is_empty()
@@ -1178,6 +1195,15 @@ impl BridgeState {
                 ServerWorldOp::DeleteServerPed { net_id } => {
                     let _ = host.delete_server_ped(&res, net_id)?;
                 }
+                ServerWorldOp::HttpRespond {
+                    resource,
+                    id,
+                    status,
+                    headers,
+                    body,
+                } => {
+                    let _ = host.http_respond(&resource, id, status, headers, body)?;
+                }
                 ServerWorldOp::SetEntityOrphanMode { net_id, mode } => {
                     host.set_entity_orphan_mode(&res, net_id, mode)?;
                 }
@@ -1266,6 +1292,15 @@ impl BridgeState {
         }
         for (res, cb_name) in self.server_callback_regs.drain(..) {
             let _ = host.register_server_callback(&res, &cb_name)?;
+        }
+        for reply in self.http_responses.drain(..) {
+            let _ = host.http_respond(
+                &reply.resource,
+                reply.id,
+                reply.status,
+                reply.headers,
+                reply.body,
+            )?;
         }
         for (res, cb_name) in self.nui_callback_regs.drain(..) {
             let _ = host.register_nui_callback(&res, &cb_name)?;
@@ -1407,6 +1442,9 @@ struct ResourceVm {
     recent_head: usize,
     last_source: Option<i64>,
     last_gc_mem: usize,
+    last_hitch_warn: Option<Instant>,
+    hitch_suppressed: u32,
+    memory_warned: bool,
     ticks_since_gc: u32,
     consecutive_watchdog_strikes: u32,
     watchdog_strikes: WatchdogStrikeWindow,
@@ -1415,7 +1453,57 @@ struct ResourceVm {
     last_hitch_log: Option<Instant>,
 }
 
+/// Minimum time between two `SCRIPT HITCH` warnings for one resource.
+const HITCH_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl ResourceVm {
+    /// Logs a rate-limited `SCRIPT HITCH` warning (slow call, never a stop). Suppressed repeats
+    /// are counted and reported with the next line, so nothing is dropped silently (R3/R4).
+    fn warn_hitch(&mut self, entry_point: &str, elapsed_us: u64, cumulative_us: u64) {
+        let now = Instant::now();
+        if let Some(last) = self.last_hitch_warn
+            && now.duration_since(last) < HITCH_WARN_INTERVAL
+        {
+            self.hitch_suppressed = self.hitch_suppressed.saturating_add(1);
+            return;
+        }
+        let suppressed = std::mem::take(&mut self.hitch_suppressed);
+        self.last_hitch_warn = Some(now);
+        tracing::warn!(
+            resource = %self.name,
+            entry_point,
+            elapsed_us,
+            cumulative_us,
+            suppressed,
+            "SCRIPT HITCH: @{} {entry_point} took {:.2} ms (warn limit {} us, runaway limit {} s); \
+             slow scripts are not stopped, see docs/LIMITS.md ({suppressed} more since the last warning)",
+            self.name,
+            elapsed_us as f64 / 1000.0,
+            DEFAULT_WARN_BUDGET_US,
+            DEFAULT_HARD_BUDGET_US / 1_000_000,
+        );
+    }
+
+    /// One warning (per VM) when the Lua heap passes the warn size; the hard stop is the VM limit.
+    fn check_memory_warn(&mut self) {
+        let used = self.lua.used_memory();
+        if used >= crate::sandbox::DEFAULT_MEMORY_WARN_BYTES && !self.memory_warned {
+            self.memory_warned = true;
+            tracing::warn!(
+                resource = %self.name,
+                used_bytes = used,
+                warn_bytes = crate::sandbox::DEFAULT_MEMORY_WARN_BYTES,
+                hard_limit_bytes = DEFAULT_MEMORY_LIMIT_BYTES,
+                "SCRIPT MEMORY: @{} uses {} MiB of Lua memory (hard limit {} MiB); see docs/LIMITS.md",
+                self.name,
+                used / (1024 * 1024),
+                DEFAULT_MEMORY_LIMIT_BYTES / (1024 * 1024),
+            );
+        } else if used < crate::sandbox::DEFAULT_MEMORY_WARN_BYTES / 2 {
+            self.memory_warned = false;
+        }
+    }
+
     /// Records a single-call hard-watchdog trip in this resource's rolling 60 s strike window.
     ///
     /// Always logs a `WARN` with resource name, entry point, elapsed us, budget us, and strike
@@ -2622,7 +2710,7 @@ impl LuaScriptRuntime {
             let mut vm = vm_arc.lock().expect("vm lock");
             let entry: Option<(Function, bool)> = {
                 let mut reg = vm.regs.lock_recover();
-                reg.db_calls_remaining = MAX_DB_CALLS_PER_TURN;
+                reg.refill_db_calls();
                 match reg.command_handlers.get(&cmd_key) {
                     Some((reg_key, restricted)) => vm
                         .lua
@@ -3758,6 +3846,12 @@ impl LuaScriptRuntime {
             )?;
         }
 
+        // 0a. `GetLimit(name)` -> value from the single limits table (docs/LIMITS.md).
+        globals.set(
+            "GetLimit",
+            lua.create_function(|_, name: String| Ok(crate::limits::get(&name)))?,
+        )?;
+
         // 0b. `GetInvokingResource()` -> name of the resource whose export call is running
         //     in this VM, or `nil` outside a cross-resource export call.
         {
@@ -3781,6 +3875,12 @@ impl LuaScriptRuntime {
                     let mut br = bridge.lock_recover();
                     if br.logs.len() < MAX_PENDING_OPS {
                         br.logs.push((Arc::clone(&res), parts.join("\t")));
+                    } else {
+                        americasm_scripting::warn_dropped(
+                            "print line",
+                            MAX_PENDING_OPS,
+                            "too many prints in one tick",
+                        );
                     }
                     Ok(())
                 })?,
@@ -5802,31 +5902,9 @@ impl LuaScriptRuntime {
                         let (Some(pid), Some(kind)) = (identifier_player(raw_pid), kind) else {
                             return Ok(Value::Nil);
                         };
-                        let kind = kind.trim().trim_end_matches(':').to_ascii_lowercase();
-                        if kind.is_empty() {
-                            return Ok(Value::Nil);
-                        }
                         let ids = identifiers_of(&bridge.lock_recover(), pid);
-                        let of = |t: &str| {
-                            ids.iter()
-                                .find(|id| {
-                                    id.split_once(':')
-                                        .is_some_and(|(k, _)| k.eq_ignore_ascii_case(t))
-                                })
-                                .cloned()
-                        };
-                        // FiveM's `license`/`license2` (Rockstar licence) is, here, the player's
-                        // stable `cta:` identity under that name, as the compat resource gives it.
-                        let id = of(&kind).or_else(|| {
-                            matches!(kind.as_str(), "license" | "license2").then(|| {
-                                of("cta").map(|c| {
-                                    let rest = c
-                                        .split_once(':')
-                                        .map_or(c.as_str(), |(_, v)| v);
-                                    format!("{kind}:{rest}")
-                                })
-                            })?
-                        });
+                        // `license`/`license2` name the player's stable `cta:` identity.
+                        let id = americasm_scripting::identifiers::identifier_by_type(&ids, &kind);
                         match id {
                             Some(id) => Ok(Value::String(lua.create_string(id)?)),
                             None => Ok(Value::Nil),
@@ -5848,13 +5926,7 @@ impl LuaScriptRuntime {
                             br.check_capability(&res, ResourceCapability::Db)?;
                         }
                         {
-                            let mut r = regs.lock_recover();
-                            if r.db_calls_remaining == 0 {
-                                return Err(mlua::Error::RuntimeError(format!(
-                                    "maximum DB calls per tick ({MAX_DB_CALLS_PER_TURN}) exceeded"
-                                )));
-                            }
-                            r.db_calls_remaining -= 1;
+                            take_db_call(&regs)?;
                         }
                         let bound = lua_table_to_db_params(params)?;
                         validate_resource_sql(&res, &sql, bound.len(), true)
@@ -5888,13 +5960,7 @@ impl LuaScriptRuntime {
                             br.check_capability(&res, ResourceCapability::Db)?;
                         }
                         {
-                            let mut r = regs.lock_recover();
-                            if r.db_calls_remaining == 0 {
-                                return Err(mlua::Error::RuntimeError(format!(
-                                    "maximum DB calls per tick ({MAX_DB_CALLS_PER_TURN}) exceeded"
-                                )));
-                            }
-                            r.db_calls_remaining -= 1;
+                            take_db_call(&regs)?;
                         }
                         let bound = lua_table_to_db_params(params)?;
                         validate_resource_sql(&res, &sql, bound.len(), false)
@@ -5931,13 +5997,7 @@ impl LuaScriptRuntime {
                             br.check_capability(&res, ResourceCapability::Db)?;
                         }
                         {
-                            let mut r = regs.lock_recover();
-                            if r.db_calls_remaining == 0 {
-                                return Err(mlua::Error::RuntimeError(format!(
-                                    "maximum DB calls per tick ({MAX_DB_CALLS_PER_TURN}) exceeded"
-                                )));
-                            }
-                            r.db_calls_remaining -= 1;
+                            take_db_call(&regs)?;
                         }
                         let mut steps = Vec::new();
                         for entry in list.sequence_values::<Table>() {
@@ -5992,13 +6052,7 @@ impl LuaScriptRuntime {
                             br.check_capability(&res, ResourceCapability::Db)?;
                         }
                         {
-                            let mut r = regs.lock_recover();
-                            if r.db_calls_remaining == 0 {
-                                return Err(mlua::Error::RuntimeError(format!(
-                                    "maximum DB calls per tick ({MAX_DB_CALLS_PER_TURN}) exceeded"
-                                )));
-                            }
-                            r.db_calls_remaining -= 1;
+                            take_db_call(&regs)?;
                         }
                         if sql.len() > MAX_DB_SQL_LEN {
                             return Err(mlua::Error::RuntimeError(format!(
@@ -6083,13 +6137,7 @@ impl LuaScriptRuntime {
                             br.check_capability(&res, ResourceCapability::Db)?;
                         }
                         {
-                            let mut r = regs.lock_recover();
-                            if r.db_calls_remaining == 0 {
-                                return Err(mlua::Error::RuntimeError(format!(
-                                    "maximum DB calls per tick ({MAX_DB_CALLS_PER_TURN}) exceeded"
-                                )));
-                            }
-                            r.db_calls_remaining -= 1;
+                            take_db_call(&regs)?;
                         }
                         let mut steps = Vec::new();
                         for entry in list.sequence_values::<Table>() {
@@ -6913,6 +6961,20 @@ impl LuaScriptRuntime {
                             });
                         }
                         Ok(removed)
+                    })?,
+                )?;
+            }
+            {
+                let regs = local_handlers.clone();
+                globals.set(
+                    "SetHttpHandler",
+                    lua.create_function(move |lua, handler: Function| {
+                        let key = lua.create_registry_value(handler)?;
+                        let mut r = regs.lock_recover();
+                        if let Some(old_key) = r.http_handler.replace(key) {
+                            let _ = lua.remove_registry_value(old_key);
+                        }
+                        Ok(())
                     })?,
                 )?;
             }
@@ -8420,6 +8482,8 @@ struct LocalReg {
     command_handlers: HashMap<String, (RegistryKey, bool)>,
     exports: HashMap<String, RegistryKey>,
     server_callbacks: HashMap<String, RegistryKey>,
+    /// `SetHttpHandler(handler)`: answers HTTP requests under `/<resource>/`.
+    http_handler: Option<RegistryKey>,
     nui_callbacks: HashMap<String, RegistryKey>,
     pending_rpc_callbacks: HashMap<u32, PendingRpcCallback>,
     pending_rpc_threads: HashMap<u32, PendingRpcThread>,
@@ -8430,6 +8494,8 @@ struct LocalReg {
     next_thread_seq: u64,
     in_flight_threads: usize,
     db_calls_remaining: usize,
+    /// The allowance `db_calls_remaining` started from (0 = the per-turn one), for the error text.
+    db_calls_limit: usize,
     /// Resource whose cross-resource export call is currently running in this VM
     /// (`GetInvokingResource()`); host-side only, so Lua code can never forge it.
     invoking_resource: Option<String>,
@@ -8468,6 +8534,13 @@ impl Drop for InvokingResourceGuard {
 }
 
 impl LocalReg {
+    /// Starts a new execution turn: the DB call allowance goes back to the per-turn one.
+    #[inline]
+    fn refill_db_calls(&mut self) {
+        self.db_calls_remaining = MAX_DB_CALLS_PER_TURN;
+        self.db_calls_limit = MAX_DB_CALLS_PER_TURN;
+    }
+
     #[inline]
     fn active_thread_count(&self) -> usize {
         self.threads
@@ -8484,7 +8557,239 @@ impl LocalReg {
     }
 }
 
+/// A `SetHttpHandler` answer on its way to the host.
+struct HttpReply {
+    resource: Arc<str>,
+    id: u64,
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+/// What a handler has written so far with `res.writeHead` / `res.write`.
+struct HttpReplyDraft {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    sent: bool,
+}
+
+/// `res.writeHead` headers: `{ ["Content-Type"] = "text/plain" }`, a list value sends the header
+/// once per entry.
+fn http_headers_from_lua(table: Option<Table>) -> mlua::Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    let Some(table) = table else {
+        return Ok(out);
+    };
+    for pair in table.pairs::<mlua::LuaString, Value>() {
+        let (name, value) = pair?;
+        let name = name.to_str()?.to_string();
+        match value {
+            Value::Table(list) => {
+                for v in list.sequence_values::<mlua::LuaString>() {
+                    out.push((name.clone(), v?.to_str()?.to_string()));
+                }
+            }
+            Value::String(s) => out.push((name, s.to_str()?.to_string())),
+            Value::Integer(i) => out.push((name, i.to_string())),
+            Value::Number(n) => out.push((name, n.to_string())),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
 impl LuaScriptRuntime {
+    /// Hands an HTTP request to `resource`'s `SetHttpHandler(function(req, res) ... end)`.
+    ///
+    /// `req` has `method`, `path`, `address`, `headers` and `body`, plus `setDataHandler(cb)`
+    /// (calls `cb(body)`) and `setCancelHandler(cb)`. `res` has `writeHead(status, headers)`,
+    /// `write(data)` and `send(data)`; `send` may come later (from a timer or a callback), and
+    /// the answer reaches the host through [`ScriptHostApi::http_respond`]. Returns `false`
+    /// when the resource has no handler.
+    pub fn dispatch_http_request(
+        &mut self,
+        req: &americasm_scripting::HttpServerRequest,
+        host: &dyn ScriptHostApi,
+    ) -> Result<bool, ScriptError> {
+        use americasm_scripting::MAX_HTTP_RESPONSE_BODY_BYTES;
+        self.bridge.lock_recover().sync_from_host(host);
+        self.collect_vms_into_scratch();
+        let vm_arc = self
+            .scratch_vms
+            .iter()
+            .find(|vm| vm.lock().expect("vm lock").name == req.resource)
+            .cloned();
+        self.scratch_vms.clear();
+        let Some(vm_arc) = vm_arc else {
+            return Ok(false);
+        };
+
+        let mut to_quarantine: Option<(String, String)> = None;
+        let now = self.watchdog_now();
+        let handled = {
+            let mut vm = vm_arc.lock().expect("vm lock");
+            let handler: Option<Function> = {
+                let reg = vm.regs.lock_recover();
+                reg.http_handler
+                    .as_ref()
+                    .and_then(|k| vm.lua.registry_value::<Function>(k).ok())
+            };
+            let Some(handler) = handler else {
+                return Ok(false);
+            };
+            let lua = &vm.lua;
+            let resource: Arc<str> = Arc::from(req.resource.as_str());
+            let draft = Arc::new(Mutex::new(HttpReplyDraft {
+                status: 200,
+                headers: Vec::new(),
+                body: Vec::new(),
+                sent: false,
+            }));
+            let build = || -> mlua::Result<(Table, Table)> {
+                let rq = lua.create_table()?;
+                rq.set("method", req.method.as_str())?;
+                rq.set("path", req.path.as_str())?;
+                rq.set("address", req.address.as_str())?;
+                let headers = lua.create_table()?;
+                for (k, v) in &req.headers {
+                    headers.set(k.as_str(), v.as_str())?;
+                }
+                rq.set("headers", headers)?;
+                let body = lua.create_string(&req.body)?;
+                rq.set("body", body.clone())?;
+                rq.set(
+                    "setDataHandler",
+                    lua.create_function(move |_, (cb, _kind): (Function, Option<String>)| {
+                        cb.call::<()>(body.clone())
+                    })?,
+                )?;
+                rq.set(
+                    "setCancelHandler",
+                    lua.create_function(|_, _cb: Function| Ok(()))?,
+                )?;
+
+                let rs = lua.create_table()?;
+                {
+                    let draft = Arc::clone(&draft);
+                    rs.set(
+                        "writeHead",
+                        lua.create_function(move |_, (status, headers): (u16, Option<Table>)| {
+                            let headers = http_headers_from_lua(headers)?;
+                            let mut d = draft.lock_recover();
+                            d.status = status;
+                            d.headers = headers;
+                            Ok(())
+                        })?,
+                    )?;
+                }
+                let append = {
+                    let draft = Arc::clone(&draft);
+                    move |data: Option<mlua::LuaString>| -> mlua::Result<()> {
+                        let mut d = draft.lock_recover();
+                        if d.sent {
+                            return Err(mlua::Error::RuntimeError(
+                                "this HTTP request was already answered".to_owned(),
+                            ));
+                        }
+                        if let Some(data) = data {
+                            let bytes = data.as_bytes();
+                            if d.body.len() + bytes.len() > MAX_HTTP_RESPONSE_BODY_BYTES {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "an HTTP answer can be at most {MAX_HTTP_RESPONSE_BODY_BYTES} bytes"
+                                )));
+                            }
+                            d.body.extend_from_slice(&bytes);
+                        }
+                        Ok(())
+                    }
+                };
+                {
+                    let append = append.clone();
+                    rs.set(
+                        "write",
+                        lua.create_function(move |_, data: Option<mlua::LuaString>| append(data))?,
+                    )?;
+                }
+                {
+                    let draft = Arc::clone(&draft);
+                    let bridge = self.bridge.clone();
+                    let resource = Arc::clone(&resource);
+                    let id = req.id;
+                    rs.set(
+                        "send",
+                        lua.create_function(move |_, data: Option<mlua::LuaString>| {
+                            append(data)?;
+                            let mut d = draft.lock_recover();
+                            d.sent = true;
+                            let reply = HttpReply {
+                                resource: Arc::clone(&resource),
+                                id,
+                                status: d.status,
+                                headers: std::mem::take(&mut d.headers),
+                                body: std::mem::take(&mut d.body),
+                            };
+                            let mut br = bridge.lock_recover();
+                            if br.http_responses.len() < MAX_PENDING_OPS {
+                                br.http_responses.push(reply);
+                            }
+                            Ok(())
+                        })?,
+                    )?;
+                }
+                Ok((rq, rs))
+            };
+            let (rq, rs) = build().map_err(|e| ScriptError::Runtime {
+                resource: req.resource.clone(),
+                message: e.to_string(),
+            })?;
+            let res = {
+                let _guard = vm.watchdog.arm(None);
+                handler.call::<()>((rq, rs))
+            };
+            let elapsed = vm.watchdog.last_elapsed_us();
+            let warned = vm.watchdog.warned();
+            let tripped = vm.watchdog.tripped();
+            vm.record_sample("http handler", elapsed, warned, tripped);
+            match res {
+                Ok(()) => true,
+                Err(e) => {
+                    if tripped {
+                        let budget = vm.watchdog.hard_us();
+                        if let Some(history) =
+                            vm.record_watchdog_strike("http_handler", elapsed, budget, now)
+                        {
+                            to_quarantine = Some((vm.name.clone(), history));
+                        }
+                    }
+                    tracing::warn!(resource = %req.resource, "SetHttpHandler error: {e}");
+                    // A handler that failed before answering gets a 500.
+                    let mut d = draft.lock_recover();
+                    if !d.sent {
+                        d.sent = true;
+                        let mut br = self.bridge.lock_recover();
+                        if br.http_responses.len() < MAX_PENDING_OPS {
+                            br.http_responses.push(HttpReply {
+                                resource: Arc::clone(&resource),
+                                id: req.id,
+                                status: 500,
+                                headers: Vec::new(),
+                                body: b"script error".to_vec(),
+                            });
+                        }
+                    }
+                    true
+                }
+            }
+        };
+
+        if let Some((q, history)) = to_quarantine {
+            self.quarantine_resource_with_history(&q, Some(host), Some(&history));
+        }
+        self.bridge.lock_recover().flush_to_host(host)?;
+        Ok(handled)
+    }
+
     /// Invokes a server-side callback registered via `RegisterServerCallback(name, handler)`
     /// under the owning VM's CPU watchdog and returns `(ok, ScriptValue)`.
     pub fn dispatch_server_callback(
@@ -8526,7 +8831,7 @@ impl LuaScriptRuntime {
             let mut vm = vm_arc.lock().expect("vm lock");
             let func_opt: Option<Function> = {
                 let mut reg = vm.regs.lock_recover();
-                reg.db_calls_remaining = MAX_DB_CALLS_PER_TURN;
+                reg.refill_db_calls();
                 reg.server_callbacks
                     .get(name)
                     .and_then(|k| vm.lua.registry_value::<Function>(k).ok())
@@ -8836,6 +9141,7 @@ impl LuaScriptRuntime {
             // 1. Check callback-style waiters (`TriggerServerCallback`).
             let cb_entry = {
                 let mut reg = vm.regs.lock_recover();
+                reg.refill_db_calls();
                 reg.pending_rpc_callbacks.remove(&req_id)
             };
             if let Some(pending) = cb_entry {
@@ -9024,7 +9330,10 @@ impl LuaScriptRuntime {
             let mut vm = vm_arc.lock().expect("vm lock");
 
             let matching_calls: Vec<(Function, String, String, BagValue, bool)> = {
-                let reg = vm.regs.lock_recover();
+                let mut reg = vm.regs.lock_recover();
+                // New entry point: charge the listeners to their own turn, not to whatever the
+                // previous tick left of the DB call allowance.
+                reg.refill_db_calls();
                 if reg.bag_watchers.is_empty() {
                     Vec::new()
                 } else {
@@ -9262,7 +9571,7 @@ impl LuaScriptRuntime {
             }
             let (funcs, typed_funcs) = {
                 let mut reg = vm.regs.lock_recover();
-                reg.db_calls_remaining = MAX_DB_CALLS_PER_TURN;
+                reg.refill_db_calls();
                 let regular = if is_network && !reg.net_events.contains(&ev.name) {
                     EventFuncs::None
                 } else if let Some(keys) = reg.event_handlers.get(&ev.name) {
@@ -9552,7 +9861,7 @@ impl LuaScriptRuntime {
         let now = self.watchdog_now();
         let (res, quarantine_history) = {
             let mut vm = vm_arc.lock().expect("vm lock");
-            vm.regs.lock_recover().db_calls_remaining = MAX_DB_CALLS_PER_TURN;
+            vm.regs.lock_recover().refill_db_calls();
             let res = vm.call_registered_export(invoker, export, &args);
             let quarantine_history = if let Err(ScriptError::WatchdogTimeout {
                 elapsed_us,
@@ -9655,6 +9964,7 @@ impl ScriptRuntime for LuaScriptRuntime {
             })?;
         let local_reg = Arc::new(Mutex::new(LocalReg {
             db_calls_remaining: MAX_DB_CALLS_ON_LOAD,
+            db_calls_limit: MAX_DB_CALLS_ON_LOAD,
             ..LocalReg::default()
         }));
         let manifest_events = Arc::new(res.manifest.events.clone());
@@ -9805,6 +10115,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                 reg.command_handlers.clear();
                 reg.exports.clear();
                 reg.server_callbacks.clear();
+                reg.http_handler = None;
                 reg.nui_callbacks.clear();
                 reg.tick_handlers.clear();
                 reg.threads.clear();
@@ -9837,6 +10148,9 @@ impl ScriptRuntime for LuaScriptRuntime {
             recent_head: 0,
             last_source: None,
             last_gc_mem: memory_bytes,
+            last_hitch_warn: None,
+            hitch_suppressed: 0,
+            memory_warned: false,
             ticks_since_gc: 0,
             consecutive_watchdog_strikes: 0,
             watchdog_strikes: WatchdogStrikeWindow::default(),
@@ -9961,7 +10275,7 @@ impl ScriptRuntime for LuaScriptRuntime {
             }
             let funcs = {
                 let mut reg = vm.regs.lock_recover();
-                reg.db_calls_remaining = MAX_DB_CALLS_PER_TURN;
+                reg.refill_db_calls();
                 match reg.tick_handlers.as_slice() {
                     [] => TickFuncs::None,
                     [single] => match vm.lua.registry_value::<Function>(single) {
@@ -9996,12 +10310,8 @@ impl ScriptRuntime for LuaScriptRuntime {
                     let tripped = hook_tripped || budget_exceeded;
                     vm.record_sample("tick", elapsed, warned, tripped);
                     if warned {
-                        tracing::warn!(
-                            resource = %vm.name,
-                            elapsed_us = elapsed,
-                            cumulative_us = *spent,
-                            "Lua resource exceeded 0.5 ms tick warning budget"
-                        );
+                        let cumulative = *spent;
+                        vm.warn_hitch("tick", elapsed, cumulative);
                     }
                     if let Err(e) = res {
                         let err = if tripped {
@@ -10313,12 +10623,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                         let tripped = hook_tripped || over;
                         vm.record_sample("thread", elapsed, warned, tripped);
                         if warned {
-                            tracing::warn!(
-                                resource = %vm.name,
-                                elapsed_us = elapsed,
-                                cumulative_us = spent_us,
-                                "Lua coroutine thread exceeded 0.5 ms tick warning budget"
-                            );
+                            vm.warn_hitch("coroutine", elapsed, spent_us);
                         }
 
                         let mut stop = hook_tripped;
@@ -10411,6 +10716,7 @@ impl ScriptRuntime for LuaScriptRuntime {
             // >=4 KiB allocation growth or every `GC_MAX_IDLE_TICKS` ticks (skipped if quarantined).
             if !vm_quarantined {
                 vm.ticks_since_gc = vm.ticks_since_gc.saturating_add(1);
+                vm.check_memory_warn();
                 let used = vm.lua.used_memory();
                 if used >= vm.last_gc_mem.saturating_add(GC_MEM_GROWTH_THRESHOLD)
                     || vm.ticks_since_gc >= GC_MAX_IDLE_TICKS
@@ -10751,20 +11057,14 @@ fn truncate_str_bytes(s: &str, max_bytes: usize) -> &str {
 /// `cta:<hex>` identity first, then the server's others (verified `discord:`/`steam:`/...
 /// tokens, `ip:`), each once.
 fn identifiers_of(br: &BridgeState, pid: PlayerId) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    if let Some(primary) = br.player_identifiers.get(&pid)
-        && !primary.is_empty()
-    {
-        out.push(primary.clone());
-    }
-    if let Some(extra) = br.player_federated_identities.get(&pid) {
-        for tok in extra {
-            if !tok.is_empty() && !out.contains(tok) {
-                out.push(tok.clone());
-            }
-        }
-    }
-    out
+    americasm_scripting::identifiers::identifier_list(
+        br.player_identifiers.get(&pid).map(String::as_str),
+        br.player_federated_identities
+            .get(&pid)
+            .into_iter()
+            .flatten()
+            .map(String::as_str),
+    )
 }
 
 /// A whole number from Lua: an integer, an integral float, or a string of one.
@@ -11504,7 +11804,11 @@ mod watchdog_strike_tests {
         ] {
             std::fs::write(dir.join("main.lua"), script).unwrap();
             let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
-            let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+            let cfg = LuaSandboxConfig {
+                hard_budget_us: 10_000,
+                ..LuaSandboxConfig::default()
+            };
+            let mut rt = LuaScriptRuntime::new(ScriptSide::Server, cfg);
             rt.load_resource(&bundle, &host).unwrap();
             {
                 let vm = rt.vms.lock_recover()["slow-step"].clone();

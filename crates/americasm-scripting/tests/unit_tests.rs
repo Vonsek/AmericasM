@@ -1100,3 +1100,20 @@ fn nui_focus_returns_to_the_earlier_holder_when_the_newer_owner_releases() {
     assert!(host.release_nui_focus("welcome"));
     assert_eq!(host.nui_focus_owner(), None);
 }
+
+/// Issue #264: the client functions that hand out entity handles are documented, so sdk.json and
+/// the editor types can declare them (PointerValueHandle and the gear natives point at them).
+#[test]
+fn entity_handle_functions_are_documented_for_the_client() {
+    for name in [
+        "InvokeNativeHandle",
+        "GetVehicleNativeHandle",
+        "GetPlayerPedNativeHandle",
+    ] {
+        let doc = BUILTIN_API_DOCS
+            .iter()
+            .find(|d| d.name == name)
+            .unwrap_or_else(|| panic!("{name} has no API doc entry"));
+        assert_eq!(doc.side, "client", "{name}");
+    }
+}

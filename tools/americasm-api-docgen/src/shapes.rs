@@ -24,7 +24,7 @@ pub struct TypeDef {
     pub fields: &'static [Field],
 }
 
-const fn f(name: &'static str, ty: &'static str, description: &'static str) -> Field {
+pub(crate) const fn f(name: &'static str, ty: &'static str, description: &'static str) -> Field {
     Field {
         name,
         ty,
@@ -33,7 +33,7 @@ const fn f(name: &'static str, ty: &'static str, description: &'static str) -> F
     }
 }
 
-const fn o(name: &'static str, ty: &'static str, description: &'static str) -> Field {
+pub(crate) const fn o(name: &'static str, ty: &'static str, description: &'static str) -> Field {
     Field {
         name,
         ty,
@@ -226,7 +226,11 @@ pub const TYPES: &[TypeDef] = &[
         description: "A running full-screen effect (GetScreenEffects).",
         fields: &[
             f("hash", "integer", "Effect name hash."),
-            f("group", "string", "The part of the game that plays it."),
+            f(
+                "group",
+                "integer",
+                "Number of the part of the game that plays it (StopScreenEffect takes it).",
+            ),
             f("strength", "number", "0 to 1."),
             f("stopping", "boolean", "True while it fades out."),
         ],
@@ -321,8 +325,16 @@ pub const TYPES: &[TypeDef] = &[
         description: "Options of SpawnServerVehicle.",
         fields: &[
             o("plate", "string", "Number plate text."),
-            o("color_primary", "integer", "Primary colour index."),
-            o("color_secondary", "integer", "Secondary colour index."),
+            o(
+                "color_primary",
+                "integer",
+                "Primary colour as RGB, 0 to 0xFFFFFF.",
+            ),
+            o(
+                "color_secondary",
+                "integer",
+                "Secondary colour as RGB, 0 to 0xFFFFFF.",
+            ),
             o("body_health", "number", "Body health."),
             o("engine_health", "number", "Engine health."),
             o("locked", "boolean", "Doors locked."),
@@ -338,8 +350,16 @@ pub const TYPES: &[TypeDef] = &[
             f("x", "number", "World X."),
             f("y", "number", "World Y."),
             f("z", "number", "World Z."),
-            o("kind", "integer|string", "Marker kind."),
-            o("scale", "number", "Size."),
+            o(
+                "kind",
+                "integer",
+                "Marker kind number, 0 to 255 (`type` works too).",
+            ),
+            o(
+                "scale",
+                "table",
+                "Size `{ x = 2, y = 2, z = 1 }` or a list `{ 2, 2, 1 }`; y defaults to x, z to 1.",
+            ),
             o("color", "table", "Colour."),
             o("drawDist", "number", "Draw distance in metres."),
         ],
@@ -633,6 +653,12 @@ pub const RETURN_NAMES: &[(&str, &[(&str, &str)])] = &[
         "InvokeNativeString",
         &[
             ("result", "The native's result."),
+            ("...", "Values of PointerValue* out-arguments."),
+        ],
+    ),    (
+        "InvokeNativeHandle",
+        &[
+            ("result", "The native's result, as an entity handle."),
             ("...", "Values of PointerValue* out-arguments."),
         ],
     ),
