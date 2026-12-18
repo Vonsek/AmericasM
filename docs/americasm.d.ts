@@ -221,6 +221,8 @@ interface AmericasmExports_americasm_compat_fivem {
   SetVehicleNumberPlateText(netId: number, text: string): boolean;
   /** Name -> real (answered from tracked state) or default (not tracked: logs once, answers FiveM's nothing-set value). */
   StateGetterKinds(): Record<string, any>;
+  /** Calls the server compat function `name` with errors caught: { ok, value | err } (for tests). */
+  TryCompat(name: string, ...args: any[]): Record<string, any>;
 }
 
 /** Opt-in ESX-style and QBCore-style bridge for converted FiveM resources: getSharedObject / GetCoreObject, xPlayer / Player money, accounts, jobs, items, metadata, server callbacks, usable items, commands, notifications, player events and locales. Uses americasm-economy and americasm-inventory when they run; works on its own otherwise. Also answers exports.qbx_core (Qbox) with the qbx helpers. Converted resources that depend on es_extended, qb-core or qbx_core import it automatically. (v1.0.0) */

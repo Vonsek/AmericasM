@@ -142,6 +142,7 @@ lib = {}
 ---@field SetVehicleDirtLevel fun(netId: integer, level: number): boolean Sets a server vehicle's dirt (0.0-15.0, clamped) and syncs it to all clients, including late joiners.
 ---@field SetVehicleNumberPlateText fun(netId: integer, text: string): boolean Stores a cleaned plate (8 of A-Z, 0-9, space, '-') in the vehicle's replicated veh:plate state bag.
 ---@field StateGetterKinds fun(): table Name -> real (answered from tracked state) or default (not tracked: logs once, answers FiveM's nothing-set value).
+---@field TryCompat fun(name: string, ...: any): table Calls the server compat function `name` with errors caught: { ok, value | err } (for tests).
 
 ---@class AmericasmExports_americasm_compat_framework
 ---@field AddItem fun(src: integer, item: string, count?: integer): boolean Gives items (through americasm-inventory when it runs).
