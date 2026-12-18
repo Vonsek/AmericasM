@@ -24,13 +24,29 @@ local function invokeCallback(name, src, args)
         return false, "unknown callback: " .. key
     end
     local argList = type(args) == "table" and args or {}
-    local argCount = math.min(#argList, MAX_CALLBACK_ARGS)
+    -- `#` stops at the first nil; a call like cb(a, nil, c) must still reach the handler whole.
+    local argCount = 0
+    local declared = math.tointeger(tonumber(argList.n))
+    if declared and declared > 0 then
+        argCount = math.min(declared, MAX_CALLBACK_ARGS)
+    end
+    for i = MAX_CALLBACK_ARGS, argCount + 1, -1 do
+        if rawget(argList, i) ~= nil then
+            argCount = i
+            break
+        end
+    end
     local ok, result = pcall(handler, src, table.unpack(argList, 1, argCount))
     if not ok then
         return false, tostring(result)
     end
     return true, result
 end
+
+-- Echoes how many arguments arrived (holes included); used by the regression tests.
+registerCallback("cta:lib:argCount", function(_src, ...)
+    return select("#", ...)
+end)
 
 -- Built-in server info callback so clients and tests always have a baseline health callback.
 registerCallback("cta:lib:serverInfo", function(src)
@@ -83,7 +99,13 @@ exports("Notify", function(target, message)
     if clean == "" then
         return false
     end
-    TriggerClientEvent("cta:lib:notify", tonumber(target) or -1, clean)
+    -- Only a literal -1 broadcasts; a missing or garbage target must not reach everyone.
+    local to = math.tointeger(tonumber(target))
+    if to == nil or to == 0 or to < -1 then
+        print("[americasm-lib] Notify ignored: target must be a player id or -1, got " .. tostring(target))
+        return false
+    end
+    TriggerClientEvent("cta:lib:notify", to, clean)
     return true
 end)
 
