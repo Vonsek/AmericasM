@@ -126,6 +126,7 @@ end)
 
 local function showHome(data)
     lastState = nil
+    stopWorldTools()
     clearBlips()
     if not open then
         show()
@@ -334,7 +335,15 @@ local function pickAt(data)
     end
     local nx = num(data.x, w / 2) / w * 2.0 - 1.0
     local ny = 1.0 - num(data.y, h / 2) / h * 2.0
-    return StudioView.pick(nx, ny, w / h, cfg.mouseReach + cfg.freeCamRange)
+    -- The server takes nothing past mouseReach from the player, so the ray only needs to reach
+    -- that far past the camera's distance from the player.
+    local reach = cfg.mouseReach + cfg.freeCamRange
+    local me, cam = playerPos(), StudioView.pose()
+    if me and cam then
+        local dx, dy, dz = cam.x - me.x, cam.y - me.y, cam.z - me.z
+        reach = math.min(reach, cfg.mouseReach + math.sqrt(dx * dx + dy * dy + dz * dz))
+    end
+    return StudioView.pick(nx, ny, w / h, reach)
 end
 
 local function act(action, ...)
