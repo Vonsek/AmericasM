@@ -24706,6 +24706,23 @@ end)
         assert_eq!(life_flag(&server, again, "player:downed"), Some(BagValue::Bool(true)));
         assert_eq!(life_flag(&server, again, "spawn:alive"), Some(BagValue::Bool(false)));
         assert!(server.lag_comp.is_dead(again), "the escape left the player alive");
+        // The game's own death report for that kill is already owned by the downed state:
+        // no second playerDied / baseevents:onPlayerDied for the same death.
+        let now = Instant::now();
+        server.handle_client_reliable(
+            again,
+            ReliableMsg::PlayerDied(PlayerDied {
+                player_id: again,
+                killer_id: None,
+                weapon_hash: 0,
+                pos: [1.0, 2.0, 30.0],
+            }),
+            now,
+        );
+        server.flush_script_outputs(now);
+        let client = server.clients.get(&again).unwrap();
+        assert!(client.last_self_death_report.is_none(), "death hooks ran again");
+        assert!(client.last_death_life_gen.is_none());
 
         // Used once: a restart brings the player back, and readiness does not down them again.
         server
