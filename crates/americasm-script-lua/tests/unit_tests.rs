@@ -5708,8 +5708,7 @@ fn set_player_appearance_takes_streamed_add_on_models_and_refuses_unknown_ones()
         .unwrap()
     };
     assert_eq!(look(&mut rt, "my_addon_ped"), ScriptValue::Bool(false), "unknown model");
-    let addon = americasm_proto::ped_catalog::stream_file_model_key("stream/my_addon_ped.yft")
-        .expect("model file");
+    let addon = americasm_proto::weapon_drops::rage9_model_key_u64("my_addon_ped");
     rt.sync_streamed_models(std::collections::HashSet::from([addon]));
     assert_eq!(look(&mut rt, "my_addon_ped"), ScriptValue::Bool(true), "streamed model");
     assert_eq!(look(&mut rt, "my_other_ped"), ScriptValue::Bool(false), "still unknown");

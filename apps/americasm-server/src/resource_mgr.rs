@@ -319,8 +319,9 @@ pub struct ResourceManager {
     /// Last time a client event with an undecodable payload was logged, and how many were
     /// dropped without a log line since then.
     bad_payload_log: (Option<Instant>, u64),
-    /// Model keys of the ped/prop model files running resources stream (see
-    /// [`americasm_proto::ped_catalog::stream_file_model_key`]): add-on models a player may be.
+    /// Ped model keys running resources stream (a `.yft` with a `.ymt` of the same name in the
+    /// same resource, see [`americasm_proto::ped_catalog::stream_ped_model_keys`]): add-on models
+    /// a server script may give a player.
     streamed_models: HashSet<u64>,
 }
 
@@ -390,9 +391,15 @@ impl ResourceManager {
             .running()
             .values()
             .chain(extra.iter().copied())
-            .flat_map(|bundle| bundle.files.iter())
-            .filter(|(_, f)| f.kind == americasm_resources::FileKind::StreamAsset)
-            .filter_map(|(path, _)| americasm_proto::ped_catalog::stream_file_model_key(path))
+            .flat_map(|bundle| {
+                americasm_proto::ped_catalog::stream_ped_model_keys(
+                    bundle
+                        .files
+                        .iter()
+                        .filter(|(_, f)| f.kind == americasm_resources::FileKind::StreamAsset)
+                        .map(|(path, _)| path.as_str()),
+                )
+            })
             .collect();
         if set != self.streamed_models {
             self.runtime.sync_streamed_models(set.clone());

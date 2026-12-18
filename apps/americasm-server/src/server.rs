@@ -26359,11 +26359,12 @@ mod tests {
         std::fs::create_dir_all(res_dir.join("stream")).unwrap();
         std::fs::write(
             res_dir.join("resource.toml"),
-            "[resource]\nname = \"addon-peds\"\nversion = \"1.0.0\"\n[stream]\nassets = [\"stream/my_addon_ped.yft\", \"stream/my_addon_ped.ytd\"]\n",
+            "[resource]\nname = \"addon-peds\"\nversion = \"1.0.0\"\n[stream]\nassets = [\"stream/my_addon_ped.yft\", \"stream/my_addon_ped.ymt\", \"stream/my_addon_car.yft\"]\n",
         )
         .unwrap();
         std::fs::write(res_dir.join("stream/my_addon_ped.yft"), b"yft").unwrap();
-        std::fs::write(res_dir.join("stream/my_addon_ped.ytd"), b"ytd").unwrap();
+        std::fs::write(res_dir.join("stream/my_addon_ped.ymt"), b"ymt").unwrap();
+        std::fs::write(res_dir.join("stream/my_addon_car.yft"), b"yft").unwrap();
         let mut server = Server::bind(ServerConfig {
             bind: "127.0.0.1:0".to_owned(),
             asset_http_bind: None,
@@ -26376,6 +26377,9 @@ mod tests {
         let _ = server.resource_mgr.refresh();
         server.resource_mgr.start("addon-peds").unwrap();
         let addon = americasm_proto::weapon_drops::rage9_model_key_u64("my_addon_ped");
+        let car = americasm_proto::weapon_drops::rage9_model_key_u64("my_addon_car");
+        assert!(server.resource_mgr.is_streamed_model(addon));
+        assert!(!server.resource_mgr.is_streamed_model(car), "a .yft without a .ymt is no ped");
         let body = americasm_proto::ped_catalog::CREATOR_BODIES[0];
         let (pid, _c1) = review_connect(&mut server);
         let identity = server.clients.get(&pid).unwrap().identity_id.as_str().to_owned();
