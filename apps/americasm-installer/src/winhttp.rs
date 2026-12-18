@@ -128,6 +128,11 @@ pub fn validate_allowed_https_url(
             "refusing disallowed download host '{host}'"
         )));
     }
+    if port != 443 {
+        return Err(InstallerError::Manifest(format!(
+            "refusing non-default HTTPS port {port} on '{host}'"
+        )));
+    }
     Ok(ParsedHttpsUrl {
         host,
         port,
