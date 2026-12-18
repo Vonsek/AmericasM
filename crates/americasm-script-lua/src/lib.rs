@@ -11519,8 +11519,9 @@ pub fn resolve_rage9_model_alias(name: &str) -> &str {
         "dominator" => "dominator9",
         "coquette" => "coquette4",
         // FiveM's freemode player peds map to the two player bases the Creator uses.
-        "mp_m_freemode_01" => "ag_beu_player01_m_00",
-        "mp_f_freemode_01" => "ag_tss_player02_f_00",
+        // The default male/female bases get native names too, plus a few common spellings.
+        "mp_m_freemode_01" | "am_default_male" | "default_male" => "ag_beu_player01_m_00",
+        "mp_f_freemode_01" | "am_default_female" | "default_female" => "ag_tss_player02_f_00",
         other => other,
     }
 }
@@ -11948,6 +11949,10 @@ mod watchdog_strike_tests {
                 "mismatch for model name {name}"
             );
         }
+        assert_eq!(resolve_rage9_model_alias("mp_m_freemode_01"), "ag_beu_player01_m_00");
+        assert_eq!(resolve_rage9_model_alias("am_default_male"), "ag_beu_player01_m_00");
+        assert_eq!(resolve_rage9_model_alias("mp_f_freemode_01"), "ag_tss_player02_f_00");
+        assert_eq!(resolve_rage9_model_alias("am_default_female"), "ag_tss_player02_f_00");
         assert_eq!(resolve_rage9_model_alias("police"), "stanierg2");
         assert_eq!(resolve_rage9_model_alias("patrol_cruiser"), "stanierg2");
         assert_eq!(resolve_rage9_model_alias("delivery_van"), "bison");
