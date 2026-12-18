@@ -453,6 +453,39 @@ fn on_guarded_native(regs: &mut americasm_hook::HookRegs, index: usize) {
     {
         v = Verdict::Watch;
     }
+    let now = guard_ms();
+    if v == Verdict::Watch && g.name == "resurrect_ped" {
+        // The story brings back one of its own characters (not the player): its death sequence.
+        LAST_OTHER_RESURRECT_MS.store(now.max(1), Ordering::Relaxed);
+    }
+    if v == Verdict::Skip
+        && death_fade_runs(
+            g.name,
+            now,
+            LAST_OTHER_RESURRECT_MS.load(Ordering::Relaxed),
+            LAST_DEATH_FADE_MS.load(Ordering::Relaxed),
+        )
+    {
+        v = Verdict::Watch;
+        LAST_DEATH_FADE_MS.store(now.max(1), Ordering::Relaxed);
+        DEATH_FADE_BACK.store(false, Ordering::Relaxed);
+        crate::diag_log::log(
+            "story_guard",
+            "death fade let through: the story brought its own character back, its death sequence may finish",
+        );
+    }
+    if g.name == "revoke_screen_fade_out"
+        && LAST_DEATH_FADE_MS.load(Ordering::Relaxed) != 0
+        && !DEATH_FADE_BACK.swap(true, Ordering::Relaxed)
+    {
+        crate::diag_log::log(
+            "story_guard",
+            &format!(
+                "death fade: the story faded back in after {} ms",
+                now.saturating_sub(LAST_DEATH_FADE_MS.load(Ordering::Relaxed))
+            ),
+        );
+    }
     match v {
         Verdict::Run => return,
         Verdict::Skip => {
@@ -543,6 +576,13 @@ pub fn set_local_ref(ped: usize, cells: [u64; 2]) {
     if let Ok(mut r) = LOCAL_REF.lock() {
         if r.1 != [0, 0] && r.1 != cells {
             remember_old_ref(r.1);
+        }
+        if r.1 != cells && cells != [0, 0] {
+            // The player's reference, in the form the story's calls show it, to match their cells.
+            crate::diag_log::log(
+                "story_guard",
+                &format!("player ref cells=[{:#x},{:#x}]", cells[0], cells[1]),
+            );
         }
         *r = (ped, cells);
     }
@@ -653,8 +693,57 @@ fn others_held() -> bool {
     if crate::overlay_d3d12::is_creator_open() {
         return true;
     }
-    let swapped = LAST_LOCAL_SWAP_MS.load(Ordering::Relaxed);
-    swapped != 0 && guard_ms().saturating_sub(swapped) < AFTER_SWAP_HOLD_MS
+    let ref_ped = LOCAL_REF.lock().map_or(0, |r| r.0);
+    swap_holds_others(
+        LAST_LOCAL_SWAP_MS.load(Ordering::Relaxed),
+        guard_ms(),
+        ref_ped,
+        live_local_ped(),
+    )
+}
+
+/// After a swap, story calls on other entities wait only until the new character's reference is
+/// read (at most [`AFTER_SWAP_HOLD_MS`]): until then a call on the new character could be taken
+/// for a call on someone else. Holding them the whole time dropped the story's placing of the
+/// protagonist it remakes at the swap; left where it was made, that character died ~25 s later
+/// and the story's death banner and camera stayed on a living player (SixLife, 3.6.3).
+fn swap_holds_others(swapped: u64, now: u64, ref_ped: usize, live_ped: usize) -> bool {
+    swapped != 0
+        && now.saturating_sub(swapped) < AFTER_SWAP_HOLD_MS
+        && (ref_ped == 0 || ref_ped != live_ped)
+}
+
+/// When the story last brought one of its own characters (not the player) back to life
+/// ([`guard_ms`]; 0: never).
+static LAST_OTHER_RESURRECT_MS: AtomicU64 = AtomicU64::new(0);
+/// When the story's fade-out of its death sequence was last let through (0: never).
+static LAST_DEATH_FADE_MS: AtomicU64 = AtomicU64::new(0);
+/// The story faded back in after its death fade (or no death fade yet).
+static DEATH_FADE_BACK: AtomicBool = AtomicBool::new(true);
+/// How soon after the story brings its character back its fade-out counts as the death's.
+const DEATH_FADE_WINDOW_MS: u64 = 3_000;
+/// How long the client waits for the story to fade back in after its death fade.
+pub const DEATH_FADE_BACK_MS: u64 = 10_000;
+
+/// True when the story's fade-out belongs to its death sequence on one of its own characters
+/// and runs once: the story waits for the screen to be faded out before it ends the sequence,
+/// so dropping the fade left its death banner and pulled-back camera on screen (SixLife, 3.6.3:
+/// `skip initiate_screen_fade_out` 0.45 s after `watch resurrect_ped`, both runs).
+fn death_fade_runs(name: &str, now: u64, resurrect_ms: u64, fade_ms: u64) -> bool {
+    name == "initiate_screen_fade_out"
+        && resurrect_ms != 0
+        && now.saturating_sub(resurrect_ms) < DEATH_FADE_WINDOW_MS
+        && fade_ms < resurrect_ms
+}
+
+/// Once, when the story let its death fade run and did not fade back in within
+/// [`DEATH_FADE_BACK_MS`]: true, and the client fades the screen back in itself.
+pub fn death_fade_overdue() -> bool {
+    let fade = LAST_DEATH_FADE_MS.load(Ordering::Relaxed);
+    if fade == 0 || guard_ms().saturating_sub(fade) < DEATH_FADE_BACK_MS {
+        return false;
+    }
+    !DEATH_FADE_BACK.swap(true, Ordering::Relaxed)
 }
 
 /// Natives whose first two cells name the one entity they act on.
@@ -1163,6 +1252,33 @@ mod tests {
         set_local_ref(0x30, b);
         assert!(names_old_player(&[a[0], a[1]]));
         forget_old_refs();
+    }
+
+    #[test]
+    fn other_entities_wait_after_a_swap_only_until_the_new_reference_is_read() {
+        // Unknown reference, or one read for the old character: held.
+        assert!(swap_holds_others(10_000, 11_000, 0, 0x40));
+        assert!(swap_holds_others(10_000, 11_000, 0x30, 0x40));
+        // The new character's reference is read: the story may place its own characters
+        // (SixLife 3.6.3: its remade protagonist's move 1.5 s after the swap was dropped).
+        assert!(!swap_holds_others(10_000, 11_500, 0x40, 0x40));
+        // Never longer than the hold, and never without a swap.
+        assert!(!swap_holds_others(10_000, 15_000, 0, 0x40));
+        assert!(!swap_holds_others(0, 11_000, 0, 0x40));
+    }
+
+    #[test]
+    fn the_story_death_fade_runs_once_right_after_it_brings_its_character_back() {
+        let name = "initiate_screen_fade_out";
+        // SixLife QA2: resurrect at +78.513 s, fade at +78.972 s.
+        assert!(death_fade_runs(name, 78_972, 78_513, 0));
+        // Once per death sequence, and only close to it.
+        assert!(!death_fade_runs(name, 79_500, 78_513, 78_972));
+        assert!(!death_fade_runs(name, 90_000, 78_513, 0));
+        assert!(!death_fade_runs(name, 78_972, 0, 0));
+        assert!(!death_fade_runs("set_time_scale", 78_972, 78_513, 0));
+        // A new death sequence later gets its own fade.
+        assert!(death_fade_runs(name, 200_400, 200_000, 78_972));
     }
 
     #[test]
