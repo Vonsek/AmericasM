@@ -23,12 +23,16 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSec
 use crate::identity::{PlayerIdentity, PlayerIdentityId, verify_ed25519_strict};
 use crate::types::{MAX_PACKET_SIZE, PROTOCOL_VERSION, ServerProfile};
 
-/// Current AmericasM release version enforced alongside [`PROTOCOL_VERSION`] and
-/// [`DEFAULT_GAME_BUILD_HASH`].
-pub const RELEASE_VERSION: &str = "1.1.0";
+/// Release of this build: the workspace package version, so it follows every release bump.
+/// Shown to players, for example in the "Client outdated" rejection.
+pub const RELEASE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Default 32-byte game executable build hash bound into the LMP2 handshake/AEAD transcript
 /// when no explicit executable digest override is configured.
+///
+/// These bytes are part of the handshake transcript, so every build must send the same ones.
+/// The `V1.1.0` inside is a frozen label, not the release: it must not follow release bumps,
+/// or joins between different builds break.
 pub const DEFAULT_GAME_BUILD_HASH: [u8; 32] = *b"AMERICASM-RELEASE-V1.1.0-PROTO02";
 
 /// 4-byte outer wire magic for LMP2 authenticated/encrypted datagrams.
@@ -1761,7 +1765,9 @@ mod tests {
 
         // Deliver newest packet (#1004, nonce 1005) first, then deliver #4 (nonce 5, 1000 behind).
         let mut pt = Vec::new();
-        receiver.decrypt_into(&packets[1_004], &mut pt).expect("newest");
+        receiver
+            .decrypt_into(&packets[1_004], &mut pt)
+            .expect("newest");
         assert_eq!(pt, 1_004u32.to_le_bytes());
 
         receiver

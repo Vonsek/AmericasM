@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use americasm_proto::{
     BuildInfo, ClientEvent, ClientTransport, ConnectionStatus, EVENT_COMPAT_BUILD, Lmp2Frame,
     MAX_WIRE_PACKET_SIZE, PACKET_HEADER_SIZE, Packet, PacketPayload, PlayerId, PlayerIdentity,
-    ReliableChannel, ReliableLane, ReliableMsg, SessionCipher, client_finish_handshake,
-    decode_packet, encode_client_auth, encode_client_hello, encode_packet, generate_random_8,
-    generate_x25519_keypair, handshake_transcript_hash, parse_lmp2_frame,
+    RELEASE_VERSION, ReliableChannel, ReliableLane, ReliableMsg, SessionCipher,
+    client_finish_handshake, decode_packet, encode_client_auth, encode_client_hello, encode_packet,
+    generate_random_8, generate_x25519_keypair, handshake_transcript_hash, parse_lmp2_frame,
 };
 use americasm_server::{Server, ServerConfig};
 
@@ -36,6 +36,18 @@ impl RawClient {
     /// Runs the handshake and sends `Hello` followed by `hello_trailer` (bytes a newer client
     /// build might append to the message).
     fn connect(server: &mut Server, nickname: &str, hello_trailer: &[u8]) -> Self {
+        let mut client = Self::handshake(server);
+        client.send_hello(2, nickname, hello_trailer);
+        client.pump(server, Duration::from_secs(2), |c| c.player_id.is_valid());
+        assert!(
+            client.player_id.is_valid(),
+            "{nickname} must receive Welcome"
+        );
+        client
+    }
+
+    /// Runs the LMP2 handshake only; no `Hello` is sent yet.
+    fn handshake(server: &mut Server) -> Self {
         let server_addr = server.local_addr();
         let socket = UdpSocket::bind("127.0.0.1:0").expect("bind raw client");
         socket.set_nonblocking(true).expect("nonblocking");
@@ -101,7 +113,7 @@ impl RawClient {
         )
         .expect("finish handshake");
 
-        let mut client = Self {
+        Self {
             socket,
             server_addr,
             cipher,
@@ -110,10 +122,13 @@ impl RawClient {
             received: Vec::new(),
             env_packet_lens: Vec::new(),
             events_lane_ack: 0,
-        };
-        let hello = client.reliable.queue_reliable(
+        }
+    }
+
+    fn send_hello(&mut self, protocol_version: u8, nickname: &str, hello_trailer: &[u8]) {
+        let hello = self.reliable.queue_reliable(
             ReliableMsg::Hello {
-                protocol_version: 2,
+                protocol_version,
                 nickname: nickname.to_owned(),
                 ped_model: 0x1002,
             },
@@ -121,13 +136,7 @@ impl RawClient {
         );
         let mut inner = encode_packet(&hello).expect("encode Hello");
         inner.extend_from_slice(hello_trailer);
-        client.send_inner(&inner);
-        client.pump(server, Duration::from_secs(2), |c| c.player_id.is_valid());
-        assert!(
-            client.player_id.is_valid(),
-            "{nickname} must receive Welcome"
-        );
-        client
+        self.send_inner(&inner);
     }
 
     fn send_inner(&mut self, inner: &[u8]) {
@@ -380,4 +389,25 @@ fn current_client_and_server_exchange_build_descriptors() {
             .any(|e| matches!(e, ClientEvent::NetEvent { name, .. } if name == EVENT_COMPAT_BUILD)),
         "the descriptor event is engine-internal and must not reach scripts"
     );
+}
+
+/// #292: the "Client outdated" rejection names the running release, not a stale constant.
+#[test]
+fn outdated_protocol_rejection_names_the_running_release() {
+    let mut server = bind_server();
+    let mut client = RawClient::handshake(&mut server);
+    client.send_hello(1, "Old", &[]);
+    let reason = |c: &RawClient| {
+        c.received.iter().find_map(|m| match m {
+            ReliableMsg::Disconnect { reason } => Some(reason.clone()),
+            _ => None,
+        })
+    };
+    client.pump(&mut server, Duration::from_secs(2), |c| reason(c).is_some());
+    let reason = reason(&client).expect("server must answer protocol v1 with Disconnect");
+    assert!(
+        reason.contains(&format!("AmericasM v{RELEASE_VERSION}")),
+        "{reason}"
+    );
+    assert!(!reason.contains("1.1.0"), "{reason}");
 }

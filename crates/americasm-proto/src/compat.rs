@@ -119,7 +119,7 @@ impl BuildInfo {
     /// Descriptor of the build this crate was compiled into.
     pub fn local() -> Self {
         Self {
-            release: env!("CARGO_PKG_VERSION").to_owned(),
+            release: crate::RELEASE_VERSION.to_owned(),
             fork: FORK_ID.to_owned(),
             protocol_min: MIN_SUPPORTED_PROTOCOL_VERSION,
             protocol_max: PROTOCOL_VERSION,
@@ -350,6 +350,12 @@ fn short_record(needed: usize, remaining: usize) -> CodecError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_version_is_the_package_version() {
+        assert_eq!(crate::RELEASE_VERSION, env!("CARGO_PKG_VERSION"));
+        assert_eq!(BuildInfo::local().release, crate::RELEASE_VERSION);
+    }
 
     #[test]
     fn local_build_info_round_trips() {
