@@ -1,6 +1,6 @@
 {
   "about": "Names popular FiveM resources call (derived data, no code). Refresh: tools/compat-corpus.sh",
-  "baseline_mapped_permille": 565,
+  "baseline_mapped_permille": 593,
   "resources": [
     {"repo": "AvarianKnight/pma-voice", "commit": "6c9d96e", "resource": "pma-voice", "calls": [
       ["AddEventHandler", "client+server", 9],
@@ -369,7 +369,6 @@
     ]},
     {"repo": "Qbox-project/qbx_ambulancejob", "commit": "0c2ca3c", "resource": "qbx_ambulancejob", "calls": [
       ["AddBlipForCoord", "client", 3],
-      ["AddEventHandler", "client+server", 6],
       ["AddStateBagChangeHandler", "client", 1],
       ["AddTextComponentString", "client", 2],
       ["AttachCamToPedBone", "client", 1],
@@ -428,7 +427,6 @@
       ["StopAnimTask", "client", 4],
       ["TaskPlayAnim", "client", 1],
       ["TriggerClientEvent", "server", 9],
-      ["TriggerEvent", "client", 4],
       ["TriggerServerEvent", "client", 12],
       ["Wait", "client", 15]
     ]},
@@ -590,7 +588,6 @@
     ]},
     {"repo": "Qbox-project/qbx_garages", "commit": "3dcd903", "resource": "qbx_garages", "calls": [
       ["AddBlipForCoord", "client", 1],
-      ["AddEventHandler", "client+server", 3],
       ["AddTextComponentSubstringPlayerName", "client", 1],
       ["BeginTextCommandSetBlipName", "client", 1],
       ["CreateThread", "client", 2],
@@ -623,7 +620,6 @@
       ["SetVehicleEngineOn", "client", 1],
       ["TaskLeaveVehicle", "client", 1],
       ["TriggerClientEvent", "server", 2],
-      ["TriggerEvent", "server", 3],
       ["Wait", "client+server", 2]
     ]},
     {"repo": "Qbox-project/qbx_hud", "commit": "bda039d", "resource": "qbx_hud", "calls": [
@@ -839,7 +835,6 @@
     ]},
     {"repo": "Qbox-project/qbx_smallresources", "commit": "2d295d2", "resource": "qbx_smallresources", "calls": [
       ["ActivateRockstarEditor", "client", 1],
-      ["AddEventHandler", "client+server", 11],
       ["AddStateBagChangeHandler", "client", 2],
       ["AnimpostfxPlay", "client", 6],
       ["AnimpostfxStop", "client", 6],
@@ -968,13 +963,11 @@
       ["TaskVehicleTempAction", "client", 2],
       ["ToggleUsePickupsForPlayer", "client", 1],
       ["TriggerClientEvent", "server", 9],
-      ["TriggerEvent", "client+server", 13],
       ["TriggerServerEvent", "client", 4],
       ["VehToNet", "client", 2],
       ["Wait", "client+server", 40]
     ]},
     {"repo": "Qbox-project/qbx_spawn", "commit": "4165493", "resource": "qbx_spawn", "calls": [
-      ["AddEventHandler", "server", 1],
       ["AddTextComponentSubstringKeyboardDisplay", "client", 1],
       ["BeginScaleformMovieMethod", "client", 15],
       ["BeginTextCommandScaleformString", "client", 1],
@@ -1007,12 +1000,10 @@
       ["SetEntityHeading", "client", 1],
       ["SetScaleformMovieAsNoLongerNeeded", "client", 2],
       ["SetTimeout", "client", 1],
-      ["TriggerEvent", "client", 1],
       ["TriggerServerEvent", "client", 2],
       ["Wait", "client", 5]
     ]},
     {"repo": "Qbox-project/qbx_vehiclekeys", "commit": "898783c", "resource": "qbx_vehiclekeys", "calls": [
-      ["AddEventHandler", "client+server", 5],
       ["AddStateBagChangeHandler", "client+server", 2],
       ["AttachEntityToEntity", "client", 1],
       ["ClearPedTasks", "client", 3],
@@ -1082,7 +1073,6 @@
     ]},
     {"repo": "Qbox-project/qbx_vehicleshop", "commit": "9502c64", "resource": "qbx_vehicleshop", "calls": [
       ["AddBlipForCoord", "client", 1],
-      ["AddEventHandler", "server", 4],
       ["AddStateBagChangeHandler", "client+server", 2],
       ["AddTextComponentSubstringPlayerName", "client", 1],
       ["BeginTextCommandSetBlipName", "client", 1],
