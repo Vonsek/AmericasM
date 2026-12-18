@@ -767,4 +767,43 @@ mod tests {
         assert!(host.drain_logs().is_empty());
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn wasm_rejects_excessive_control_nesting() {
+        let depth = crate::decoder::MAX_CONTROL_DEPTH + 1;
+        let mut b = WasmModuleBuilder::new();
+        let t_void = b.add_type(&[], &[]);
+        let mut body = Vec::new();
+        for _ in 0..depth {
+            body.push(0x02); // block
+            body.push(0x40); // void
+        }
+        for _ in 0..depth {
+            body.push(0x0B); // end
+        }
+        let f = b.add_func(t_void, body);
+        b.export_func("deep", f);
+        let bytes = b.finish();
+        let err = WasmModule::decode_and_validate(&bytes, 16, "deep_ctrl").unwrap_err();
+        assert!(
+            matches!(err, ScriptError::SandboxViolation(_)),
+            "expected SandboxViolation on deep control nesting, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn wasm_rejects_excessive_instruction_count() {
+        let count = crate::decoder::MAX_CODE_INSTRS + 1;
+        let mut b = WasmModuleBuilder::new();
+        let t_void = b.add_type(&[], &[]);
+        let body = vec![0x01; count]; // nops
+        let f = b.add_func(t_void, body);
+        b.export_func("huge", f);
+        let bytes = b.finish();
+        let err = WasmModule::decode_and_validate(&bytes, 16, "huge_body").unwrap_err();
+        assert!(
+            matches!(err, ScriptError::SandboxViolation(_)),
+            "expected SandboxViolation on excessive instruction count, got {err:?}"
+        );
+    }
 }
