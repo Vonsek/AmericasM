@@ -352,6 +352,19 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "SetPlayerInvincible(source, true)",
     },
     ApiDocEntry {
+        name: "IsPlayerReady",
+        category: "Players",
+        side: "server",
+        summary: "Returns true once the player is fully in the world on this connection (they sent `americasm:playerReady`). The `americasm:playerReady` event fires only once; use this to ask later, for example after a resource restart. False for an unknown id; a reconnect starts false.",
+        params: &[ApiParamDoc {
+            name: "playerId",
+            lua_type: "integer",
+            description: "The player's server id.",
+        }],
+        returns: "boolean",
+        example: "for _, id in ipairs(GetPlayers()) do if IsPlayerReady(id) then LoadCharacter(id) end end",
+    },
+    ApiDocEntry {
         name: "IsPlayerSpawnHeld",
         category: "Players",
         side: "shared",

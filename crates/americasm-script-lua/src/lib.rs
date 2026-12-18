@@ -4350,6 +4350,36 @@ impl LuaScriptRuntime {
                 })?,
             )?;
         }
+        // `IsPlayerReady(playerId)` (server-only): the player sent `americasm:playerReady` on this
+        // connection. The hook fires once; this answers later too.
+        if self.side == ScriptSide::Server {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "IsPlayerReady",
+                lua.create_function(move |_, raw: Value| {
+                    // FiveM scripts often pass `source` as a string.
+                    let id = match raw {
+                        Value::String(s) => s
+                            .to_str()
+                            .ok()
+                            .and_then(|s| s.trim().parse::<u16>().ok())
+                            .filter(|&p| p > 0)
+                            .map(PlayerId),
+                        other => parse_lua_player_id(other).ok(),
+                    };
+                    let Some(id) = id else {
+                        return Ok(false);
+                    };
+                    Ok(matches!(
+                        bridge.lock_recover().get_bag(
+                            BagTarget::Player(id),
+                            americasm_proto::spawn_control::PLAYER_READY_BAG_KEY
+                        ),
+                        Some(BagValue::Bool(true))
+                    ))
+                })?,
+            )?;
+        }
         // `SetPlayerStatePrivate(playerId, key[, private])` (server-only; nil on client). A bad
         // argument raises, so the script stops before it writes a value everyone would get.
         if self.side == ScriptSide::Server {
