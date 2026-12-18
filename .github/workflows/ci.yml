@@ -57,6 +57,10 @@ jobs:
         run: |
           if [ "$EVENT" = "pull_request" ]; then
             range="$PR_BASE..$PR_HEAD"
+          elif git rev-parse -q --verify refs/remotes/origin/dev >/dev/null; then
+            # Only commits dev does not have yet. A branch that merges dev brings in
+            # commits that were checked when they landed; those are not re-checked here.
+            range="refs/remotes/origin/dev..$SHA"
           elif [ -n "$BEFORE" ] && ! printf '%s' "$BEFORE" | grep -qE '^0+$' && git cat-file -e "$BEFORE" 2>/dev/null; then
             range="$BEFORE..$SHA"
           else
