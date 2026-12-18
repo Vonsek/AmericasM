@@ -286,6 +286,9 @@ impl Parser<'_> {
     fn hex4(&mut self) -> Result<u32, String> {
         let t = self.s.get(self.i..self.i + 4).ok_or("short \\u escape")?;
         self.i += 4;
+        if !t.iter().all(u8::is_ascii_hexdigit) {
+            return Err("bad \\u escape".into());
+        }
         u32::from_str_radix(std::str::from_utf8(t).map_err(|e| e.to_string())?, 16)
             .map_err(|_| "bad \\u escape".into())
     }
@@ -311,7 +314,18 @@ mod tests {
 
     #[test]
     fn bad_text_is_refused() {
-        for bad in ["", "[1,", "{\"a\" 1}", "tru", "[1] 2", "\"abc", "01x"] {
+        for bad in [
+            "",
+            "[1,",
+            "{\"a\" 1}",
+            "tru",
+            "[1] 2",
+            "\"abc",
+            "01x",
+            r#""\u+041""#,
+            r#""\u-041""#,
+            r#""\u 041""#,
+        ] {
             assert!(J::parse(bad).is_err(), "{bad}");
         }
         let deep = "[".repeat(MAX_DEPTH + 2) + &"]".repeat(MAX_DEPTH + 2);
