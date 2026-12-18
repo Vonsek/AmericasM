@@ -33,6 +33,7 @@ use americasm_resources::{
     NuiManifest, ResourceBundle, ResourceManifest, ResourceMeta, ScriptsManifest, StreamManifest,
     parse_resource_toml, private_cache, validate_relative_path,
 };
+use americasm_resources::glob::expand_against;
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::{DEFAULT_MEMORY_LIMIT_BYTES, LuaSandboxConfig};
 use americasm_scripting::{
@@ -301,6 +302,59 @@ pub fn verify_authenticated_asset_bytes(
         return false;
     }
     blake3::hash(bytes) == blake3::Hash::from_bytes(*expected_hash)
+}
+
+/// Kinds and script order that a resource's `resource.toml` gives its downloaded files, with
+/// globs expanded over the server's file list the same way the server expanded them. Files the
+/// toml does not name are absent and fall back to [`infer_file_kind_from_path`].
+pub(crate) struct DeclaredFiles {
+    pub kinds: HashMap<String, FileKind>,
+    pub shared: Vec<String>,
+    pub client: Vec<String>,
+}
+
+pub(crate) fn declared_files(decl: &ResourceManifest, paths: &[String]) -> DeclaredFiles {
+    let ignore = &decl.scripts.ignore;
+    let shared = expand_against(&decl.scripts.shared, ignore, paths);
+    let client = expand_against(&decl.scripts.client, ignore, paths);
+    let mut nui = expand_against(&decl.nui.files, &[], paths);
+    for page in decl.nui.page.iter().chain(&decl.nui.loadscreen) {
+        if let Ok(norm) = validate_relative_path(page)
+            && paths.contains(&norm)
+        {
+            nui.push(norm);
+        }
+    }
+    let stream = expand_against(&decl.stream.assets, &[], paths);
+    let mut kinds = HashMap::new();
+    // Later lists win, like the server's explicit lists win over `[stream].dirs`.
+    for dir in &decl.stream.dirs {
+        let prefix = format!(
+            "{}/",
+            dir.trim().trim_start_matches("./").replace('\\', "/").trim_end_matches('/')
+        )
+        .to_ascii_lowercase();
+        for p in paths {
+            if p.to_ascii_lowercase().starts_with(&prefix) {
+                kinds.insert(p.clone(), FileKind::StreamAsset);
+            }
+        }
+    }
+    for (list, kind) in [
+        (&stream, FileKind::StreamAsset),
+        (&nui, FileKind::NuiFile),
+        (&client, FileKind::ClientScript),
+        (&shared, FileKind::SharedScript),
+    ] {
+        for p in list {
+            kinds.insert(p.clone(), kind);
+        }
+    }
+    DeclaredFiles {
+        kinds,
+        shared,
+        client,
+    }
 }
 
 pub fn infer_file_kind_from_path(rel_path: &str) -> FileKind {
@@ -3103,7 +3157,9 @@ fn cached_asset(
         verify(&bytes).then_some((p, bytes))
     };
     if !private {
-        return read(cache);
+        // The prefetch guesses a file's kind from its path before resource.toml is read, so a
+        // file the toml declares as a stream asset may already sit in the private cache.
+        return read(cache).or_else(|| read(priv_cache));
     }
     if let Some(hit) = read(priv_cache) {
         return Some(hit);
@@ -3206,9 +3262,25 @@ fn run_sync_job(
         let mut nui_files = Vec::new();
         let mut stream_assets = Vec::new();
         let mut parsed_toml: Option<ResourceManifest> = None;
+        let mut declared: Option<DeclaredFiles> = None;
         let mut res_ok = true;
+        let all_paths: Vec<String> = auth_files
+            .keys()
+            .filter_map(|p| validate_relative_path(p).ok())
+            .collect();
+        // resource.toml first: its lists (globs included) decide each other file's kind, so a
+        // `.json` or font under `[nui].files` is served to the page instead of being treated as
+        // a stream asset, and `[scripts]` globs keep the server's order.
+        let toml_first = auth_files
+            .iter()
+            .filter(|(p, _)| p.eq_ignore_ascii_case("resource.toml"))
+            .chain(
+                auth_files
+                    .iter()
+                    .filter(|(p, _)| !p.eq_ignore_ascii_case("resource.toml")),
+            );
 
-        for (raw_path, &(expected_blake3, expected_size)) in auth_files {
+        for (raw_path, &(expected_blake3, expected_size)) in toml_first {
             live_begin_file(res_name, raw_path, expected_size);
             if cumulative_bytes.saturating_add(expected_size) > MAX_TOTAL_SYNC_BYTES {
                 result.errors.push(format!(
@@ -3238,7 +3310,10 @@ fn run_sync_job(
                 .to_hex()
                 .to_string();
             let is_toml = norm_path.eq_ignore_ascii_case("resource.toml");
-            let kind = infer_file_kind_from_path(&norm_path);
+            let kind = declared
+                .as_ref()
+                .and_then(|d| d.kinds.get(&norm_path).copied())
+                .unwrap_or_else(|| infer_file_kind_from_path(&norm_path));
 
             let is_stream_asset = matches!(kind, FileKind::StreamAsset);
             let private = private_cache::scramble_at_rest(&norm_path, is_stream_asset);
@@ -3352,6 +3427,7 @@ fn run_sync_job(
                 if let Ok(text) = std::str::from_utf8(&verified_bytes)
                     && let Ok(parsed) = parse_resource_toml(text)
                 {
+                    declared = Some(declared_files(&parsed, &all_paths));
                     parsed_toml = Some(parsed);
                 }
                 continue;
@@ -3431,9 +3507,15 @@ fn run_sync_job(
                         client: decl.imports.client,
                     },
                     scripts: ScriptsManifest {
-                        shared: keep_declared(&decl.scripts.shared, &shared),
+                        shared: keep_declared(
+                            declared.as_ref().map_or(&decl.scripts.shared, |d| &d.shared),
+                            &shared,
+                        ),
                         server: Vec::new(),
-                        client: keep_declared(&decl.scripts.client, &client),
+                        client: keep_declared(
+                            declared.as_ref().map_or(&decl.scripts.client, |d| &d.client),
+                            &client,
+                        ),
                         ignore: Vec::new(),
                     },
                     nui: NuiManifest {
@@ -4276,6 +4358,42 @@ pub(crate) fn parse_nui_player_id(payload_json: &str) -> Option<PlayerId> {
         return pid.is_valid().then_some(pid);
     }
     None
+}
+
+#[cfg(test)]
+mod declared_files_tests {
+    use super::*;
+
+    fn paths(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn toml_lists_with_globs_decide_kinds_and_order() {
+        let decl = parse_resource_toml(
+            "[resource]\nname = \"rp\"\n\n[scripts]\nshared = [\"lib/**/*.lua\"]\nclient = [\"client/**/*.lua\"]\n\n[nui]\npage = \"web/index.html\"\nfiles = [\"web/**\"]\n\n[stream]\ndirs = [\"stream\"]\n",
+        )
+        .expect("toml");
+        let all = paths(&[
+            "client/main.lua",
+            "lib/util.lua",
+            "web/index.html",
+            "web/fonts/x.ttf",
+            "web/locales/en.json",
+            "stream/car.yft",
+        ]);
+        let d = declared_files(&decl, &all);
+        assert_eq!(d.shared, vec!["lib/util.lua"]);
+        assert_eq!(d.client, vec!["client/main.lua"]);
+        assert_eq!(d.kinds["lib/util.lua"], FileKind::SharedScript);
+        assert_eq!(d.kinds["web/fonts/x.ttf"], FileKind::NuiFile);
+        assert_eq!(d.kinds["web/locales/en.json"], FileKind::NuiFile);
+        assert_eq!(d.kinds["web/index.html"], FileKind::NuiFile);
+        assert_eq!(d.kinds["stream/car.yft"], FileKind::StreamAsset);
+        // Path guessing alone got these wrong.
+        assert_eq!(infer_file_kind_from_path("web/fonts/x.ttf"), FileKind::StreamAsset);
+        assert_eq!(infer_file_kind_from_path("lib/util.lua"), FileKind::ClientScript);
+    }
 }
 
 #[cfg(test)]
