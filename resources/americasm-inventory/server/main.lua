@@ -1061,11 +1061,16 @@ local function pickupWorldDrop(playerId, rawDropId)
             prevPersistedQty = pickerCur + prevEscrow,
         }
     end
+    -- The database write can wait; another picker must not claim the same drop meanwhile.
+    if worldDrops[drop.id] ~= drop then
+        return false, "pickup no longer exists"
+    end
+    worldDrops[drop.id] = nil
     if not persistInventoryBatch(batch) then
+        worldDrops[drop.id] = drop
         return false, "inventory database write failed"
     end
 
-    worldDrops[drop.id] = nil
     dropOwners[drop.id] = nil
     dropBuckets[drop.id] = nil
     if ownerCtaId ~= nil then
