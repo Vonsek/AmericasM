@@ -689,18 +689,37 @@ local function spawnVehicle(playerId, rawPlate, rawGarageId)
     end
     local spot = GarageConfig.garages[garageId]
     local serverNetId = nil
-    -- Refuse instead of stacking a second car on top of one that still stands on the spot.
+    -- Never stack a car on top of one that still stands on the spot: try a few spots 3 m to each
+    -- side along the garage heading, and refuse only when all of them are taken.
+    local sx, sy, sz = spot.x, spot.y, spot.z
     if spot ~= nil and type(GetSpawnedVehicleState) == "function" then
-        for otherPlate, otherNetId in pairs(spawnedNetIds) do
-            local okS, st = pcall(GetSpawnedVehicleState, otherNetId)
-            if otherPlate ~= plate and okS and type(st) == "table" and type(st.pos) == "table" then
-                local dx = (tonumber(st.pos.x) or 0) - spot.x
-                local dy = (tonumber(st.pos.y) or 0) - spot.y
-                local dz = (tonumber(st.pos.z) or 0) - spot.z
-                if dx * dx + dy * dy + dz * dz < 3.0 * 3.0 then
-                    return false, "the garage spot is occupied; move the vehicle standing there first"
+        local function taken(x, y, z)
+            for otherPlate, otherNetId in pairs(spawnedNetIds) do
+                local okS, st = pcall(GetSpawnedVehicleState, otherNetId)
+                if otherPlate ~= plate and okS and type(st) == "table" and type(st.pos) == "table" then
+                    local dx = (tonumber(st.pos.x) or 0) - x
+                    local dy = (tonumber(st.pos.y) or 0) - y
+                    local dz = (tonumber(st.pos.z) or 0) - z
+                    if dx * dx + dy * dy + dz * dz < 3.0 * 3.0 then
+                        return true
+                    end
                 end
             end
+            return false
+        end
+        local rad = math.rad(spot.heading or 0.0)
+        -- Sideways is perpendicular to the heading (heading 0 faces +Y).
+        local ux, uy = math.cos(rad), math.sin(rad)
+        local found = false
+        for _, off in ipairs({ 0.0, 3.5, -3.5, 7.0, -7.0 }) do
+            local cx, cy = spot.x + ux * off, spot.y + uy * off
+            if not taken(cx, cy, spot.z) then
+                sx, sy, found = cx, cy, true
+                break
+            end
+        end
+        if not found then
+            return false, "the garage spot is occupied; move the vehicles standing there first"
         end
     end
     if type(SpawnServerVehicle) ~= "function" then
@@ -712,7 +731,7 @@ local function spawnVehicle(playerId, rawPlate, rawGarageId)
     do
         -- Not persisted: the garage DB is the source of truth and resets stored = 1 on start, so a
         -- persisted entity would survive a restart next to a fresh spawn (garage-01).
-        local okSpawn, netId = pcall(SpawnServerVehicle, veh.model, spot.x, spot.y, spot.z, math.rad(spot.heading or 0.0), {
+        local okSpawn, netId = pcall(SpawnServerVehicle, veh.model, sx, sy, sz, math.rad(spot.heading or 0.0), {
             plate = veh.plate,
             locked = veh.locked,
             owner_identity = ctaId,
@@ -759,9 +778,9 @@ local function spawnVehicle(playerId, rawPlate, rawGarageId)
         garageId = garageId,
         locked = veh.locked,
         net_id = serverNetId,
-        x = spot.x,
-        y = spot.y,
-        z = spot.z,
+        x = sx,
+        y = sy,
+        z = sz,
         heading = spot.heading,
     })
     return true, veh
