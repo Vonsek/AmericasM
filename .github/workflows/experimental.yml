@@ -80,15 +80,18 @@ jobs:
           dotnet build dotnet/AmericasM.Runtime -c Release -o target/dotnet
           dotnet build dotnet/CitizenFX.Core.Server -c Release -o target/dotnet
       - name: Build Windows binaries
-        run: >-
-          cargo build --locked --release --target x86_64-pc-windows-msvc
-          -p americasm-client-asi
-          -p americasm-proxy
-          -p americasm-installer
-          -p americasm-server
-          -p americasm-webpanel
-          -p americasm-cli
-          -p americasm-diag
+        run: |
+          cargo build --locked --release --target x86_64-pc-windows-msvc `
+            -p americasm-client-asi `
+            -p americasm-proxy `
+            -p americasm-installer `
+            -p americasm-server `
+            -p americasm-webpanel `
+            -p americasm-cli `
+            -p americasm-diag
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target x86_64-pc-windows-msvc `
+            -p americasm-proto --bin americasm-sign
       - name: Package, sign and verify
         if: env.HAS_RELEASE_SIGNING_KEY == 'true'
         shell: pwsh
@@ -116,7 +119,7 @@ jobs:
           [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($env:AMERICASM_RELEASE_SIGNING_KEY_B64))
           try {
             foreach ($f in "americasm.asi", "americasm_proxy.dll", "americasm-signatures.toml", "AmericasM-Setup.exe") {
-              cargo run --locked --release -p americasm-proto --bin americasm-sign -- sign "$dist\$f" --key $key --version $env:VER
+              & "$t\americasm-sign.exe" sign "$dist\$f" --key $key --version $env:VER
               if ($LASTEXITCODE -ne 0) { throw "signing $f failed" }
             }
           } finally {
@@ -126,7 +129,7 @@ jobs:
           $pubkey = (Select-String -Path apps\americasm-installer\src\locator.rs -Pattern 'None => "([0-9a-f]{64})"').Matches[0].Groups[1].Value
           if (-not $pubkey) { throw "release public key not found in locator.rs" }
           foreach ($f in "americasm.asi", "americasm-signatures.toml", "americasm_proxy.dll", "AmericasM-Setup.exe") {
-            cargo run --locked --release -p americasm-proto --bin americasm-sign -- verify "$dist\$f" --sig "$dist\$f.sig.json" --pubkey $pubkey --version $env:VER
+            & "$t\americasm-sign.exe" verify "$dist\$f" --sig "$dist\$f.sig.json" --pubkey $pubkey --version $env:VER
             if ($LASTEXITCODE -ne 0) { throw "$f does not verify against the release key and version $env:VER" }
             Copy-Item "$dist\$f", "$dist\$f.sig.json" $out
           }
