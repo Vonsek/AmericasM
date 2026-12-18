@@ -1342,6 +1342,30 @@ Runs a list of MySQL-dialect statements as one transaction on the server databas
 MySqlTransaction({ { 'UPDATE users SET money = money - ? WHERE id = ?', { 50, a } }, { 'UPDATE users SET money = money + ? WHERE id = ?', { 50, b } } })
 ```
 
+### `DbTransaction(statements: table) -> table` (`server`)
+
+Executes up to 64 parameterized SQL statements inside a single atomic transaction on this resource's tables. Requires the db capability. Returns an array of affected row counts.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `statements` | `table` | Array of { sql, params? } statement tuples (max 64). |
+
+```lua
+local counts = DbTransaction({ { 'UPDATE res_bank__acct SET bal = bal - ? WHERE id = ?', { 10, 1 } } })
+```
+
+### `MySqlPrepareDump(text: string) -> string[], string[]` (`server`)
+
+Splits a FiveM-style MySQL .sql dump string into safe, re-runnable SQL statements and returns (statements, notes).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `text` | `string` | Raw contents of the .sql dump file. |
+
+```lua
+local stmts, notes = MySqlPrepareDump(rawSql)
+```
+
 ## Debugging
 
 ### `ProfilerEnterScope(name: string) -> nil` (`shared`)
@@ -1934,6 +1958,46 @@ Returns true if CancelEvent() was invoked during the current event dispatch.
 if WasEventCanceled() then return end
 ```
 
+### `RegisterTypedNetEvent(name: string, handler: function) -> nil` (`shared`)
+
+Registers a handler for a typed network event. Never triggered by local TriggerEvent.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `name` | `string` | Event name (reserved system prefixes are rejected). |
+| `handler` | `function` | Callback invoked when the network event arrives. |
+
+```lua
+RegisterTypedNetEvent('shop:buy', function(src, payload) end)
+```
+
+### `TriggerTypedServerEvent(name: string, payload: table) -> nil` (`shared`)
+
+Validates a payload table against the resource manifest [events] schema (when declared) and sends a typed event to the server.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `name` | `string` | Typed event name. |
+| `payload` | `table` | Field map matching the event schema. |
+
+```lua
+TriggerTypedServerEvent('shop:buy', { item = 'water', count = 1 })
+```
+
+### `TriggerTypedClientEvent(name: string, target: integer, payload: table) -> nil` (`shared`)
+
+Validates a payload table against the resource manifest [events] schema (when declared) and sends a typed event to one player or all players (-1).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `name` | `string` | Typed event name. |
+| `target` | `integer` | Target player server ID, or -1 to broadcast to all players. |
+| `payload` | `table` | Field map matching the event schema. |
+
+```lua
+TriggerTypedClientEvent('shop:receipt', src, { total = 10 })
+```
+
 ## HUD
 
 ### `ShowNotification(text: string) -> nil` (`client`)
@@ -2007,6 +2071,175 @@ Show or hide the minimap. Hidden stays hidden until a script shows it again or t
 
 ```lua
 DisplayRadar(false)
+```
+
+## Instances
+
+### `SetInstanceWeather(bucket: integer, weather: string, transitionSecs: number?) -> boolean` (`server`)
+
+Overrides the weather for a routing bucket (instance).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `bucket` | `integer` | Routing bucket ID. |
+| `weather` | `string` | Canonical weather name (e.g. 'CLEAR', 'RAIN'). |
+| `transitionSecs` | `number?` | Optional blend duration in seconds (clamped to 0..3600). |
+
+```lua
+SetInstanceWeather(10, 'RAIN', 5.0)
+```
+
+### `ClearInstanceWeather(bucket: integer) -> boolean` (`server`)
+
+Clears the weather override for a routing bucket so it inherits the world default.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `bucket` | `integer` | Routing bucket ID. |
+
+```lua
+ClearInstanceWeather(10)
+```
+
+### `SetInstanceTime(bucket: integer, hour: integer, minute: integer, second: integer?) -> boolean` (`server`)
+
+Overrides the clock time for a routing bucket (instance).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `bucket` | `integer` | Routing bucket ID. |
+| `hour` | `integer` | Hour (0..23). |
+| `minute` | `integer` | Minute (0..59). |
+| `second` | `integer?` | Optional second (0..59, defaults to 0). |
+
+```lua
+SetInstanceTime(10, 22, 30, 0)
+```
+
+### `ClearInstanceTime(bucket: integer) -> boolean` (`server`)
+
+Clears the clock time override for a routing bucket.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `bucket` | `integer` | Routing bucket ID. |
+
+```lua
+ClearInstanceTime(10)
+```
+
+### `SetInstanceClockFrozen(bucket: integer, frozen: boolean) -> boolean` (`server`)
+
+Freezes or unfreezes time progression for a routing bucket.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `bucket` | `integer` | Routing bucket ID. |
+| `frozen` | `boolean` | True to freeze the clock, false to resume. |
+
+```lua
+SetInstanceClockFrozen(10, true)
+```
+
+### `ClearInstanceClockFrozen(bucket: integer) -> boolean` (`server`)
+
+Clears the clock-freeze override for a routing bucket.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `bucket` | `integer` | Routing bucket ID. |
+
+```lua
+ClearInstanceClockFrozen(10)
+```
+
+### `SetInstanceTimeScale(bucket: integer, scale: number) -> boolean` (`server`)
+
+Sets the clock speed multiplier for a routing bucket (finite 0.0..=60.0).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `bucket` | `integer` | Routing bucket ID. |
+| `scale` | `number` | Clock multiplier in 0.0..=60.0. |
+
+```lua
+SetInstanceTimeScale(10, 2.0)
+```
+
+### `ResetInstanceEnvironment(bucket: integer) -> boolean` (`server`)
+
+Resets weather, time, clock freeze, and time scale overrides for a routing bucket.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `bucket` | `integer` | Routing bucket ID. |
+
+```lua
+ResetInstanceEnvironment(10)
+```
+
+### `DestroyInstance(bucket: integer) -> boolean` (`server`)
+
+Queues destruction of a routing bucket and clears its environment overrides.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `bucket` | `integer` | Routing bucket ID. |
+
+```lua
+DestroyInstance(10)
+```
+
+### `GetInstanceVar(bucket: integer, key: string) -> any` (`server`)
+
+Reads a replicated instance variable from a routing bucket's local cache, or nil if unset.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `bucket` | `integer` | Routing bucket ID. |
+| `key` | `string` | Variable key. |
+
+```lua
+local phase = GetInstanceVar(10, 'phase')
+```
+
+### `SetInstanceVar(bucket: integer, key: string, value: any) -> boolean` (`server`)
+
+Sets a replicated instance variable for a routing bucket (nil removes it).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `bucket` | `integer` | Routing bucket ID. |
+| `key` | `string` | Variable key. |
+| `value` | `any` | Bag-compatible value (nil deletes the key). |
+
+```lua
+SetInstanceVar(10, 'phase', 'lobby')
+```
+
+### `RemoveInstanceVar(bucket: integer, key: string) -> boolean` (`server`)
+
+Removes a single replicated variable from a routing bucket.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `bucket` | `integer` | Routing bucket ID. |
+| `key` | `string` | Variable key to remove. |
+
+```lua
+RemoveInstanceVar(10, 'phase')
+```
+
+### `ClearInstanceVars(bucket: integer) -> boolean` (`server`)
+
+Clears all replicated variables stored on a routing bucket.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `bucket` | `integer` | Routing bucket ID. |
+
+```lua
+ClearInstanceVars(10)
 ```
 
 ## KVP
@@ -2247,6 +2480,34 @@ Monotonic milliseconds (integer) since the scripting layer started; use differen
 
 ```lua
 local started = GetGameTimer() -- later: if GetGameTimer() - started > 5000 then ... end
+```
+
+## Moderation
+
+### `IsPlayerVoiceBlocked(listener: integer, speaker: integer) -> boolean` (`server`)
+
+Returns true if listener has blocked voice chat from speaker.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `listener` | `integer` | Listening player's server ID. |
+| `speaker` | `integer` | Speaking player's server ID. |
+
+```lua
+if IsPlayerVoiceBlocked(listener, speaker) then return end
+```
+
+### `IsPlayerTextBlocked(listener: integer, sender: integer) -> boolean` (`server`)
+
+Returns true if listener has blocked text chat from sender.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `listener` | `integer` | Receiving player's server ID. |
+| `sender` | `integer` | Sending player's server ID. |
+
+```lua
+if IsPlayerTextBlocked(listener, sender) then return end
 ```
 
 ## NUI
@@ -2627,6 +2888,19 @@ Removes an ephemeral principal inheritance link previously added by this resourc
 RemovePrincipal('group.admin', 'group.mod')
 ```
 
+### `IsPlayerAceDenied(source: integer|string, object: string) -> boolean` (`server`)
+
+Returns true if a player's identity has an explicit ACE deny rule for the given permission object (always false for server source 0).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `source` | `integer|string` | Player server ID. |
+| `object` | `string` | ACE permission object name. |
+
+```lua
+if IsPlayerAceDenied(src, 'command.ban') then return end
+```
+
 ## Players
 
 ### `SetPlayerSpawnHold(playerId: integer, held: boolean) -> nil` (`server`)
@@ -2996,6 +3270,73 @@ How far from the player ambient traffic spawns this frame, as a multiplier (SetA
 print(GetAmbientVehicleRangeMultiplier())
 ```
 
+## Presentation
+
+### `SchedulePresentationEvent(cueId: string, durationMs: integer, startDelayMs: integer?, bucket: integer?) -> integer` (`server`)
+
+Schedules a synchronized cinematic/presentation cue across all players or a single routing bucket and returns its event ID.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `cueId` | `string` | Cue identifier tag sent to clients. |
+| `durationMs` | `integer` | Cue duration in milliseconds. |
+| `startDelayMs` | `integer?` | Optional start delay in milliseconds (defaults to 0). |
+| `bucket` | `integer?` | Optional routing bucket ID (nil targets all players). |
+
+```lua
+local id = SchedulePresentationEvent('heist_intro', 12000, 500, 10)
+```
+
+### `PausePresentationEvent(eventId: integer) -> boolean` (`server`)
+
+Pauses a running presentation event owned by this resource.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `eventId` | `integer` | Event ID returned by SchedulePresentationEvent. |
+
+```lua
+PausePresentationEvent(id)
+```
+
+### `ResumePresentationEvent(eventId: integer, startDelayMs: integer?) -> boolean` (`server`)
+
+Resumes a paused presentation event owned by this resource.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `eventId` | `integer` | Event ID returned by SchedulePresentationEvent. |
+| `startDelayMs` | `integer?` | Optional resume delay in milliseconds (defaults to 0). |
+
+```lua
+ResumePresentationEvent(id, 0)
+```
+
+### `SeekPresentationEvent(eventId: integer, targetMediaMs: integer) -> boolean` (`server`)
+
+Seeks a presentation event owned by this resource to a target playback offset in milliseconds.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `eventId` | `integer` | Event ID returned by SchedulePresentationEvent. |
+| `targetMediaMs` | `integer` | Target playback offset in milliseconds. |
+
+```lua
+SeekPresentationEvent(id, 4500)
+```
+
+### `CancelPresentationEvent(eventId: integer) -> boolean` (`server`)
+
+Cancels a presentation event owned by this resource.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `eventId` | `integer` | Event ID returned by SchedulePresentationEvent. |
+
+```lua
+CancelPresentationEvent(id)
+```
+
 ## RPC
 
 ### `RegisterServerCallback(name: string, handler: fun(source: integer, ...: any): any) -> boolean` (`server`)
@@ -3199,6 +3540,71 @@ Moves a networked vehicle/entity (`NetEntityId`) into a specific routing bucket 
 
 ```lua
 SetEntityRoutingBucket(vehNetId, 42)
+```
+
+## Scheduler
+
+### `SchedulePersistentTask(jobName: string, schedule: table, handlerExport: string, payload: any?, options: table?) -> table` (`server`)
+
+Creates or updates a restart-safe persistent scheduled task backed by the server database.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `jobName` | `string` | Unique job name within this resource. |
+| `schedule` | `table` | Schedule specification (interval, cron, or run-at table). |
+| `handlerExport` | `string` | Export name in this resource called when the job fires. |
+| `payload` | `any?` | Optional JSON-compatible payload passed to the handler. |
+| `options` | `table?` | Optional retry, timeout, or misfire options. |
+
+```lua
+local job = SchedulePersistentTask('daily_reset', { interval_ms = 86400000 }, 'onDailyReset')
+```
+
+### `AckPersistentTask(target: integer|string, ok: boolean?, err: string?) -> boolean` (`server`)
+
+Acknowledges an active persistent task dispatch by positive dispatch ID or job name.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `target` | `integer|string` | Positive dispatch ID or job name. |
+| `ok` | `boolean?` | Whether the dispatch succeeded (defaults to true). |
+| `err` | `string?` | Optional error message when ok is false. |
+
+```lua
+AckPersistentTask(dispatchId, true)
+```
+
+### `CancelPersistentTask(jobName: string, reason: string?) -> boolean` (`server`)
+
+Cancels a persistent scheduled task belonging to this resource.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `jobName` | `string` | Job name to cancel. |
+| `reason` | `string?` | Optional cancellation reason. |
+
+```lua
+CancelPersistentTask('daily_reset', 'replaced')
+```
+
+### `GetPersistentTask(jobName: string) -> table?` (`server`)
+
+Returns the inspection view table for a persistent scheduled task, or nil if not found.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `jobName` | `string` | Job name to inspect. |
+
+```lua
+local job = GetPersistentTask('daily_reset')
+```
+
+### `ListPersistentTasks() -> table` (`server`)
+
+Returns an array of inspection view tables for all persistent tasks owned by this resource.
+
+```lua
+local jobs = ListPersistentTasks()
 ```
 
 ## Scheduling
@@ -3447,6 +3853,16 @@ Unregisters a State Bag change handler previously returned by AddStateBagChangeH
 
 ```lua
 RemoveStateBagChangeHandler(cookie)
+```
+
+## UI
+
+### `IsNuiFocused() -> boolean` (`client`)
+
+Returns true if any NUI page currently holds input focus or cursor control (including pending SetNuiFocus calls in the current callback).
+
+```lua
+if IsNuiFocused() then return end
 ```
 
 ## Vehicles
@@ -3762,6 +4178,38 @@ Whether a vehicle's alarm is armed (SetVehicleAlarm(veh, true)); IsVehicleAlarmA
 
 ```lua
 if IsVehicleAlarmSet(veh) then print('armed') end
+```
+
+### `GetModelKey(model: integer|string) -> integer` (`shared`)
+
+Hashes a model name string or parses a numeric model key into its 64-bit game model key (returns 0 if invalid).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `model` | `integer|string` | Model name or numeric hash. |
+
+```lua
+local key = GetModelKey('sultan')
+```
+
+### `GetSpawnedVehicleState(id: integer) -> table?` (`server`)
+
+Returns { pos = { x, y, z }, bucket, seats } for a server-spawned vehicle owned by this resource, or nil if absent/not owned. Requires the entity_spawn capability.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `id` | `integer` | Network entity ID of the spawned vehicle. |
+
+```lua
+local st = GetSpawnedVehicleState(vehId)
+```
+
+### `GetVehicleSeatRevision() -> integer` (`server`)
+
+Returns the monotonic seat-change revision counter for vehicles owned by this resource. Requires the entity_spawn capability.
+
+```lua
+local rev = GetVehicleSeatRevision()
 ```
 
 ## Voice
