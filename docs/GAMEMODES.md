@@ -25,8 +25,9 @@ race cars, race tracks and deathmatch spawn points.
   economy script can pay out. `rewardCash = { 500, 250, 100 }` pays cash directly when
   `americasm-economy` runs (off unless you add it).
 - Admins with the ACE `gamemodes.admin` can end a round with `/endround`.
-- Race checkpoints are checked on the server, in order, with a speed check: a teleport to the
-  finish does not count.
+- Race checkpoints are checked on the server, in order, with a speed check (70 m/s in a straight
+  line between checkpoints) and only from the racer's own race car: a teleport to the finish or a
+  run on foot does not count.
 
 ## Make your own mode
 

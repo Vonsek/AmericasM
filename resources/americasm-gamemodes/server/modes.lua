@@ -8,9 +8,10 @@ local cfg = GameModesConfig
 -- Race: cars on a grid, checkpoints in order, checked on the server.
 ------------------------------------------------------------------------------------------------
 
--- Fastest believable speed between two checkpoints (m/s). Anything faster is a teleport and
--- does not count.
-local MAX_RACE_SPEED = 95.0
+-- Fastest believable speed between two checkpoints (m/s), measured in a straight line: 70 m/s
+-- is 252 km/h, more than a car averages between two checkpoints on a real road. Anything faster
+-- is a teleport and does not count.
+local MAX_RACE_SPEED = 70.0
 local ROW_GAP = 9.0
 
 local function gridSpot(track, i)
@@ -56,6 +57,28 @@ local function giveCar(lobby, pid, spot)
     if ok and type(id) == "number" and id > 0 then
         lobby.data.cars[pid] = id
     end
+end
+
+-- A checkpoint counts only from the driver's own race car. When the server does not know the
+-- car (it blew up and is gone), the racer may go on in anything.
+local function inOwnCar(lobby, pid)
+    local car = lobby.data.cars and lobby.data.cars[pid]
+    if car == nil or type(GetPlayerVehicle) ~= "function" or type(GetKnownVehicles) ~= "function" then
+        return true
+    end
+    local okList, list = pcall(GetKnownVehicles)
+    local known = false
+    for _, id in ipairs(okList and type(list) == "table" and list or {}) do
+        if id == car then
+            known = true
+            break
+        end
+    end
+    if not known then
+        return true
+    end
+    local ok, netId = pcall(GetPlayerVehicle, pid)
+    return ok and netId == car
 end
 
 local function sendCheckpoint(lobby, pid)
@@ -202,7 +225,7 @@ local function makeRace(id, label, trackId, description)
                         local prev = track.checkpoints[idx - 1] or gridSpot(track, lobby.data.grid[pid] or 1)
                         local length = math.sqrt((cp.x - prev.x) ^ 2 + (cp.y - prev.y) ^ 2) - track.radius
                         local minMs = math.max(0, length / MAX_RACE_SPEED * 1000)
-                        if now - (lobby.data.passedAt[pid] or 0) >= minMs then
+                        if now - (lobby.data.passedAt[pid] or 0) >= minMs and inOwnCar(lobby, pid) then
                             lobby.data.passedAt[pid] = now
                             lobby.data.next[pid] = idx + 1
                             changed = true
