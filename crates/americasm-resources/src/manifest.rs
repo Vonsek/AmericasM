@@ -1105,6 +1105,24 @@ fn is_windows_reserved_device_name(segment: &str) -> bool {
     false
 }
 
+/// Resolves `rel_path` inside an already-canonicalized `canon_root` and verifies that the
+/// target file stays strictly confined inside `canon_root`.
+pub fn resolve_confined_path_with_canon_root(
+    canon_root: &Path,
+    rel_path: &str,
+) -> Result<(String, PathBuf), ResourceError> {
+    let normalized = validate_relative_path(rel_path)?;
+    let joined = canon_root.join(&normalized);
+    let canon_target = fs::canonicalize(&joined).map_err(|source| ResourceError::Io {
+        path: joined.display().to_string(),
+        source,
+    })?;
+    if !canon_target.starts_with(canon_root) || !canon_target.is_file() {
+        return Err(ResourceError::UnsafePath(rel_path.to_owned()));
+    }
+    Ok((normalized, canon_target))
+}
+
 /// Resolves `rel_path` inside `resource_root` and verifies via canonicalization that the
 /// target file stays strictly confined inside `resource_root` (blocking symlinks/junctions
 /// pointing outside the resource directory!).
@@ -1112,20 +1130,11 @@ pub fn resolve_confined_path(
     resource_root: &Path,
     rel_path: &str,
 ) -> Result<(String, PathBuf), ResourceError> {
-    let normalized = validate_relative_path(rel_path)?;
     let canon_root = fs::canonicalize(resource_root).map_err(|source| ResourceError::Io {
         path: resource_root.display().to_string(),
         source,
     })?;
-    let joined = canon_root.join(&normalized);
-    let canon_target = fs::canonicalize(&joined).map_err(|source| ResourceError::Io {
-        path: joined.display().to_string(),
-        source,
-    })?;
-    if !canon_target.starts_with(&canon_root) || !canon_target.is_file() {
-        return Err(ResourceError::UnsafePath(rel_path.to_owned()));
-    }
-    Ok((normalized, canon_target))
+    resolve_confined_path_with_canon_root(&canon_root, rel_path)
 }
 
 /// Pure-Rust zero-dependency parser for `resource.toml`

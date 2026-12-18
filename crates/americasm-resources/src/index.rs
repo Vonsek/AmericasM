@@ -9,7 +9,10 @@ use std::sync::Arc;
 use crate::ResourceError;
 use crate::file_hash_cache::FileHashCache;
 use crate::graph::resolve_start_order;
-use crate::manifest::{ResourceManifest, parse_import_spec, resolve_confined_path};
+use crate::manifest::{
+    ResourceManifest, parse_import_spec, resolve_confined_path,
+    resolve_confined_path_with_canon_root,
+};
 
 /// Classification of a file declared in `resource.toml`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -130,11 +133,15 @@ impl ResourceBundle {
         let mut manifest = ResourceManifest::load(&manifest_path)?;
         expand_script_globs(root_dir, &mut manifest)?;
         expand_stream_dirs(root_dir, &mut manifest)?;
+        let canon_root = fs::canonicalize(root_dir).map_err(|source| ResourceError::Io {
+            path: root_dir.display().to_string(),
+            source,
+        })?;
         let mut files: BTreeMap<String, IndexedFile> = BTreeMap::new();
 
         let mut index_group = |paths: &[String], kind: FileKind| -> Result<(), ResourceError> {
             for rel in paths {
-                let (norm, disk_path) = resolve_confined_path(root_dir, rel)?;
+                let (norm, disk_path) = resolve_confined_path_with_canon_root(&canon_root, rel)?;
                 if let Some(existing) = files.get(&norm)
                     && existing.kind != kind
                 {
@@ -944,6 +951,8 @@ impl ResourceCatalog {
         let mut errors = Vec::new();
         let mut dirs = Vec::new();
         collect_resource_dirs(&self.resources_dir, 0, &mut dirs);
+
+        let mut candidates: Vec<(PathBuf, String)> = Vec::with_capacity(dirs.len());
         for (path, dir_name) in dirs {
             let manifest_path = path.join("resource.toml");
             let has_toml = match fs::symlink_metadata(&manifest_path) {
@@ -964,7 +973,64 @@ impl ResourceCatalog {
                     continue;
                 }
             }
-            match ResourceBundle::load_from_dir_cached(&path, self.hash_cache.as_deref()) {
+            candidates.push((path, dir_name));
+        }
+
+        let hash_cache = self.hash_cache.as_deref();
+        let loaded: Vec<(String, Result<ResourceBundle, ResourceError>)> = if candidates.len() >= 4 {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 8)
+                .min(candidates.len());
+            if workers <= 1 {
+                candidates
+                    .into_iter()
+                    .map(|(path, dir_name)| {
+                        let res = ResourceBundle::load_from_dir_cached(&path, hash_cache);
+                        (dir_name, res)
+                    })
+                    .collect()
+            } else {
+                let chunk_size = candidates.len().div_ceil(workers);
+                let mut results: Vec<Vec<(String, Result<ResourceBundle, ResourceError>)>> =
+                    Vec::with_capacity(workers);
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = candidates
+                        .chunks(chunk_size)
+                        .map(|chunk| {
+                            s.spawn(move || {
+                                chunk
+                                    .iter()
+                                    .map(|(path, dir_name)| {
+                                        let res =
+                                            ResourceBundle::load_from_dir_cached(path, hash_cache);
+                                        (dir_name.clone(), res)
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    for h in handles {
+                        if let Ok(part) = h.join() {
+                            results.push(part);
+                        }
+                    }
+                });
+                results.into_iter().flatten().collect()
+            }
+        } else {
+            candidates
+                .into_iter()
+                .map(|(path, dir_name)| {
+                    let res = ResourceBundle::load_from_dir_cached(&path, hash_cache);
+                    (dir_name, res)
+                })
+                .collect()
+        };
+
+        for (dir_name, result) in loaded {
+            match result {
                 Ok(bundle) => {
                     // A second folder declaring an already discovered name must not silently
                     // replace it (it could impersonate e.g. a trusted dependency).
@@ -1233,21 +1299,28 @@ impl ResourceCatalog {
 }
 
 fn hash_file_streaming(path: &Path) -> std::io::Result<(String, u64)> {
+    use std::cell::RefCell;
     use std::io::Read;
+    thread_local! {
+        static BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 64 * 1024]);
+    }
     let mut file = fs::File::open(path)?;
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        hasher.update(&buf[..n]);
-        total += n as u64;
-    }
+    let total = BUF.with(|cell| -> std::io::Result<u64> {
+        let mut buf = cell.borrow_mut();
+        let mut total = 0u64;
+        loop {
+            let n = match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            hasher.update(&buf[..n]);
+            total += n as u64;
+        }
+        Ok(total)
+    })?;
     Ok((hasher.finalize().to_hex().to_string(), total))
 }
 

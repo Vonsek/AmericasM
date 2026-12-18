@@ -180,11 +180,16 @@ pub(crate) fn expand_list(
     notes: &mut Vec<String>,
 ) -> Result<Vec<String>, ResourceError> {
     let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let expanded_ignores: Vec<String> = ignore
+        .iter()
+        .flat_map(|g| expand_braces(g))
+        .collect();
     for raw in entries {
         let entry = check_glob_pattern(raw)?;
         if !is_glob(&entry) {
             let norm = validate_relative_path(&entry)?;
-            if !out.contains(&norm) {
+            if seen.insert(norm.clone()) {
                 out.push(norm);
             }
             continue;
@@ -192,19 +197,20 @@ pub(crate) fn expand_list(
         if all_files.is_none() {
             *all_files = Some(walk_files(root)?);
         }
+        let expanded_entry = expand_braces(&entry);
         let mut matched = 0usize;
         for f in all_files.as_deref().unwrap_or_default() {
             let lower = f.to_ascii_lowercase();
             if lower == "resource.toml"
                 || FX_MANIFEST_FILE_NAMES.contains(&lower.as_str())
                 || lower.ends_with(".sig.json")
-                || ignore.iter().any(|g| glob_matches(g, f))
+                || expanded_ignores.iter().any(|g| glob_matches_plain(g, f))
             {
                 continue;
             }
-            if glob_matches(&entry, f) {
+            if expanded_entry.iter().any(|alt| glob_matches_plain(alt, f)) {
                 matched += 1;
-                if !out.contains(f) {
+                if seen.insert(f.clone()) {
                     out.push(f.clone());
                 }
             }
