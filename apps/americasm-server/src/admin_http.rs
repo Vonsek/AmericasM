@@ -1312,6 +1312,13 @@ impl AdminHttpServer {
                         BUILTIN_PANEL_CSS,
                     );
                 }
+                ("GET", "/compat_report.js") => {
+                    return build_static_response(
+                        200,
+                        "application/javascript; charset=utf-8",
+                        include_str!("../../americasm-webpanel/web/compat_report.js"),
+                    );
+                }
                 ("GET", "/panel.js") => {
                     return build_static_response(
                         200,
@@ -5183,6 +5190,24 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
           </div>
         </section>
 
+        <section id="compat-report" class="card compat-report">
+          <div class="card-h"><h2>FiveM compatibility report</h2></div>
+          <p class="muted">Import a version 1 JSON report from your computer. The file stays in this browser.</p>
+          <p class="muted">Static mappings only. A "works" status indicates a static mapping, without gameplay certification.</p>
+          <label class="field" for="compat-report-file">
+            <span>Compatibility report (.json)</span>
+            <input id="compat-report-file" class="input" type="file" accept=".json,application/json">
+          </label>
+          <p id="compat-report-status" class="muted" role="status">No report loaded.</p>
+          <p id="compat-report-error" class="err hidden" role="alert"></p>
+          <div id="compat-report-results" class="table-wrap hidden">
+            <table>
+              <thead><tr><th>Resource</th><th>Static status</th><th>Missing natives</th><th>Notes</th></tr></thead>
+              <tbody id="compat-report-body"></tbody>
+            </table>
+          </div>
+        </section>
+
         <section class="card">
           <div class="card-h"><h2>Upload Resource Pack</h2></div>
           <p class="muted">Pick a resource folder that has resource.toml or fxmanifest.lua at its top (up to 64 MiB). Programs and shell scripts (.exe, .dll, .asi, .bat, .sh...) are refused. Hidden files such as .git are skipped.</p>
@@ -5281,6 +5306,7 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
     </main>
   </div>
   <script src="/panel.js"></script>
+  <script src="/compat_report.js"></script>
 </body>
 </html>
 "#;
@@ -5448,6 +5474,7 @@ td.cell-actions { white-space: nowrap; }
 .update-banner { border: 1px solid #B45309; background: #2A1F0E; color: #FCD34D; padding: 10px 14px; border-radius: 6px; font-size: 13px; }
 .update-banner a { color: #FDE68A; }
 .update-banner.quiet { border-color: #2A3442; background: transparent; color: #8B99AD; }
+.compat-report td { white-space: pre-wrap; overflow-wrap: anywhere; }
 .hidden { display: none; }
 "#;
 

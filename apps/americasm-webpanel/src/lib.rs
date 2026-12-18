@@ -697,6 +697,14 @@ impl WebPanelServer {
                     &[],
                 );
             }
+            ("GET", "/compat_report.js") => {
+                return build_http_response(
+                    200,
+                    "application/javascript; charset=utf-8",
+                    include_str!("../web/compat_report.js"),
+                    &[],
+                );
+            }
             ("GET", "/whitelist_apps.js") => {
                 return build_http_response(
                     200,
