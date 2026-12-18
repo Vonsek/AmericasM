@@ -149,6 +149,13 @@ impl LuaScriptRuntime {
         self.draw.lock_recover().host = host;
     }
 
+    /// Clears the screen fade (`DoScreenFadeOut` left black): the session ended, so the next
+    /// server's join must not start on a black screen. While connected a fade outlives the
+    /// resource that started it, as on FiveM.
+    pub fn reset_screen_fade(&self) {
+        self.draw.lock_recover().fade = ScreenFade::default();
+    }
+
     /// What client scripts drew since the last call (one frame), within the caps. Call once after
     /// each tick: the next tick starts an empty list and forgets draw origins and projections.
     pub fn take_draw_frame(&self) -> DrawFrame {
@@ -768,6 +775,20 @@ mod tests {
             .exec()
             .expect("bad args");
         assert!(draw.lock_recover().fade.faded_out(Instant::now()));
+    }
+
+    #[test]
+    fn a_reset_screen_fade_draws_nothing_and_reads_clear() {
+        let (lua, draw) = setup();
+        lua.load("DoScreenFadeOut(0)").exec().expect("out");
+        assert!(draw.lock_recover().fade.rect(Instant::now()).is_some());
+        draw.lock_recover().fade = ScreenFade::default();
+        assert!(draw.lock_recover().fade.rect(Instant::now()).is_none());
+        let (out, clear): (bool, bool) = lua
+            .load("return IsScreenFadedOut(), IsScreenFadedIn()")
+            .eval()
+            .expect("reads");
+        assert!(!out && clear);
     }
 
     #[test]
