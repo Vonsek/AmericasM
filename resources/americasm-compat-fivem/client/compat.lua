@@ -5,10 +5,11 @@ Compat.IS_SERVER = false
 
 -- The host knows bags by player id, so the local player's bag follows our server id.
 Compat.LocalPlayerState = Compat.MakeStateBagProxy(function()
-    return "player:" .. tostring(Compat.LocalServerId())
+    local id = Compat.LocalServerId()
+    return id > 0 and ("player:" .. tostring(id)) or nil
 end)
 
---- The local player's server ID (falls back to 1 before the host reports it).
+--- The local player's server ID, or 0 (FiveM's invalid handle) until the host reports it.
 function Compat.LocalServerId()
     if type(GetLocalPlayerServerId) == "function" then
         local id = math.tointeger(tonumber(GetLocalPlayerServerId()))
@@ -16,7 +17,13 @@ function Compat.LocalServerId()
             return id
         end
     end
-    return 1
+    return 0
+end
+
+--- True when `id` is the local player's known server id (never for 0 / unknown / nil).
+function Compat.IsLocalServerId(id)
+    local local_id = Compat.LocalServerId()
+    return local_id > 0 and id == local_id
 end
 
 --- Ped handles are player server IDs: omitted / -1 / PlayerId() -> the local player's ped,
@@ -37,7 +44,7 @@ function Compat.GetEntityCoords(playerId)
     if type(GetPlayerCoords) ~= "function" then
         return 0.0, 0.0, 0.0
     end
-    if playerId == nil or playerId == -1 or playerId == Compat.LocalServerId() then
+    if playerId == nil or playerId == -1 or Compat.IsLocalServerId(playerId) then
         local x, y, z = GetPlayerCoords()
         return x or 0.0, y or 0.0, z or 0.0
     end
@@ -65,7 +72,8 @@ end
 
 local function isLocalPed(ped)
     local n = tonumber(ped)
-    return n == nil or n == -1 or n == Compat.LocalServerId()
+    -- 0 is what PlayerPedId() hands out before the host reports our id: still "my ped".
+    return n == nil or n == -1 or Compat.IsLocalServerId(n) or (n == 0 and Compat.LocalServerId() == 0)
 end
 
 --- `TaskPlayAnim(ped, dict, clip, blendIn, blendOut, duration, flag, ...)` for the local ped:
@@ -329,7 +337,7 @@ function Compat.IsEntityDead(entity)
         return false
     end
     eid = math.floor(eid)
-    if eid == Compat.LocalServerId() then
+    if Compat.IsLocalServerId(eid) then
         if Compat.LocalPlayerState.isDead == true then
             return true
         end
@@ -376,7 +384,7 @@ end
 -- ============================================================================
 
 local function knownPlayer(pid)
-    if pid == Compat.LocalServerId() then
+    if Compat.IsLocalServerId(pid) then
         return true
     end
     if type(GetPlayerCoords) == "function" then
@@ -412,6 +420,9 @@ end
 --- Players this client knows about (local player first), as integers.
 function Compat.GetActivePlayers()
     local out = { Compat.LocalServerId() }
+    if out[1] == 0 then
+        out[1] = nil
+    end
     if type(GetPlayers) == "function" then
         for _, id in ipairs(GetPlayers() or {}) do
             local pid = math.tointeger(tonumber(id))
@@ -477,7 +488,7 @@ function Compat.GetVehiclePedIsIn(ped, lastVehicle)
     end
     local pid = pedPlayer(ped)
     local net = math.tointeger(GetPlayerVehicle(pid)) or 0
-    local isLocal = pid == Compat.LocalServerId()
+    local isLocal = Compat.IsLocalServerId(pid)
     if net > 0 then
         if isLocal then
             lastLocalVehicle = net
@@ -638,7 +649,7 @@ end
 --- Control: the local ped, or a vehicle the local player is driving.
 function Compat.HasControlOf(entity)
     if Compat.IsEntityAVehicle(entity) then
-        return Compat.GetPedInVehicleSeat(entity, -1) == Compat.LocalServerId()
+        return Compat.IsLocalServerId(Compat.GetPedInVehicleSeat(entity, -1))
     end
     return isLocalPed(entity)
 end
@@ -703,7 +714,7 @@ function Compat.GetEntityCoordsVec(entity)
     if st then
         return Compat.vector3(st.x or 0.0, st.y or 0.0, st.z or 0.0)
     end
-    local x, y, z = Compat.GetEntityCoords(entity == Compat.LocalServerId() and -1 or entity)
+    local x, y, z = Compat.GetEntityCoords(Compat.IsLocalServerId(entity) and -1 or entity)
     return Compat.vector3(x, y, z)
 end
 
@@ -718,7 +729,7 @@ function Compat.GetEntityHeading(entity)
     end
     local pid = math.tointeger(tonumber(entity))
     local rad
-    if pid == nil or pid == Compat.LocalServerId() then
+    if pid == nil or Compat.IsLocalServerId(pid) then
         rad = GetPlayerHeading()
     else
         rad = GetPlayerHeading(pid)
@@ -735,7 +746,7 @@ function Compat.GetEntityHealth(entity)
     end
     local pid = math.tointeger(tonumber(entity))
     local hp
-    if pid == nil or pid == Compat.LocalServerId() then
+    if pid == nil or Compat.IsLocalServerId(pid) then
         hp = GetPlayerHealth()
     else
         hp = GetPlayerHealth(pid)
@@ -747,7 +758,7 @@ end
 -- `ped:armor` state bag; only the local player's armor can be set.
 function Compat.GetPedArmour(ped)
     local pid = math.tointeger(tonumber(ped))
-    if pid == nil or pid == Compat.LocalServerId() then
+    if pid == nil or Compat.IsLocalServerId(pid) then
         return type(GetPlayerArmour) == "function" and math.floor(tonumber(GetPlayerArmour()) or 0) or 0
     end
     local v = type(GetStateBag) == "function" and GetStateBag("player:" .. pid, "ped:armor") or nil
@@ -756,7 +767,7 @@ end
 
 function Compat.SetPedArmour(ped, amount)
     local pid = math.tointeger(tonumber(ped))
-    if (pid ~= nil and pid ~= Compat.LocalServerId()) or type(SetPlayerArmour) ~= "function" then
+    if (pid ~= nil and not Compat.IsLocalServerId(pid)) or type(SetPlayerArmour) ~= "function" then
         return
     end
     SetPlayerArmour(tonumber(amount) or 0)
@@ -771,7 +782,7 @@ function Compat.IsPedInAnyVehicle(ped, _atGetIn)
         return false
     end
     local pid = math.tointeger(tonumber(ped))
-    if pid == nil or pid == Compat.LocalServerId() then
+    if pid == nil or Compat.IsLocalServerId(pid) then
         return IsPlayerInVehicle() == true
     end
     return IsPlayerInVehicle(pid) == true
@@ -900,7 +911,7 @@ end
 
 --- `GetOffsetFromEntityInWorldCoords(entity, x, y, z)`: x to the ped's right, y ahead, z up.
 function Compat.GetOffsetFromEntityInWorldCoords(entity, ox, oy, oz)
-    local px, py, pz = Compat.GetEntityCoords(entity == Compat.LocalServerId() and -1 or entity)
+    local px, py, pz = Compat.GetEntityCoords(Compat.IsLocalServerId(entity) and -1 or entity)
     local h = headingRad(entity)
     local s, c = math.sin(h), math.cos(h)
     ox, oy, oz = tonumber(ox) or 0.0, tonumber(oy) or 0.0, tonumber(oz) or 0.0
@@ -950,7 +961,7 @@ function Compat.GetEntityVelocity(entity)
     if not Compat.DoesEntityExist(pid) then
         return Compat.vector3(0.0, 0.0, 0.0)
     end
-    local x, y, z = Compat.GetEntityCoords(pid == Compat.LocalServerId() and -1 or pid)
+    local x, y, z = Compat.GetEntityCoords(Compat.IsLocalServerId(pid) and -1 or pid)
     local m = Compat.MotionStep(motion[pid], x, y, z, now_ms())
     motion[pid] = m
     return Compat.vector3(m.vx, m.vy, m.vz)
@@ -1499,7 +1510,7 @@ end
 
 function Compat.MumbleAddVoiceTargetPlayerByServerId(target, serverId)
     local id = serverIdOf(serverId)
-    if not id or id == Compat.LocalServerId() then
+    if not id or Compat.IsLocalServerId(id) then
         return
     end
     local players, t = targetPlayers(target)
@@ -1528,7 +1539,7 @@ end
 
 function Compat.MumbleIsPlayerTalking(player)
     local id = serverIdOf(player)
-    if id == nil or id == Compat.LocalServerId() then
+    if id == nil or Compat.IsLocalServerId(id) then
         return M.localTalking
     end
     return M.talking[id] == true
@@ -1614,7 +1625,7 @@ function Compat.MumbleGetVoiceChannelFromServerId(serverId)
     if not id then
         return -1
     end
-    if id == Compat.LocalServerId() then
+    if Compat.IsLocalServerId(id) then
         return M.channel
     end
     return Compat.GetPlayerFromServerId(id) ~= -1 and id or -1
@@ -1738,7 +1749,7 @@ local function toEntity(value)
         return nil
     end
     local h
-    if n == Compat.LocalServerId() then
+    if Compat.IsLocalServerId(n) then
         h = nativeHandle(PLAYER_PED_ID)
     elseif n > Compat.VEHICLE_HANDLE_BASE then
         -- Any synced car the client shows (parked, other players', ours).
