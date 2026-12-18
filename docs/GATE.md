@@ -128,6 +128,9 @@ when the fix lands.
 
 Fixed: `sqlite_wal_persistence_legacy_import_off_tick_latency_and_lua_isolation` (the 2 ms
 watchdog stopped `mod_b` during slow first SQLite writes; the test now uses a runaway-size
-budget, as it tests isolation, not speed). Fixed on `dev` already: the TypeScript error path test (Windows short temp path), the installer
+budget, as it tests isolation, not speed; this also covers the Windows `mod_a` variant) and
+`review_transfer_is_one_persistence_command` (database shutdown reported a failure when the
+flush took over 5 s on a busy runner, although the data was saved; shutdown now reads the late
+reply). Fixed on `dev` already: the TypeScript error path test (Windows short temp path), the installer
 version test (one version source), and the NUI workbench HTTP 400 (accepted sockets inherited
 non-blocking mode on macOS).
