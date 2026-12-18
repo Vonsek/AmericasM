@@ -12062,12 +12062,12 @@ impl Server {
             nickname
         };
         let nickname = unique_nickname(nickname, |name| {
-            let name = name.to_lowercase();
+            let name = nickname_key(name);
             self.clients
                 .values()
                 .map(|c| c.nickname.as_str())
                 .chain(self.bots.values().map(|b| b.nickname.as_str()))
-                .any(|n| n.to_lowercase() == name)
+                .any(|n| nickname_key(n) == name)
         });
 
         let identity_id = pending.identity_id;
@@ -21797,6 +21797,7 @@ const RESERVED_NICKNAMES: [&str; 4] = ["System", "Server", "Console", "Admin"];
 /// Whether `c` is invisible or changes how the text around it reads: control characters, bidi
 /// embeddings, overrides, isolates and marks, zero-width characters and joiners, line and
 /// paragraph separators, the soft hyphen, interlinear annotation and tag characters.
+/// [`strip_hidden_text`] still keeps a joiner that sits between two visible characters.
 fn is_hidden_text_char(c: char) -> bool {
     c.is_control()
         || matches!(
@@ -21856,11 +21857,33 @@ fn strip_hidden_text(raw: &str) -> String {
             }
             continue;
         }
+        if is_joiner(c) {
+            // ZWNJ and ZWJ shape some scripts (Persian names) and join emoji sequences: keep one
+            // only between two visible characters.
+            let visible = |ch: char| !ch.is_whitespace() && !is_hidden_text_char(ch);
+            if out.chars().next_back().is_some_and(visible)
+                && chars.clone().next().is_some_and(visible)
+            {
+                out.push(c);
+            }
+            continue;
+        }
         if !is_hidden_text_char(c) {
             out.push(c);
         }
     }
     out
+}
+
+/// Zero-width non-joiner and zero-width joiner.
+fn is_joiner(c: char) -> bool {
+    matches!(c, '\u{200C}' | '\u{200D}')
+}
+
+/// How two nicknames are compared for reserved names and duplicates: lower case, joiners
+/// ignored, so a joiner cannot make a lookalike of a taken name.
+fn nickname_key(name: &str) -> String {
+    name.chars().filter(|c| !is_joiner(*c)).collect::<String>().to_lowercase()
 }
 
 /// A client nickname as the server keeps it: hidden characters and escapes removed, trimmed and
@@ -21872,12 +21895,14 @@ fn sanitize_nickname(raw: &str) -> String {
 }
 
 /// `base`, or `base-2`, `base-3`, ... (still within [`MAX_NICKNAME_CHARS`]) when `base` is a
-/// [`RESERVED_NICKNAMES`] entry or `taken` by a connected player. Both checks ignore case.
+/// [`RESERVED_NICKNAMES`] entry or `taken` by a connected player. The reserved check uses
+/// [`nickname_key`]; `taken` should compare the same way.
 fn unique_nickname(base: String, taken: impl Fn(&str) -> bool) -> String {
     let free = |name: &str| {
+        let key = nickname_key(name);
         !RESERVED_NICKNAMES
             .iter()
-            .any(|r| r.eq_ignore_ascii_case(name))
+            .any(|r| r.eq_ignore_ascii_case(&key))
             && !taken(name)
     };
     if free(&base) {
@@ -22936,7 +22961,16 @@ mod nickname_tests {
     fn nickname_drops_escapes_bidi_and_zero_width() {
         assert_eq!(sanitize_nickname("  \u{1B}[31mRed\u{1B}[0m  "), "Red");
         assert_eq!(sanitize_nickname("Bob\u{202E}nimdA"), "BobnimdA");
-        assert_eq!(sanitize_nickname("Ad\u{200B}m\u{200D}in\u{FEFF}"), "Admin");
+        assert_eq!(sanitize_nickname("Ad\u{200B}m\u{FEFF}in"), "Admin");
+        // Joiners stay between visible characters only.
+        assert_eq!(sanitize_nickname("\u{645}\u{200C}\u{6CC}"), "\u{645}\u{200C}\u{6CC}");
+        assert_eq!(
+            strip_hidden_text("\u{1F468}\u{200D}\u{1F4BB}"),
+            "\u{1F468}\u{200D}\u{1F4BB}"
+        );
+        assert_eq!(sanitize_nickname("\u{200D}Neo\u{200C}"), "Neo");
+        assert_eq!(strip_hidden_text("a\u{200D} b"), "a b");
+        assert_eq!(strip_hidden_text("a\u{200D}\u{200D}b"), "a\u{200D}b");
         assert_eq!(sanitize_nickname("a\nb\tc\u{7}"), "a b c");
         assert_eq!(strip_hidden_text("one\r\ntwo"), "one  two");
         assert_eq!(sanitize_nickname("\u{1B}]0;title\u{7}Neo"), "Neo");
@@ -22953,6 +22987,7 @@ mod nickname_tests {
         assert_eq!(unique_nickname("Rosa".to_owned(), none), "Rosa");
         assert_eq!(unique_nickname("admin".to_owned(), none), "admin-2");
         assert_eq!(unique_nickname("SYSTEM".to_owned(), none), "SYSTEM-2");
+        assert_eq!(unique_nickname("Ad\u{200D}min".to_owned(), none), "Ad\u{200D}min-2");
         let taken = |n: &str| ["rosa", "rosa-2"].contains(&n.to_lowercase().as_str());
         assert_eq!(unique_nickname("Rosa".to_owned(), taken), "Rosa-3");
         let long = "y".repeat(32);
