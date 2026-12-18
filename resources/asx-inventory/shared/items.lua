@@ -20,7 +20,7 @@ ASXItems = {
     soda = { thirst = 25, label = "Soda", weight = 350, stack = 10, consume = true, icon = "cup-soda.svg", shelfLife = 21600 },
     -- Props: using one sets it down in front of you; pick it up again with E next to it.
     camp_chair = { label = "Camping Chair", weight = 3000, stack = 1, icon = "armchair.svg", place = "prop_am_chair_camping_01a" },
-    floor_lamp = { label = "Floor Lamp", weight = 4000, stack = 1, icon = "lamp-floor.svg", place = "prop_am_light_floor_01a" },
+    floor_lamp = { label = "Floor Lamp", weight = 4000, stack = 1, icon = "lamp-floor.svg", place = "prop_am_worklight_01a" },
     tent = { label = "Tent", weight = 6000, stack = 1, icon = "tent.svg", place = "prop_am_camping_tent_s_01a" },
     plant_pot = { label = "Potted Plant", weight = 2500, stack = 1, icon = "flower-2.svg", place = "prop_am_garden_flower_01a" },
     bandage = { label = "Bandage", weight = 100, stack = 10, consume = true, icon = "bandage.svg" },

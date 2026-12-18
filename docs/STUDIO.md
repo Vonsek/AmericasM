@@ -12,7 +12,13 @@ everyone, without writing a script.
 
 ## Building
 
-- **New scene** or **New race**, then pick things under **Add**. They appear 3 m in front of you.
+- **New scene** or **New race**, then pick something under **Add** and click the spot on the
+  ground where it should go (within 120 m of you). **In front of me** puts it 3 m in front of you
+  instead, **Esc** cancels.
+- Drag a placed object with the left mouse button to move it; it lands where you let go.
+- **F** (with the panel open) switches to a free camera: **W/A/S/D** fly, **Space** and **C** go
+  up and down, **Shift** is faster, hold the right mouse button to look around. The camera stays
+  within 110 m of you. **F** or **Esc** brings the normal camera back.
 - **Insert** switches the mouse between the panel and walking. Walk to a spot, then use
   **Bring here** to move the selected object in front of you.
 - Move the selected object with the arrow keys (relative to where you look), **Page Up/Down**
@@ -38,5 +44,5 @@ Scenes are saved in the server database (the resource's key-value store).
 
 ## Coming next
 
-Placing with the mouse on the ground and a free camera come when the client gets the camera
-and raycast functions (4.0 scripting work). Export as a standalone resource is not there yet.
+Export as a standalone resource is not there yet. The Add list holds game props that were
+checked in game, see [Placeable props](game/PLACEABLE_PROPS.md).

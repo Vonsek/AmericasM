@@ -7,6 +7,7 @@ Notes on the game itself, build 1.0.2.1 (`b99f876b`), for people who work on the
 | [Engine facts](engine-facts.md) | Entity handles and pools, world props, model infos and keys, ped drawn flags, jump state, the last-damage record, blip names, screen effects |
 | [Natives](natives.md) | How the script VM calls a native, the call context, handler blocks and the handlers named so far |
 | [Vehicles](vehicles.md) | 328 vehicle models with model keys and display names |
+| [Placeable props](PLACEABLE_PROPS.md) | 87 game props for building, with model keys and which ones show in game |
 | [Weapons](weapons.md) | Weapon specs with hashes, display names, groups and damage, plus the damage causes |
 
 Other game data already in the repository:
