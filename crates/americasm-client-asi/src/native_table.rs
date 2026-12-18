@@ -83,6 +83,9 @@ pub fn invoke(
     if crate::script_cameras::manages(hash) {
         return crate::script_cameras::invoke(hash, args);
     }
+    if crate::door_index::manages(hash) {
+        return crate::door_index::invoke(args);
+    }
     invoke_checked(hash, args, want_string, return_count)
 }
 

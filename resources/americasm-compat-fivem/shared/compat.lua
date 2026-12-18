@@ -1677,6 +1677,10 @@ function Compat.SelfTest()
     check(Compat.SanitizePlate("123456789") == "12345678", "SanitizePlate keeps 8 characters")
     check(Compat.SanitizePlate(nil) == "", "SanitizePlate of nil is empty")
     check(Compat.PlateForNetId(0) == "", "PlateForNetId of an invalid net ID is empty")
+    -- Client world controls (client/world.lua): doors and runtime image paths.
+    if type(Compat.WorldSelfTest) == "function" then
+        Compat.WorldSelfTest(check)
+    end
 
     for _, extra in ipairs(Compat._extraSelfTests or {}) do
         extra(check)

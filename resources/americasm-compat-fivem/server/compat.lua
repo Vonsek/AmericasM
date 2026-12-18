@@ -588,6 +588,19 @@ function Compat.GetEntityRoutingBucket(entity)
     return 0
 end
 
+--- FiveM's SetRoutingBucketPopulationEnabled: false empties the bucket's streets (no traffic,
+--- no pedestrians) for everyone in it; true gives it back the server's [world] densities.
+function Compat.SetRoutingBucketPopulationEnabled(bucket, enabled)
+    local b = math.tointeger(tonumber(bucket))
+    if b == nil or b < 0 then
+        return Compat.Unsupported("SetRoutingBucketPopulationEnabled", "bucket must be a whole number from 0 up")
+    end
+    if type(SetInstancePopulation) ~= "function" then
+        return Compat.Unsupported("SetRoutingBucketPopulationEnabled", "this server is older than 4.0")
+    end
+    SetInstancePopulation(b, enabled ~= false and enabled ~= 0)
+end
+
 --- Wraps SetEntityRoutingBucket so GetEntityRoutingBucket can report it back.
 function Compat.SetEntityRoutingBucketTracked(entity, bucket)
     local nid = math.tointeger(tonumber(entity))
@@ -1095,7 +1108,7 @@ Compat._registerSideInstaller(function(installIfMissing)
         { "GetPlayerEndpoint", Compat.GetPlayerEndpoint },
         { "GetPlayerToken", Compat.UnsupportedStub("GetPlayerToken", nil) },
         { "GetNumPlayerTokens", function() return 0 end },
-        { "SetRoutingBucketPopulationEnabled", Compat.UnsupportedStub("SetRoutingBucketPopulationEnabled", nil, "population is set per server in server.toml [world]") },
+        { "SetRoutingBucketPopulationEnabled", Compat.SetRoutingBucketPopulationEnabled },
         { "SetRoutingBucketEntityLockdownMode", Compat.UnsupportedStub("SetRoutingBucketEntityLockdownMode", nil, "clients cannot create networked entities here") },
         { "LoadResourceFile", Compat.UnsupportedStub("LoadResourceFile", nil, "ship data as Lua tables in shared scripts, or use KVP / DbQuery") },
         { "SaveResourceFile", Compat.UnsupportedStub("SaveResourceFile", false, "use SetResourceKvp or DbExecute") },

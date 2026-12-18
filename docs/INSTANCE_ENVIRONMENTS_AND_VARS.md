@@ -87,6 +87,7 @@ resources:
 | `SetInstanceClockFrozen(bucket, frozen)` | Freeze or unfreeze bucket clock independently. |
 | `ClearInstanceClockFrozen(bucket)` | Revert bucket clock freeze state to inherit global setting. |
 | `SetInstanceTimeScale(bucket, scale)` | Set independent clock speed multiplier (`0.0..=60.0`). |
+| `SetInstancePopulation(bucket, enabled, [density])` | Ambient traffic and pedestrians in `bucket`: `false` empties the streets, `true` with a density (`0.0..=1.0`) scales the server's `[world]` `traffic_density`/`ped_density`, `true` alone inherits them again. FiveM's `SetRoutingBucketPopulationEnabled(bucket, enabled)` maps to this. |
 | `ResetInstanceEnvironment(bucket)` | Clear all environment overrides on `bucket` (inherit global). |
 | `DestroyInstance(bucket)` | Destroy bucket environment and retire its lifecycle generation. |
 

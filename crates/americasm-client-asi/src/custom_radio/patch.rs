@@ -7,12 +7,57 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(not(windows))]
+use self::no_windows::*;
+#[cfg(windows)]
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+#[cfg(windows)]
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE,
     PAGE_READWRITE, VirtualAlloc, VirtualProtect, VirtualQuery,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+/// Off Windows (unit tests and CI on Linux) nothing is patched: every call fails cleanly.
+#[cfg(not(windows))]
+#[allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
+mod no_windows {
+    use std::ffi::c_void;
+
+    pub const MEM_COMMIT: u32 = 0x1000;
+    pub const MEM_RESERVE: u32 = 0x2000;
+    pub const MEM_FREE: u32 = 0x10000;
+    pub const PAGE_READWRITE: u32 = 0x04;
+    pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+    #[derive(Default)]
+    pub struct MEMORY_BASIC_INFORMATION {
+        pub BaseAddress: *mut c_void,
+        pub State: u32,
+        pub RegionSize: usize,
+    }
+
+    pub unsafe fn VirtualQuery(
+        _a: *const c_void,
+        _b: *mut MEMORY_BASIC_INFORMATION,
+        _n: usize,
+    ) -> usize {
+        0
+    }
+    pub unsafe fn VirtualAlloc(_a: *const c_void, _n: usize, _t: u32, _p: u32) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+    pub unsafe fn VirtualProtect(_a: *const c_void, _n: usize, _p: u32, _o: *mut u32) -> i32 {
+        0
+    }
+    pub unsafe fn FlushInstructionCache(_h: *mut c_void, _a: *const c_void, _n: usize) -> i32 {
+        0
+    }
+    pub unsafe fn GetCurrentProcess() -> *mut c_void {
+        std::ptr::null_mut()
+    }
+}
 
 /// Code space on one page near the image: trampolines and entry thunks are written one after
 /// the other, 16-byte aligned.

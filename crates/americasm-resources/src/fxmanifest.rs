@@ -1099,6 +1099,7 @@ pub fn convert_fxmanifest(
         imports_server.push(format!("@{COMPAT_RESOURCE}/server/compat.lua"));
         imports_server.push(format!("@{COMPAT_RESOURCE}/server/install.lua"));
         imports_client.push(format!("@{COMPAT_RESOURCE}/client/compat.lua"));
+        imports_client.push(format!("@{COMPAT_RESOURCE}/client/world.lua"));
         imports_client.push(format!("@{COMPAT_RESOURCE}/client/natives_named.lua"));
         imports_client.push(format!("@{COMPAT_RESOURCE}/client/install.lua"));
     }
