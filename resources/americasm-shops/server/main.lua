@@ -313,50 +313,6 @@ local function appearanceMatchesSlot(baseline, current, slot)
     return true
 end
 
--- Appearance fields each paid slot may change. The paid token only carries shop, kind and price,
--- so the server compares the saved look before and after and refuses a change outside the slot.
-local SLOT_FIELDS = {
-    hair = { hair_style = true, hair_color = true },
-    beard = { beard_style = true },
-    top = { top_drawable = true, top_texture = true, undershirt = true, outfit = true },
-    pants = { pants_drawable = true, pants_texture = true },
-    shoes = { shoes_drawable = true, shoes_texture = true },
-    accessories = { accessories_drawable = true, accessories_texture = true, hat = true, glasses = true },
-}
-
-local function appearanceNumbers(text)
-    local out = {}
-    if type(text) == "string" then
-        -- The engine's patterns allow few quantifiers: read the spaced and the compact form apart.
-        for key, value in text:gmatch('"([%w_]+)": (%d+)') do
-            out[key] = tonumber(value)
-        end
-        for key, value in text:gmatch('"([%w_]+)":(%d+)') do
-            out[key] = tonumber(value)
-        end
-    end
-    return out
-end
-
---- True when everything that changed between the two looks belongs to the paid slot. Unknown slots
---- and looks without readable fields are not judged here.
-local function changeStaysInSlot(baseline, current, slot)
-    local allowed = SLOT_FIELDS[slot]
-    if allowed == nil then
-        return true
-    end
-    local before, after = appearanceNumbers(baseline), appearanceNumbers(current)
-    if next(before) == nil or next(after) == nil then
-        return true
-    end
-    for key, value in pairs(after) do
-        if before[key] ~= value and not allowed[key] then
-            return false
-        end
-    end
-    return true
-end
-
 local function recordPurchase(entry)
     purchaseHistoryHead = (purchaseHistoryHead % MAX_PURCHASE_HISTORY) + 1
     purchaseHistory[purchaseHistoryHead] = entry
@@ -380,20 +336,6 @@ local function finishStylingOrder(pid, order, applied, reason, notifyPlayer)
         if resolvePlayerCta(pid) ~= order.ownerCtaId then
             return false
         end
-        if not changeStaysInSlot(order.baseline, appearanceOf(pid), order.item.slot) then
-            -- Something besides the paid slot changed: put the old look back and return any
-            -- money the engine already took.
-            if order.baseline ~= nil then
-                SetStateBag("player:" .. tostring(pid), "character:appearance", order.baseline, true)
-            end
-            if type(paidToken) == "string" and string.sub(paidToken, 1, 8) == "settled:" then
-                local sAcct, _, sPrice = string.match(paidToken, "^settled:([^:]+):([^:]+):([^:]+)")
-                refundAuthoritativeCash(pid, tonumber(sPrice) or order.price, sAcct or "cash")
-            end
-            applied, failure = false, "The change did not match what you paid for"
-        end
-    end
-    if applied then
         local debited, remainingOrErr, paidFrom
         -- If Rust `ShopAppearance` already debited funds atomically when persisting the new look,
         -- record the receipt without double-charging (`SEC-HIGH-02`).
