@@ -39,7 +39,11 @@ toward the published object limit.
 ## Publishing
 
 **Publish** shows the scene to everyone and keeps it after a restart. **Save** on a published
-scene updates it for everyone. **Take down** removes it. Limits: 500 objects per scene and 2,000
+scene updates it for everyone; leaving a published scene without Save throws the changes away, so
+everyone keeps seeing the saved version. A published race saves only with at least 1 start spot
+and 2 checkpoints. **Take down** removes it; a race that is being played right then leaves the
+game modes when that round ends. One builder works in a scene at a time, and nobody can build
+while in a game mode round. Limits: 500 objects per scene and 2,000
 published objects in total (`shared/config.lua`); the server's own object limit also applies.
 The server shows at most 64 props within 160 m of any point in one world. Studio warns you when a
 spot holds more; spread them out, or the extra ones do not appear.
