@@ -20,6 +20,16 @@ try {
     $defaultPlan = & $scriptPath -Source $source -AmericasMRoot $trusted -NonInteractive -DryRun
     if ($defaultPlan.Arguments -contains '--sql') { throw 'SQL must be explicitly selected' }
     if ($defaultPlan.Arguments[3] -ne (Join-Path $fixture 'FiveM server-americasm')) { throw 'Expected a new sibling destination' }
+    $cfg = Join-Path $source 'server.cfg'
+    Set-Content -LiteralPath $cfg -Value '# set mysql_connection_string "ignored"'
+    $noDatabase = & $scriptPath -Source $source -AmericasMRoot $trusted -NonInteractive -DryRun
+    if ($noDatabase.NeedsSqlExport -ne $false) { throw 'Comment was mistaken for a database directive' }
+    Set-Content -LiteralPath $cfg -Value 'set mysql_connection_string "private-placeholder"'
+    $needsDatabase = & $scriptPath -Source $source -AmericasMRoot $trusted -NonInteractive -DryRun
+    if ($needsDatabase.NeedsSqlExport -ne $true) { throw 'MySQL source needs a dump prompt before starting' }
+    if (($needsDatabase | ConvertTo-Json) -match 'private-placeholder') { throw 'Database settings leaked' }
+    $withDatabase = & $scriptPath -Source $source -AmericasMRoot $trusted -Sql $dump -NonInteractive -DryRun
+    if ($withDatabase.NeedsSqlExport -ne $false) { throw 'Already supplied an export' }
     New-Item -ItemType Directory -Path $dest | Out-Null
     function Assert-Rejected([scriptblock]$action, [string]$message) {
         try { & $action; throw 'Unexpected success' }

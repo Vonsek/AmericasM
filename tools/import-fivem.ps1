@@ -77,6 +77,20 @@ if (Test-Within $Output $Source) { throw 'The destination must be outside the so
 if (Test-Path -LiteralPath $Output) { throw 'The destination already exists. Choose a new folder.' }
 if (-not (Test-Path -LiteralPath (Split-Path -Parent $Output) -PathType Container)) { throw 'The destination parent folder does not exist.' }
 
+# Prompt before creating a destination. The CLI also follows nested exec directives.
+$cfgPath = Join-Path $Source 'server.cfg'
+$needsSql = -not $Sql -and (Test-Path -LiteralPath $cfgPath -PathType Leaf) -and
+    (Select-String -Quiet -LiteralPath $cfgPath -Pattern '^\s*(?:set[rs]?\s+)?"?mysql_connection_string"?\s+')
+if ($needsSql -and -not $NonInteractive -and -not $DryRun) {
+    $export = New-Object System.Windows.Forms.OpenFileDialog
+    try {
+        $export.Title = 'Select the MySQL data export for this server'
+        $export.Filter = 'MySQL export (*.sql)|*.sql'
+        $export.CheckFileExists = $true
+        if ($export.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+        $Sql = $export.FileName
+    } finally { $export.Dispose() }
+}
 if ($Sql) {
     $Sql = Get-AbsolutePath $Sql
     if (-not (Test-Path -LiteralPath $Sql -PathType Leaf)) { throw 'The explicitly selected SQL dump does not exist.' }
@@ -92,6 +106,7 @@ if ($DryRun) {
         Executable = $cli
         Arguments = $arguments
         Report = $report
+        NeedsSqlExport = [bool]$needsSql
     }
     return
 }
