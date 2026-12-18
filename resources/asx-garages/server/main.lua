@@ -214,9 +214,25 @@ lib.callback.register("asx:garages:release", function(src, plate, account)
             values = { C.impound.releaseTo, os.time(), plate },
         }
         if row.impound_fee > 0 then
-            return ASX.core("ChangeMoneyWith", src, account == "cash" and "cash" or "bank", -row.impound_fee, "Impound release " .. plate, { step })
+            local payAccount = account == "cash" and "cash" or "bank"
+            local paid, payErr = ASX.core("ChangeMoneyWith", src, payAccount, -row.impound_fee, "Impound release " .. plate, { step })
+            if not paid then
+                return false, payErr
+            end
+            -- The step is part of the payment's transaction but cannot report rows changed: confirm
+            -- the car really left the impound, and give the fee back when it did not.
+            local after = db(MySQL.single.await, "SELECT state FROM asx_vehicles WHERE plate = ?", { plate })
+            if after == nil or after.state ~= "stored" then
+                ASX.core("AddMoney", src, payAccount, row.impound_fee, "Impound release refund " .. plate)
+                return false, "that vehicle is not here"
+            end
+            return true
         end
-        return db(MySQL.update.await, step.query, step.values) ~= nil
+        local n = db(MySQL.update.await, step.query, step.values)
+        if (n or 0) < 1 then
+            return false, "that vehicle is not here"
+        end
+        return true
     end)
     releasing[plate] = nil
     if not done then
