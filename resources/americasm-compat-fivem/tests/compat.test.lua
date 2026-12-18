@@ -230,3 +230,13 @@ do
     Test.assertEq(r.ignore, 5, "the player's own character is ignored")
     Test.assertEq(r.probes, 3, "a point off the screen casts nothing")
 end
+
+-- Runtime vehicle natives take the network id behind a compat vehicle handle.
+do
+    local r = Test.callClientExport("americasm-compat-fivem", "CallCompat", "VehicleArgProbe")
+    Test.assertEq(r.compat, 7, "a compat vehicle handle becomes its network id")
+    Test.assertEq(r.wheel, 3, "the other arguments pass through")
+    Test.assertEq(r.net, 7, "a network id passes through")
+    Test.assertEq(r.native, true, "a native handle passes through")
+    Test.assertEq(r.wrapped, true, "the runtime's GetVehicleTypeRaw is wrapped")
+end

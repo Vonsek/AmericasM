@@ -627,6 +627,50 @@ function Compat.FindWalk(kind)
     return { handle = handle, entities = out, open = Compat.OpenFinderCount() }
 end
 
+-- Runtime natives that take a vehicle (a network id or a native handle) as their first
+-- argument. A FiveM script passes the compat vehicle handle instead, so these get the network id
+-- behind it.
+local hostVehicleNames = {
+    "GetVehicleTypeRaw", "GetVehicleNumberOfWheels", "GetVehicleWheelHealth",
+    "GetVehicleWheelSteeringAngle", "GetVehicleWheelTireColliderSize", "GetVehicleWheelFlags",
+    "GetVehicleTopSpeedModifier", "GetVehicleCheatPowerIncrease",
+    "IsVehicleAlarmSet", "GetVehicleNextGear", "GetVehicleDashboardCurrentGear",
+    "SetVehicleCurrentGear", "SetVehicleNextGear",
+}
+
+--- `fn` with its first argument turned from a compat vehicle handle into its network id; network
+--- ids and native handles pass through.
+function Compat.WithVehicleNetId(fn)
+    return function(vehicle, ...)
+        return fn(Compat.VehicleNetId(vehicle) or vehicle, ...)
+    end
+end
+
+local wrappedHostVehicle = {}
+Compat._registerSideInstaller(function()
+    for _, name in ipairs(hostVehicleNames) do
+        local fn = _G[name]
+        if type(fn) == "function" and wrappedHostVehicle[name] ~= fn then
+            local wrapped = Compat.WithVehicleNetId(fn)
+            _G[name] = wrapped
+            wrappedHostVehicle[name] = wrapped
+        end
+    end
+    return {}
+end)
+
+--- Test hook: what a wrapped native receives for a compat handle, a network id and a native handle.
+function Compat.VehicleArgProbe()
+    local seen = {}
+    local f = Compat.WithVehicleNetId(function(v, w) seen[#seen + 1] = { v, w } return v end)
+    local native = { 1, 2 }
+    f(Compat.VEHICLE_HANDLE_BASE + 7, 3)
+    f(7)
+    f(native)
+    return { compat = seen[1][1], wheel = seen[1][2], net = seen[2][1], native = seen[3][1] == native,
+        wrapped = type(GetVehicleTypeRaw) ~= "function" or wrappedHostVehicle.GetVehicleTypeRaw == GetVehicleTypeRaw }
+end
+
 if type(exports) == "function" or type(exports) == "table" then
     exports("FindFirstPed", Compat.FindFirstPed)
     exports("FindNextPed", Compat.FindNextPed)
