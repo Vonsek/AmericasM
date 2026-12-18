@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use americasm_proto::{
     AsiReleaseSignature, BagTarget, BagValue, PlayerId, PlayerIdentity, ShopZone, StateBagStore,
@@ -316,6 +316,9 @@ pub struct ResourceManager {
     typed_events: TypedEventRegistry,
     /// Resources unloaded since the last `drain_flush()` (used to cancel F11 presentations).
     unloaded_resources: Vec<String>,
+    /// Last time a client event with an undecodable payload was logged, and how many were
+    /// dropped without a log line since then.
+    bad_payload_log: (Option<Instant>, u64),
 }
 
 /// The server's file cache next to its resources folder: `<server>\cache\files\hashes.tsv`.
@@ -365,6 +368,7 @@ impl ResourceManager {
             signed_version_floor_path: None,
             typed_events: TypedEventRegistry::new(),
             unloaded_resources: Vec::new(),
+            bad_payload_log: (None, 0),
         }
     }
 
@@ -1494,6 +1498,32 @@ impl ResourceManager {
         });
     }
 
+    /// Debug log for a dropped undecodable client event, at most one line per 10 s.
+    fn note_bad_client_payload(
+        &mut self,
+        sender_id: PlayerId,
+        name: &str,
+        bytes: usize,
+        err: &ScriptError,
+    ) {
+        let now = Instant::now();
+        let (last, suppressed) = &mut self.bad_payload_log;
+        if last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(10)) {
+            *suppressed = suppressed.saturating_add(1);
+            return;
+        }
+        tracing::debug!(
+            %sender_id,
+            event = %name,
+            bytes,
+            %err,
+            suppressed = *suppressed,
+            "dropped client NetEvent whose payload is not encoded script arguments"
+        );
+        *last = Some(now);
+        *suppressed = 0;
+    }
+
     /// Dispatches a client->server NetEvent to all loaded VMs listening via `RegisterNetEvent`.
     ///
     /// If `name` is declared as a typed event in any running resource's `resource.toml`, the
@@ -1506,16 +1536,14 @@ impl ResourceManager {
         name: &str,
         payload: &[u8],
     ) -> Result<(), ScriptError> {
+        // Script clients always send encoded arguments (an empty payload decodes to none). A
+        // payload that does not decode is dropped: handing it over as one raw string or byte
+        // argument would let a client feed handlers a shape they never expect.
         let args = match decode_script_args(payload) {
             Ok(decoded) => decoded,
-            Err(_) => {
-                if payload.is_empty() {
-                    Vec::new()
-                } else if let Ok(s) = std::str::from_utf8(payload) {
-                    vec![ScriptValue::Str(s.to_owned())]
-                } else {
-                    vec![ScriptValue::Bytes(payload.to_vec())]
-                }
+            Err(err) => {
+                self.note_bad_client_payload(sender_id, name, payload.len(), &err);
+                return Ok(());
             }
         };
         let host = &self.host;
