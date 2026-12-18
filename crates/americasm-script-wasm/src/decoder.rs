@@ -29,10 +29,10 @@ pub const DEFAULT_MAX_MEMORY_PAGES: u32 = 16;
 pub const MAX_FUNC_PARAMS: u32 = 256;
 
 /// Hard cap on nested `block`/`loop`/`if` control structures in a single function body.
-pub const MAX_CONTROL_DEPTH: usize = 256;
+pub const MAX_CONTROL_DEPTH: usize = 16_384;
 
 /// Hard cap on decoded instructions in a single function body.
-pub const MAX_CODE_INSTRS: usize = 262_144;
+pub const MAX_CODE_INSTRS: usize = 1_048_576;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ValType {

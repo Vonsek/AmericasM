@@ -12,12 +12,12 @@
   <a href="https://americasm.tech/">Website</a> &nbsp;·&nbsp;
   <a href="https://americasm.tech/servers">Servers</a> &nbsp;·&nbsp;
   <a href="https://discord.gg/8CRqESWxuS"><b>Discord</b></a> &nbsp;·&nbsp;
-  <a href="https://github.com/Vonsek/AmericasM/releases/latest">Releases (v3.6.0)</a> &nbsp;·&nbsp;
+  <a href="https://github.com/Vonsek/AmericasM/releases/latest">Releases (v3.7.0)</a> &nbsp;·&nbsp;
   <a href="#screenshots">Screenshots</a> &nbsp;·&nbsp;
   <a href="#documentation">Docs</a>
 </p>
 
-**AmericasM 3.6** is an open-source multiplayer mod and dedicated server written in Rust. You can [host a server](#host-a-server) on **Windows, Linux or macOS** with sandboxed **Lua 5.4**, **C# (.NET 8)**, **JavaScript** (or opt-in **Node.js 22+** with npm), and **WASM** scripts. Each server runs its own game mode and keeps player data isolated.
+**AmericasM 3.7** is an open-source multiplayer mod and dedicated server written in Rust. You can [host a server](#host-a-server) on **Windows, Linux or macOS** with sandboxed **Lua 5.4**, **C# (.NET 8)**, **JavaScript** (or opt-in **Node.js 22+** with npm), and **WASM** scripts. Each server runs its own game mode and keeps player data isolated.
 
 ## Play
 

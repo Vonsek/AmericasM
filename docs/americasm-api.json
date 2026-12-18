@@ -3571,7 +3571,7 @@
   "counts": {
     "compatFunctions": 144,
     "events": 29,
-    "functions": 343,
+    "functions": 378,
     "importExports": 3,
     "imports": 2,
     "natives": 2124,
@@ -15553,6 +15553,1232 @@
       ],
       "side": "client",
       "summary": "How many game natives InvokeNative can call (0 until the table is built, a moment after start)."
+    },
+    {
+      "aliases": [],
+      "category": "Events",
+      "example": "RegisterTypedNetEvent('shop:buy', function(payload, src) end)",
+      "name": "RegisterTypedNetEvent",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Event name (reserved system prefixes are rejected).",
+          "name": "name",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "Callback invoked when the network event arrives: `(payload, src)` on the server, `(payload)` on the client.",
+          "name": "handler",
+          "optional": false,
+          "type": "function"
+        }
+      ],
+      "returnValues": [],
+      "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "shared",
+      "summary": "Registers a handler for a typed network event. Never triggered by local TriggerEvent."
+    },
+    {
+      "aliases": [],
+      "category": "Events",
+      "example": "TriggerTypedServerEvent('shop:buy', { item = 'water', count = 1 })",
+      "name": "TriggerTypedServerEvent",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Typed event name.",
+          "name": "name",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "Field map matching the event schema.",
+          "name": "payload",
+          "optional": false,
+          "type": "table"
+        }
+      ],
+      "returnValues": [],
+      "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "shared",
+      "summary": "Validates a payload table against the resource manifest [events] schema (when declared) and sends a typed event to the server."
+    },
+    {
+      "aliases": [],
+      "category": "Events",
+      "example": "TriggerTypedClientEvent('shop:receipt', src, { total = 10 })",
+      "name": "TriggerTypedClientEvent",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Typed event name.",
+          "name": "name",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "Target player server ID, or -1 to broadcast to all players.",
+          "name": "target",
+          "optional": false,
+          "type": "integer"
+        },
+        {
+          "description": "Field map matching the event schema.",
+          "name": "payload",
+          "optional": false,
+          "type": "table"
+        }
+      ],
+      "returnValues": [],
+      "returns": "nil",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "shared",
+      "summary": "Validates a payload table against the resource manifest [events] schema (when declared) and sends a typed event to one player or all players (-1)."
+    },
+    {
+      "aliases": [],
+      "category": "Scheduler",
+      "example": "local job = SchedulePersistentTask('daily_reset', { interval_ms = 86400000 }, 'onDailyReset')",
+      "name": "SchedulePersistentTask",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Unique job name within this resource.",
+          "name": "jobName",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "Schedule specification (interval, cron, or run-at table).",
+          "name": "schedule",
+          "optional": false,
+          "type": "table"
+        },
+        {
+          "description": "Export name in this resource called when the job fires.",
+          "name": "handlerExport",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "Optional JSON-compatible payload passed to the handler.",
+          "name": "payload",
+          "optional": true,
+          "type": "any?"
+        },
+        {
+          "description": "Optional retry, timeout, or misfire options.",
+          "name": "options",
+          "optional": true,
+          "type": "table?"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "table",
+          "variadic": false
+        }
+      ],
+      "returns": "table",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Creates or updates a restart-safe persistent scheduled task backed by the server database."
+    },
+    {
+      "aliases": [],
+      "category": "Scheduler",
+      "example": "AckPersistentTask(dispatchId, true)",
+      "name": "AckPersistentTask",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Positive dispatch ID or job name.",
+          "name": "target",
+          "optional": false,
+          "type": "integer|string"
+        },
+        {
+          "description": "Whether the dispatch succeeded (defaults to true).",
+          "name": "ok",
+          "optional": true,
+          "type": "boolean?"
+        },
+        {
+          "description": "Optional error message when ok is false.",
+          "name": "err",
+          "optional": true,
+          "type": "string?"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Acknowledges an active persistent task dispatch by positive dispatch ID or job name."
+    },
+    {
+      "aliases": [],
+      "category": "Scheduler",
+      "example": "CancelPersistentTask('daily_reset', 'replaced')",
+      "name": "CancelPersistentTask",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Job name to cancel.",
+          "name": "jobName",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "Optional cancellation reason.",
+          "name": "reason",
+          "optional": true,
+          "type": "string?"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Cancels a persistent scheduled task belonging to this resource."
+    },
+    {
+      "aliases": [],
+      "category": "Scheduler",
+      "example": "local job = GetPersistentTask('daily_reset')",
+      "name": "GetPersistentTask",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Job name to inspect.",
+          "name": "jobName",
+          "optional": false,
+          "type": "string"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": true,
+          "type": "table",
+          "variadic": false
+        }
+      ],
+      "returns": "table?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Returns the inspection view table for a persistent scheduled task, or nil if not found."
+    },
+    {
+      "aliases": [],
+      "category": "Scheduler",
+      "example": "local jobs = ListPersistentTasks()",
+      "name": "ListPersistentTasks",
+      "overloads": [],
+      "params": [],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "table",
+          "variadic": false
+        }
+      ],
+      "returns": "table",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Returns an array of inspection view tables for all persistent tasks owned by this resource."
+    },
+    {
+      "aliases": [],
+      "category": "Instances",
+      "example": "SetInstanceWeather(10, 'RAIN', 5.0)",
+      "name": "SetInstanceWeather",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Routing bucket ID.",
+          "name": "bucket",
+          "optional": false,
+          "type": "integer"
+        },
+        {
+          "description": "Canonical weather name (e.g. 'CLEAR', 'RAIN').",
+          "name": "weather",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "Optional blend duration in seconds (clamped to 0..3600).",
+          "name": "transitionSecs",
+          "optional": true,
+          "type": "number?"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Overrides the weather for a routing bucket (instance)."
+    },
+    {
+      "aliases": [],
+      "category": "Instances",
+      "example": "ClearInstanceWeather(10)",
+      "name": "ClearInstanceWeather",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Routing bucket ID.",
+          "name": "bucket",
+          "optional": false,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Clears the weather override for a routing bucket so it inherits the world default."
+    },
+    {
+      "aliases": [],
+      "category": "Instances",
+      "example": "SetInstanceTime(10, 22, 30, 0)",
+      "name": "SetInstanceTime",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Routing bucket ID.",
+          "name": "bucket",
+          "optional": false,
+          "type": "integer"
+        },
+        {
+          "description": "Hour (0..23).",
+          "name": "hour",
+          "optional": false,
+          "type": "integer"
+        },
+        {
+          "description": "Minute (0..59).",
+          "name": "minute",
+          "optional": false,
+          "type": "integer"
+        },
+        {
+          "description": "Optional second (0..59, defaults to 0).",
+          "name": "second",
+          "optional": true,
+          "type": "integer?"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Overrides the clock time for a routing bucket (instance)."
+    },
+    {
+      "aliases": [],
+      "category": "Instances",
+      "example": "ClearInstanceTime(10)",
+      "name": "ClearInstanceTime",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Routing bucket ID.",
+          "name": "bucket",
+          "optional": false,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Clears the clock time override for a routing bucket."
+    },
+    {
+      "aliases": [],
+      "category": "Instances",
+      "example": "SetInstanceClockFrozen(10, true)",
+      "name": "SetInstanceClockFrozen",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Routing bucket ID.",
+          "name": "bucket",
+          "optional": false,
+          "type": "integer"
+        },
+        {
+          "description": "True to freeze the clock, false to resume.",
+          "name": "frozen",
+          "optional": false,
+          "type": "boolean"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Freezes or unfreezes time progression for a routing bucket."
+    },
+    {
+      "aliases": [],
+      "category": "Instances",
+      "example": "ClearInstanceClockFrozen(10)",
+      "name": "ClearInstanceClockFrozen",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Routing bucket ID.",
+          "name": "bucket",
+          "optional": false,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Clears the clock-freeze override for a routing bucket."
+    },
+    {
+      "aliases": [],
+      "category": "Instances",
+      "example": "SetInstanceTimeScale(10, 2.0)",
+      "name": "SetInstanceTimeScale",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Routing bucket ID.",
+          "name": "bucket",
+          "optional": false,
+          "type": "integer"
+        },
+        {
+          "description": "Clock multiplier in 0.0..=60.0.",
+          "name": "scale",
+          "optional": false,
+          "type": "number"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Sets the clock speed multiplier for a routing bucket (finite 0.0..=60.0)."
+    },
+    {
+      "aliases": [],
+      "category": "Instances",
+      "example": "ResetInstanceEnvironment(10)",
+      "name": "ResetInstanceEnvironment",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Routing bucket ID.",
+          "name": "bucket",
+          "optional": false,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Resets weather, time, clock freeze, and time scale overrides for a routing bucket."
+    },
+    {
+      "aliases": [],
+      "category": "Instances",
+      "example": "DestroyInstance(10)",
+      "name": "DestroyInstance",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Routing bucket ID.",
+          "name": "bucket",
+          "optional": false,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Queues destruction of a routing bucket and clears its environment overrides."
+    },
+    {
+      "aliases": [],
+      "category": "Instances",
+      "example": "local phase = GetInstanceVar(10, 'phase')",
+      "name": "GetInstanceVar",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Routing bucket ID.",
+          "name": "bucket",
+          "optional": false,
+          "type": "integer"
+        },
+        {
+          "description": "Variable key.",
+          "name": "key",
+          "optional": false,
+          "type": "string"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "any",
+          "variadic": false
+        }
+      ],
+      "returns": "any",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Reads a replicated instance variable from a routing bucket's local cache, or nil if unset."
+    },
+    {
+      "aliases": [],
+      "category": "Instances",
+      "example": "SetInstanceVar(10, 'phase', 'lobby')",
+      "name": "SetInstanceVar",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Routing bucket ID.",
+          "name": "bucket",
+          "optional": false,
+          "type": "integer"
+        },
+        {
+          "description": "Variable key.",
+          "name": "key",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "Bag-compatible value (nil deletes the key).",
+          "name": "value",
+          "optional": false,
+          "type": "any"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Sets a replicated instance variable for a routing bucket (nil removes it)."
+    },
+    {
+      "aliases": [],
+      "category": "Instances",
+      "example": "RemoveInstanceVar(10, 'phase')",
+      "name": "RemoveInstanceVar",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Routing bucket ID.",
+          "name": "bucket",
+          "optional": false,
+          "type": "integer"
+        },
+        {
+          "description": "Variable key to remove.",
+          "name": "key",
+          "optional": false,
+          "type": "string"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Removes a single replicated variable from a routing bucket."
+    },
+    {
+      "aliases": [],
+      "category": "Instances",
+      "example": "ClearInstanceVars(10)",
+      "name": "ClearInstanceVars",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Routing bucket ID.",
+          "name": "bucket",
+          "optional": false,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Clears all replicated variables stored on a routing bucket."
+    },
+    {
+      "aliases": [],
+      "category": "Presentation",
+      "example": "local id = SchedulePresentationEvent('heist_intro', 12000, 500, 10)",
+      "name": "SchedulePresentationEvent",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Cue identifier tag sent to clients.",
+          "name": "cueId",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "Cue duration in milliseconds.",
+          "name": "durationMs",
+          "optional": false,
+          "type": "integer"
+        },
+        {
+          "description": "Optional start delay in milliseconds (defaults to 0).",
+          "name": "startDelayMs",
+          "optional": true,
+          "type": "integer?"
+        },
+        {
+          "description": "Optional routing bucket ID (nil targets all players).",
+          "name": "bucket",
+          "optional": true,
+          "type": "integer?"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "integer",
+          "variadic": false
+        }
+      ],
+      "returns": "integer",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Schedules a synchronized cinematic/presentation cue across all players or a single routing bucket and returns its event ID."
+    },
+    {
+      "aliases": [],
+      "category": "Presentation",
+      "example": "PausePresentationEvent(id)",
+      "name": "PausePresentationEvent",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Event ID returned by SchedulePresentationEvent.",
+          "name": "eventId",
+          "optional": false,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Pauses a running presentation event owned by this resource."
+    },
+    {
+      "aliases": [],
+      "category": "Presentation",
+      "example": "ResumePresentationEvent(id, 0)",
+      "name": "ResumePresentationEvent",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Event ID returned by SchedulePresentationEvent.",
+          "name": "eventId",
+          "optional": false,
+          "type": "integer"
+        },
+        {
+          "description": "Optional resume delay in milliseconds (defaults to 0).",
+          "name": "startDelayMs",
+          "optional": true,
+          "type": "integer?"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Resumes a paused presentation event owned by this resource."
+    },
+    {
+      "aliases": [],
+      "category": "Presentation",
+      "example": "SeekPresentationEvent(id, 4500)",
+      "name": "SeekPresentationEvent",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Event ID returned by SchedulePresentationEvent.",
+          "name": "eventId",
+          "optional": false,
+          "type": "integer"
+        },
+        {
+          "description": "Target playback offset in milliseconds.",
+          "name": "targetMediaMs",
+          "optional": false,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Seeks a presentation event owned by this resource to a target playback offset in milliseconds."
+    },
+    {
+      "aliases": [],
+      "category": "Presentation",
+      "example": "CancelPresentationEvent(id)",
+      "name": "CancelPresentationEvent",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Event ID returned by SchedulePresentationEvent.",
+          "name": "eventId",
+          "optional": false,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Cancels a presentation event owned by this resource."
+    },
+    {
+      "aliases": [],
+      "category": "Moderation",
+      "example": "if IsPlayerVoiceBlocked(listener, speaker) then return end",
+      "name": "IsPlayerVoiceBlocked",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Listening player's server ID.",
+          "name": "listener",
+          "optional": false,
+          "type": "integer"
+        },
+        {
+          "description": "Speaking player's server ID.",
+          "name": "speaker",
+          "optional": false,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Returns true if listener has blocked voice chat from speaker."
+    },
+    {
+      "aliases": [],
+      "category": "Moderation",
+      "example": "if IsPlayerTextBlocked(listener, sender) then return end",
+      "name": "IsPlayerTextBlocked",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Receiving player's server ID.",
+          "name": "listener",
+          "optional": false,
+          "type": "integer"
+        },
+        {
+          "description": "Sending player's server ID.",
+          "name": "sender",
+          "optional": false,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Returns true if listener has blocked text chat from sender."
+    },
+    {
+      "aliases": [],
+      "category": "Vehicles",
+      "example": "local key = GetModelKey('sultan')",
+      "name": "GetModelKey",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Model name or numeric hash.",
+          "name": "model",
+          "optional": false,
+          "type": "integer|string"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "integer",
+          "variadic": false
+        }
+      ],
+      "returns": "integer",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "shared",
+      "summary": "Hashes a model name string or parses a numeric model key into its 64-bit game model key (returns 0 if invalid)."
+    },
+    {
+      "aliases": [],
+      "category": "Vehicles",
+      "example": "local st = GetSpawnedVehicleState(vehId)",
+      "name": "GetSpawnedVehicleState",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Network entity ID of the spawned vehicle.",
+          "name": "id",
+          "optional": false,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": true,
+          "type": "table",
+          "variadic": false
+        }
+      ],
+      "returns": "table?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Returns { pos = { x, y, z }, bucket, seats } for a server-spawned vehicle owned by this resource, or nil if absent/not owned. Requires the entity_spawn capability."
+    },
+    {
+      "aliases": [],
+      "category": "Vehicles",
+      "example": "local rev = GetVehicleSeatRevision()",
+      "name": "GetVehicleSeatRevision",
+      "overloads": [],
+      "params": [],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "integer",
+          "variadic": false
+        }
+      ],
+      "returns": "integer",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Returns the monotonic seat-change revision counter for vehicles owned by this resource. Requires the entity_spawn capability."
+    },
+    {
+      "aliases": [],
+      "category": "Database",
+      "example": "local counts = DbTransaction({ { 'UPDATE res_bank__acct SET bal = bal - ? WHERE id = ?', { 10, 1 } } })",
+      "name": "DbTransaction",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Array of { sql, params? } statement tuples (max 64).",
+          "name": "statements",
+          "optional": false,
+          "type": "table"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "table",
+          "variadic": false
+        }
+      ],
+      "returns": "table",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Executes up to 64 parameterized SQL statements inside a single atomic transaction on this resource's tables. Requires the db capability. Returns an array of affected row counts."
+    },
+    {
+      "aliases": [],
+      "category": "Database",
+      "example": "local stmts, notes = MySqlPrepareDump(rawSql)",
+      "name": "MySqlPrepareDump",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Raw contents of the .sql dump file.",
+          "name": "text",
+          "optional": false,
+          "type": "string"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "Safe, re-runnable SQL statements extracted from the dump.",
+          "name": "statements",
+          "optional": false,
+          "type": "string[]",
+          "variadic": false
+        },
+        {
+          "description": "Warnings or notes describing skipped or rewritten statements.",
+          "name": "notes",
+          "optional": false,
+          "type": "string[]",
+          "variadic": false
+        }
+      ],
+      "returns": "string[], string[]",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Splits a FiveM-style MySQL .sql dump string into safe, re-runnable SQL statements and returns (statements, notes)."
+    },
+    {
+      "aliases": [],
+      "category": "Permissions",
+      "example": "if IsPlayerAceDenied(src, 'command.ban') then return end",
+      "name": "IsPlayerAceDenied",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Player server ID.",
+          "name": "source",
+          "optional": false,
+          "type": "integer|string"
+        },
+        {
+          "description": "ACE permission object name.",
+          "name": "object",
+          "optional": false,
+          "type": "string"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "Returns true if a player's identity has an explicit ACE deny rule for the given permission object (always false for server source 0)."
+    },
+    {
+      "aliases": [],
+      "category": "UI",
+      "example": "if IsNuiFocused() then return end",
+      "name": "IsNuiFocused",
+      "overloads": [],
+      "params": [],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
+      "side": "client",
+      "summary": "Returns true if any NUI page currently holds input focus or cursor control (including pending SetNuiFocus calls in the current callback)."
     }
   ],
   "importExports": [
