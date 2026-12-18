@@ -764,8 +764,10 @@ function actions.unpublish(pid, id)
         tell(pid, "Taken down. Only you see it while building." .. (note and (" " .. note) or ""))
     end
     local s = sessions[pid]
-    if s and s.scene.id == id then
-        s.scene.published = false
+    if s then
+        if s.scene.id == id then
+            s.scene.published = false
+        end
         sendState(pid)
     else
         sendHome(pid)
