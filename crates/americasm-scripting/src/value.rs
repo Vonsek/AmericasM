@@ -644,8 +644,29 @@ impl<'a> JsonParser<'a> {
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
                     b'u' => {
-                        let code = self.parse_hex4()?;
-                        let ch = char::from_u32(u32::from(code)).ok_or_else(|| {
+                        let hi = self.parse_hex4()?;
+                        let code = if (0xD800..=0xDBFF).contains(&hi) {
+                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                return Err(ScriptError::InvalidPayload(
+                                    "unpaired UTF-16 high surrogate".to_owned(),
+                                ));
+                            }
+                            self.pos += 2;
+                            let lo = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&lo) {
+                                return Err(ScriptError::InvalidPayload(
+                                    "invalid UTF-16 low surrogate".to_owned(),
+                                ));
+                            }
+                            0x10000 + ((u32::from(hi) - 0xD800) << 10) + (u32::from(lo) - 0xDC00)
+                        } else if (0xDC00..=0xDFFF).contains(&hi) {
+                            return Err(ScriptError::InvalidPayload(
+                                "unpaired UTF-16 low surrogate".to_owned(),
+                            ));
+                        } else {
+                            u32::from(hi)
+                        };
+                        let ch = char::from_u32(code).ok_or_else(|| {
                             ScriptError::InvalidPayload("invalid unicode escape".to_owned())
                         })?;
                         out.push(ch);
@@ -674,13 +695,12 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_hex4(&mut self) -> Result<u16, ScriptError> {
-        if self.pos + 4 > self.bytes.len() {
-            return Err(ScriptError::InvalidPayload(
-                "truncated \\uXXXX escape".to_owned(),
-            ));
-        }
-        let hex = &self.src[self.pos..self.pos + 4];
+        let slice = self.bytes.get(self.pos..self.pos + 4).ok_or_else(|| {
+            ScriptError::InvalidPayload("truncated \\uXXXX escape".to_owned())
+        })?;
         self.pos += 4;
+        let hex = std::str::from_utf8(slice)
+            .map_err(|_| ScriptError::InvalidPayload("invalid hex in \\uXXXX".to_owned()))?;
         u16::from_str_radix(hex, 16)
             .map_err(|_| ScriptError::InvalidPayload("invalid hex in \\uXXXX".to_owned()))
     }
@@ -782,6 +802,11 @@ impl<'a> JsonParser<'a> {
         }
         loop {
             self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(ScriptError::InvalidPayload(
+                    "expected quoted key in JSON object".to_owned(),
+                ));
+            }
             let key = self.parse_string()?;
             self.skip_ws();
             if self.peek() != Some(b':') {
@@ -808,5 +833,24 @@ impl<'a> JsonParser<'a> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_unicode_escape_handles_multibyte_and_surrogates_without_panic() {
+        // Previously panicked slicing &self.src[pos..pos+4] across UTF-8 byte boundary.
+        assert!(ScriptValue::from_json(r#""\u1é""#).is_err());
+        assert!(ScriptValue::from_json(r#""\uD800""#).is_err());
+        assert!(ScriptValue::from_json(r#""\uDC00""#).is_err());
+        assert!(ScriptValue::from_json(r#""\uD83D\u0041""#).is_err());
+        assert_eq!(
+            ScriptValue::from_json(r#""\uD83D\uDE00""#).unwrap(),
+            ScriptValue::Str("😀".to_owned())
+        );
+        assert!(ScriptValue::from_json("{abc:1}").is_err());
     }
 }
