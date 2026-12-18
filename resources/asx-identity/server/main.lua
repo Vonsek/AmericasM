@@ -84,7 +84,13 @@ lib.callback.register("asx:identity:spawn", function(src, spawnId)
 end)
 
 lib.callback.register("asx:identity:cancel", function(src)
+    -- A character that was created but never placed is thrown away, so cancelling does not
+    -- leave empty characters behind in the selection.
+    local new = pending[src]
     pending[src] = nil
+    if new ~= nil and not core("IsPlayerLoaded", src) then
+        core("DeleteCharacter", src, new.citizenid)
+    end
     return { ok = true }
 end)
 
