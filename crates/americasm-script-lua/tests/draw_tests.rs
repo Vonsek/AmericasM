@@ -107,3 +107,78 @@ fn drawdemo_draws_hud_text_boxes_and_3d_text_each_tick() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// FiveM custom fonts: `RegisterFontFile` reads `stream/<file>.gfx`, `RegisterFontId` takes the
+/// font's own name and gives an id the overlay has a font for; a missing or broken file warns
+/// and leaves the text in the default font.
+#[test]
+fn register_font_file_loads_a_gfx_font_for_set_text_font() {
+    use americasm_scripting::gfx_font;
+    let dir = std::env::temp_dir().join(format!(
+        "americasm_lua_font_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let res_dir = dir.join("fonts");
+    fs::create_dir_all(res_dir.join("client")).unwrap();
+    fs::create_dir_all(res_dir.join("stream")).unwrap();
+    fs::write(
+        res_dir.join("resource.toml"),
+        "[resource]\nname = \"fonts\"\nversion = \"1.0.0\"\n\n[scripts]\nclient = [\"client/main.lua\"]\n\n[stream]\nassets = [\"stream/TestFont.gfx\", \"stream/broken.gfx\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        res_dir.join("stream/TestFont.gfx"),
+        gfx_font::test_support::sample(true),
+    )
+    .unwrap();
+    fs::write(res_dir.join("stream/broken.gfx"), b"GFX\x08\x10\0\0\0garbage!").unwrap();
+    fs::write(
+        res_dir.join("client/main.lua"),
+        r#"
+RegisterFontFile("testfont")
+FONT = RegisterFontId("Test Sans")
+SAME = RegisterFontId("TEST SANS")
+RegisterFontFile("broken")
+RegisterFontFile("missing")
+LATER = RegisterFontId("Not Loaded Yet")
+exports("ids", function() return { font = FONT, same = SAME, later = LATER } end)
+"#,
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&res_dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, LuaSandboxConfig::default());
+    rt.load_resource(&bundle, &host).unwrap();
+    let ids = rt.call_export("fonts", "ids", vec![], &host).unwrap();
+    let get = |_: &LuaScriptRuntime, name: &str| -> i64 {
+        let americasm_scripting::ScriptValue::Map(m) = &ids else {
+            panic!("{ids:?}")
+        };
+        match m.get(&name.to_ascii_lowercase()) {
+            Some(americasm_scripting::ScriptValue::Int(n)) => *n,
+            other => panic!("{name}: {other:?}"),
+        }
+    };
+    let font = get(&rt, "FONT") as i32;
+    assert!(font >= gfx_font::FIRST_CUSTOM_FONT_ID);
+    assert_eq!(get(&rt, "SAME") as i32, font);
+    assert!(gfx_font::font_bytes(font).is_some(), "the font loaded");
+    // The file name works as a name too.
+    assert!(gfx_font::font_id("testfont").and_then(gfx_font::font_bytes).is_some());
+    let later = get(&rt, "LATER") as i32;
+    assert!(gfx_font::font_bytes(later).is_none());
+    let logs: Vec<String> = host.drain_logs().into_iter().map(|(_, t)| t).collect();
+    assert!(
+        logs.iter().any(|l| l.contains("RegisterFontFile('broken')")),
+        "{logs:?}"
+    );
+    assert!(
+        logs.iter().any(|l| l.contains("no file 'missing.gfx'")),
+        "{logs:?}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
