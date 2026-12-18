@@ -53,6 +53,7 @@ binds.press = 按下任意鍵
 binds.row_about = Enter (A)：綁定新按鍵，然後按下它。
 binds.section.anywhere = 通用
 binds.section.core = AmericasM
+binds.section.server = 伺服器
 binds.section.flying = 飛行
 binds.section.menus = 選單
 binds.section.on_foot = 步行

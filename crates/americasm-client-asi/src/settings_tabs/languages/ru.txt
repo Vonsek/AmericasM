@@ -53,6 +53,7 @@ binds.press = Нажмите любую клавишу
 binds.row_about = Enter (A): назначить новую клавишу, затем нажмите её.
 binds.section.anywhere = Везде
 binds.section.core = AmericasM
+binds.section.server = Сервер
 binds.section.flying = Полёт
 binds.section.menus = Меню
 binds.section.on_foot = Пешком

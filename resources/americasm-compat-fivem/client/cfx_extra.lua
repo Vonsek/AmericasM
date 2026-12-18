@@ -627,6 +627,371 @@ function Compat.FindWalk(kind)
     return { handle = handle, entities = out, open = Compat.OpenFinderCount() }
 end
 
+-- Vehicle classes and kinds. This game has no vehicle classes, so FiveM's class comes from the
+-- class a resource's vehicles.meta gives the model (`data_file`), else from the game's own model
+-- kind checks (car, bike, bicycle, quad bike, heli, plane, boat, train); a car reads as 1
+-- (sedans).
+local VEHICLE_CLASSES = {
+    compact = 0, sedan = 1, suv = 2, coupe = 3, muscle = 4, sport_classic = 5, sports_classic = 5,
+    sport = 6, sports = 6, super = 7, motorcycle = 8, off_road = 9, offroad = 9, industrial = 10,
+    utility = 11, van = 12, cycle = 13, boat = 14, helicopter = 15, plane = 16, service = 17,
+    emergency = 18, military = 19, commercial = 20, rail = 21, train = 21, open_wheel = 22,
+}
+Compat.VEHICLE_CLASS_SEDAN = 1
+
+-- The game's model kind checks (IS_THIS_MODEL_A_*), most specific first: bicycles are bikes
+-- too, jet skis are boats. FiveM class and GetVehicleType string per kind.
+Compat.VEHICLE_KINDS = {
+    { kind = "bicycle", hash = 0xD7CA5AE9D45F5198, class = 13, type = "bike", name = "IsThisModelABicycle" },
+    { kind = "bike", hash = 0xDEDA33888CCE42E0, class = 8, type = "bike", name = "IsThisModelABike" },
+    { kind = "quadbike", hash = 0xEAFCEB0E8164EABF, class = 9, type = "automobile", name = "IsThisModelAQuadbike" },
+    { kind = "heli", hash = 0x6241EB3F464A92E9, class = 15, type = "heli", name = "IsThisModelAHeli" },
+    { kind = "plane", hash = 0x535078529427C5E3, class = 16, type = "plane", name = "IsThisModelAPlane" },
+    { kind = "jetski", hash = 0xB9874E62FB539C94, class = 14, type = "boat", name = "IsThisModelAJetski" },
+    { kind = "boat", hash = 0xA48BC4EA86630383, class = 14, type = "boat" },
+    { kind = "train", hash = 0x3E120E8B03F73707, class = 21, type = "train" },
+    { kind = "car", hash = 0x53852E42645E00E9, class = 1, type = "automobile", name = "IsThisModelACar" },
+}
+
+--- The FiveM class id for a vehicles.meta class text (`VC_SEDAN`, `sedan`), or nil.
+function Compat.VehicleClassFromText(text)
+    if type(text) ~= "string" then
+        return nil
+    end
+    local t = text:lower():gsub("^vc_", "")
+    return VEHICLE_CLASSES[t]
+end
+
+--- Scripts pass a model name or its GetHashKey hash (signed or unsigned); the game's checks take
+--- its model key, which `getKey(name)` gives. A number with no known name is taken as a key.
+function Compat.ModelKeyOf(model, getKey)
+    local name = type(model) == "string" and model:lower() or Compat.NameForHash(model)
+    if name ~= nil and getKey ~= nil then
+        return math.tointeger(getKey(name))
+    end
+    return math.tointeger(tonumber(model))
+end
+
+-- `n` holds modelKey(name) -> the game's model key, and check[kind](key) for each kind.
+function Compat.MakeVehicleClass(n)
+    local function kindOf(key)
+        for _, k in ipairs(Compat.VEHICLE_KINDS) do
+            local check = n.check[k.kind]
+            if check ~= nil and check(key) == true then
+                return k
+            end
+        end
+        return nil
+    end
+    local function dataClass(name)
+        local v = (Compat.DataVehicles or {})[name]
+        return v and Compat.VehicleClassFromText(v.class)
+    end
+    local function classOfKey(key)
+        if key == nil or key == 0 then
+            return nil
+        end
+        for name in pairs(Compat.DataVehicles or {}) do
+            local c = dataClass(name)
+            if c ~= nil and n.modelKey(name) == key then
+                return c
+            end
+        end
+        local k = kindOf(key)
+        return k and k.class or Compat.VEHICLE_CLASS_SEDAN
+    end
+    local function keyOfVehicle(vehicle)
+        local st = Compat.VehicleState(vehicle)
+        return st and math.tointeger(st.model) or nil
+    end
+    local s = { kindOf = kindOf }
+    s.GetVehicleClass = function(vehicle)
+        return classOfKey(keyOfVehicle(vehicle)) or 0
+    end
+    s.GetVehicleClassFromName = function(model)
+        local name = type(model) == "string" and model:lower() or Compat.NameForHash(model)
+        if name == nil then
+            return 0
+        end
+        return dataClass(name) or classOfKey(n.modelKey(name)) or 0
+    end
+    -- FiveM's entity type strings; a vehicle of no known kind reads "automobile".
+    s.GetVehicleType = function(vehicle)
+        local key = keyOfVehicle(vehicle)
+        if key == nil or key == 0 then
+            return nil
+        end
+        local k = kindOf(key)
+        return k and k.type or "automobile"
+    end
+    local function inKind(kinds)
+        return function(ped)
+            local veh = n.vehicleOf(ped)
+            local key = veh and veh ~= 0 and keyOfVehicle(veh) or nil
+            local k = key and kindOf(key)
+            return k ~= nil and kinds[k.kind] == true
+        end
+    end
+    s.IsPedInAnyHeli = inKind({ heli = true })
+    s.IsPedInAnyPlane = inKind({ plane = true })
+    s.IsPedInAnyBoat = inKind({ boat = true, jetski = true })
+    s.IsPedInAnyTrain = inKind({ train = true })
+    s.IsPedOnAnyBike = inKind({ bike = true, bicycle = true })
+    return s
+end
+
+Compat._registerSideInstaller(function(installIfMissing)
+    if type(Compat.MakeNamedNative) ~= "function" or type(InvokeNative) ~= "function" then
+        return {}
+    end
+    local check = {}
+    for _, k in ipairs(Compat.VEHICLE_KINDS) do
+        check[k.kind] = Compat.MakeNamedNative(k.hash, "b", "h")
+    end
+    local s = Compat.MakeVehicleClass({
+        modelKey = function(name)
+            return type(GetModelKey) == "function" and math.tointeger(GetModelKey(name)) or nil
+        end,
+        check = check,
+        vehicleOf = function(ped)
+            return type(GetVehiclePedIsIn) == "function" and GetVehiclePedIsIn(ped, false) or 0
+        end,
+    })
+    local added = {}
+    local function add(name, fn)
+        if installIfMissing(name, fn) then
+            added[#added + 1] = name
+        end
+    end
+    for _, name in ipairs({ "GetVehicleClass", "GetVehicleClassFromName", "GetVehicleType", "IsPedInAnyHeli",
+        "IsPedInAnyPlane", "IsPedInAnyBoat", "IsPedInAnyTrain", "IsPedOnAnyBike" }) do
+        add(name, s[name])
+    end
+    local function keyOf(model)
+        return Compat.ModelKeyOf(model, type(GetModelKey) == "function" and GetModelKey or nil)
+    end
+    for _, k in ipairs(Compat.VEHICLE_KINDS) do
+        if k.name then
+            local kindCheck = check[k.kind]
+            add(k.name, function(model)
+                local key = keyOf(model)
+                return key ~= nil and key ~= 0 and kindCheck(key) == true
+            end)
+        end
+    end
+    return added
+end)
+
+-- Player stamina from the game's ped stamina. The game adds stamina (ChangePedStamina adds,
+-- clamped to the ped's maximum), so FiveM's fractions are fractions of that maximum.
+-- `n` holds pedOf(player), stamina(ped), max(ped), add(ped, amount).
+function Compat.MakePlayerStamina(n)
+    local s = {}
+    s.RestorePlayerStamina = function(player, fraction)
+        local ped = n.pedOf(player)
+        local max = tonumber(n.max(ped)) or 0.0
+        local f = math.max(0.0, math.min(tonumber(fraction) or 0.0, 1.0))
+        if max > 0.0 and f > 0.0 then
+            n.add(ped, max * f)
+        end
+    end
+    s.GetPlayerSprintStaminaRemaining = function(player)
+        local ped = n.pedOf(player)
+        local max = tonumber(n.max(ped)) or 0.0
+        if max <= 0.0 then
+            return 0.0
+        end
+        return math.max(0.0, math.min(100.0, 100.0 * (tonumber(n.stamina(ped)) or 0.0) / max))
+    end
+    return s
+end
+
+Compat._registerSideInstaller(function(installIfMissing)
+    if type(Compat.MakeNamedNative) ~= "function" or type(InvokeNative) ~= "function" then
+        return {}
+    end
+    local s = Compat.MakePlayerStamina({
+        pedOf = function(player)
+            return type(GetPlayerPed) == "function" and GetPlayerPed(player) or player
+        end,
+        stamina = Compat.MakeNamedNative(0x76C5574A88A5E358, "f", "e"),
+        max = Compat.MakeNamedNative(0x49EC11AA34BD501D, "f", "e"),
+        add = Compat.MakeNamedNative(0x3F1794613C2B48AB, "b", "ef"),
+    })
+    local added = {}
+    for _, name in ipairs({ "RestorePlayerStamina", "GetPlayerSprintStaminaRemaining" }) do
+        if installIfMissing(name, s[name]) then
+            added[#added + 1] = name
+        end
+    end
+    return added
+end)
+
+--- Test hook: stamina 30 of 120, then restore half of the maximum.
+function Compat.PlayerStaminaProbe()
+    local st = { [5] = 30.0 }
+    local s = Compat.MakePlayerStamina({
+        pedOf = function(p) return p + 4 end,
+        stamina = function(ped) return st[ped] or 0.0 end,
+        max = function(ped) return st[ped] and 120.0 or 0.0 end,
+        add = function(ped, a) st[ped] = math.min(120.0, st[ped] + a) end,
+    })
+    local before = s.GetPlayerSprintStaminaRemaining(1)
+    s.RestorePlayerStamina(1, 0.5)
+    local after = s.GetPlayerSprintStaminaRemaining(1)
+    s.RestorePlayerStamina(1, 5.0)
+    return { before = before, after = after, full = s.GetPlayerSprintStaminaRemaining(1),
+        none = s.GetPlayerSprintStaminaRemaining(9) }
+end
+
+--- `SetPedCoordsKeepVehicle(ped, x, y, z)`: a character in a vehicle moves with the vehicle;
+--- one on foot moves alone. `n` holds vehicleOf(ped) and setCoords(entity, x, y, z).
+function Compat.MakeSetPedCoordsKeepVehicle(n)
+    return function(ped, x, y, z)
+        local veh = n.vehicleOf(ped)
+        local target = (veh ~= nil and veh ~= 0 and veh ~= -1 and veh ~= false) and veh or ped
+        return n.setCoords(target, x, y, z)
+    end
+end
+
+Compat._registerSideInstaller(function(installIfMissing)
+    local fn = Compat.MakeSetPedCoordsKeepVehicle({
+        vehicleOf = function(ped)
+            return type(GetVehiclePedIsIn) == "function" and GetVehiclePedIsIn(ped, false) or 0
+        end,
+        setCoords = function(e, x, y, z)
+            if type(SetEntityCoords) == "function" then
+                return SetEntityCoords(e, x, y, z, false, false, false, false)
+            end
+        end,
+    })
+    return installIfMissing("SetPedCoordsKeepVehicle", fn) and { "SetPedCoordsKeepVehicle" } or {}
+end)
+
+--- Test hook: who SetPedCoordsKeepVehicle moves, on foot and in a vehicle.
+function Compat.KeepVehicleProbe()
+    local moved = {}
+    local seats = { [7] = 0x100005 }
+    local set = Compat.MakeSetPedCoordsKeepVehicle({
+        vehicleOf = function(ped) return seats[ped] or 0 end,
+        setCoords = function(e, x, y, z) moved[#moved + 1] = { e, x, y, z } end,
+    })
+    set(7, 1.0, 2.0, 3.0)
+    set(8, 4.0, 5.0, 6.0)
+    seats[9] = -1
+    set(9, 7.0, 8.0, 9.0)
+    return moved
+end
+
+--- Test hook: a name, its signed and unsigned hash and an unnamed number to model keys.
+function Compat.ModelKeyProbe()
+    local getKey = function(name) return ({ sultan = 0x17E47FD641C94862 })[name] or 0 end
+    local h = Compat.GetHashKey("Sultan")
+    local unsigned = h < 0 and h + 0x100000000 or h
+    return {
+        name = Compat.ModelKeyOf("SULTAN", getKey),
+        signed = Compat.ModelKeyOf(h, getKey),
+        unsigned = Compat.ModelKeyOf(unsigned, getKey),
+        raw = Compat.ModelKeyOf(12345, getKey),
+    }
+end
+
+--- Test hook: classes and kinds with fake game checks.
+function Compat.VehicleClassProbe()
+    local saved, savedState = Compat.DataVehicles, Compat.VehicleState
+    Compat.DataVehicles = { polmav = { class = "VC_HELICOPTER" }, myvan = { class = "van" } }
+    local keys = { polmav = 1515, myvan = 1212, dinghy = 14, freight = 21, sultan = 33, buzzard = 55,
+        bmx = 88, sanchez = 77, seashark = 99 }
+    local kinds = { [14] = "boat", [21] = "train", [33] = "car", [55] = "heli", [88] = "bicycle", [77] = "bike",
+        [99] = "jetski", [1515] = "heli" }
+    local check = {}
+    for _, k in ipairs(Compat.VEHICLE_KINDS) do
+        local kind = k.kind
+        check[kind] = function(key)
+            local real = kinds[key]
+            -- The game's own overlaps: a bicycle is a bike too, a jet ski a boat.
+            return real == kind or (kind == "bike" and real == "bicycle") or (kind == "boat" and real == "jetski")
+        end
+    end
+    Compat.VehicleState = function(v)
+        return ({ [0x100001] = { model = 55 }, [0x100002] = { model = 99 }, [0x100003] = { model = 88 } })[v]
+    end
+    local seats = { [7] = 0x100001, [8] = 0x100002 }
+    local s = Compat.MakeVehicleClass({
+        modelKey = function(name) return keys[name] end,
+        check = check,
+        vehicleOf = function(ped) return seats[ped] or 0 end,
+    })
+    local r = {
+        heli = s.GetVehicleClassFromName("polmav"),
+        van = s.GetVehicleClassFromName("MYVAN"),
+        boat = s.GetVehicleClassFromName("dinghy"),
+        train = s.GetVehicleClassFromName("freight"),
+        car = s.GetVehicleClassFromName("sultan"),
+        heliModel = s.GetVehicleClassFromName("buzzard"),
+        bicycle = s.GetVehicleClassFromName("bmx"),
+        bike = s.GetVehicleClassFromName("sanchez"),
+        unknown = s.GetVehicleClassFromName("nope"),
+        noVehicle = s.GetVehicleClass(0),
+        classOfHeli = s.GetVehicleClass(0x100001),
+        text = Compat.VehicleClassFromText("VC_SPORT_CLASSIC"),
+        typeHeli = s.GetVehicleType(0x100001),
+        typeJetski = s.GetVehicleType(0x100002),
+        typeBicycle = s.GetVehicleType(0x100003),
+        typeNone = s.GetVehicleType(0x100009),
+        inHeli = s.IsPedInAnyHeli(7),
+        inPlane = s.IsPedInAnyPlane(7),
+        inBoat = s.IsPedInAnyBoat(8),
+        onFoot = s.IsPedInAnyHeli(9),
+    }
+    Compat.DataVehicles, Compat.VehicleState = saved, savedState
+    return r
+end
+
+-- Runtime natives that take a vehicle (a network id or a native handle) as their first
+-- argument. A FiveM script passes the compat vehicle handle instead, so these get the network id
+-- behind it.
+local hostVehicleNames = {
+    "GetVehicleTypeRaw", "GetVehicleNumberOfWheels", "GetVehicleWheelHealth",
+    "GetVehicleWheelSteeringAngle", "GetVehicleWheelTireColliderSize", "GetVehicleWheelFlags",
+    "GetVehicleTopSpeedModifier", "GetVehicleCheatPowerIncrease",
+    "IsVehicleAlarmSet", "GetVehicleNextGear", "GetVehicleDashboardCurrentGear",
+    "SetVehicleCurrentGear", "SetVehicleNextGear",
+}
+
+--- `fn` with its first argument turned from a compat vehicle handle into its network id; network
+--- ids and native handles pass through.
+function Compat.WithVehicleNetId(fn)
+    return function(vehicle, ...)
+        return fn(Compat.VehicleNetId(vehicle) or vehicle, ...)
+    end
+end
+
+local wrappedHostVehicle = {}
+Compat._registerSideInstaller(function()
+    for _, name in ipairs(hostVehicleNames) do
+        local fn = _G[name]
+        if type(fn) == "function" and wrappedHostVehicle[name] ~= fn then
+            local wrapped = Compat.WithVehicleNetId(fn)
+            _G[name] = wrapped
+            wrappedHostVehicle[name] = wrapped
+        end
+    end
+    return {}
+end)
+
+--- Test hook: what a wrapped native receives for a compat handle, a network id and a native handle.
+function Compat.VehicleArgProbe()
+    local seen = {}
+    local f = Compat.WithVehicleNetId(function(v, w) seen[#seen + 1] = { v, w } return v end)
+    local native = { 1, 2 }
+    f(Compat.VEHICLE_HANDLE_BASE + 7, 3)
+    f(7)
+    f(native)
+    return { compat = seen[1][1], wheel = seen[1][2], net = seen[2][1], native = seen[3][1] == native,
+        wrapped = type(GetVehicleTypeRaw) ~= "function" or wrappedHostVehicle.GetVehicleTypeRaw == GetVehicleTypeRaw }
+end
+
 if type(exports) == "function" or type(exports) == "table" then
     exports("FindFirstPed", Compat.FindFirstPed)
     exports("FindNextPed", Compat.FindNextPed)

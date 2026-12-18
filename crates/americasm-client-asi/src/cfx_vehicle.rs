@@ -1,5 +1,5 @@
 //! Vehicle reads for FiveM's client natives (`GetVehicleNumberOfWheels`,
-//! `GetVehicleWheelHealth`, `GetVehicleIndicatorLights`, ...), straight from the game's memory.
+//! `GetVehicleWheelHealth`, ...), straight from the game's memory.
 //!
 //! A vehicle's parts are ECS components found by slot, the way the game's own lookups find them
 //! (the same map, stride and pools `world_sync` uses): the entity id is `veh+0x9c`, a vehicle is
@@ -43,8 +43,7 @@ pub const TYPE_VEHICLE: u8 = 2;
 pub const ENTITY_ID: usize = 0x9c;
 /// In a vehicle: the game's vehicle type.
 pub const VEHICLE_TYPE: usize = 0xfa;
-/// ECS slot of a vehicle's light keys and of its wheels.
-pub const SLOT_LIGHT_KEYS: usize = 28;
+/// ECS slot of a vehicle's wheels.
 pub const SLOT_WHEELS: usize = 50;
 /// In the wheels component: the count and the array of wheel objects.
 pub const WHEELS_COUNT: usize = 0x94;

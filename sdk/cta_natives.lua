@@ -125,6 +125,7 @@ lib = {}
 ---@field GetPlayerTimeOnline fun(src: integer): integer Seconds since the player joined (0 if this resource started after they joined).
 ---@field GetPlayers fun(): integer[] Returns an ordered list of currently connected player IDs tracked by the compat adapter.
 ---@field GetVehicleNumberPlateText fun(netId: integer): string Plate text in the vehicle's veh:plate state bag, or an empty string.
+---@field GiveWeaponToPed fun(ped: integer, weaponHash: integer|string, ammo: integer): boolean Puts a weapon into the player's loadout (GivePlayerWeapon).
 ---@field IsAceAllowed fun(src: integer, object: string): boolean Evaluates native AmericasM ACE permission for a player ID and permission object.
 ---@field IsEntityDead fun(entity: integer): boolean Returns true if the specified entity handle is dead.
 ---@field IsPedDeadOrDying fun(ped: integer, checkMelee?: boolean): boolean Returns true if the specified ped handle is dead or dying.
@@ -132,6 +133,7 @@ lib = {}
 ---@field OnPlayerConnecting fun(handler: function): boolean Registers a playerConnecting handler with normalized deferrals (defer/update/done).
 ---@field OpenFinderCount fun(): integer Number of entity walks still open (for tests).
 ---@field RegisterDataVehicles fun(resource: string, vehicles: table[]): integer Records the vehicles a converted resource's vehicles.meta declares (called by its generated americasm_data_files.lua).
+---@field RemoveWeaponFromPed fun(ped: integer, weaponHash: integer|string): boolean Takes a weapon out of the player's loadout (RemovePlayerWeapon).
 ---@field SafeExport fun(resourceName: string, exportName: string, ...: any): boolean, any Invokes another resource's export inside pcall and returns (ok, resultOrError).
 ---@field SelfTest fun(): table Runs the json/vector/promise/helper self-checks and returns { ok, checks, failures }.
 ---@field SetEntityOrphanMode fun(netId: integer, mode: integer): boolean Sets the server-authoritative orphan mode (0/1/2) for a replicated entity.
@@ -1535,6 +1537,19 @@ function SetTextChatEnabled(enabled) end
 ---@param distance number Meters.
 function SetMpGamerTagsVisibleDistance(distance) end
 
+--- [client] List every resource's key binds under one Server section of the Key Binds settings tab instead of a section named after each resource. Off again at the next session.
+---@param hide boolean true to hide the resource names.
+function SetKeyMappingHideResources(hide) end
+
+--- [client] The game's own name for a street hash that GetStreetNameAtCoord gives (an empty string when the game has no text for it).
+---@param hash integer A street name hash.
+---@return string
+function GetStreetNameFromHashKey(hash) end
+
+--- [client] Show or hide the minimap. Hidden stays hidden until a script shows it again or the session ends.
+---@param show boolean false hides the minimap.
+function DisplayRadar(show) end
+
 --- [client] The camera position and the unit direction of the line through a screen point (0..1, top left is 0,0), for ray casts from the cursor. Two zero vectors before the game has a camera.
 ---@param screenX number 0..1 from the left.
 ---@param screenY number 0..1 from the top.
@@ -1790,11 +1805,6 @@ function GetVehicleWheelTireColliderSize(vehicle, wheelIndex) end
 ---@param wheelIndex integer 0-based, in the game's wheel order.
 ---@return integer
 function GetVehicleWheelFlags(vehicle, wheelIndex) end
-
---- [client] Which turn indicators a vehicle shows: 0 none, 1 left, 2 right, 3 both (hazards).
----@param vehicle integer|table Network ID, or the handle from GetVehicleNativeHandle.
----@return integer
-function GetVehicleIndicatorLights(vehicle) end
 
 --- [client] The top speed modifier ModifyVehicleTopSpeed last set on a vehicle (0.0 when it cannot be read).
 ---@param vehicle integer|table Network ID, or the handle from GetVehicleNativeHandle.

@@ -542,6 +542,26 @@ function Compat.SetEntityCoordsServer(entity, x, y, z, _alive, _deadFlag, _ragdo
     return Compat.Unsupported("SetEntityCoords", "only player peds can be moved from the server")
 end
 
+--- `GiveWeaponToPed(ped, weaponHash, ammo, isHidden, forceInHand)`: the weapon goes into the
+--- player's server-side loadout (GivePlayerWeapon); the two display flags have no counterpart.
+function Compat.GiveWeaponToPedServer(ped, weaponHash, ammo, _isHidden, _forceInHand)
+    local pid = toPlayerId(ped)
+    if pid and isOnlinePlayer(pid) and weaponHash ~= nil and type(GivePlayerWeapon) == "function" then
+        local n = math.tointeger(tonumber(ammo)) or 0
+        return GivePlayerWeapon(pid, weaponHash, math.max(0, math.min(n, 9999))) == true
+    end
+    return false
+end
+
+--- `RemoveWeaponFromPed(ped, weaponHash)`: takes the weapon out of the player's loadout.
+function Compat.RemoveWeaponFromPedServer(ped, weaponHash)
+    local pid = toPlayerId(ped)
+    if pid and isOnlinePlayer(pid) and weaponHash ~= nil and type(RemovePlayerWeapon) == "function" then
+        return RemovePlayerWeapon(pid, weaponHash) == true
+    end
+    return false
+end
+
 --- Sets a player's heading in degrees, keeping the current position.
 function Compat.SetEntityHeadingServer(entity, headingDeg)
     local pid = toPlayerId(entity)
@@ -1039,6 +1059,8 @@ Compat._registerSideInstaller(function(installIfMissing)
         { "GetEntityHeading", Compat.GetEntityHeadingServer },
         { "SetEntityCoords", Compat.SetEntityCoordsServer },
         { "SetEntityHeading", Compat.SetEntityHeadingServer },
+        { "GiveWeaponToPed", Compat.GiveWeaponToPedServer },
+        { "RemoveWeaponFromPed", Compat.RemoveWeaponFromPedServer },
         { "CreateVehicle", Compat.CreateVehicle },
         { "CreateVehicleServerSetter", Compat.CreateVehicleServerSetter },
         { "CreatePed", Compat.CreatePed },
@@ -1159,4 +1181,6 @@ if type(exports) == "function" or type(exports) == "table" then
     exports("GetGamePool", Compat.GetGamePool)
     exports("DoesPlayerExist", Compat.DoesPlayerExist)
     exports("GetPlayerTimeOnline", Compat.GetPlayerTimeOnline)
+    exports("GiveWeaponToPed", Compat.GiveWeaponToPedServer)
+    exports("RemoveWeaponFromPed", Compat.RemoveWeaponFromPedServer)
 end

@@ -725,6 +725,18 @@ SetMapName('Vice City')
 
 ## Controls
 
+### `SetKeyMappingHideResources(hide: boolean) -> nil` (`client`)
+
+List every resource's key binds under one Server section of the Key Binds settings tab instead of a section named after each resource. Off again at the next session.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `hide` | `boolean` | true to hide the resource names. |
+
+```lua
+SetKeyMappingHideResources(true)
+```
+
 ### `IsControlJustPressed(groupOrKeyName: integer|string, control: integer?) -> boolean` (`client`)
 
 `IsControlJustPressed(group, control)`: true on the script tick after the control (an `INPUT_*` index) went down, once per press, even for a tap shorter than a tick; false while disabled. The older form `IsControlJustPressed(keyName)` (`'E'`, `'G'`, `'Tab'`, `'Alt'`, letters, digits, `'F1'`..`'F12'`) still works. Both are suppressed whenever chat, the F8 console or a focused NUI is active.
@@ -1983,6 +1995,18 @@ How far other players' overhead names show, in meters (0 to 250; default 25). Ba
 
 ```lua
 SetMpGamerTagsVisibleDistance(50.0)
+```
+
+### `DisplayRadar(show: boolean) -> nil` (`client`)
+
+Show or hide the minimap. Hidden stays hidden until a script shows it again or the session ends.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `show` | `boolean` | false hides the minimap. |
+
+```lua
+DisplayRadar(false)
 ```
 
 ## KVP
@@ -3704,18 +3728,6 @@ A wheel's flags as the game keeps them (8: the wheel steers, 2: it is on the mir
 local steers = (GetVehicleWheelFlags(veh, 0) & 8) ~= 0
 ```
 
-### `GetVehicleIndicatorLights(vehicle: integer|table) -> integer` (`client`)
-
-Which turn indicators a vehicle shows: 0 none, 1 left, 2 right, 3 both (hazards).
-
-| Parameter | Type | Description |
-|---|---|---|
-| `vehicle` | `integer|table` | Network ID, or the handle from GetVehicleNativeHandle. |
-
-```lua
-if GetVehicleIndicatorLights(veh) == 3 then print('hazards on') end
-```
-
 ### `GetVehicleTopSpeedModifier(vehicle: integer|table) -> number` (`client`)
 
 The top speed modifier ModifyVehicleTopSpeed last set on a vehicle (0.0 when it cannot be read).
@@ -3936,6 +3948,18 @@ Whether the game's pause menu, map or settings screen is up (for example to hide
 
 ```lua
 if IsPauseMenuActive() then return end
+```
+
+### `GetStreetNameFromHashKey(hash: integer) -> string` (`client`)
+
+The game's own name for a street hash that GetStreetNameAtCoord gives (an empty string when the game has no text for it).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `hash` | `integer` | A street name hash. |
+
+```lua
+local s = GetStreetNameFromHashKey(streetHash)
 ```
 
 ### `GetStreetNameAtCoord(x: number, y: number, z: number) -> integer, integer` (`client`)
@@ -4298,6 +4322,8 @@ Opt-in clean-room FiveM-style compatibility layer: json, vector3, promise, Citiz
 | `exports["americasm-compat-fivem"].StateGetterKinds` | `()` | `table` | Name -> real (answered from tracked state) or default (not tracked: logs once, answers FiveM's nothing-set value). |
 | `exports["americasm-compat-fivem"].DoesPlayerExist` | `(src: integer)` | `boolean` | True while the player is connected. |
 | `exports["americasm-compat-fivem"].GetPlayerTimeOnline` | `(src: integer)` | `integer` | Seconds since the player joined (0 if this resource started after they joined). |
+| `exports["americasm-compat-fivem"].GiveWeaponToPed` | `(ped: integer, weaponHash: integer|string, ammo: integer)` | `boolean` | Puts a weapon into the player's loadout (GivePlayerWeapon). |
+| `exports["americasm-compat-fivem"].RemoveWeaponFromPed` | `(ped: integer, weaponHash: integer|string)` | `boolean` | Takes a weapon out of the player's loadout (RemovePlayerWeapon). |
 
 #### Client Exports
 

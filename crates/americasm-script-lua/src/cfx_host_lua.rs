@@ -130,6 +130,9 @@ pub const CFX_HOST_NATIVES: &[CfxNativeSpec] = &[
     ("SetTextChatEnabled", "-", CfxDefault::False),
     // Overhead names.
     ("SetMpGamerTagsVisibleDistance", "-", CfxDefault::Nil),
+    ("SetKeyMappingHideResources", "-", CfxDefault::Nil),
+    ("GetStreetNameFromHashKey", "-", CfxDefault::Empty),
+    ("DisplayRadar", "-", CfxDefault::Nil),
     // Screen and camera.
     ("GetWorldCoordFromScreenCoord", "", CfxDefault::ZeroVec2),
     // NUI.
@@ -150,7 +153,6 @@ pub const CFX_HOST_NATIVES: &[CfxNativeSpec] = &[
     ("GetVehicleWheelSteeringAngle", "v-", CfxDefault::ZeroF),
     ("GetVehicleWheelTireColliderSize", "v-", CfxDefault::ZeroF),
     ("GetVehicleWheelFlags", "v-", CfxDefault::Zero),
-    ("GetVehicleIndicatorLights", "v", CfxDefault::Zero),
     ("GetVehicleTopSpeedModifier", "v", CfxDefault::ZeroF),
     ("GetVehicleCheatPowerIncrease", "v", CfxDefault::ZeroF),
     ("IsVehicleAlarmSet", "v", CfxDefault::False),

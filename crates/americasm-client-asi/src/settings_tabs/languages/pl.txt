@@ -53,6 +53,7 @@ binds.press = Naciśnij dowolny klawisz
 binds.row_about = Enter (A): przypisz nowy klawisz, potem go naciśnij.
 binds.section.anywhere = Wszędzie
 binds.section.core = AmericasM
+binds.section.server = Serwer
 binds.section.flying = Latanie
 binds.section.menus = Menu
 binds.section.on_foot = Pieszo

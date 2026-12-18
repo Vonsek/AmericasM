@@ -31,6 +31,21 @@ impl CfxHost for GameCfx {
                 crate::overlay_input::set_script_chat_enabled(arg(0).flag());
                 Some(vec![ScriptValue::Bool(true)])
             }
+            "GetStreetNameFromHashKey" => {
+                // Street name hashes (GetStreetNameAtCoord) are keys of the game's text table.
+                let key = arg(0).num()? as i64 as u32;
+                Some(vec![ScriptValue::Str(
+                    crate::settings_tabs::game_text::game_text(key).unwrap_or_default(),
+                )])
+            }
+            "DisplayRadar" => {
+                crate::minimap::set_script_radar(arg(0).flag());
+                Some(vec![])
+            }
+            "SetKeyMappingHideResources" => {
+                crate::settings_tabs::binds_page::set_hide_resources(arg(0).flag());
+                Some(vec![])
+            }
             "SetMpGamerTagsVisibleDistance" => {
                 crate::overlay_ui::set_script_nametag_distance(arg(0).num()? as f32);
                 Some(vec![])
@@ -92,20 +107,6 @@ impl CfxHost for GameCfx {
                 let comp = cv::comp_in_slot(m, t, veh, cv::SLOT_ALARM)?;
                 m.u32(comp + cv::ALARM_BITS)
                     .map(|b| ScriptValue::Bool(b & 1 != 0))
-            }),
-            "GetVehicleIndicatorLights" => vehicle_read(&arg(0), |_, _, a, veh| {
-                use americasm_proto::sync::vehicle_flags::{INDICATOR_LEFT, INDICATOR_RIGHT};
-                // SAFETY: the script tick thread, with the live vehicle under the script lock.
-                let flags =
-                    unsafe { crate::world_sync::read_vehicle_light_keys(a.base, &a.cv, veh) }?;
-                let mut out = 0;
-                if flags & INDICATOR_LEFT != 0 {
-                    out |= 1;
-                }
-                if flags & INDICATOR_RIGHT != 0 {
-                    out |= 2;
-                }
-                Some(ScriptValue::Int(out))
             }),
             _ => None,
         }

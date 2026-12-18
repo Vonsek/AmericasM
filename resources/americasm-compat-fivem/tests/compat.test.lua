@@ -230,3 +230,75 @@ do
     Test.assertEq(r.ignore, 5, "the player's own character is ignored")
     Test.assertEq(r.probes, 3, "a point off the screen casts nothing")
 end
+
+-- Runtime vehicle natives take the network id behind a compat vehicle handle.
+do
+    local r = Test.callClientExport("americasm-compat-fivem", "CallCompat", "VehicleArgProbe")
+    Test.assertEq(r.compat, 7, "a compat vehicle handle becomes its network id")
+    Test.assertEq(r.wheel, 3, "the other arguments pass through")
+    Test.assertEq(r.net, 7, "a network id passes through")
+    Test.assertEq(r.native, true, "a native handle passes through")
+    Test.assertEq(r.wrapped, true, "the runtime's GetVehicleTypeRaw is wrapped")
+end
+
+-- Vehicle classes and kinds from data_file classes and the game's model kind checks.
+do
+    local r = Test.callClientExport("americasm-compat-fivem", "CallCompat", "VehicleClassProbe")
+    Test.assertEq(r.heli, 15, "a vehicles.meta VC_HELICOPTER is class 15")
+    Test.assertEq(r.van, 12, "a lower-case class name and an upper-case model name")
+    Test.assertEq(r.boat, 14, "the game's boat check gives 14")
+    Test.assertEq(r.train, 21, "the game's train check gives 21")
+    Test.assertEq(r.car, 1, "cars read as sedans")
+    Test.assertEq(r.heliModel, 15, "the game's heli check gives 15")
+    Test.assertEq(r.bicycle, 13, "a bicycle is 13, not a motorcycle")
+    Test.assertEq(r.bike, 8, "a motorcycle is 8")
+    Test.assertEq(r.unknown, 0, "a name the game has no model for reads 0")
+    Test.assertEq(r.noVehicle, 0, "no vehicle reads 0")
+    Test.assertEq(r.classOfHeli, 15, "GetVehicleClass reads the vehicle's model")
+    Test.assertEq(r.text, 5, "VC_SPORT_CLASSIC is 5")
+    Test.assertEq(r.typeHeli, "heli", "GetVehicleType of a helicopter")
+    Test.assertEq(r.typeJetski, "boat", "a jet ski is a boat")
+    Test.assertEq(r.typeBicycle, "bike", "a bicycle is a bike")
+    Test.assertEq(r.typeNone, nil, "no vehicle has no type")
+    Test.assertEq(r.inHeli, true, "IsPedInAnyHeli for a pilot")
+    Test.assertEq(r.inPlane, false, "a helicopter is not a plane")
+    Test.assertEq(r.inBoat, true, "IsPedInAnyBoat on a jet ski")
+    Test.assertEq(r.onFoot, false, "a character on foot is in no helicopter")
+end
+
+-- SetPedCoordsKeepVehicle moves the vehicle a character sits in, else the character.
+do
+    local m = Test.callClientExport("americasm-compat-fivem", "CallCompat", "KeepVehicleProbe")
+    Test.assertEq(m[1][1], 0x100005, "a seated character's vehicle moves")
+    Test.assertEq(m[1][4], 3.0, "to the given coordinates")
+    Test.assertEq(m[2][1], 8, "a character on foot moves alone")
+    Test.assertEq(m[3][1], 9, "a -1 vehicle handle counts as on foot")
+end
+
+-- GiveWeaponToPed / RemoveWeaponFromPed on the server go through the player's loadout.
+Test.assertEq(Test.callServerExport("americasm-compat-fivem", "GiveWeaponToPed", 3, 0x1b06d571, 50, false, true), true,
+    "GiveWeaponToPed gives a connected player a weapon")
+Test.assertEq(Test.callServerExport("americasm-compat-fivem", "GiveWeaponToPed", 99, 0x1b06d571, 50), false,
+    "GiveWeaponToPed: unknown player")
+Test.assertEq(Test.callServerExport("americasm-compat-fivem", "RemoveWeaponFromPed", 3, 0x1b06d571), true,
+    "RemoveWeaponFromPed takes it away")
+
+-- RestorePlayerStamina / GetPlayerSprintStaminaRemaining as fractions of the ped's maximum.
+do
+    local r = Test.callClientExport("americasm-compat-fivem", "CallCompat", "PlayerStaminaProbe")
+    Test.assertEq(r.before, 25.0, "30 of 120 is 25 percent")
+    Test.assertEq(r.after, 75.0, "restoring 0.5 adds half the maximum")
+    Test.assertEq(r.full, 100.0, "a fraction above 1 fills it")
+    Test.assertEq(r.none, 0.0, "a ped with no stamina reads 0")
+end
+
+-- IsThisModelA* and the class checks take a name, its hash in either sign, or a model key.
+do
+    local r = Test.callClientExport("americasm-compat-fivem", "CallCompat", "ModelKeyProbe")
+    Test.assertEq(r.name, 0x17E47FD641C94862, "a model name gives the game's key")
+    Test.assertEq(r.signed, 0x17E47FD641C94862, "a signed GetHashKey hash gives the key")
+    Test.assertEq(r.unsigned, 0x17E47FD641C94862, "an unsigned hash gives the key")
+    Test.assertEq(r.raw, 12345, "a number with no known name is used as a key")
+end
+Test.assertEq(Test.callServerExport("americasm-compat-fivem", "RemoveWeaponFromPed", 99, 0x1b06d571), false,
+    "RemoveWeaponFromPed: unknown player")
