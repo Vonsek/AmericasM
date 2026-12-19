@@ -942,3 +942,67 @@ dependency 'es_extended'
     validated.validate().unwrap();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn server_lua_modules_not_in_files_are_indexed_as_server_resource_files() {
+    let root = unique_temp_dir("server_modules");
+    write(
+        &root,
+        "fxmanifest.lua",
+        r#"
+fx_version 'cerulean'
+game 'gta5'
+server_scripts { 'server/main.lua' }
+client_scripts { 'client/main.lua' }
+files { 'client/module/**/*.lua' }
+"#,
+    );
+    write(&root, "server/main.lua", "print('server')");
+    write(&root, "server/service/util.lua", "return { ok = true }");
+    write(&root, "server/module/runtimeConfig/main.lua", "return function() return {} end");
+    write(&root, "client/main.lua", "print('client')");
+    write(&root, "client/module/nui/util.lua", "return {}");
+    write(&root, "web/src/helper.lua", "return {}");
+
+    let conv = convert_fxmanifest_dir(&root, "esx_wl_demo").unwrap();
+    let m = &conv.manifest;
+    for path in ["server/service/util.lua", "server/module/runtimeConfig/main.lua"] {
+        assert!(
+            m.files.paths.iter().any(|p| p == path),
+            "{path} must be indexed under [files].paths: {:?}",
+            m.files.paths
+        );
+        assert!(
+            !m.scripts.server.iter().any(|p| p == path),
+            "{path} must not be auto-executed as [scripts].server"
+        );
+        assert!(
+            !m.nui.files.iter().any(|p| p == path),
+            "{path} must not be placed in [nui].files"
+        );
+    }
+    assert!(
+        !m.files.paths.iter().any(|p| p == "web/src/helper.lua"),
+        "non-server unlisted .lua outside files{{}} must not be added: {:?}",
+        m.files.paths
+    );
+
+    let text = render_resource_toml(m, conv.runtime, &[]);
+    fs::write(root.join("resource.toml"), &text).unwrap();
+    let bundle = americasm_resources::ResourceBundle::load_from_dir(&root).unwrap();
+    assert_eq!(
+        bundle.files["server/service/util.lua"].kind,
+        americasm_resources::FileKind::ServerResourceFile
+    );
+    assert!(
+        !bundle.files["server/service/util.lua"]
+            .kind
+            .is_client_downloadable()
+    );
+    assert_eq!(
+        bundle.files["client/module/nui/util.lua"].kind,
+        americasm_resources::FileKind::ResourceFile
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -728,3 +728,56 @@ assert(lib.getLocales().open_dispatch == "Ouvrir le menu", "getLocales reflects 
     rt.load_resource(&bundle, &host).unwrap();
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn server_resource_file_loads_via_module_on_server_and_is_blocked_on_client() {
+    let (dir, _) = make("srv_mod", "srvmod", "", &[]);
+    fs::create_dir_all(dir.join("server/service")).unwrap();
+    fs::write(
+        dir.join("server/service/util.lua"),
+        "return { greet = function(n) return 'hi ' .. n end }",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("server/main.lua"),
+        r#"
+local u = LoadResourceModule("server/service/util.lua", "srvmod")
+exports("greet", function(n) return u.greet(n) end)
+"#,
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::write(
+        dir.join("client/main.lua"),
+        r#"
+local ok = pcall(LoadResourceModule, "server/service/util.lua", "srvmod")
+exports("can_load", function() return ok end)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"srvmod\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server/main.lua\"]\nclient = [\"client/main.lua\"]\n[files]\npaths = [\"server/service/util.lua\"]\n[exports]\nserver = [{ name = \"greet\", params = [], returns = \"string\" }]\nclient = [{ name = \"can_load\", params = [], returns = \"boolean\" }]\n",
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+
+    let mut srv = LuaScriptRuntime::new(ScriptSide::Server, config());
+    srv.load_resource(&bundle, &host).unwrap();
+    assert_eq!(
+        srv.call_export("srvmod", "greet", vec![ScriptValue::Str("wl".into())], &host)
+            .unwrap(),
+        ScriptValue::Str("hi wl".into())
+    );
+
+    let mut cli = LuaScriptRuntime::new(ScriptSide::Client, config());
+    cli.load_resource(&bundle, &host).unwrap();
+    assert_eq!(
+        cli.call_export("srvmod", "can_load", vec![], &host)
+            .unwrap(),
+        ScriptValue::Bool(false)
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}

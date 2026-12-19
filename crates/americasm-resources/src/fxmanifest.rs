@@ -1313,6 +1313,35 @@ pub fn convert_fxmanifest(
     (manifest.files.paths, manifest.nui.files) = remaining
         .into_iter()
         .partition(|path| is_non_nui_resource_file(path, ui_page, loadscreen));
+    // FiveM server scripts can `require` / `LoadResourceModule` server-only `.lua` modules
+    // (e.g. `server/service/*.lua`, `server/module/**/*.lua`) without listing them in `files {}`
+    // (which in FiveM ships files to clients). Index them in `[files].paths` so `ResourceBundle`
+    // classifies them as `FileKind::ServerResourceFile` (server-only, BLAKE3-verified, never sent to clients).
+    if walk_cache.is_none() {
+        walk_cache = Some(walk_files(root_dir)?);
+    }
+    if let Some(all_files) = walk_cache.as_deref() {
+        let mut known: std::collections::HashSet<String> = script_set
+            .iter()
+            .cloned()
+            .chain(manifest.files.paths.iter().map(|s| s.to_ascii_lowercase()))
+            .chain(manifest.nui.files.iter().map(|s| s.to_ascii_lowercase()))
+            .chain(manifest.stream.assets.iter().map(|s| s.to_ascii_lowercase()))
+            .collect();
+        for path in all_files {
+            let lower = path.to_ascii_lowercase();
+            if !lower.ends_with(".lua")
+                || !crate::index::is_server_resource_path(path)
+                || path.split('/').any(|seg| seg.starts_with('.'))
+                || known.contains(&lower)
+                || validate_relative_path(path).is_err()
+            {
+                continue;
+            }
+            known.insert(lower);
+            manifest.files.paths.push(path.clone());
+        }
+    }
     if !manifest.stream.assets.is_empty() {
         manifest.capabilities.stream = true;
     }
