@@ -504,7 +504,7 @@ impl DualVmState {
                     } else {
                         let ev = ScriptEvent {
                             name,
-                            source: None,
+                            source: Some(PlayerId::SERVER),
                             args,
                         };
                         self.client_rt

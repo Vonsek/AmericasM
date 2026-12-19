@@ -8848,3 +8848,137 @@ exports("set", function(v) return SetPlayerArmour(v) end)
     );
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn register_server_origin_event_enforces_server_origin() {
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_server_origin_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("lua")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"origin\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"lua/client.lua\"]\nserver = [\"lua/server.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("lua/server.lua"),
+        "exports('absent', function() return RegisterServerOriginEvent == nil end)\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("lua/client.lua"),
+        r#"
+local secure_hits = {}
+local local_sources = {}
+local reserved_ok = pcall(function()
+    RegisterServerOriginEvent("__am:spoof", function() end)
+end)
+RegisterNetEvent("qa:mixed")
+AddEventHandler("qa:mixed", function(v)
+    local_sources[#local_sources + 1] = { v, source }
+end)
+RegisterServerOriginEvent("qa:mixed", function(a, b)
+    secure_hits[#secure_hits + 1] = { a, b, source }
+end)
+exports("spoof", function()
+    TriggerEvent("qa:mixed", "local-arg", "spoof")
+end)
+exports("stats", function()
+    return {
+        reserved_ok = reserved_ok,
+        secure_count = #secure_hits,
+        secure_first = secure_hits[1],
+        local_count = #local_sources,
+        local_first_src = local_sources[1] and local_sources[1][2] or -1,
+    }
+end)
+"#,
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+
+    let mut server = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    server.load_resource(&bundle, &host).unwrap();
+    assert_eq!(
+        server.call_export("origin", "absent", vec![], &host).unwrap(),
+        ScriptValue::Bool(true),
+        "RegisterServerOriginEvent is client-only"
+    );
+
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    client.load_resource(&bundle, &host).unwrap();
+
+    // Local TriggerEvent -> OutboundEvent::Local -> ScriptEvent { source: None }, Lua source == 0.
+    client.call_export("origin", "spoof", vec![], &host).unwrap();
+    for ev in host.drain_outbound_events() {
+        if let OutboundEvent::Local { name, args, .. } = ev {
+            client
+                .dispatch_event(
+                    &ScriptEvent {
+                        name,
+                        source: None,
+                        args,
+                    },
+                    &host,
+                )
+                .unwrap();
+        }
+    }
+
+    // Non-server network sender must also never trigger ServerOnly handlers.
+    client
+        .dispatch_event(
+            &ScriptEvent {
+                name: "qa:mixed".to_owned(),
+                source: Some(PlayerId(7)),
+                args: vec![ScriptValue::Str("peer".to_owned())],
+            },
+            &host,
+        )
+        .unwrap();
+
+    let ScriptValue::Map(before) = client.call_export("origin", "stats", vec![], &host).unwrap()
+    else {
+        panic!("expected stats map");
+    };
+    assert_eq!(before.get("reserved_ok"), Some(&ScriptValue::Bool(false)));
+    assert_eq!(before.get("secure_count"), Some(&ScriptValue::Int(0)));
+    assert_eq!(before.get("local_count"), Some(&ScriptValue::Int(2)));
+    assert_eq!(before.get("local_first_src"), Some(&ScriptValue::Int(0)));
+
+    // Only real server origin (Some(PlayerId::SERVER)) delivers to ServerOnly handlers.
+    client
+        .dispatch_event(
+            &ScriptEvent {
+                name: "qa:mixed".to_owned(),
+                source: Some(PlayerId::SERVER),
+                args: vec![
+                    ScriptValue::Str("hello".to_owned()),
+                    ScriptValue::Str("info".to_owned()),
+                ],
+            },
+            &host,
+        )
+        .unwrap();
+
+    let ScriptValue::Map(after) = client.call_export("origin", "stats", vec![], &host).unwrap()
+    else {
+        panic!("expected stats map");
+    };
+    assert_eq!(after.get("secure_count"), Some(&ScriptValue::Int(1)));
+    assert_eq!(
+        after.get("secure_first"),
+        Some(&ScriptValue::Array(vec![
+            ScriptValue::Str("hello".to_owned()),
+            ScriptValue::Str("info".to_owned()),
+            ScriptValue::Int(0),
+        ]))
+    );
+    let _ = fs::remove_dir_all(dir);
+}

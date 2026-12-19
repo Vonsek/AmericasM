@@ -632,6 +632,7 @@ end
 -- Client side --------------------------------------------------------------------------------
 
 if not IS_SERVER then
+    ESX.SecureNetEvent = RegisterServerOriginEvent
     local nativeTriggerServerCallback = TriggerServerCallback
 
     QBX = QBX or {}

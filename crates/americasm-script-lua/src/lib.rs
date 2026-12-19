@@ -3916,7 +3916,10 @@ impl LuaScriptRuntime {
                             )));
                         }
                         let key = lua.create_registry_value(f)?;
-                        r.event_handlers.entry(name).or_default().push(key);
+                        r.event_handlers
+                        .entry(name)
+                        .or_default()
+                        .push(PositionalEventHandler::Regular(key));
                         r.total_event_handlers += 1;
                     }
                     Ok(())
@@ -3955,6 +3958,34 @@ impl LuaScriptRuntime {
             )?;
         }
 
+        // Origin is checked during dispatch, before exposing positional arguments to Lua.
+        if self.side == ScriptSide::Client {
+            let regs = local_handlers.clone();
+            globals.set(
+                "RegisterServerOriginEvent",
+                lua.create_function(move |lua, (name, handler): (String, Function)| {
+                    if is_reserved_system_event(&name) {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "cannot register reserved system event '{name}'"
+                        )));
+                    }
+                    let mut r = regs.lock_recover();
+                    if r.total_event_handlers >= MAX_EVENT_HANDLERS_PER_VM {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "maximum event handlers per resource ({MAX_EVENT_HANDLERS_PER_VM}) exceeded"
+                        )));
+                    }
+                    let key = lua.create_registry_value(handler)?;
+                    r.event_handlers
+                        .entry(name)
+                        .or_default()
+                        .push(PositionalEventHandler::ServerOnly(key));
+                    r.total_event_handlers += 1;
+                    Ok(())
+                })?,
+            )?;
+        }
+
         // 3. `AddEventHandler(name, handler)` (rejects reserved `__am:*` system events!)
         {
             let regs = local_handlers.clone();
@@ -3973,7 +4004,10 @@ impl LuaScriptRuntime {
                         )));
                     }
                     let key = lua.create_registry_value(handler)?;
-                    r.event_handlers.entry(name).or_default().push(key);
+                    r.event_handlers
+                        .entry(name)
+                        .or_default()
+                        .push(PositionalEventHandler::Regular(key));
                     r.total_event_handlers += 1;
                     Ok(())
                 })?,
@@ -6302,7 +6336,7 @@ impl LuaScriptRuntime {
                         .event_handlers
                         .entry(EVENT_HTTP_RESPONSE.to_owned())
                         .or_default()
-                        .push(key);
+                        .push(PositionalEventHandler::Regular(key));
                 }
                 globals.set(
                     "PerformHttpRequest",
@@ -8530,11 +8564,16 @@ struct StateBagWatcher {
     key: RegistryKey,
 }
 
+enum PositionalEventHandler {
+    Regular(RegistryKey),
+    ServerOnly(RegistryKey),
+}
+
 #[derive(Default)]
 struct LocalReg {
     net_events: HashSet<String>,
     typed_net_events: HashMap<String, Vec<RegistryKey>>,
-    event_handlers: HashMap<String, Vec<RegistryKey>>,
+    event_handlers: HashMap<String, Vec<PositionalEventHandler>>,
     total_event_handlers: usize,
     command_handlers: HashMap<String, (RegistryKey, bool)>,
     exports: HashMap<String, RegistryKey>,
@@ -9629,23 +9668,23 @@ impl LuaScriptRuntime {
             let (funcs, typed_funcs) = {
                 let mut reg = vm.regs.lock_recover();
                 reg.refill_db_calls();
-                let regular = if is_network && !reg.net_events.contains(&ev.name) {
-                    EventFuncs::None
-                } else if let Some(keys) = reg.event_handlers.get(&ev.name) {
-                    match keys.as_slice() {
-                        [] => EventFuncs::None,
-                        [single] => match vm.lua.registry_value::<Function>(single) {
-                            Ok(f) => EventFuncs::One(f),
-                            Err(_) => EventFuncs::None,
-                        },
-                        many => EventFuncs::Many(
-                            many.iter()
-                                .filter_map(|k| vm.lua.registry_value::<Function>(k).ok())
-                                .collect(),
-                        ),
+                let allow_regular = !is_network || reg.net_events.contains(&ev.name);
+                let from_server =
+                    self.side == ScriptSide::Client && ev.source == Some(PlayerId::SERVER);
+                let mut callbacks = reg.event_handlers.get(&ev.name).into_iter().flatten().filter_map(|entry| {
+                    let key = match entry {
+                        PositionalEventHandler::Regular(key) if allow_regular => key,
+                        PositionalEventHandler::ServerOnly(key) if from_server => key,
+                        _ => return None,
+                    };
+                    vm.lua.registry_value::<Function>(key).ok()
+                });
+                let regular = match (callbacks.next(), callbacks.next()) {
+                    (None, _) => EventFuncs::None,
+                    (Some(one), None) => EventFuncs::One(one),
+                    (Some(first), Some(second)) => {
+                        EventFuncs::Many([first, second].into_iter().chain(callbacks).collect())
                     }
-                } else {
-                    EventFuncs::None
                 };
                 let typed = if is_network {
                     if let Some(keys) = reg.typed_net_events.get(&ev.name) {

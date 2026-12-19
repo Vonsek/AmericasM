@@ -1,0 +1,12 @@
+[resource]
+api_version = 2
+name = "esx-secure-events-test"
+version = "1.0.0"
+dependencies = ["americasm-compat-framework"]
+
+[imports]
+shared = ["@americasm-compat-framework/shared/framework.lua"]
+
+[scripts]
+server = ["server.lua"]
+client = ["client.lua"]

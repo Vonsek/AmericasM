@@ -1,0 +1,13 @@
+local resource = "esx-secure-events-test"
+Test.connectPlayer(1, "Alice")
+Test.triggerClientEvent("qa:secure", "local", "error")
+Test.assertEq(Test.callClientExport(resource, "lastSpoofSource"), 0, "local delivery sets Lua source to 0")
+Test.assertEq(#Test.callClientExport(resource, "received"), 0, "client-local delivery is rejected")
+Test.callClientExport(resource, "spoof")
+Test.assertEq(Test.callClientExport(resource, "lastSpoofSource"), 0, "Lua TriggerEvent also runs with source 0")
+Test.assertEq(#Test.callClientExport(resource, "received"), 0, "Lua TriggerEvent with source 0 cannot spoof ESX.SecureNetEvent")
+Test.triggerServerEvent(1, "qa:send")
+local received = Test.callClientExport(resource, "received")
+Test.assertEq(#received, 1, "server delivers exactly once")
+Test.assertEq(received[1][1], "hello", "message reaches the handler")
+Test.assertEq(received[1][2], "info", "type reaches the handler")
