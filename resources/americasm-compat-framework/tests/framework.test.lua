@@ -24,3 +24,8 @@ Test.assert(Test.callServerExport("americasm-compat-framework", "RemoveMoney", 4
 -- A false metadata value reads back as false, not nil.
 Test.assertEq(Test.callServerExport("americasm-compat-framework", "SetMetadata", 4, "isCuffed", false), true, "SetMetadata false")
 Test.assertEq(Test.callServerExport("americasm-compat-framework", "GetMetadata", 4, "isCuffed"), false, "GetMetadata returns false")
+
+-- Direct bridge client side must mark the player loaded and retain the plain snapshot.
+Test.assertEq(Test.callClientExport("americasm-compat-framework", "IsPlayerLoaded"), true, "client bridge marks player loaded")
+local clientData = Test.callClientExport("americasm-compat-framework", "GetPlayerData")
+Test.assert(type(clientData) == "table" and clientData.name == "Alice Example", "client GetPlayerData returns player snapshot")

@@ -480,3 +480,127 @@ fn validate_json_reports_errors_and_exit_code() {
     assert!(s.contains("NUI CSP violation"), "{s}");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn qb_client_get_player_data_works_with_compat_fivem_shared_imports() {
+    let tmp = unique_tmp_dir("qb_client_compat_fivem");
+    let res_dir = tmp.join("qb-client-probe");
+    fs::create_dir_all(res_dir.join("tests")).expect("mkdir tests");
+
+    fs::write(
+        res_dir.join("resource.toml"),
+        r#"[resource]
+api_version = 2
+name = "qb-client-probe"
+version = "1.0.0"
+dependencies = ["americasm-compat-fivem", "americasm-compat-framework"]
+
+[imports]
+shared = [
+    "@americasm-compat-fivem/shared/compat.lua",
+    "@americasm-compat-framework/shared/framework.lua",
+    "@americasm-compat-fivem/shared/cfxlua.lua",
+]
+server = [
+    "@americasm-compat-fivem/server/compat.lua",
+    "@americasm-compat-fivem/server/install.lua",
+]
+client = [
+    "@americasm-compat-fivem/client/compat.lua",
+    "@americasm-compat-fivem/client/natives_named.lua",
+    "@americasm-compat-fivem/client/install.lua",
+]
+
+[scripts]
+server = ["server.lua"]
+client = ["client.lua"]
+"#,
+    )
+    .expect("write resource.toml");
+
+    fs::write(
+        res_dir.join("server.lua"),
+        r#"local QBCore = exports['qb-core']:GetCoreObject()
+exports('probeServer', function()
+    return {
+        isServer = AmFramework.IS_SERVER,
+        compatIsServer = Compat.IS_SERVER,
+        hasGetPlayer = type(QBCore.Functions.GetPlayer) == 'function',
+        hasCreateCallback = type(QBCore.Functions.CreateCallback) == 'function',
+        hasClientGetPlayerData = QBCore.Functions.GetPlayerData ~= nil,
+    }
+end)
+"#,
+    )
+    .expect("write server.lua");
+
+    fs::write(
+        res_dir.join("client.lua"),
+        r#"local QBCore = exports['qb-core']:GetCoreObject()
+local initial = QBCore.Functions.GetPlayerData()
+local loadedName = nil
+
+RegisterNetEvent('QBCore:Client:OnPlayerLoaded', function()
+    local pd = QBCore.Functions.GetPlayerData()
+    loadedName = pd and pd.name or nil
+end)
+
+exports('probeClient', function()
+    local cbName = nil
+    local ret = QBCore.Functions.GetPlayerData(function(d)
+        cbName = d and d.name or nil
+    end)
+    return {
+        isServer = AmFramework.IS_SERVER,
+        compatIsServer = Compat.IS_SERVER,
+        hasGetPlayerData = type(QBCore.Functions.GetPlayerData) == 'function',
+        hasServerGetPlayer = QBCore.Functions.GetPlayer ~= nil,
+        hasEsxGetPlayerData = type(ESX.GetPlayerData) == 'function',
+        initialIsTable = type(initial) == 'table',
+        initialEmpty = type(initial) == 'table' and next(initial) == nil,
+        loadedName = loadedName,
+        cbName = cbName,
+        currentName = ret and ret.name or nil,
+    }
+end)
+"#,
+    )
+    .expect("write client.lua");
+
+    fs::write(
+        res_dir.join("tests/probe.test.lua"),
+        r#"local srv = Test.callServerExport("qb-client-probe", "probeServer")
+Test.assertEq(srv.isServer, true, "server AmFramework.IS_SERVER must be true")
+Test.assertEq(srv.compatIsServer, true, "server Compat.IS_SERVER must be true")
+Test.assertEq(srv.hasGetPlayer, true, "server QBCore.Functions.GetPlayer exists")
+Test.assertEq(srv.hasCreateCallback, true, "server QBCore.Functions.CreateCallback exists")
+Test.assertEq(srv.hasClientGetPlayerData, false, "server must not define client GetPlayerData")
+
+local before = Test.callClientExport("qb-client-probe", "probeClient")
+Test.assertEq(before.isServer, false, "client AmFramework.IS_SERVER must be false")
+Test.assertEq(before.compatIsServer, false, "client Compat.IS_SERVER must be false")
+Test.assertEq(before.hasGetPlayerData, true, "client QBCore.Functions.GetPlayerData exists")
+Test.assertEq(before.hasServerGetPlayer, false, "client must not define server GetPlayer")
+Test.assertEq(before.hasEsxGetPlayerData, true, "client ESX.GetPlayerData exists")
+Test.assertEq(before.initialIsTable, true, "initial GetPlayerData returns table")
+Test.assertEq(before.initialEmpty, true, "initial GetPlayerData is empty before player connects")
+
+Test.connectPlayer(1, "Player 1")
+Test.advanceTicks(2)
+
+local after = Test.callClientExport("qb-client-probe", "probeClient")
+Test.assertEq(after.currentName, "Player 1", "client GetPlayerData returns connected player")
+Test.assertEq(after.cbName, "Player 1", "client GetPlayerData(cb) passes connected player")
+Test.assertEq(after.loadedName, "Player 1", "QBCore:Client:OnPlayerLoaded sees populated player data")
+"#,
+    )
+    .expect("write probe.test.lua");
+
+    let bundled_resources = workspace_resources_dir();
+    let rep = run_resource_tests(&res_dir, Some(&bundled_resources))
+        .expect("qb client compat test should pass");
+    assert_eq!(rep.server_leaked_handles, 0);
+    assert_eq!(rep.client_leaked_handles, 0);
+
+    let _ = fs::remove_dir_all(&tmp);
+}

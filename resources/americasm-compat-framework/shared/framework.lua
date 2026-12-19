@@ -17,7 +17,15 @@ if AmFramework ~= nil then
 end
 
 local BRIDGE = "americasm-compat-framework"
-local IS_SERVER = type(TriggerClientEvent) == "function"
+local IS_SERVER
+if type(Compat) == "table" and type(Compat.IS_SERVER) == "boolean" then
+    IS_SERVER = Compat.IS_SERVER
+else
+    -- `TriggerClientEvent` exists on both Lua VMs here, and `Compat.IS_SERVER` is still nil during
+    -- `[imports] shared`; check genuine server-only globals so client shared imports take client mode.
+    IS_SERVER = type(RegisterServerCallback) == "function"
+        or type(SetNetEventRateLimit) == "function"
+end
 
 AmFramework = { BRIDGE = BRIDGE, IS_SERVER = IS_SERVER }
 
