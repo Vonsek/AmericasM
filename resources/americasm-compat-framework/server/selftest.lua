@@ -14,6 +14,16 @@ exports("SelfTest", function(src)
     check(exports["es_extended"]:getSharedObject() == ESX, "exports['es_extended']:getSharedObject() is ESX")
     check(exports.es_extended.getSharedObject() == ESX, "exports.es_extended.getSharedObject() is ESX")
     check(exports["qb-core"]:GetCoreObject() == QBCore, "exports['qb-core']:GetCoreObject() is QBCore")
+    local core = exports["qb-core"]
+    local probe = {}
+    local old = QBCore.Shared.Items[probe]
+    QBCore.Shared.Items[probe] = "local-item"
+    check(core:GetShared("Items") == QBCore.Shared.Items, "GetShared returns the live namespace")
+    check(core:GetShared("Items", probe) == "local-item", "GetShared reads one item")
+    check(core.GetShared("Items", probe) == "local-item", "GetShared accepts dot notation")
+    check(core:GetShared("Items", {}) == QBCore.Shared.Items, "missing item falls back to the namespace")
+    check(core:GetShared("__unknown_namespace") == nil, "missing shared namespace returns nil")
+    QBCore.Shared.Items[probe] = old
     local legacy
     TriggerEvent("esx:getSharedObject", function(obj)
         legacy = obj

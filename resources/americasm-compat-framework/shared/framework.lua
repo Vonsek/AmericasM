@@ -187,6 +187,16 @@ local aliasProxies = {
         GetCoreObject = function()
             return QBCore
         end,
+        GetShared = function(first, second, third)
+            local namespace, item = first, second
+            if type(first) == "table" then
+                namespace, item = second, third
+            end
+            local entries = QBCore.Shared[namespace]
+            if entries == nil then return nil end
+            -- QBCore returns the whole namespace when the requested key is absent.
+            return item and entries[item] or entries
+        end,
     },
 }
 exports = setmetatable({}, {

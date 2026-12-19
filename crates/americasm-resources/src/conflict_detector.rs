@@ -2956,7 +2956,7 @@ fn is_virtual_compat_export(
 ) -> bool {
     if has_compat_framework
         && ((target_resource == "es_extended" && export_name == "getSharedObject")
-            || (target_resource == "qb-core" && export_name == "GetCoreObject")
+            || (target_resource == "qb-core" && matches!(export_name, "GetCoreObject" | "GetShared"))
             // Every `exports.qbx_core:*` call is answered inside the caller's VM by framework.lua.
             || target_resource == "qbx_core")
     {
@@ -3101,6 +3101,15 @@ mod tests {
         assert_eq!(d.owners[1].resource, "beta");
         assert_eq!(d.owners[1].line, 3);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn qb_shared_lookup_requires_the_framework_adapter() {
+        for side in [ConflictSide::Client, ConflictSide::Server] {
+            assert!(is_virtual_compat_export("qb-core", "GetShared", side, true, false));
+            assert!(!is_virtual_compat_export("qb-core", "GetShared", side, false, false));
+            assert!(!is_virtual_compat_export("qb-core", "GetSharedMissing", side, true, false));
+        }
     }
 
     #[test]
