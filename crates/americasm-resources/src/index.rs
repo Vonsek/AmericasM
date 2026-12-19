@@ -582,16 +582,31 @@ impl ResourceBundle {
             .get(&norm)
             .ok_or_else(|| ResourceError::UnsafePath(rel.to_owned()))?;
         if !crate::overlay::is_root(&self.root_dir) {
-            let is_content_cached = entry.disk_path.parent() == Some(self.root_dir.as_path())
-                && entry.disk_path.file_name().and_then(|n| n.to_str())
-                    == Some(entry.blake3_hex.as_str());
-            if is_content_cached {
-                // Downloaded client bundles live flat in `<cache_dir>/<blake3_hex>`.
-                let canon_root =
-                    fs::canonicalize(&self.root_dir).map_err(|source| ResourceError::Io {
-                        path: self.root_dir.display().to_string(),
-                        source,
-                    })?;
+            let companion_priv_dir = match self.root_dir.file_name() {
+                Some(name) => self
+                    .root_dir
+                    .with_file_name(format!("{}-priv", name.to_string_lossy())),
+                None => self.root_dir.join("priv"),
+            };
+            let matched_cache_root =
+                if entry.disk_path.file_name().and_then(|n| n.to_str()) == Some(entry.blake3_hex.as_str())
+                {
+                    if entry.disk_path.parent() == Some(self.root_dir.as_path()) {
+                        Some(&self.root_dir)
+                    } else if entry.disk_path.parent() == Some(companion_priv_dir.as_path()) {
+                        Some(&companion_priv_dir)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+            if let Some(cache_root) = matched_cache_root {
+                // Downloaded client bundles live flat in `<cache_dir>/<blake3_hex>` or `<cache_dir>-priv/<blake3_hex>`.
+                let canon_root = fs::canonicalize(cache_root).map_err(|source| ResourceError::Io {
+                    path: cache_root.display().to_string(),
+                    source,
+                })?;
                 let canon_entry =
                     fs::canonicalize(&entry.disk_path).map_err(|source| ResourceError::Io {
                         path: entry.disk_path.display().to_string(),

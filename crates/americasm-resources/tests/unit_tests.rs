@@ -1057,3 +1057,62 @@ fn read_verified_file_resolves_content_addressed_cache_and_rejects_tamper_or_esc
     let _ = fs::remove_dir_all(&cache_dir);
     let _ = fs::remove_dir_all(&outside_dir);
 }
+
+#[test]
+fn read_verified_file_resolves_companion_private_cache_and_rejects_other_siblings() {
+    use std::collections::BTreeMap;
+    use americasm_resources::{FileKind, IndexedFile};
+
+    let base = unique_temp_dir("priv_cache_companion");
+    let cache_dir = base.join("resource-cache");
+    let priv_dir = base.join("resource-cache-priv");
+    let evil_dir = base.join("resource-cache-evil");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&priv_dir).unwrap();
+    fs::create_dir_all(&evil_dir).unwrap();
+
+    let cfg_bytes = b"return { private_ok = true }\n";
+    let cfg_hex = blake3::hash(cfg_bytes).to_hex().to_string();
+    let cfg_path = priv_dir.join(&cfg_hex);
+    fs::write(&cfg_path, cfg_bytes).unwrap();
+
+    let evil_bytes = b"return { evil = true }\n";
+    let evil_hex = blake3::hash(evil_bytes).to_hex().to_string();
+    let evil_path = evil_dir.join(&evil_hex);
+    fs::write(&evil_path, evil_bytes).unwrap();
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "config.lua".to_owned(),
+        IndexedFile {
+            rel_path: "config.lua".to_owned(),
+            blake3_hex: cfg_hex,
+            size_bytes: cfg_bytes.len() as u64,
+            kind: FileKind::ResourceFile,
+            disk_path: cfg_path,
+        },
+    );
+    files.insert(
+        "evil.lua".to_owned(),
+        IndexedFile {
+            rel_path: "evil.lua".to_owned(),
+            blake3_hex: evil_hex,
+            size_bytes: evil_bytes.len() as u64,
+            kind: FileKind::ResourceFile,
+            disk_path: evil_path,
+        },
+    );
+
+    let bundle = ResourceBundle {
+        root_dir: cache_dir,
+        manifest: parse_resource_toml("[resource]\nname = \"priv_cached\"\nversion = \"1.0.0\"\n").unwrap(),
+        files,
+        resolved_imports: BTreeMap::new(),
+        compiled: None,
+    };
+
+    assert_eq!(bundle.read_verified_file("config.lua").unwrap(), cfg_bytes);
+    assert!(bundle.read_verified_file("evil.lua").is_err());
+
+    let _ = fs::remove_dir_all(&base);
+}
