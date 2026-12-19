@@ -3426,6 +3426,10 @@ pub struct Server {
     /// Players a script revived while the `playerDied` hook ran (e.g. an instant hospital
     /// respawn); the built-in respawn then stays out of the way.
     script_revived_in_hook: BTreeSet<PlayerId>,
+    /// Players a script's `SetPlayerHealth(pid, 0)` killed, with where and in which bucket:
+    /// announced after the same flush's State Bag writes, so a death the script already owns
+    /// (it set `player:downed` first) is not announced a second time.
+    script_deaths: Vec<(PlayerId, [f32; 3], u32)>,
     scratch_voice_listeners: Vec<(PlayerId, Option<[f32; 3]>, u32)>,
     scratch_voice_recipients: Vec<PlayerId>,
     scratch_resends: Vec<Packet>,
@@ -4532,6 +4536,7 @@ impl Server {
             outbox_cursor: 0,
             scratch_player_positions: Vec::with_capacity(64),
             script_revived_in_hook: BTreeSet::new(),
+            script_deaths: Vec::new(),
             scratch_voice_listeners: Vec::with_capacity(64),
             scratch_voice_recipients: Vec::with_capacity(16),
             scratch_resends: Vec::with_capacity(16),
@@ -7667,6 +7672,11 @@ impl Server {
             self.process_deferral_actions(flush.deferral_actions, now);
         }
         self.apply_script_state_writes(flush.private_state_keys, flush.dirty_state_bags, now);
+        for (pid, pos, bucket) in std::mem::take(&mut self.script_deaths) {
+            if self.lag_comp.is_dead(pid) && !self.has_pending_respawn(pid) {
+                self.announce_script_death(pid, pos, bucket, now);
+            }
+        }
         for (convar_key, convar_val) in flush.replicated_convars {
             for bag_key in [
                 format!(
@@ -8371,8 +8381,8 @@ impl Server {
                         hit_pos: pos,
                     };
                     self.broadcast_scoped_damage_ack(bucket, bucket, ack, now);
-                    if clamped <= 0.0 && !was_dead && !self.has_pending_respawn(target_id) {
-                        self.announce_script_death(target_id, pos, bucket, now);
+                    if clamped <= 0.0 && !was_dead {
+                        self.script_deaths.push((target_id, pos, bucket));
                     }
                 }
                 ServerWorldOp::GivePlayerWeapon {
@@ -24772,6 +24782,9 @@ end)
             }],
             now,
         );
+        // The death is announced at the end of this flush; the hook's own writes land with the
+        // next one (the next tick).
+        server.flush_script_outputs(now);
         server.flush_script_outputs(now);
         assert!(server.lag_comp.is_dead(pid));
         assert_eq!(life_flag(&server, pid, "player:downed"), Some(BagValue::Bool(true)));
