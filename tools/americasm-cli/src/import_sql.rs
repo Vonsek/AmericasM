@@ -182,6 +182,25 @@ fn populate(
             return Err("SQL export changed during import".to_owned());
         }
     }
+    // foreign_key_check examines rows, so an empty child can otherwise
+    // be published without the table required for its first insert.
+    let missing_parent: bool = tx
+        .query_row(
+            r#"SELECT EXISTS (
+                   SELECT 1 FROM sqlite_schema AS child
+                   JOIN pragma_foreign_key_list(child.name) AS fk
+                   WHERE child.type = 'table' AND NOT EXISTS (
+                       SELECT 1 FROM sqlite_schema AS parent
+                       WHERE parent.type = 'table' AND parent.name = fk."table" COLLATE NOCASE
+                   )
+               )"#,
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| "Cannot check imported table dependencies")?;
+    if missing_parent {
+        return Err("SQL export has a missing parent table. Include its schema in the same export".to_owned());
+    }
     let violations: i64 = tx
         .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
             row.get(0)
@@ -272,6 +291,21 @@ mod tests {
                 assert!(import_sql(dump, dest).is_err(), "{export}");
                 assert!(!dest.exists());
             }
+        });
+    }
+
+    #[test]
+    fn empty_child_needs_its_parent_even_without_rows_to_check() {
+        fixture("missing-parent", |dump, dest| {
+            let child = "CREATE TABLE financing (id INT REFERENCES cars(id) ON UPDATE CASCADE);";
+            fs::write(dump, child).unwrap();
+            let error = import_sql(dump, dest).unwrap_err();
+            assert!(error.contains("missing parent table"), "{error}");
+            assert!(!dest.exists());
+
+            // Child first is valid when the parent appears later in the same dump.
+            fs::write(dump, format!("{child} CREATE TABLE Cars (id INT PRIMARY KEY);")).unwrap();
+            import_sql(dump, dest).unwrap();
         });
     }
 
