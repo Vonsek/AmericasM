@@ -306,3 +306,34 @@ do
 end
 Test.assertEq(Test.callServerExport("americasm-compat-fivem", "RemoveWeaponFromPed", 99, 0x1b06d571), false,
     "RemoveWeaponFromPed: unknown player")
+
+-- FiveM vehicle handling over a fake game: per model, checked values, game-backed fields.
+do
+    local r = Test.callClientExport("americasm-compat-fivem", "CallCompat", "VehicleHandlingProbe")
+    Test.assertEq(r.brake, 0.8, "a game-backed field reads the game's value")
+    Test.assertEq(r.brakeAfter, 2.5, "a set reaches the game and shows on another car of the model")
+    Test.assertEq(r.massDefault, 1500.0, "a field the game lacks reads its default")
+    Test.assertEq(r.massSameModel, 2400.0, "a kept field is per model")
+    Test.assertEq(r.massOtherModel, 1500.0, "another model keeps its own value")
+    Test.assertEq(r.massZeroClamped, 1.0, "mass never reaches zero")
+    Test.assertEq(r.massAfterNaN, 1.0, "NaN is refused")
+    Test.assertEq(r.massAfterInf, 1.0, "infinity is refused")
+    Test.assertEq(r.gears, 16, "gears stop at the field's maximum")
+    Test.assertEq(r.gearsType, "integer", "ints read back as integers")
+    Test.assertEq(r.comY, 0.1, "vectors keep y")
+    Test.assertEq(r.comZ, -0.2, "vectors keep z")
+    Test.assertEq(r.fieldGears, 4, "SetVehicleHandlingField takes an int field as an int")
+    Test.assertEq(r.fieldTraction, 3.1, "SetVehicleHandlingField takes a float field")
+    Test.assertEq(r.wrongKind, 0, "reading a float field as an int gives 0")
+    Test.assertEq(r.notVehicle, 0.0, "a handle that is not a vehicle reads 0")
+    Test.assertEq(r.badClass, 0.0, "an unknown class reads 0")
+    Test.assertEq(r.badArgs, 0.0, "bad arguments read 0")
+    Test.assertEq(r.guessed, 1.25, "an unknown field of a known class is kept by its prefix")
+    Test.assertEq(r.badString, true, "a non-number value does not raise")
+    Test.assertEq(r.brakeAfterBad, 2.5, "and changes nothing")
+    Test.assertEq(r.massAfterResetOne, 1500.0, "ResetVehicleHandlingOverrides(model) clears that model")
+    Test.assertEq(r.massOtherAfterResetOne, 3100.0, "and keeps other models")
+    Test.assertEq(r.massAfterResetAll, 1500.0, "ResetVehicleHandlingOverrides() clears all models")
+    Test.assertEq(r.writes, 9, "only checked values reach the game (NaN, infinity, a string and a non-vehicle do not)")
+    Test.assert(r.logs >= 5, "problems are logged")
+end
