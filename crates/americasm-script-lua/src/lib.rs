@@ -9740,10 +9740,75 @@ impl LuaScriptRuntime {
                 vm.last_source = Some(source_int);
             }
 
+            let invoke_event_handler = |vm: &mut ResourceVm,
+                                        func: Function,
+                                        mv: MultiValue|
+             -> Result<(), ScriptError> {
+                let thread = vm
+                    .lua
+                    .create_thread(func)
+                    .map_err(|e| map_lua_error(&vm.name, e))?;
+                let res = {
+                    let _guard = vm.watchdog.arm(None);
+                    resume_hooked(&vm.lua, &thread, &vm.watchdog, mv)
+                };
+                let elapsed = vm.watchdog.last_elapsed_us();
+                let warned = vm.watchdog.warned();
+                let tripped = vm.watchdog.tripped();
+                vm.record_sample(&ev.name, elapsed, warned, tripped);
+                let yielded = match res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if tripped {
+                            return Err(ScriptError::WatchdogTimeout {
+                                resource: vm.name.clone(),
+                                elapsed_us: elapsed,
+                                budget_us: vm.watchdog.hard_us(),
+                            });
+                        }
+                        return Err(map_lua_error(&vm.name, e));
+                    }
+                };
+                if thread.status() == ThreadStatus::Resumable {
+                    let mut reg = vm.regs.lock_recover();
+                    if reg.active_thread_count() >= MAX_THREADS_PER_VM {
+                        return Err(ScriptError::Runtime {
+                            resource: vm.name.clone(),
+                            message: format!(
+                                "maximum active threads per resource ({MAX_THREADS_PER_VM}) exceeded"
+                            ),
+                        });
+                    }
+                    let key = vm
+                        .lua
+                        .create_registry_value(thread)
+                        .map_err(|e| map_lua_error(&vm.name, e))?;
+                    let now_ms = reg.now_ms;
+                    if let Some((req_id, timeout_ms)) = extract_rpc_await(&yielded) {
+                        reg.pending_rpc_threads.insert(
+                            req_id,
+                            PendingRpcThread {
+                                key,
+                                expires_at_ms: now_ms.saturating_add(timeout_ms),
+                            },
+                        );
+                    } else {
+                        let delay_ms = extract_wait_delay_ms(&yielded);
+                        let seq = reg.alloc_seq();
+                        reg.threads.push(ScheduledThread {
+                            key,
+                            wake_at_ms: now_ms.saturating_add(delay_ms),
+                            seq,
+                        });
+                    }
+                }
+                Ok(())
+            };
+
             let bridge_ref = self.bridge.clone();
             let call_one = |vm: &mut ResourceVm, func: Function| -> Result<(), ScriptError> {
-                let res = if let Some((ref player_name, ref cta_id, token)) = connecting_deferral {
-                    let mv = build_connecting_deferral_args(
+                let mv = if let Some((ref player_name, ref cta_id, token)) = connecting_deferral {
+                    build_connecting_deferral_args(
                         &vm.lua,
                         player_name,
                         cta_id,
@@ -9753,12 +9818,9 @@ impl LuaScriptRuntime {
                     .map_err(|e| ScriptError::Runtime {
                         resource: vm.name.clone(),
                         message: e.to_string(),
-                    })?;
-                    let _guard = vm.watchdog.arm(None);
-                    func.call::<()>(mv)
+                    })?
                 } else if effective_args.is_empty() {
-                    let _guard = vm.watchdog.arm(None);
-                    func.call::<()>(())
+                    MultiValue::new()
                 } else {
                     let mut mv = MultiValue::new();
                     for arg in effective_args {
@@ -9768,32 +9830,15 @@ impl LuaScriptRuntime {
                         } else {
                             vm.refs.to_lua(&vm.lua, arg)
                         };
-                        let lv = lv.map_err(|e| {
-                            ScriptError::Runtime {
-                                resource: vm.name.clone(),
-                                message: e.to_string(),
-                            }
+                        let lv = lv.map_err(|e| ScriptError::Runtime {
+                            resource: vm.name.clone(),
+                            message: e.to_string(),
                         })?;
                         mv.push_back(lv);
                     }
-                    let _guard = vm.watchdog.arm(None);
-                    func.call::<()>(mv)
+                    mv
                 };
-                let elapsed = vm.watchdog.last_elapsed_us();
-                let warned = vm.watchdog.warned();
-                let tripped = vm.watchdog.tripped();
-                vm.record_sample(&ev.name, elapsed, warned, tripped);
-                if let Err(e) = res {
-                    if tripped {
-                        return Err(ScriptError::WatchdogTimeout {
-                            resource: vm.name.clone(),
-                            elapsed_us: elapsed,
-                            budget_us: vm.watchdog.hard_us(),
-                        });
-                    }
-                    return Err(map_lua_error(&vm.name, e));
-                }
-                Ok(())
+                invoke_event_handler(vm, func, mv)
             };
 
             let side = self.side;
@@ -9813,25 +9858,7 @@ impl LuaScriptRuntime {
                 if side == ScriptSide::Server {
                     mv.push_back(Value::Integer(source_int));
                 }
-                let res = {
-                    let _guard = vm.watchdog.arm(None);
-                    func.call::<()>(mv)
-                };
-                let elapsed = vm.watchdog.last_elapsed_us();
-                let warned = vm.watchdog.warned();
-                let tripped = vm.watchdog.tripped();
-                vm.record_sample(&ev.name, elapsed, warned, tripped);
-                if let Err(e) = res {
-                    if tripped {
-                        return Err(ScriptError::WatchdogTimeout {
-                            resource: vm.name.clone(),
-                            elapsed_us: elapsed,
-                            budget_us: vm.watchdog.hard_us(),
-                        });
-                    }
-                    return Err(map_lua_error(&vm.name, e));
-                }
-                Ok(())
+                invoke_event_handler(vm, func, mv)
             };
 
             let mut dispatch_res = match funcs {

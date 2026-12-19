@@ -9130,3 +9130,86 @@ paths = ["locales/data.json"]
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn event_handler_supports_wait_coroutine_without_leaking() {
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_event_wait_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("lua")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"ev_wait\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"lua/client.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("lua/client.lua"),
+        r#"
+local state = "init"
+RegisterNetEvent("ev:sync", function(tag)
+    state = "sync:" .. tostring(tag)
+end)
+RegisterNetEvent("ev:wait", function(tag)
+    state = "waiting:" .. tostring(tag)
+    Wait(40)
+    state = "done:" .. tostring(tag)
+end)
+exports("getState", function() return state end)
+"#,
+    )
+    .unwrap();
+
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, LuaSandboxConfig::default());
+    rt.load_resource(&bundle, &host).unwrap();
+
+    // Synchronous handler finishes immediately without yielding.
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "ev:sync".to_owned(),
+            source: Some(PlayerId::SERVER),
+            args: vec![ScriptValue::Str("a".to_owned())],
+        },
+        &host,
+    )
+    .unwrap();
+    assert_eq!(
+        rt.call_export("ev_wait", "getState", vec![], &host).unwrap(),
+        ScriptValue::Str("sync:a".to_owned())
+    );
+
+    // Event handler calling Wait(40) yields cleanly and resumes on tick.
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "ev:wait".to_owned(),
+            source: Some(PlayerId::SERVER),
+            args: vec![ScriptValue::Str("b".to_owned())],
+        },
+        &host,
+    )
+    .unwrap();
+    assert_eq!(
+        rt.call_export("ev_wait", "getState", vec![], &host).unwrap(),
+        ScriptValue::Str("waiting:b".to_owned())
+    );
+
+    rt.tick(20, &host).unwrap();
+    assert_eq!(
+        rt.call_export("ev_wait", "getState", vec![], &host).unwrap(),
+        ScriptValue::Str("waiting:b".to_owned())
+    );
+
+    rt.tick(30, &host).unwrap();
+    assert_eq!(
+        rt.call_export("ev_wait", "getState", vec![], &host).unwrap(),
+        ScriptValue::Str("done:b".to_owned())
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
