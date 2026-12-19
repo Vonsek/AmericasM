@@ -9213,3 +9213,67 @@ exports("getState", function() return state end)
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn load_resource_module_and_file_work_with_content_addressed_client_cache() {
+    let root = std::env::temp_dir().join(format!(
+        "cta_lua_test_client_cache_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let src_dir = root.join("src");
+    let cache_dir = root.join("cache");
+    fs::create_dir_all(src_dir.join("locales")).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    fs::write(
+        src_dir.join("resource.toml"),
+        "[resource]\napi_version = 2\nname = \"ox_cache_test\"\nversion = \"1.0.0\"\n[files]\npaths = [\"config.lua\", \"locales/en.json\"]\n[scripts]\nclient = [\"client.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(src_dir.join("config.lua"), "return { tax = 15 }\n").unwrap();
+    fs::write(src_dir.join("locales/en.json"), "{\"title\":\"Fuel\"}").unwrap();
+    fs::write(
+        src_dir.join("client.lua"),
+        r#"
+local cfg = LoadResourceModule("config.lua")
+local raw = LoadResourceFile("ox_cache_test", "locales/en.json")
+exports("check", function()
+    return type(cfg) == "table" and cfg.tax == 15 and type(raw) == "string" and raw:find("Fuel") ~= nil
+end)
+"#,
+    )
+    .unwrap();
+
+    let src_bundle = ResourceBundle::load_from_dir(&src_dir).unwrap();
+    let mut cached_files = std::collections::BTreeMap::new();
+    for (rel, mut entry) in src_bundle.files {
+        let bytes = fs::read(&entry.disk_path).unwrap();
+        let flat_path = cache_dir.join(&entry.blake3_hex);
+        fs::write(&flat_path, bytes).unwrap();
+        entry.disk_path = flat_path;
+        cached_files.insert(rel, entry);
+    }
+    let bundle = ResourceBundle {
+        root_dir: cache_dir.clone(),
+        manifest: src_bundle.manifest,
+        files: cached_files,
+        resolved_imports: std::collections::BTreeMap::new(),
+        compiled: None,
+    };
+
+    let host = InMemoryHostApi::new();
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, LuaSandboxConfig::default());
+    client.load_resource(&bundle, &host).unwrap();
+    assert_eq!(
+        client
+            .call_export("ox_cache_test", "check", vec![], &host)
+            .unwrap(),
+        ScriptValue::Bool(true)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

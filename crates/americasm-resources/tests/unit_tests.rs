@@ -988,3 +988,72 @@ server = ["@my_lib/imports/mod/server.lua"]
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn read_verified_file_resolves_content_addressed_cache_and_rejects_tamper_or_escape() {
+    use std::collections::BTreeMap;
+    use americasm_resources::{FileKind, IndexedFile};
+
+    let cache_dir = unique_temp_dir("content_cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    let mod_bytes = b"return { price = 42 }\n";
+    let mod_hex = blake3::hash(mod_bytes).to_hex().to_string();
+    let mod_path = cache_dir.join(&mod_hex);
+    fs::write(&mod_path, mod_bytes).unwrap();
+
+    let outside_dir = unique_temp_dir("content_cache_outside");
+    fs::create_dir_all(&outside_dir).unwrap();
+    let outside_bytes = b"escape";
+    let outside_hex = blake3::hash(outside_bytes).to_hex().to_string();
+    let outside_path = outside_dir.join(&outside_hex);
+    fs::write(&outside_path, outside_bytes).unwrap();
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "config.lua".to_owned(),
+        IndexedFile {
+            rel_path: "config.lua".to_owned(),
+            blake3_hex: mod_hex.clone(),
+            size_bytes: mod_bytes.len() as u64,
+            kind: FileKind::ResourceFile,
+            disk_path: mod_path.clone(),
+        },
+    );
+    files.insert(
+        "escape.txt".to_owned(),
+        IndexedFile {
+            rel_path: "escape.txt".to_owned(),
+            blake3_hex: outside_hex,
+            size_bytes: outside_bytes.len() as u64,
+            kind: FileKind::ResourceFile,
+            disk_path: outside_path,
+        },
+    );
+
+    let bundle = ResourceBundle {
+        root_dir: cache_dir.clone(),
+        manifest: parse_resource_toml("[resource]\nname = \"cached_res\"\nversion = \"1.0.0\"\n").unwrap(),
+        files,
+        resolved_imports: BTreeMap::new(),
+        compiled: None,
+    };
+
+    // Content-addressed cache file must verify BLAKE3 and return exact bytes even when
+    // `cache_dir/config.lua` does not exist on disk.
+    assert_eq!(bundle.read_verified_file("config.lua").unwrap(), mod_bytes);
+
+    // Path traversal or undeclared paths stay rejected.
+    assert!(bundle.read_verified_file("../config.lua").is_err());
+    assert!(bundle.read_verified_file("missing.lua").is_err());
+
+    // Entry pointing outside cache_dir must still be rejected.
+    assert!(bundle.read_verified_file("escape.txt").is_err());
+
+    // Tampered cache file must fail BLAKE3 verification.
+    fs::write(&mod_path, b"return { price = 99 }\n").unwrap();
+    assert!(bundle.read_verified_file("config.lua").is_err());
+
+    let _ = fs::remove_dir_all(&cache_dir);
+    let _ = fs::remove_dir_all(&outside_dir);
+}

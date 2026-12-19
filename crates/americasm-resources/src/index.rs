@@ -576,15 +576,37 @@ impl ResourceBundle {
     /// this, so the bytes they execute are the bytes that were indexed and, when signing is
     /// enforced, verified.
     pub fn read_verified_file(&self, rel: &str) -> Result<Vec<u8>, ResourceError> {
-        let norm = if crate::overlay::is_root(&self.root_dir) {
-            crate::manifest::validate_relative_path(rel)?
-        } else {
-            resolve_confined_path(&self.root_dir, rel)?.0
-        };
+        let norm = crate::manifest::validate_relative_path(rel)?;
         let entry = self
             .files
             .get(&norm)
             .ok_or_else(|| ResourceError::UnsafePath(rel.to_owned()))?;
+        if !crate::overlay::is_root(&self.root_dir) {
+            let is_content_cached = entry.disk_path.parent() == Some(self.root_dir.as_path())
+                && entry.disk_path.file_name().and_then(|n| n.to_str())
+                    == Some(entry.blake3_hex.as_str());
+            if is_content_cached {
+                // Downloaded client bundles live flat in `<cache_dir>/<blake3_hex>`.
+                let canon_root =
+                    fs::canonicalize(&self.root_dir).map_err(|source| ResourceError::Io {
+                        path: self.root_dir.display().to_string(),
+                        source,
+                    })?;
+                let canon_entry =
+                    fs::canonicalize(&entry.disk_path).map_err(|source| ResourceError::Io {
+                        path: entry.disk_path.display().to_string(),
+                        source,
+                    })?;
+                if !canon_entry.starts_with(&canon_root) || !canon_entry.is_file() {
+                    return Err(ResourceError::UnsafePath(rel.to_owned()));
+                }
+            } else {
+                let (confined_norm, _) = resolve_confined_path(&self.root_dir, rel)?;
+                if confined_norm != norm {
+                    return Err(ResourceError::UnsafePath(rel.to_owned()));
+                }
+            }
+        }
         self.read_indexed(entry, &norm)
     }
 
