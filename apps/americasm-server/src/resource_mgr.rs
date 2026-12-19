@@ -4,6 +4,8 @@
 //! [`LuaScriptRuntime`], hot-reload BLAKE3 diffs, and tick-boundary flushing of
 //! outbound script NetEvents and coalesced State Bag writes.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
