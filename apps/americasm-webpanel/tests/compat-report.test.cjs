@@ -13,7 +13,7 @@ test("both panel HTML entry points and static routes expose the same local repor
       assert.match(html, new RegExp('id="compat-report-' + id + '"'));
     }
   }
-  assert.ok(builtin.indexOf('id="compat-report"') < builtin.indexOf("Upload Resource Pack"));
+  assert.ok(builtin.indexOf('id="compat-report"') < builtin.indexOf("Upload a folder"));
   for (const route of [routes, builtin]) {
     assert.match(route, /\("GET", "\/compat_report\.js"\)/);
     assert.match(route, /include_str!\("[^"\n]*\/web\/compat_report\.js"\)/);

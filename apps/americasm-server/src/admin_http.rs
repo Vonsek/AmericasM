@@ -6931,6 +6931,34 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     refresh();
   }
 
+
+  // #290: a banner while this server runs behind the latest stable release; a quiet note when
+  // the check is off or failed before it ever succeeded.
+  function renderUpdate(u) {
+    const box = el("update-banner");
+    box.textContent = "";
+    box.className = "update-banner hidden";
+    if (!u) { return; }
+    if (u.behind && u.latest) {
+      box.className = "update-banner";
+      box.appendChild(document.createTextNode("AmericasM " + String(u.latest) + " is out; this server runs " + String(u.running) + ". "));
+      const url = String(u.url || "");
+      if (url.indexOf("https://github.com/") === 0) {
+        const a = document.createElement("a");
+        a.href = url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = "See the release";
+        box.appendChild(a);
+      }
+      return;
+    }
+    if (u.disabled || (u.last_error && !u.latest)) {
+      box.className = "update-banner quiet";
+      box.textContent = u.disabled ? "Update check is off (update_check = false)." : "Could not check for a newer AmericasM release: " + String(u.last_error);
+    }
+  }
+
   // Red banners for known problems (AM-xxx), each with how to fix it.
   const openFix = {};
   function renderProblems(r) {
@@ -6988,33 +7016,6 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     b.disabled = false;
   });
   let healthTick = 0;
-
-  // #290: a banner while this server runs behind the latest stable release; a quiet note when
-  // the check is off or failed before it ever succeeded.
-  function renderUpdate(u) {
-    const box = el("update-banner");
-    box.textContent = "";
-    box.className = "update-banner hidden";
-    if (!u) { return; }
-    if (u.behind && u.latest) {
-      box.className = "update-banner";
-      box.appendChild(document.createTextNode("AmericasM " + String(u.latest) + " is out; this server runs " + String(u.running) + ". "));
-      const url = String(u.url || "");
-      if (url.indexOf("https://github.com/") === 0) {
-        const a = document.createElement("a");
-        a.href = url;
-        a.target = "_blank";
-        a.rel = "noopener noreferrer";
-        a.textContent = "See the release";
-        box.appendChild(a);
-      }
-      return;
-    }
-    if (u.disabled || (u.last_error && !u.latest)) {
-      box.className = "update-banner quiet";
-      box.textContent = u.disabled ? "Update check is off (update_check = false)." : "Could not check for a newer AmericasM release: " + String(u.last_error);
-    }
-  }
 
   let reportSignIn = 0;
   let reportRequested = false;
