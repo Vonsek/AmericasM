@@ -9911,6 +9911,7 @@ fn install_module_loader(lua: &Lua, res: &ResourceBundle) -> mlua::Result<()> {
         }
         let src = String::from_utf8_lossy(&bytes);
         let src = crate::hash_literals::rewrite_backtick_hashes(&src);
+        let src = crate::cfx_syntax::rewrite_cfx_syntax(&src);
         crate::sandbox::reject_to_be_closed_syntax(&src)
             .map_err(|m| mlua::Error::RuntimeError(format!("{own}/{path}: {m}")))?;
         lua.load(&*src)

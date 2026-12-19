@@ -380,6 +380,56 @@ exports("bad", function(p, r) return LoadResourceModule(p, r) end)
 }
 
 #[test]
+fn load_resource_module_rewrites_cfx_syntax_and_block_comments() {
+    let (dir, _) = make("module_cfx", "modcfx", "", &[]);
+    fs::create_dir_all(dir.join("modules")).unwrap();
+    fs::write(
+        dir.join("modules/cfx.lua"),
+        r#"/*
+   ox_fuel style block comment
+   local ignored <close> = {}
+*/
+local x = 1
+x += 4
+return { val = x }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("modules/evil.lua"),
+        "local x <close> = {}\nreturn x\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("server/main.lua"),
+        r#"
+local cfg = LoadResourceModule("modules/cfx.lua")
+exports("val", function() return cfg.val end)
+exports("load_evil", function() return LoadResourceModule("modules/evil.lua") end)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"modcfx\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server/main.lua\"]\n[nui]\nfiles = [\"modules/cfx.lua\", \"modules/evil.lua\"]\n[exports]\nserver = [{ name = \"val\", params = [], returns = \"any\" }, { name = \"load_evil\", params = [], returns = \"any\" }]\n",
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, config());
+    rt.load_resource(&bundle, &host).unwrap();
+    assert_eq!(
+        rt.call_export("modcfx", "val", vec![], &host).unwrap(),
+        ScriptValue::Int(5)
+    );
+    assert!(
+        rt.call_export("modcfx", "load_evil", vec![], &host).is_err(),
+        "to-be-closed <close> must remain rejected inside modules"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_stand_in_answers_for_the_resource_it_provides() {
     let host = InMemoryHostApi::new();
     let mut rt = LuaScriptRuntime::new(ScriptSide::Server, config());
