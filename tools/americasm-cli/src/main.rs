@@ -433,7 +433,15 @@ enum I18nAction {
 }
 
 fn main() -> ExitCode {
-    dispatch(Cli::parse())
+    // The command set has outgrown the default 1 MiB main-thread stack in debug builds (clap's
+    // derived parser alone overflowed it), so parse and dispatch on a thread with room to spare.
+    std::thread::Builder::new()
+        .name("americasm-cli".to_owned())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| dispatch(Cli::parse()))
+        .expect("start the command thread")
+        .join()
+        .unwrap_or(ExitCode::FAILURE)
 }
 
 // Keep clap's generated parser and the command handlers on separate stack frames.
