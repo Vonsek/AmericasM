@@ -1450,7 +1450,8 @@
     const opener = document.activeElement;
     state.pendingModal = {
       kind: kind,
-      player: player,
+      playerId: player.id,
+      identityId: player.identity_id,
       returnKey: opener && opener.dataset ? opener.dataset.focusKey || "" : "",
       returnEl: opener,
     };
@@ -2893,7 +2894,7 @@
       return;
     }
     const rawVal = byId("modal-reason").value.trim();
-    const pid = Number(pending.player.id);
+    const pid = Number(pending.playerId);
     const confirmBtn = byId("modal-confirm");
     if (confirmBtn.disabled) {
       return;
@@ -2929,6 +2930,9 @@
           ? "/api/warn"
           : "/api/kick";
     const bodyObj = { player_id: pid, reason: rawVal };
+    if (pending.identityId != null && pending.identityId !== "") {
+      bodyObj.expected_identity_id = pending.identityId;
+    }
     if (pending.kind === "ban") {
       const duration = byId("modal-duration").value;
       if (!["0", "15", "60", "360", "1440", "10080", "43200"].includes(duration)) {

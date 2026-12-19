@@ -314,3 +314,32 @@ test("invalid FiveM reports clear previous results and show an error", async t =
   await page.locator("#compat-report-status").getByText("0 resources", {exact: false}).waitFor();
   assert.equal(await page.locator("#compat-report-error").isVisible(), false);
 });
+
+for (const action of ["Warn", "Kick", "Ban"]) {
+  test("moderation retains the selected identity when a slot changes before " + action, async t => {
+    const players = [{ id: 7, nickname: "Kai", identity_id: 'sample-"one"' }];
+    const page = await panel(t, 1440, "superadmin", { players: { json: players } });
+    await page.locator('[data-view="players"]').click();
+    await page.locator("#players-tbody").getByRole("button", { name: action, exact: true }).click();
+    players[0] = { id: 7, nickname: "Reese", identity_id: "sample-two" };
+    await page.locator("#refresh-all-btn").evaluate(button => button.click());
+    await page.locator("#players-tbody").getByText("Reese", { exact: true }).waitFor();
+    assert.match(await page.locator("#modal-desc").innerText(), /sample-"one"/);
+    if (action === "Ban") await page.locator("#modal-duration").selectOption("60");
+    const request = page.waitForRequest("**/api/" + action.toLowerCase());
+    await page.locator("#modal-confirm").click();
+    const payload = (await request).postDataJSON();
+    assert.equal(payload.player_id, 7);
+    assert.equal(payload.expected_identity_id, 'sample-"one"');
+    if (action === "Ban") assert.equal(payload.minutes, 60);
+  });
+}
+
+test("moderation omits the identity for a bot without one", async t => {
+  const page = await panel(t, 1440, "superadmin", { players: { json: [{ id: 8, nickname: "Bot" }] } });
+  await page.locator('[data-view="players"]').click();
+  await page.locator("#players-tbody").getByRole("button", { name: "Kick", exact: true }).click();
+  const request = page.waitForRequest("**/api/kick");
+  await page.locator("#modal-confirm").click();
+  assert.deepEqual((await request).postDataJSON(), { player_id: 8, reason: "Kicked by administrator" });
+});
