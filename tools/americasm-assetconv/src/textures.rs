@@ -68,6 +68,17 @@ fn entries<'a>(r: &'a Resource, dict: &[u8]) -> Result<(&'a [u8], &'a [u8])> {
     ))
 }
 
+pub(crate) fn member(r: &Resource, hash: u32) -> Result<usize> {
+    let (keys, values) = entries(r, r.segment(0x50000000, 64)?)?;
+    let mut matched = None;
+    for (key, value) in keys.chunks_exact(4).zip(values.chunks_exact(8)) {
+        if word(key, 0)? == hash && matched.replace(pointer(value, 0)?).is_some() {
+            return Err(format!("ambiguous drawable {hash:#x}"));
+        }
+    }
+    matched.ok_or_else(|| format!("missing drawable {hash:#x}"))
+}
+
 fn embedded(r: &Resource, address: usize) -> Result<usize> {
     if address == 0 {
         return Ok(0);
@@ -105,13 +116,26 @@ pub fn inspect(r: &Resource, ext: &str) -> Result<Dictionaries> {
         }
         _ => return Err(format!("unknown resource {ext}")),
     }
+    result.textures = dictionary_textures(r, dictionaries)?;
+    Ok(result)
+}
+
+pub(crate) fn member_textures(r: &Resource, hash: u32) -> Result<Vec<Texture>> {
+    dictionary_textures(r, [embedded(r, member(r, hash)?)?])
+}
+
+fn dictionary_textures(
+    r: &Resource,
+    dictionaries: impl IntoIterator<Item = usize>,
+) -> Result<Vec<Texture>> {
+    let mut result = Vec::new();
     let mut seen = BTreeSet::new();
     for dict in dictionaries.into_iter().filter(|&address| address != 0) {
         let (_, values) = entries(r, r.segment(dict, 64)?)?;
         for entry in values.chunks_exact(8) {
             let at = pointer(entry, 0)?;
             if seen.insert(at) {
-                result.textures.push(texture(r, at)?)
+                result.push(texture(r, at)?)
             }
         }
     }

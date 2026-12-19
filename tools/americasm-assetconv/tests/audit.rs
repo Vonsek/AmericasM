@@ -159,7 +159,10 @@ fn audits_interiors_collision_vehicles_and_clothing() {
     bound(&mut chair, 0x100, 3, [-0.5, -0.5, 0.], [0.5, 0.5, 1.]);
     write("chair.ydr", &rsc7(165, chair));
     write("mycar.yft", &rsc7(162, Vec::new()));
-    write("mp_m_freemode_01_pack^jbib_000_u.ydd", &rsc7(165, Vec::new()));
+    write(
+        "mp_m_freemode_01_pack^jbib_000_u.ydd",
+        &rsc7(165, Vec::new()),
+    );
     write("mp_m_freemode_01_pack.ymt", b"binary");
     write(
         "vehicles.meta",
@@ -180,7 +183,11 @@ fn audits_interiors_collision_vehicles_and_clothing() {
         .arg(&names)
         .output()
         .unwrap();
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
     let read = |name: &str| fs::read_to_string(report.join(name)).unwrap();
     let hash = |name: &str| format!("{:08x}", joaat_lower(name));
 
@@ -190,28 +197,59 @@ fn audits_interiors_collision_vehicles_and_clothing() {
         hash("test_mlo")
     );
     assert!(interiors.contains(&local), "{interiors}");
-    let absent = format!("{}\tstock_interior\tabsent\t-\t-\t-\t-\t-\t-\t1\t-\t-\tno_local_definition", hash("stock_interior"));
+    let absent = format!(
+        "{}\tstock_interior\tabsent\t-\t-\t-\t-\t-\t-\t1\t-\t-\tno_local_definition",
+        hash("stock_interior")
+    );
     assert!(interiors.contains(&absent), "{interiors}");
 
     let missing = read("missing.tsv");
-    assert!(missing.contains(&format!("mlo_entity_set\t{}\tlamp\t1\tno_local_match", hash("lamp"))), "{missing}");
+    assert!(
+        missing.contains(&format!(
+            "mlo_entity_set\t{}\tlamp\t1\tno_local_match",
+            hash("lamp")
+        )),
+        "{missing}"
+    );
     assert!(!missing.contains("mlo_child"), "{missing}");
 
     let collisions = read("collisions.tsv");
     for row in [
-        format!("ybn\t{}\thi_col\tcomposite(10)\t[-5.0, -5.0, -5.0]\t[5.0, 5.0, 5.0]\tok", hash("hi_col")),
-        format!("ydr_bound\t{}\tchair\tbox(3)\t[-0.5, -0.5, 0.0]\t[0.5, 0.5, 1.0]\tok", hash("chair")),
-        format!("map_physics_dictionary\t{}\thi_col\tmaps=1\t-\t-\tlocal_ybn", hash("hi_col")),
-        format!("map_physics_dictionary\t{}\tabsent_col\tmaps=1\t-\t-\tno_local_ybn", hash("absent_col")),
-        format!("archetype\t{}\tchair\tasset_type=2 physics={}\t-\t-\tydr_embedded_bound", hash("chair"), hash("absent_col")),
+        format!(
+            "ybn\t{}\thi_col\tcomposite(10)\t[-5.0, -5.0, -5.0]\t[5.0, 5.0, 5.0]\tok",
+            hash("hi_col")
+        ),
+        format!(
+            "ydr_bound\t{}\tchair\tbox(3)\t[-0.5, -0.5, 0.0]\t[0.5, 0.5, 1.0]\tok",
+            hash("chair")
+        ),
+        format!(
+            "map_physics_dictionary\t{}\thi_col\tmaps=1\t-\t-\tlocal_ybn",
+            hash("hi_col")
+        ),
+        format!(
+            "map_physics_dictionary\t{}\tabsent_col\tmaps=1\t-\t-\tno_local_ybn",
+            hash("absent_col")
+        ),
+        format!(
+            "archetype\t{}\tchair\tasset_type=2 physics={}\t-\t-\tydr_embedded_bound",
+            hash("chair"),
+            hash("absent_col")
+        ),
     ] {
         assert!(collisions.contains(&row), "{row}\n{collisions}");
     }
 
-    assert!(read("vehicles.tsv").contains("vehicle\tmycar\t\t\t\tmycar\tmycar\tyes\tno\t0\tno\tno\tno\tmissing_txd"));
+    assert!(
+        read("vehicles.tsv")
+            .contains("vehicle\tmycar\t\t\t\tmycar\tmycar\tyes\tno\t0\tno\tno\tno\tmissing_txd")
+    );
     let clothing = read("clothing.tsv");
     assert!(clothing.contains("drawable\tmp_m_freemode_01_pack\tcomponent\tjbib\t000\tmp_m_freemode_01_pack^jbib_000_u\t0\t0\tno_texture"), "{clothing}");
-    assert!(clothing.contains("apparel_meta\tmp_m_freemode_01_pack\t-\t-\t-\t-\t-\t-\t-"), "{clothing}");
+    assert!(
+        clothing.contains("apparel_meta\tmp_m_freemode_01_pack\t-\t-\t-\t-\t-\t-\t-"),
+        "{clothing}"
+    );
 
     let summary = read("summary.txt");
     for part in [
@@ -238,9 +276,16 @@ fn audits_interiors_collision_vehicles_and_clothing() {
         .arg(&again)
         .output()
         .unwrap();
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
     let interiors = fs::read_to_string(again.join("interiors.tsv")).unwrap();
-    assert!(interiors.contains("unparsed: block 0x995072ca is not made of 64-byte records"), "{interiors}");
+    assert!(
+        interiors.contains("unparsed: block 0x995072ca is not made of 64-byte records"),
+        "{interiors}"
+    );
     fs::remove_dir_all(&dir).unwrap();
     assert!(!Path::new(&dir).exists());
 }

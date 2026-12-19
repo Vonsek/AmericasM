@@ -1,14 +1,9 @@
 //! Package one converted static prop as a resource folder ready to drop into `resources/`:
-//! `resource.toml` and `stream/NAME.{zdr,ztyp,ttpf}`. Collision is checked, never converted:
-//! no RAGE9 static bounds (`.zbn`) writer is verified yet.
+//! `resource.toml` and `stream/NAME.{zdr,ztyp,ttpf}`. Collision is checked separately.
+//! Use the bounds command for collision conversion.
 use super::{Artifacts, Result, build, emit, load};
 use crate::bounds::{self, BoundInfo};
-use std::{
-    collections::BTreeSet,
-    fs,
-    io::Write,
-    path::Path,
-};
+use std::{collections::BTreeSet, fs, io::Write, path::Path};
 
 /// Windows device names cannot be folder names, so the server refuses them as resource names.
 fn reserved(name: &str) -> bool {
@@ -104,7 +99,10 @@ fn entries(dir: &Path) -> Result<BTreeSet<String>> {
     let mut out = BTreeSet::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let name = entry.file_name().into_string().map_err(|_| "non-UTF-8 entry")?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "non-UTF-8 entry")?;
         out.insert(name);
     }
     Ok(out)
@@ -149,7 +147,13 @@ fn write_resource(out: &Path, artifacts: &Artifacts, text: &str) -> Result<()> {
 }
 
 /// Convert `ydr` + `ytd` into a new resource folder `out`, optionally checking a `.ybn`.
-pub fn bundle(name: &str, ydr: &Path, ytd: &Path, out: &Path, ybn: Option<&Path>) -> Result<String> {
+pub fn bundle(
+    name: &str,
+    ydr: &Path,
+    ytd: &Path,
+    out: &Path,
+    ybn: Option<&Path>,
+) -> Result<String> {
     if reserved(name) {
         return Err(format!("{name} is a reserved Windows device name").into());
     }

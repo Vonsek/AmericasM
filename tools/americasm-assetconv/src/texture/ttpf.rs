@@ -32,8 +32,8 @@ pub const DEFAULT_CHUNK_VIRTUAL_BYTES: usize = 256 * 1024;
 
 const RDS5_MAGIC: &[u8; 4] = b"RDS5";
 const ETPF_MAGIC: &[u8; 4] = b"ETPF";
-const ETPF_VERSION_FLAGS: u32 = 0x027A;
-const RDS5_VSPACE_TOP_BYTE: u64 = 0x16u64 << 56;
+pub(super) const ETPF_VERSION_FLAGS: u32 = 0x027A;
+pub(super) const RDS5_VSPACE_TOP_BYTE: u64 = 0x16u64 << 56;
 
 /// Compression codec for an `RDS5` chunk.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -105,6 +105,88 @@ impl Rds5ChunkEntry {
     }
 }
 
+/// Two-dimensional stream descriptors use read groups. A group can include
+/// several separately tiled mip levels before the physical packed tail.
+struct MipReads {
+    mode: u16,
+    separate: u8,
+    high: u16,
+    aux: u32,
+}
+
+pub(super) fn has_separate_read(layout: &SurfaceLayout) -> bool {
+    MipReads::for_layout(layout).separate != 0
+}
+
+impl MipReads {
+    fn for_layout(layout: &SurfaceLayout) -> Self {
+        if layout.tile_mode == TileMode::Sw64KbD {
+            return Self {
+                mode: 0,
+                separate: layout.first_tail_mip.min(3) as u8,
+                high: 0,
+                aux: 0,
+            };
+        }
+        let whole = Self {
+            mode: 2,
+            separate: 0,
+            high: 0,
+            aux: 0,
+        };
+        if layout.mips.len() < 2 || layout.format.block_dim() != 4 {
+            return whole;
+        }
+        let pages = |level: usize| layout.mips.get(level).map_or(0, |m| m.region_bytes / 4096);
+        let total = layout.total_bytes / 4096;
+        let base = pages(0);
+        let rest = total.saturating_sub(base);
+        // Observed single-read page codes for the largest mip. Low five
+        // bits hold the page count of the remaining read.
+        if (2..=8).contains(&rest) && matches!(base, 4 | 8 | 16) {
+            let code = if base == 16 { 11 } else { base as u16 };
+            return Self {
+                mode: 4,
+                separate: 1,
+                high: code * 32 + rest as u16,
+                aux: 0,
+            };
+        }
+        let sizes = (base, pages(1), pages(2));
+        if layout.mips.len() == 3 {
+            let (mode, high, aux) = match sizes {
+                (32, 8, 2) => (4, 1282, 0x00d0_0006),
+                (64, 16, 4) => (4, 1380, 0x0188_0007),
+                (128, 32, 8) => (2, 424, 0x0108_0008),
+                _ => return whole,
+            };
+            return Self {
+                mode,
+                separate: 3,
+                high,
+                aux,
+            };
+        }
+        // Three individually streamable top mips and a packed remainder.
+        // Match on actual padded page spans, including narrow rectangles.
+        let tail = total.saturating_sub(base + sizes.1 + sizes.2);
+        let (mode, high, aux) = match (sizes, tail) {
+            ((32, 8, 2), 1..=2) => (6, 64, 0x00d8_00d4),
+            ((32, 8, 4), 3..=4) => (6, 128, 0x0098_00d4),
+            ((64, 16, 4), 2..=4) => (4, 1152, 0x0190_00f5),
+            ((64, 16, 8), 7..=8) => (4, 1280, 0x0110_00f5),
+            ((128, 32, 8), 3..=4 | 7..=8) => (4, 1280, 0x0110_0106),
+            _ => return whole,
+        };
+        Self {
+            mode,
+            separate: 3,
+            high: high + tail as u16,
+            aux: aux - ((tail as u32) << 21),
+        }
+    }
+}
+
 /// Decoded 16-byte `ETPF` texture descriptor record.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct EtpfRecord {
@@ -122,6 +204,12 @@ pub struct EtpfRecord {
 }
 
 impl EtpfRecord {
+    pub(super) fn matches_streaming_layout(self, layout: &SurfaceLayout) -> bool {
+        let reads = MipReads::for_layout(layout);
+        (self.mode, self.non_tail, self.c_high, self.aux_d)
+            == (reads.mode, reads.separate, reads.high, reads.aux)
+    }
+
     pub fn total_mips(self) -> u32 {
         u32::from(self.mips_packed) + u32::from(self.non_tail)
     }
@@ -211,6 +299,15 @@ pub struct TtpfPool {
 }
 
 impl TtpfPool {
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        &self.raw_bytes
+    }
+
+    /// Recover the original pool allocation after verification.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.raw_bytes
+    }
+
     /// Open and parse a `.ttpf` file from disk.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, TextureError> {
         let bytes = fs::read(path)?;
@@ -592,9 +689,7 @@ impl TtpfPoolBuilder {
         self.textures.sort_by_key(|t| t.key);
 
         let tex_count = self.textures.len();
-        // ETPF index payload: 16B header + 16B * count records + 8B * count keys.
-        let etpf_unaligned_size = 16 + tex_count * 16 + tex_count * 8;
-        let etpf_virt_size = align_up(etpf_unaligned_size, 4096).max(4096);
+        let etpf_virt_size = Self::index_size(tex_count);
 
         // Tile every texture and concatenate into the virtual texture data stream.
         let mut virt_cursor = etpf_virt_size as u64;
@@ -602,7 +697,7 @@ impl TtpfPoolBuilder {
         let mut keys = Vec::with_capacity(tex_count);
         let mut tiled_data = Vec::new();
 
-        for tex in &self.textures {
+        for tex in self.textures {
             let tile_mode = tex
                 .tile_mode
                 .unwrap_or_else(|| choose_tile_mode(tex.width, tex.height, tex.format));
@@ -612,7 +707,8 @@ impl TtpfPoolBuilder {
             let tiled = tile_surface(&tex.mips, &layout)?;
             let padded_len = align_up(tiled.len(), 4096);
 
-            let non_tail = layout.first_tail_mip.min(7) as u8;
+            let reads = MipReads::for_layout(&layout);
+            let non_tail = reads.separate;
             let mips_packed = (mip_count.saturating_sub(u32::from(non_tail))).min(15) as u8;
             let rec = EtpfRecord {
                 width: tex.width,
@@ -622,10 +718,10 @@ impl TtpfPoolBuilder {
                 format: tex.format,
                 depth: 1,
                 dimension: 1,
-                mode: tile_mode.canonical_etpf_mode(),
+                mode: reads.mode,
                 virt_page: (virt_cursor / 4096) as u32,
-                c_high: 0,
-                aux_d: 0,
+                c_high: reads.high,
+                aux_d: reads.aux,
             };
             records.push(rec);
             keys.push(tex.key);
@@ -635,6 +731,24 @@ impl TtpfPoolBuilder {
             virt_cursor += padded_len as u64;
         }
 
+        Self::encode_tiled(&records, &keys, &tiled_data, options)
+    }
+
+    pub(super) fn index_size(count: usize) -> usize {
+        // 16B header, then 16B descriptor and 8B key per texture.
+        align_up(16 + count * 24, 4096)
+    }
+
+    // Both new textures and moved pages use the same chunk table and sentinel.
+    pub(super) fn encode_tiled(
+        records: &[EtpfRecord],
+        keys: &[u64],
+        tiled_data: &[u8],
+        options: TtpfWriteOptions,
+    ) -> Result<Vec<u8>, TextureError> {
+        let tex_count = records.len();
+        let etpf_virt_size = Self::index_size(tex_count);
+        let virt_cursor = (etpf_virt_size + tiled_data.len()) as u64;
         // Build ETPF index buffer (chunk 0, raw).
         let mut etpf_buf = vec![0u8; etpf_virt_size];
         etpf_buf[0..4].copy_from_slice(ETPF_MAGIC);
@@ -653,17 +767,18 @@ impl TtpfPoolBuilder {
         }
 
         // Split texture data into virtual chunks and compress (or store raw).
-        let mut data_chunks: Vec<(u64, ChunkCodec, Vec<u8>)> = Vec::new();
+        use std::borrow::Cow;
+        let mut data_chunks = Vec::new();
         let mut v_off = etpf_virt_size as u64;
         for slice in tiled_data.chunks(options.chunk_virtual_bytes) {
             let (codec, payload) = match options.codec {
-                ChunkCodec::Raw => (ChunkCodec::Raw, slice.to_vec()),
+                ChunkCodec::Raw => (ChunkCodec::Raw, Cow::Borrowed(slice)),
                 ChunkCodec::Zlib => {
                     let compressed = zlib_compress(slice);
                     if compressed.len() < slice.len() {
-                        (ChunkCodec::Zlib, compressed)
+                        (ChunkCodec::Zlib, Cow::Owned(compressed))
                     } else {
-                        (ChunkCodec::Raw, slice.to_vec())
+                        (ChunkCodec::Raw, Cow::Borrowed(slice))
                     }
                 }
                 ChunkCodec::BcPack(c) => return Err(TextureError::UnsupportedCodec(c)),

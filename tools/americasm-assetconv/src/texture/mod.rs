@@ -3,7 +3,11 @@
 //! Public API designed to plug directly into `americasm-assetconv`'s `texpool`, `vehicle`, and
 //! `prop` subcommands with zero new Cargo dependencies.
 
+mod coverage;
 pub mod mips;
+mod repack;
+pub use repack::{MAX_REPACK_BYTES, repack_pools, repack_scene};
+mod streaming;
 pub mod tiling;
 pub mod ttpf;
 
@@ -60,14 +64,21 @@ pub enum TextureError {
     Io(std::io::Error),
 }
 
-/// Compute a deterministic RAGE9 64-bit custom texture asset key:
-/// `murmur3_x64_128(lowercase("<pack_name>/<texture_name>"), seed=0).low64`.
+/// Keep the final slash as the boundary for existing pools. When it cannot
+/// identify the boundary, prefix the byte length in a domain that an ordinary
+/// resource name cannot use (NUL terminates the source string).
+pub(crate) fn texture_identity(pack_name: &str, texture_name: &str) -> String {
+    if texture_name.contains('/') || pack_name.starts_with('/') || pack_name.ends_with('/') {
+        format!("\0{}:{pack_name}{texture_name}", pack_name.len())
+    } else {
+        format!("{pack_name}/{texture_name}")
+    }
+}
+
+/// Compute the low 64 bits of Murmur3 over the ASCII-folded texture identity.
 pub fn custom_texture_key(pack_name: &str, texture_name: &str) -> u64 {
-    let combined = format!(
-        "{}/{}",
-        pack_name.trim_matches('/').to_ascii_lowercase(),
-        texture_name.trim_matches('/').to_ascii_lowercase()
-    );
+    let mut combined = texture_identity(pack_name, texture_name);
+    combined.make_ascii_lowercase();
     murmur3_x64_128_lo(combined.as_bytes(), 0)
 }
 
@@ -86,6 +97,54 @@ impl std::error::Error for TextureError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_page_streaming_descriptors_match_surface_sizes() {
+        // Tile packing and texture streaming have different boundaries.
+        // Confirm that split reads identify the packed remainder and all
+        // standalone levels, including when their raw bytes round-trip.
+        use DxgiFormat::{Bc1Unorm as Bc1, Bc3Unorm as Bc3};
+        let cases = [
+            (128, 128, Bc1, 6, (2, 0, 0, 0)),
+            (256, 128, Bc1, 6, (4, 1, 130, 0)),
+            (256, 256, Bc1, 7, (4, 1, 259, 0)),
+            (256, 256, Bc3, 7, (4, 1, 358, 0)),
+            (512, 512, Bc1, 8, (6, 3, 65, 0x00b8_00d4)),
+            (512, 512, Bc3, 8, (4, 3, 1154, 0x0150_00f5)),
+            (1024, 1024, Bc1, 9, (4, 3, 1283, 0x00b0_0106)),
+            (1024, 1024, Bc3, 9, (0, 3, 0, 0)),
+        ];
+        for (width, height, format, mips, fields) in cases {
+            let input = TextureInput {
+                key: 7,
+                width,
+                height,
+                format,
+                tile_mode: None,
+                mips: (0..mips)
+                    .map(|k| {
+                        vec![k as u8; format.mip_linear_bytes(width >> k, height >> k).unwrap()]
+                    })
+                    .collect(),
+            };
+            let mut writer = TtpfPoolBuilder::new();
+            writer.add_texture(input.clone()).unwrap();
+            let raw = writer
+                .build(TtpfWriteOptions {
+                    codec: ChunkCodec::Raw,
+                    ..Default::default()
+                })
+                .unwrap();
+            let parsed = TtpfPool::parse(raw).unwrap();
+            let rec = parsed.records[0];
+            assert_eq!(
+                (rec.mode, rec.non_tail, rec.c_high, rec.aux_d),
+                fields,
+                "{width}x{height} {format:?}"
+            );
+            assert_eq!(parsed.decode_texture(0).unwrap().mips, input.mips);
+        }
+    }
 
     #[test]
     fn r3_synthetic_ttpf_roundtrip_raw_and_zlib() {
@@ -167,6 +226,7 @@ mod tests {
                 })
                 .unwrap();
 
+            let original_ptr = raw_pool.as_ptr();
             let parsed = TtpfPool::parse(raw_pool).unwrap();
             assert_eq!(parsed.len(), 5);
             // Verify keys strictly sorted ascending
@@ -180,6 +240,8 @@ mod tests {
                 parsed.decode_by_key(k_rgba).unwrap().mips,
                 expected_rgba_mips
             );
+            let recovered = parsed.into_bytes();
+            assert_eq!(recovered.as_ptr(), original_ptr);
         }
     }
 

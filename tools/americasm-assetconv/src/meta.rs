@@ -44,6 +44,7 @@ pub struct Map {
     pub mlo_instances: Vec<(u32, [f32; 3], f32)>,
     pub grass: Vec<(u32, usize, [f32; 3], [f32; 3])>,
     pub generators: Vec<(u32, [f32; 3])>,
+    pub time_flags: Vec<(u32, u32)>,
     pub definitions: Vec<Definition>,
     pub mlos: Vec<Mlo>,
     /// `CMapData.physicsDictionaries` names.
@@ -104,7 +105,9 @@ impl<'a> Blocks<'a> {
         if half(owner, at + 8)? != 0 {
             let index = (pointer(owner, at)? & 4095).saturating_sub(1);
             if self.0.get(index).is_some_and(|b| b.1.len() % stride != 0) {
-                return Err(format!("block {kind:#x} is not made of {stride}-byte records"));
+                return Err(format!(
+                    "block {kind:#x} is not made of {stride}-byte records"
+                ));
             }
         }
         self.array(owner, at, kind, stride)
@@ -161,7 +164,10 @@ fn mlo_detail(blocks: &Blocks, row: &[u8], mlo: &mut Mlo) -> Result<()> {
         mlo.portals += 1;
         let (from, to) = (word(portal, 8)? as usize, word(portal, 12)? as usize);
         if from >= rooms.len() || to >= rooms.len() {
-            mlo.issues.push(format!("portal {i} links rooms {from}->{to} of {}", rooms.len()));
+            mlo.issues.push(format!(
+                "portal {i} links rooms {from}->{to} of {}",
+                rooms.len()
+            ));
         }
         let corners = half(portal, 40)?;
         if corners != 4 {
@@ -201,6 +207,9 @@ pub fn parse(resource: &Resource, types: bool) -> Result<Map> {
         match (types, class) {
             (true, 0x82d6fc83 | 0x76b0c56c | MLO_ARCHETYPE) => {
                 let hash = word(row, 88)?;
+                if class == 0x76b0c56c {
+                    map.time_flags.push((hash, word(row, 144)?));
+                }
                 map.definitions.push(Definition {
                     hash,
                     kind: word(row, 108)?,

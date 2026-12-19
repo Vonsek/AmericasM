@@ -47,6 +47,7 @@ struct Catalog {
     names: BTreeMap<u32, BTreeSet<String>>,
     assets: BTreeSet<(u32, u32)>,
     members: BTreeSet<(u32, u32)>,
+    time_flags: BTreeSet<(u32, u32)>,
     definitions: BTreeMap<u32, BTreeSet<(u32, u32, u32)>>,
     refs: BTreeMap<(&'static str, u32), usize>,
     bounds: Bounds,
@@ -96,6 +97,7 @@ impl Catalog {
     }
 
     fn add_map(&mut self, path: &Path, map: meta::Map) {
+        self.time_flags.extend(map.time_flags);
         for d in map.definitions {
             self.definitions
                 .entry(d.hash)
@@ -330,7 +332,11 @@ impl Catalog {
                     rows,
                     "archetype\t{hash:08x}\t{}\tasset_type={kind} physics={}\t-\t-\t{status}",
                     self.names(hash),
-                    if physics.is_empty() { "-".into() } else { physics.join("|") }
+                    if physics.is_empty() {
+                        "-".into()
+                    } else {
+                        physics.join("|")
+                    }
                 )
                 .unwrap();
             }
@@ -348,6 +354,15 @@ impl Catalog {
         for ((ext, w, h, m, f), (n, size)) in &self.textures {
             writeln!(textures, "{ext}\t{w}\t{h}\t{m}\t{f:08x}\t{n}\t{size}").unwrap();
         }
+        let mut times = String::from("hash\ttime_flags\thours\n");
+        for (hash, flags) in &self.time_flags {
+            let hours = (0..24)
+                .filter(|hour| flags & (1 << hour) != 0)
+                .map(|hour| hour.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            writeln!(times, "{hash:08x}\t{flags:08x}\t{hours}").unwrap();
+        }
         let count = |source: &str| {
             self.refs
                 .iter()
@@ -358,7 +373,9 @@ impl Catalog {
         let missing = self.missing();
         let mut reasons: BTreeMap<&str, usize> = BTreeMap::new();
         for line in missing.lines().skip(1) {
-            *reasons.entry(line.rsplit('\t').next().unwrap_or_default()).or_default() += 1;
+            *reasons
+                .entry(line.rsplit('\t').next().unwrap_or_default())
+                .or_default() += 1;
         }
         let (interiors, interior_stats) = self.interiors();
         let (collisions, collision_stats) = self.collisions();
@@ -405,6 +422,7 @@ impl Catalog {
             ("files.tsv", files),
             ("textures.tsv", textures),
             ("missing.tsv", missing),
+            ("times.tsv", times),
             ("interiors.tsv", interiors),
             ("collisions.tsv", collisions),
             ("vehicles.tsv", vehicles),
@@ -479,7 +497,9 @@ fn inspect(path: &Path, catalog: &std::sync::Mutex<Catalog>) -> Result<()> {
         let info = bounds::ybn(&resource);
         let mut catalog = catalog.lock().unwrap();
         if let Err(e) = &info {
-            catalog.notes.push(format!("{}: bound header {e}", path.display()));
+            catalog
+                .notes
+                .push(format!("{}: bound header {e}", path.display()));
         }
         catalog.ybn.entry(key).or_default().push(info.ok());
     } else {

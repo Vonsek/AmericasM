@@ -144,7 +144,7 @@ pub fn decode_quantised_pos(q: u64, bias: [f32; 3], scale: [f32; 3], thin_axis: 
 
     match thin_axis {
         0 => [v2, v1, v0], // (a, b, c) = (z, y, x)
-        1 => [v0, v2, v1], // (a, b, c) = (x, z, y)
+        1 => [v1, v2, v0], // (a, b, c) = (z, x, y)
         _ => [v0, v1, v2], // selector 2: (a, b, c) = (x, y, z)
     }
 }
@@ -154,7 +154,7 @@ pub fn decode_quantised_pos(q: u64, bias: [f32; 3], scale: [f32; 3], thin_axis: 
 pub fn encode_quantised_pos(p: [f32; 3], bias: [f32; 3], scale: [f32; 3], thin_axis: u32) -> u64 {
     let ordered = match thin_axis {
         0 => [p[2], p[1], p[0]],
-        1 => [p[0], p[2], p[1]],
+        1 => [p[2], p[0], p[1]],
         _ => [p[0], p[1], p[2]],
     };
     let qa = if scale[0] > 0.0 {
@@ -209,8 +209,8 @@ pub fn compute_pos_quantisation(positions: &[[f32; 3]]) -> ([f32; 3], [f32; 3], 
             [ext[2], ext[1], ext[0]],
         ),
         1 => (
-            [aabb.min[0], aabb.min[2], aabb.min[1]],
-            [ext[0], ext[2], ext[1]],
+            [aabb.min[2], aabb.min[0], aabb.min[1]],
+            [ext[2], ext[0], ext[1]],
         ),
         _ => (
             [aabb.min[0], aabb.min[1], aabb.min[2]],
@@ -247,6 +247,17 @@ fn ortho_basis(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     let b1 = [s * n[0] * n[0] * k - 1.0, s * n[0] * n[1] * k, s * n[0]];
     let b2 = [n[0] * n[1] * k, n[1] * n[1] * k - s, n[1]];
     (b1, b2)
+}
+
+/// The one-texture static effect reads slot 4 as unsigned XYZ10 (tag 0x27).
+/// The top two bits are unused. A tangent angle in the Z lane blacks out surfaces.
+pub fn encode_packed_normal(normal: [f32; 3]) -> u32 {
+    let [x, y, z] = normalize3(normal).map(|v| ((v + 1.) * 511.5).round().clamp(0., 1023.) as u32);
+    x | (y << 10) | (z << 20)
+}
+
+fn decode_packed_normal(word: u32) -> [f32; 3] {
+    normalize3([0, 10, 20].map(|shift| (((word >> shift) & 1023_u32) as f32) / 511.5 - 1.))
 }
 
 /// Decode RAGE9 packed normal+tangent (tag `0x21`, bit-31 octahedral form, spec §3.3).
@@ -349,7 +360,7 @@ pub fn decode_soa_vertices(
         ));
     }
 
-    // Normals + tangents (slot 4, 4 bytes/vert)
+    // Slot 4 contains either XYZ10 or an octahedral normal plus tangent.
     let mut normals = Vec::new();
     let mut tangents = Vec::new();
     if layout.sizes[4] == 4 {
@@ -358,12 +369,24 @@ pub fn decode_soa_vertices(
             return Err(ModelError::Truncated("SOA normal stream"));
         }
         normals.reserve(n);
-        tangents.reserve(n);
-        for i in 0..n {
-            let w = read_u32(vb_data, off + i * 4);
-            let (norm, tang) = decode_packed_normal_tangent(w);
-            normals.push(norm);
-            tangents.push(tang);
+        let words = vb_data[off..off + n * 4]
+            .chunks_exact(4)
+            .map(|bytes| read_u32(bytes, 0));
+        match (layout.formats[4], hdr.words[2] & 255) {
+            (24, 0x27) => normals.extend(words.map(decode_packed_normal)),
+            (41, 0x21) => {
+                tangents.reserve(n);
+                for word in words {
+                    let (norm, tang) = decode_packed_normal_tangent(word);
+                    normals.push(norm);
+                    tangents.push(tang);
+                }
+            }
+            (format, tag) => {
+                return Err(ModelError::Invalid(format!(
+                    "unsupported normal format {format} with stream tag {tag:#x}"
+                )));
+            }
         }
     }
 
@@ -477,6 +500,24 @@ pub fn decode_soa_vertices(
 
 /// Encode `DecodedVertices` into a RAGE9 SOA vertex buffer + matching `VertexLayout`.
 pub fn encode_soa_vertices(verts: &DecodedVertices) -> (Vec<u8>, VertexLayout) {
+    let stream = if verts.tangents.is_empty() {
+        NormalStream::Xyz
+    } else {
+        NormalStream::WithTangent
+    };
+    encode_vertex_streams(verts, stream)
+}
+
+pub(super) fn encode_diffuse_vertices(verts: &DecodedVertices) -> (Vec<u8>, VertexLayout) {
+    encode_vertex_streams(verts, NormalStream::Xyz)
+}
+
+enum NormalStream {
+    Xyz,
+    WithTangent,
+}
+
+fn encode_vertex_streams(verts: &DecodedVertices, stream: NormalStream) -> (Vec<u8>, VertexLayout) {
     let n = verts.positions.len();
     let mut layout = VertexLayout {
         offsets: [0; 52],
@@ -508,19 +549,25 @@ pub fn encode_soa_vertices(verts: &DecodedVertices) -> (Vec<u8>, VertexLayout) {
     }
     push_stream(0, 0, 0x42, 8, 16, &pos_bytes);
 
-    // Slot 4: normals + tangents (word 2)
+    // Word 2, layout slot 4. The shader determines the format even if the
+    // input mesh has tangents for a normal map that this effect does not use.
     if verts.normals.len() == n {
         let mut nb = Vec::with_capacity(n * 4);
-        for i in 0..n {
-            let t = verts
-                .tangents
-                .get(i)
-                .copied()
-                .unwrap_or([1.0, 0.0, 0.0, 1.0]);
-            let w = encode_packed_normal_tangent(verts.normals[i], t);
-            nb.extend_from_slice(&w.to_le_bytes());
+        let (tag, format) = match stream {
+            NormalStream::Xyz => (0x27, 24),
+            NormalStream::WithTangent => (0x21, 41),
+        };
+        for (i, &normal) in verts.normals.iter().enumerate() {
+            let word = match stream {
+                NormalStream::Xyz => encode_packed_normal(normal),
+                NormalStream::WithTangent => {
+                    let tangent = verts.tangents.get(i).copied().unwrap_or([1., 0., 0., 1.]);
+                    encode_packed_normal_tangent(normal, tangent)
+                }
+            };
+            nb.extend_from_slice(&word.to_le_bytes());
         }
-        push_stream(4, 2, 0x21, 4, 41, &nb);
+        push_stream(4, 2, tag, 4, format, &nb);
     }
 
     // Slot 9: second tangents (word 11)
@@ -623,6 +670,24 @@ pub fn encode_soa_vertices(verts: &DecodedVertices) -> (Vec<u8>, VertexLayout) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thin_y_uses_zxy_in_the_stored_stream() {
+        // Independent expected bytes: two 24-bit lanes z=1, x=2 and a 16-bit lane y=3.
+        // Using the same incorrect permutation for encode and decode would pass a round trip.
+        let packed = 0x0003_0000_0000_0102;
+        let bias = [30.0, 10.0, 20.0];
+        let point = [12.0, 23.0, 31.0];
+        assert_eq!(decode_quantised_pos(packed, bias, [1.0; 3], 1), point);
+        assert_eq!(encode_quantised_pos(point, bias, [1.0; 3], 1), packed);
+        let (origin, scale, axis) =
+            compute_pos_quantisation(&[[10.0, 20.0, 30.0], [14.0, 21.0, 38.0]]);
+        assert_eq!((origin, axis), (bias, 1));
+        assert_eq!(
+            scale,
+            [8.0 / 16_777_215.0, 4.0 / 16_777_215.0, 1.0 / 65_535.0]
+        );
+    }
 
     #[test]
     fn soa_vertex_encode_decode_roundtrip() {

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::model::geometry::{
-    DecodedVertices, VertexLayout, decode_soa_vertices, encode_soa_vertices,
+    DecodedVertices, VertexLayout, decode_soa_vertices, encode_diffuse_vertices,
 };
 use crate::model::material::ShaderGroup;
 use crate::model::meshlet::ClusteredIndexBuffer;
@@ -375,9 +375,42 @@ pub fn write_standalone_drawable(
     meshes: &[DrawableMeshInput],
     texture_keys: &[u64],
 ) -> Result<Rsc8Container, ModelError> {
+    write_drawable_at_distance(name, meshes, texture_keys, 50.)
+}
+
+/// Select the last visible distance for a single-LOD static drawable.
+pub fn write_drawable_at_distance(
+    name: &str,
+    meshes: &[DrawableMeshInput],
+    texture_keys: &[u64],
+    distance: f32,
+) -> Result<Rsc8Container, ModelError> {
+    write_static_materials(
+        name,
+        meshes,
+        texture_keys,
+        distance,
+        &std::collections::BTreeSet::new(),
+        super::TextureDemand::Measured,
+    )
+}
+
+pub(crate) fn write_static_materials(
+    name: &str,
+    meshes: &[DrawableMeshInput],
+    texture_keys: &[u64],
+    distance: f32,
+    cutouts: &std::collections::BTreeSet<u64>,
+    demand: super::TextureDemand,
+) -> Result<Rsc8Container, ModelError> {
+    if !(0.1..=20000.).contains(&distance) {
+        return Err(ModelError::Invalid("invalid draw distance".into()));
+    }
     let mut b = SegmentBuilder::new();
     let dr_off = b.alloc_sys(Drawable::SIZE);
-    let pm_off = b.alloc_sys(16);
+    // The loader writes a 16-byte header and one address per nonempty
+    // chunk. Both system and graphics can have a large chunk and a tail.
+    let pm_off = b.alloc_sys(16 + 4 * 8);
     b.write_sys_ptr(dr_off + 0x08, pm_off);
 
     let name_off = b.push_cstr(&format!("{name}.#dr"));
@@ -397,6 +430,7 @@ pub fn write_standalone_drawable(
     b.write_sys_ptr(sg_off + 0x10, sh_ptr_arr);
     write_u16(&mut b.sys, sg_off + 0x18, shader_count as u16);
     write_u16(&mut b.sys, sg_off + 0x1A, shader_count as u16);
+    let mut draw_mask = 0xff00u16;
     for si in 0..shader_count {
         let sh_off = b.alloc_sys(64);
         write_u32(
@@ -405,9 +439,16 @@ pub fn write_standalone_drawable(
             crate::model::material::SHADER_EFFECT_PROP_STANDARD,
         );
         b.sys[sh_off + 4..sh_off + 8].copy_from_slice(b"atem");
-        b.sys[sh_off + 0x39] = 0; // render bucket 0
+        let bucket = if texture_keys.get(si).is_some_and(|k| cutouts.contains(k)) {
+            3
+        } else {
+            0
+        };
+        let mask = 0xff00u16 | (1 << bucket);
+        draw_mask |= mask;
+        b.sys[sh_off + 0x39] = bucket;
         write_u16(&mut b.sys, sh_off + 0x3A, 0x0028); // 40 B param buffer
-        write_u16(&mut b.sys, sh_off + 0x3C, 0xFF01);
+        write_u16(&mut b.sys, sh_off + 0x3C, mask);
 
         // Exact stock 1-texture / 1-param info layout verified on `anm_car_wash.#dr`.
         let info_off = b.alloc_sys(16);
@@ -430,10 +471,11 @@ pub fn write_standalone_drawable(
         let tex_obj = b.alloc_sys(0x50);
         let desc_block = b.alloc_sys(32); // desc-16 .. desc+16
         let desc_off = desc_block + 16;
-        let empty_str = b.push_cstr("");
-        write_u32(&mut b.sys, desc_block, 6);
-        write_u32(&mut b.sys, desc_block + 8, 0x5C74_C225);
-        b.write_sys_ptr(desc_off, empty_str);
+        // Descriptors form a tagged chain. Tag 5 selects the 64-bit pool
+        // key in the next word. An untagged pointer is a string reference.
+        write_u64(&mut b.sys, desc_block, 6);
+        write_u32(&mut b.sys, desc_block + 8, tex_key as u32);
+        b.write_sys_ptr(desc_off, desc_block | 5);
         write_u64(&mut b.sys, desc_off + 8, tex_key);
 
         write_u64(&mut b.sys, tex_obj + 0x10, 0x0980);
@@ -462,10 +504,11 @@ pub fn write_standalone_drawable(
         total_aabb.merge(gaabb);
         geom_aabbs.push(gaabb);
 
-        let (vb_bytes, layout) = encode_soa_vertices(&mesh.vertices);
+        let (vb_bytes, layout) = encode_diffuse_vertices(&mesh.vertices);
         let vb_gfx_off = b.push_gfx(&vb_bytes);
 
-        let (ib_struct, ib_bytes) = ClusteredIndexBuffer::build_greedy(&mesh.triangles, false);
+        let (ib_struct, ib_bytes) =
+            ClusteredIndexBuffer::build_greedy(&mesh.triangles, &mesh.vertices.positions, false)?;
         let ib_gfx_off = b.push_gfx(&ib_bytes);
 
         let g_off = b.alloc_sys(GeometryRecord::SIZE);
@@ -563,12 +606,13 @@ pub fn write_standalone_drawable(
             write_f32(&mut b.sys, dr_off + 0x40 + k * 4, total_aabb.max[k]);
         }
     }
-    write_f32(&mut b.sys, dr_off + 0x70, 50.0);
+    write_f32(&mut b.sys, dr_off + 0x70, distance);
     write_f32(&mut b.sys, dr_off + 0x74, 9998.0);
     write_f32(&mut b.sys, dr_off + 0x78, 9998.0);
     write_f32(&mut b.sys, dr_off + 0x7C, 9998.0);
-    write_u32(&mut b.sys, dr_off + 0x80, 0xFF01);
+    write_u32(&mut b.sys, dr_off + 0x80, u32::from(draw_mask));
 
+    super::streaming::write_streaming(&mut b, dr_off, meshes, &geom_aabbs, demand)?;
     let (sys, gfx) = b.finish();
     Ok(Rsc8Container::from_segments(
         ResourceKind::Drawable.version(),
