@@ -307,6 +307,37 @@ mod tests {
     }
 
     #[test]
+    fn named_foreign_key_index_preserves_both_cascades() {
+        fixture("qbx-finance", |dump, dest| {
+            let sql = "CREATE TABLE vehicles (id INT NOT NULL, PRIMARY KEY (id));
+                       CREATE TABLE financing (vehicleId INT NOT NULL, PRIMARY KEY (vehicleId),
+                          FOREIGN KEY `vehicleId` (vehicleId) REFERENCES vehicles (id)
+                          ON DELETE CASCADE ON UPDATE CASCADE);
+                       INSERT INTO vehicles VALUES (17);
+                       INSERT INTO financing VALUES (17);";
+            fs::write(dump, sql).unwrap();
+            import_sql(dump, dest).unwrap();
+            let conn = Connection::open(dest).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys=ON; UPDATE res_mysql__vehicles SET id=18;")
+                .unwrap();
+            let id: i64 = conn
+                .query_row("SELECT vehicleId FROM res_mysql__financing", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(id, 18);
+            conn.execute("DELETE FROM res_mysql__vehicles WHERE id=18", [])
+                .unwrap();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM res_mysql__financing", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0);
+        });
+    }
+
+    #[test]
     fn added_columns_precede_existing_table_constraints() {
         fixture("esx-add", |dump, dest| {
             fs::write(

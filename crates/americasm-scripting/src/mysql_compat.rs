@@ -1052,6 +1052,17 @@ fn rewrite_table_entry(mut e: Vec<Tok>) -> Result<Option<Vec<Tok>>, String> {
         let mut out = Vec::with_capacity(e.len());
         let mut i = 0usize;
         while i < e.len() {
+            // MySQL permits an index name between FOREIGN KEY and the
+            // column list. SQLite accepts the constraint but not that name.
+            if e[i].is_kw("FOREIGN")
+                && is_kw_at(&e, i + 1, "KEY")
+                && e.get(i + 2).and_then(Tok::name).is_some()
+                && is_sym_at(&e, i + 3, "(")
+            {
+                out.extend_from_slice(&e[i..i + 2]);
+                i += 3;
+                continue;
+            }
             if e[i].is_kw("USING") {
                 i += 2;
                 continue;
