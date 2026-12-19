@@ -8361,7 +8361,7 @@
         "node"
       ],
       "side": "server",
-      "summary": "Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item). Returns false, and changes nothing, for a model that is not one of the playable characters (a misspelt name)."
+      "summary": "Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item). Returns false, and changes nothing, for a model that is neither one of the playable characters nor streamed by a running resource (a misspelt name)."
     },
     {
       "aliases": [],
@@ -83239,7 +83239,7 @@
               "type": "undefined"
             }
           },
-          "description": "Registers a stash; contents are kept in resource KVP.",
+          "description": "Registers a stash; contents are kept in resource KVP. With coords a client standing there may open it, as may a client that passes its groups or owner rule; a stash with none of these opens only through forceOpenInventory.",
           "name": "RegisterStash",
           "otherSide": null,
           "parameters": [
@@ -83272,6 +83272,11 @@
               "name": "groups",
               "optional": true,
               "type": "table"
+            },
+            {
+              "name": "coords",
+              "optional": true,
+              "type": "table"
             }
           ],
           "params": [
@@ -83280,7 +83285,8 @@
             "slots?: integer",
             "maxWeight?: integer",
             "owner?: boolean|string",
-            "groups?: table"
+            "groups?: table",
+            "coords?: table"
           ],
           "resultCount": 0,
           "returnValues": [],
@@ -92391,7 +92397,44 @@
               "type": "table"
             }
           },
-          "description": "The closest spawned owned vehicle to a player within the radius: plate, net id, owner, distance.",
+          "description": "The spawned owned vehicle with that network id: plate, net id, owner, locked.",
+          "name": "SpawnedByNetId",
+          "otherSide": null,
+          "parameters": [
+            {
+              "name": "netId",
+              "optional": false,
+              "type": "integer"
+            }
+          ],
+          "params": [
+            "netId: integer"
+          ],
+          "resultCount": 1,
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": true,
+              "type": "table",
+              "variadic": false
+            }
+          ],
+          "returns": "table?",
+          "scope": "server"
+        },
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "value",
+              "type": "table"
+            },
+            "node": {
+              "kind": "value",
+              "type": "table"
+            }
+          },
+          "description": "The closest spawned owned vehicle to a player within the radius: plate, net id, owner, distance, occupied.",
           "name": "NearestSpawned",
           "otherSide": null,
           "parameters": [
