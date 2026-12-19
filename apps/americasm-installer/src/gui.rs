@@ -640,33 +640,14 @@ pub fn spawn_game_silent_with_appdata(
     }
     prepare_isolated_launch_dirs_with_appdata(target_dir, appdata_layout)
         .context("prepare isolated data-mp directories")?;
-    // The host's own picture settings (upscaler, frame generation, ...) come along (#38).
-    let host_settings = match (
-        americasm_installer::host::detect_host(target_dir),
-        spec.env.get("AMERICASM_DATA_DIR").map(PathBuf::from),
-    ) {
-        (Some(host), Some(mp_data)) => Some(americasm_installer::host_settings::apply(
-            target_dir,
-            &host,
-            &mp_data,
-            std::env::var_os("APPDATA").map(PathBuf::from).as_deref(),
-            &mut spec.env,
-        )),
-        _ => None,
-    };
-
-    // The player's Graphics and Performance choices win over what the host settings brought.
-    {
-        use americasm_installer::launch_settings as ls;
-        let config_dir = match appdata_layout {
-            Some(layout) => layout.data_mp_dir.join("config"),
-            None => target_dir.join("data-mp").join("config"),
-        };
-        let chosen = ls::LaunchSettings::load(&config_dir);
-        chosen.apply_env(&mut spec.env, &spec.env_prefix, main_monitor_size());
-        set_gpu_preference(&spec.larp_exe, chosen.gpu);
-        set_gpu_preference(&spec.game_exe, chosen.gpu);
-    }
+    let mut chosen_gpu = americasm_installer::launch_settings::GpuPreference::Auto;
+    let host_settings = apply_spawn_graphics_env(
+        target_dir,
+        appdata_layout,
+        main_monitor_size(),
+        &mut spec,
+        &mut chosen_gpu,
+    );
 
     let mut log_out = OpenOptions::new()
         .create(true)
@@ -685,14 +666,14 @@ pub fn spawn_game_silent_with_appdata(
     cmd.args(&spec.args);
     // Strip inherited LARP_* and host-prefix variables (SP settings never leak into MP) and a
     // stray host-UI flag (it would switch AmericasM off).
-    for (k, _) in std::env::vars() {
-        if americasm_installer::wizard::is_inherited_env_to_strip(&k, &spec.env_prefix) {
-            cmd.env_remove(&k);
-        }
+    for k in inherited_env_keys_to_strip(std::env::vars().map(|(k, _)| k), &spec.env_prefix) {
+        cmd.env_remove(&k);
     }
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
+    set_gpu_preference(&spec.larp_exe, chosen_gpu);
+    set_gpu_preference(&spec.game_exe, chosen_gpu);
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::from(log_out));
     cmd.stderr(Stdio::from(log_err));
@@ -4903,6 +4884,49 @@ fn main_monitor_size() -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w as u32, h as u32))
 }
 
+const USER_GPU_PREFERENCES_SUBKEY: &str = "Software\\Microsoft\\DirectX\\UserGpuPreferences";
+
+/// Applies host settings and launcher Graphics/Performance overrides onto `spec.env`.
+fn apply_spawn_graphics_env(
+    target_dir: &Path,
+    appdata_layout: Option<&AppDataLayout>,
+    monitor: Option<(u32, u32)>,
+    spec: &mut americasm_installer::GameLaunchSpec,
+    chosen_gpu: &mut americasm_installer::launch_settings::GpuPreference,
+) -> Option<String> {
+    let host_settings = match (
+        americasm_installer::host::detect_host(target_dir),
+        spec.env.get("AMERICASM_DATA_DIR").map(PathBuf::from),
+    ) {
+        (Some(host), Some(mp_data)) => Some(americasm_installer::host_settings::apply(
+            target_dir,
+            &host,
+            &mp_data,
+            std::env::var_os("APPDATA").map(PathBuf::from).as_deref(),
+            &mut spec.env,
+        )),
+        _ => None,
+    };
+    let config_dir = match appdata_layout {
+        Some(layout) => layout.data_mp_dir.join("config"),
+        None => target_dir.join("data-mp").join("config"),
+    };
+    let chosen = americasm_installer::launch_settings::LaunchSettings::load(&config_dir);
+    chosen.apply_env(&mut spec.env, &spec.env_prefix, monitor);
+    *chosen_gpu = chosen.gpu;
+    host_settings
+}
+
+/// Returns inherited environment variable names stripped before spawning the host.
+fn inherited_env_keys_to_strip<I>(keys: I, env_prefix: &str) -> Vec<String>
+where
+    I: IntoIterator<Item = String>,
+{
+    keys.into_iter()
+        .filter(|k| americasm_installer::wizard::is_inherited_env_to_strip(k, env_prefix))
+        .collect()
+}
+
 /// Sets (or clears) Windows' graphics card choice for `exe` (per-app "Graphics settings",
 /// `HKCU\Software\Microsoft\DirectX\UserGpuPreferences`). Best effort.
 fn set_gpu_preference(exe: &Path, pref: americasm_installer::launch_settings::GpuPreference) {
@@ -4910,7 +4934,7 @@ fn set_gpu_preference(exe: &Path, pref: americasm_installer::launch_settings::Gp
         HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW,
     };
     let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
-    let subkey = wide("Software\\Microsoft\\DirectX\\Useramericasm_installer::launch_settings::GpuPreferences");
+    let subkey = wide(USER_GPU_PREFERENCES_SUBKEY);
     let name = wide(&exe.to_string_lossy());
     // SAFETY: all strings are NUL-terminated UTF-16 that outlive the calls.
     unsafe {
@@ -5282,6 +5306,111 @@ mod gui_setup_tests {
         explicit.apply_detected_candidates(candidates, tags);
         assert_eq!(explicit.wizard.target_dir, raw_game);
         assert!(rx2.try_recv().is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gpu_preference_subkey_targets_windows_directx_user_gpu_preferences() {
+        assert_eq!(
+            USER_GPU_PREFERENCES_SUBKEY,
+            "Software\\Microsoft\\DirectX\\UserGpuPreferences"
+        );
+    }
+
+    #[test]
+    fn spawn_env_strips_inherited_host_vars_and_applies_graphics_settings() {
+        use americasm_installer::launch_settings::{DisplayMode, GpuPreference, LaunchSettings};
+
+        let root = temp_dir("spawn_gfx_env");
+        let vodka = root.join("vodka");
+        let game = root.join("game");
+        let config_dir = vodka.join("data-mp").join("config");
+        std::fs::create_dir_all(&vodka).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(vodka.join("vodka.exe"), b"MZ").unwrap();
+        std::fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+        std::fs::write(
+            vodka.join("game-dir.txt"),
+            format!("{}\r\n", game.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            vodka.join("launcher-config.json"),
+            r#"{"paths":{},"launch":{"vsync":true}}"#,
+        )
+        .unwrap();
+
+        // Host defaults: inherited LARP_DISPLAY_MODE / LARP_HDR / LARP_FRAME_RATE are stripped,
+        // and neither LARP_DISPLAY_MODE nor LARP_HDR is re-inserted into spec.env.
+        let mut spec = build_game_launch_spec_with_appdata(&vodka, None, false, None).unwrap();
+        let mut gpu = GpuPreference::Auto;
+        let _ = apply_spawn_graphics_env(&vodka, None, Some((1920, 1080)), &mut spec, &mut gpu);
+        let stripped = inherited_env_keys_to_strip(
+            [
+                "LARP_DISPLAY_MODE",
+                "LARP_HDR",
+                "LARP_FRAME_RATE",
+                "PATH",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+            &spec.env_prefix,
+        );
+        assert_eq!(
+            stripped,
+            vec!["LARP_DISPLAY_MODE", "LARP_HDR", "LARP_FRAME_RATE"]
+        );
+        assert!(!spec.env.contains_key("LARP_DISPLAY_MODE"));
+        assert!(!spec.env.contains_key("LARP_HDR"));
+        assert_eq!(spec.env.get("LARP_VSYNC").map(String::as_str), Some("1"));
+
+        // Explicit settings: Windowed, HDR Off, 144 fps, VSync Off overrides VODKA's vsync=true.
+        LaunchSettings {
+            gpu: GpuPreference::HighPerformance,
+            display_mode: Some(DisplayMode::Windowed),
+            enable_hdr: Some(false),
+            fps_cap: Some(144),
+            vsync: Some(false),
+            ..LaunchSettings::default()
+        }
+        .save(&config_dir)
+        .unwrap();
+        let mut spec2 = build_game_launch_spec_with_appdata(&vodka, None, false, None).unwrap();
+        let _ = apply_spawn_graphics_env(&vodka, None, Some((2560, 1440)), &mut spec2, &mut gpu);
+        assert_eq!(gpu, GpuPreference::HighPerformance);
+        assert_eq!(
+            spec2.env.get("LARP_DISPLAY_MODE").map(String::as_str),
+            Some("windowed")
+        );
+        assert_eq!(spec2.env.get("LARP_HDR").map(String::as_str), Some("off"));
+        assert_eq!(
+            spec2.env.get("LARP_FRAME_RATE").map(String::as_str),
+            Some("144")
+        );
+        assert!(!spec2.env.contains_key("LARP_VSYNC"));
+
+        // Borderless + HDR On + custom 240 fps cap.
+        LaunchSettings {
+            display_mode: Some(DisplayMode::Borderless),
+            enable_hdr: Some(true),
+            fps_cap: Some(240),
+            ..LaunchSettings::default()
+        }
+        .save(&config_dir)
+        .unwrap();
+        let mut spec3 = build_game_launch_spec_with_appdata(&vodka, None, false, None).unwrap();
+        let _ = apply_spawn_graphics_env(&vodka, None, Some((2560, 1440)), &mut spec3, &mut gpu);
+        assert_eq!(
+            spec3.env.get("LARP_DISPLAY_MODE").map(String::as_str),
+            Some("borderless")
+        );
+        assert_eq!(spec3.env.get("LARP_HDR").map(String::as_str), Some("1"));
+        assert_eq!(
+            spec3.env.get("LARP_FRAME_RATE").map(String::as_str),
+            Some("240")
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
