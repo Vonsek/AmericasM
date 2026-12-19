@@ -3678,6 +3678,8 @@ fn run_sync_job(
                     stream: StreamManifest {
                         assets: stream_assets,
                         dirs: Vec::new(),
+                        is_map: decl.stream.is_map,
+                        data_files: decl.stream.data_files,
                     },
                     exports: decl.exports,
                     events: decl.events,
@@ -3722,6 +3724,8 @@ fn run_sync_job(
                     stream: StreamManifest {
                         assets: stream_assets,
                         dirs: Vec::new(),
+                        is_map: false,
+                        data_files: Vec::new(),
                     },
                     exports: ExportsManifest::default(),
                     events: Default::default(),
