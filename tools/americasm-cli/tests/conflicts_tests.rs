@@ -1308,3 +1308,93 @@ server = ["server.lua"]
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn optional_export_guards_handle_neq_and_repeat_blocks_without_leaking() {
+    let root = unique_tmp_dir("optional_export_neq_repeat");
+
+    write_resource(
+        &root,
+        "neq-clean",
+        r#"
+[resource]
+api_version = 2
+name = "neq-clean"
+version = "1.0.0"
+
+[scripts]
+server = ["server.lua"]
+"#,
+        &[(
+            "server.lua",
+            "if GetResourceState('opt-neq') ~= 'missing' then\n\
+                 exports['opt-neq']:Add()\n\
+             end\n\
+             if Config.UseTarget ~= false then\n\
+                 exports['opt-cfg']:Add()\n\
+             end\n\
+             if Config.UseTarget ~= nil then\n\
+                 exports['opt-cfg-nil']:Add()\n\
+             end\n\
+             function early_neq_guard()\n\
+                 if GetResourceState('opt-early') == 'missing' then return end\n\
+                 exports['opt-early']:Run()\n\
+             end\n",
+        )],
+    );
+
+    let clean_report = run_conflicts_check(&root.join("neq-clean"), Some(&root))
+        .expect("neq-clean conflict check");
+    assert_eq!(
+        clean_report.error_count(),
+        0,
+        "positive ~= guards must not emit ERRORs: {:?}",
+        clean_report.diagnostics
+    );
+
+    write_resource(
+        &root,
+        "neq-strict",
+        r#"
+[resource]
+api_version = 2
+name = "neq-strict"
+version = "1.0.0"
+
+[scripts]
+server = ["server.lua"]
+"#,
+        &[(
+            "server.lua",
+            "function early_inv()\n\
+                 if GetResourceState('inv-neq') ~= 'missing' then return end\n\
+                 exports['inv-neq']:AfterPresentReturn()\n\
+             end\n\
+             function repeat_leak()\n\
+                 repeat\n\
+                     if not Config.X then return end\n\
+                 until true\n\
+             end\n\
+             exports['after-repeat']:Unguarded()\n",
+        )],
+    );
+
+    let strict_report = run_conflicts_check(&root.join("neq-strict"), Some(&root))
+        .expect("neq-strict conflict check");
+    let strict_errors: BTreeSet<&str> = strict_report
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == ConflictSeverity::Error && d.kind == ConflictKind::MissingExport)
+        .map(|d| d.identifier.as_str())
+        .collect();
+    assert!(
+        strict_errors.contains("inv-neq:AfterPresentReturn"),
+        "expected inverted ~= 'missing' early return to stay ERROR: {strict_errors:?}"
+    );
+    assert!(
+        strict_errors.contains("after-repeat:Unguarded"),
+        "expected repeat-block guard not to leak to file scope: {strict_errors:?}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

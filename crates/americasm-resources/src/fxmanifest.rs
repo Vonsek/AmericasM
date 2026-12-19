@@ -881,15 +881,12 @@ fn is_stream_folder_game_asset(path: &str) -> bool {
 /// files outside web UI folders) must not be classified as `nui.files` (`FileKind::NuiFile`).
 fn is_non_nui_resource_file(path: &str, ui_page: Option<&str>, loadscreen: Option<&str>) -> bool {
     let lower = path.to_ascii_lowercase();
-    let ext = lower
-        .rsplit_once('.')
-        .map(|(_, e)| e)
-        .unwrap_or_default();
+    let ext = lower_ext(path);
     if ext == "lua" || is_game_file(path) {
         return true;
     }
     const DATA_EXTENSIONS: &[&str] = &["json", "xml", "txt", "cfg", "yml", "yaml", "toml", "sql"];
-    if !DATA_EXTENSIONS.contains(&ext) {
+    if !DATA_EXTENSIONS.contains(&ext.as_str()) {
         return false;
     }
     const WEB_PREFIXES: &[&str] = &["html/", "ui/", "nui/", "web/"];

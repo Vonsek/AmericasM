@@ -2468,7 +2468,10 @@ enum LuaBlock {
         config_guarded: bool,
         guarded_resources: BTreeSet<String>,
     },
-    Repeat,
+    Repeat {
+        config_guarded: bool,
+        guarded_resources: BTreeSet<String>,
+    },
     If {
         active_config: bool,
         active_resources: BTreeSet<String>,
@@ -2623,26 +2626,27 @@ fn classify_lua_guard_condition(cond: &[Token]) -> CondGuard {
             let after = i + 4;
             let mut is_positive = !neg_before;
             let mut is_negative = neg_before;
-            if is_neq_op(cond, after) {
-                is_positive = false;
-                is_negative = true;
-            } else if is_eq_op(cond, after)
-                && let Some(Token {
-                    kind: TokKind::Str(state),
-                    ..
-                }) = cond.get(after + 2)
+            if let Some(Token {
+                kind: TokKind::Str(state),
+                ..
+            }) = cond.get(after + 2)
+                && (is_eq_op(cond, after) || is_neq_op(cond, after))
             {
+                let effective_neg = neg_before ^ is_neq_op(cond, after);
                 match state.as_str() {
                     "started" | "starting" => {
-                        is_positive = !neg_before;
-                        is_negative = neg_before;
+                        is_positive = !effective_neg;
+                        is_negative = effective_neg;
                     }
                     "missing" | "stopped" | "uninitialized" | "unknown" => {
-                        is_positive = neg_before;
-                        is_negative = !neg_before;
+                        is_positive = effective_neg;
+                        is_negative = !effective_neg;
                     }
                     _ => {}
                 }
+            } else if is_neq_op(cond, after) {
+                is_positive = neg_before;
+                is_negative = !neg_before;
             }
             if is_positive {
                 out.positive_resources.insert(res_name.clone());
@@ -2687,12 +2691,18 @@ fn classify_lua_guard_condition(cond: &[Token]) -> CondGuard {
                     _ => break,
                 }
             }
-            let neg_after = is_neq_op(cond, end)
-                || (is_eq_op(cond, end)
+            let neg_after = if is_neq_op(cond, end) {
+                !matches!(
+                    cond.get(end + 2).map(|t| &t.kind),
+                    Some(TokKind::Ident(v)) if v == "false" || v == "nil"
+                )
+            } else {
+                is_eq_op(cond, end)
                     && matches!(
                         cond.get(end + 2).map(|t| &t.kind),
                         Some(TokKind::Ident(v)) if v == "false" || v == "nil"
-                    ));
+                    )
+            };
             let negated = neg_before ^ neg_after;
             if negated {
                 out.negative_config = true;
@@ -2827,6 +2837,10 @@ fn compute_export_guard_contexts(
                         LuaBlock::Scope {
                             config_guarded,
                             guarded_resources,
+                        }
+                        | LuaBlock::Repeat {
+                            config_guarded,
+                            guarded_resources,
                         } => {
                             ctx.config_guarded |= *config_guarded;
                             ctx.guarded_resources.extend(guarded_resources.iter().cloned());
@@ -2842,7 +2856,6 @@ fn compute_export_guard_contexts(
                             ctx.guarded_resources.extend(active_resources.iter().cloned());
                             ctx.guarded_resources.extend(tail_resources.iter().cloned());
                         }
-                        LuaBlock::Repeat => {}
                     }
                 }
                 let sc = short_circuit_guard_before(tokens, idx);
@@ -2855,10 +2868,13 @@ fn compute_export_guard_contexts(
                     config_guarded: false,
                     guarded_resources: BTreeSet::new(),
                 }),
-                "repeat" => blocks.push(LuaBlock::Repeat),
+                "repeat" => blocks.push(LuaBlock::Repeat {
+                    config_guarded: false,
+                    guarded_resources: BTreeSet::new(),
+                }),
                 "until" => {
                     while let Some(popped) = blocks.pop() {
-                        if matches!(popped, LuaBlock::Repeat) {
+                        if matches!(popped, LuaBlock::Repeat { .. }) {
                             break;
                         }
                     }
@@ -2925,10 +2941,16 @@ fn compute_export_guard_contexts(
                         && (else_config || !else_resources.is_empty())
                     {
                         match blocks.last_mut() {
-                            Some(LuaBlock::Scope {
-                                config_guarded,
-                                guarded_resources,
-                            }) => {
+                            Some(
+                                LuaBlock::Scope {
+                                    config_guarded,
+                                    guarded_resources,
+                                }
+                                | LuaBlock::Repeat {
+                                    config_guarded,
+                                    guarded_resources,
+                                },
+                            ) => {
                                 *config_guarded |= else_config;
                                 guarded_resources.extend(else_resources);
                             }
@@ -2940,7 +2962,7 @@ fn compute_export_guard_contexts(
                                 *tail_config |= else_config;
                                 tail_resources.extend(else_resources);
                             }
-                            Some(LuaBlock::Repeat) | None => {
+                            None => {
                                 file_config |= else_config;
                                 file_resources.extend(else_resources);
                             }
