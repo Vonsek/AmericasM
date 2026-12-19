@@ -7038,6 +7038,15 @@ impl Server {
     }
 
     fn handle_admin_api_request(&mut self, req: AdminApiRequest) -> (u16, String) {
+        // A roster refresh and a later POST are separate requests. Check
+        // the intended account here, on the same thread as the mutation.
+        if let AdminApiRequest::Warn { player_id, expected_identity_id: Some(expected), .. }
+            | AdminApiRequest::Kick { player_id, expected_identity_id: Some(expected), .. }
+            | AdminApiRequest::Ban { player_id, expected_identity_id: Some(expected), .. } = &req
+            && self.clients.get(player_id).map(|c| c.identity_id.as_str()) != Some(expected.as_str())
+        {
+            return (409, r#"{"ok":false,"error":"stale_target"}"#.to_owned());
+        }
         match req {
             AdminApiRequest::Status => {
                 let s = self.stats();
@@ -7456,8 +7465,9 @@ impl Server {
                 player_id,
                 actor,
                 reason,
+                ..
             } => self.warn_player(player_id, &actor, &reason),
-            AdminApiRequest::Kick { player_id, reason, actor } => {
+            AdminApiRequest::Kick { player_id, reason, actor, .. } => {
                 if self.kick_by(player_id, &reason, &actor) {
                     self.audit_log
                         .record("admin_http", "kick", format!("#{player_id}"), &reason);
@@ -7474,6 +7484,7 @@ impl Server {
                 player_id,
                 reason,
                 minutes,
+                ..
             } => {
                 let duration = minutes.map(|m| Duration::from_secs(u64::from(m) * 60));
                 if self.ban_by(player_id, &reason, duration, &actor) {
@@ -10071,6 +10082,7 @@ impl Server {
                 player_id,
                 reason,
                 minutes,
+                ..
             } => {
                 let duration = minutes.map(|m| Duration::from_secs(u64::from(m) * 60));
                 if self.ban_player(player_id, &reason, duration) {

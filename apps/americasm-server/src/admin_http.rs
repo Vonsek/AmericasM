@@ -358,17 +358,20 @@ pub enum AdminApiRequest {
         patch: WhitelistPatch,
     },
     Warn {
+        expected_identity_id: Option<String>,
         player_id: PlayerId,
         actor: String,
         reason: String,
     },
     Kick {
+        expected_identity_id: Option<String>,
         actor: String,
         player_id: PlayerId,
         reason: String,
     },
     /// `minutes` set: the ban ends by itself after that time.
     Ban {
+        expected_identity_id: Option<String>,
         actor: String,
         player_id: PlayerId,
         reason: String,
@@ -1412,6 +1415,19 @@ impl AdminHttpServer {
             return build_json_response(status, &resp_body);
         }
 
+        let expected_identity_id = if method == "POST"
+            && matches!(path, "/v1/warn" | "/v1/kick" | "/v1/ban")
+        {
+            let Ok(body) = serde_json::from_str::<serde_json::Value>(body_str) else {
+                return build_json_response(400, r#"{"error":"invalid moderation request"}"#);
+            };
+            match moderation_identity(&body) {
+                Ok(id) => id,
+                Err(msg) => return build_json_response(400, &encode_error_json(msg)),
+            }
+        } else {
+            None
+        };
         let req = match (method, path) {
             ("GET", "/metrics") => AdminApiRequest::Metrics,
             ("GET", "/v1/status") => AdminApiRequest::Status,
@@ -1596,7 +1612,7 @@ impl AdminHttpServer {
                     return build_json_response(400, &format!(r#"{{"error":"{msg}"}}"#));
                 }
             },
-            ("POST", "/v1/warn") => match parse_warning(body_str) {
+            ("POST", "/v1/warn") => match parse_warning(body_str, expected_identity_id) {
                 Ok(warning) => warning,
                 Err(msg) => return build_json_response(400, &format!(r#"{{"error":"{msg}"}}"#)),
             },
@@ -1612,6 +1628,7 @@ impl AdminHttpServer {
                         Err(_) => return build_json_response(400, r#"{"error":"invalid actor"}"#),
                     },
                     player_id: PlayerId(pid),
+                    expected_identity_id,
                     reason,
                 }
             }
@@ -1641,6 +1658,7 @@ impl AdminHttpServer {
                         Err(_) => return build_json_response(400, r#"{"error":"invalid actor"}"#),
                     },
                     player_id: PlayerId(pid),
+                    expected_identity_id,
                     reason,
                     minutes,
                 }
@@ -2658,7 +2676,10 @@ impl AdminHttpServer {
                     return Some((400, encode_error_json("missing valid target")));
                 };
                 let reason = parse_json_str(body_str, "reason").unwrap_or_default();
-                let params = parse_flat_json_params(body_str);
+                let params = match checked_approval_params(&action, body_str) {
+                    Ok(params) => params,
+                    Err(message) => return Some((400, encode_error_json(message))),
+                };
                 if action == SensitiveAction::ModifyAdminAccount
                     && params.keys().any(|k| is_sensitive_param_key(k))
                 {
@@ -2815,7 +2836,10 @@ impl AdminHttpServer {
                 let next_reason = parse_json_str(body_str, "reason")
                     .unwrap_or_else(|| existing.spec.reason.clone());
                 let next_params = if extract_top_level_json_object(body_str, "params").is_some() {
-                    parse_flat_json_params(body_str)
+                    match checked_approval_params(&existing.spec.action, body_str) {
+                        Ok(params) => params,
+                        Err(message) => return Some((400, encode_error_json(message))),
+                    }
                 } else {
                     existing.spec.params.clone()
                 };
@@ -3288,6 +3312,7 @@ where
             run_req(
                 AdminApiRequest::Ban {
                     actor: actor.canonical_id.clone(),
+                    expected_identity_id: spec.params.get("expected_identity_id").cloned(),
                     player_id,
                     reason,
                     minutes: None,
@@ -3323,6 +3348,7 @@ where
             run_req(
                 AdminApiRequest::Kick {
                     actor: actor.canonical_id.clone(),
+                    expected_identity_id: spec.params.get("expected_identity_id").cloned(),
                     player_id,
                     reason,
                 },
@@ -3579,6 +3605,23 @@ fn temp_perm_err_status(err: &TempPermError) -> u16 {
         | TempPermError::CapacityExceeded => 409,
         _ => 400,
     }
+}
+
+// The flat parameter decoder also accepts numbers and limits the number
+// of keys. Never stringify or drop a supplied moderation target.
+fn checked_approval_params(
+    action: &SensitiveAction,
+    body: &str,
+) -> Result<BTreeMap<String, String>, &'static str> {
+    let params = parse_flat_json_params(body);
+    if matches!(action, SensitiveAction::PermanentBan | SensitiveAction::MassKick) {
+        let json = serde_json::from_str::<serde_json::Value>(body)
+            .map_err(|_| "invalid moderation proposal")?;
+        if moderation_identity(&json["params"])?.as_ref() != params.get("expected_identity_id") {
+            return Err("invalid expected_identity_id");
+        }
+    }
+    Ok(params)
 }
 
 fn parse_flat_json_params(body_str: &str) -> BTreeMap<String, String> {
@@ -3876,12 +3919,16 @@ fn sensitive_action_for_request(
     match req {
         AdminApiRequest::Ban {
             player_id,
+            expected_identity_id,
             minutes,
             ..
         } if minutes.is_none()
             || minutes.is_some_and(|m| u64::from(m) >= LONG_BAN_APPROVAL_THRESHOLD_MINUTES) =>
         {
             params.insert("player_id".to_owned(), player_id.raw().to_string());
+            if let Some(expected) = expected_identity_id {
+                params.insert("expected_identity_id".to_owned(), expected.clone());
+            }
             if let Some(m) = minutes {
                 params.insert("minutes".to_owned(), m.to_string());
             }
@@ -4863,7 +4910,21 @@ fn staff_actor(body: &str) -> Result<String, &'static str> {
     Ok(actor)
 }
 
-fn parse_warning(body: &str) -> Result<AdminApiRequest, &'static str> {
+fn moderation_identity(body: &serde_json::Value) -> Result<Option<String>, &'static str> {
+    let Some(value) = body.get("expected_identity_id") else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 256 && s.trim() == *s && !s.chars().any(char::is_control))
+        .map(|s| Some(s.to_owned()))
+        .ok_or("invalid expected_identity_id")
+}
+
+fn parse_warning(
+    body: &str,
+    expected_identity_id: Option<String>,
+) -> Result<AdminApiRequest, &'static str> {
     let target = find_json_field_value(body, "player_id").ok_or("missing player_id")?;
     let digits = target.bytes().take_while(u8::is_ascii_digit).count();
     if !target[digits..].trim_start().starts_with([',', '}']) {
@@ -4882,6 +4943,7 @@ fn parse_warning(body: &str) -> Result<AdminApiRequest, &'static str> {
     let actor = staff_actor(body)?;
     Ok(AdminApiRequest::Warn {
         player_id: PlayerId(player_id),
+        expected_identity_id,
         actor,
         reason: reason.to_owned(),
     })
@@ -6084,7 +6146,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     if (!text || /[\u0000-\u001f\u007f-\u009f]/.test(text) || new TextEncoder().encode(text).length > 256) {
       throw new Error("Enter a single-line reason of 1–256 UTF-8 bytes.");
     }
-    const body = {player_id: target.id, reason: text};
+    const body = {player_id: target.id, expected_identity_id: target.identity_id, reason: text};
     if (action === "ban" && !permanent) {
       if (!Number.isInteger(minutes) || minutes < 1 || minutes > 525600) {
         throw new Error("Ban duration must be from 1 to 525600 minutes.");
@@ -6931,6 +6993,9 @@ mod tests {
             r#"{"player_id":7,"reason":"  "}"#,
             r#"{"player_id":7,"reason":"line\nbreak"}"#,
             r#"{"player_id":7,"actor":"bad name","reason":"Hello"}"#,
+            r#"{"player_id":7,"reason":"Hello","expected_identity_id":""}"#,
+            r#"{"player_id":7,"reason":"Hello","expected_identity_id":null}"#,
+            r#"{"player_id":7,"reason":"Hello","expected_identity_id":4}"#,
         ] {
             let response = dispatch("test-admin", invalid);
             assert!(response.starts_with("HTTP/1.1 400"), "{response}");
@@ -6940,6 +7005,7 @@ mod tests {
             actions[0],
             super::AdminApiRequest::Warn {
                 player_id: super::PlayerId(7),
+                expected_identity_id: None,
                 actor: "moderator_1".to_owned(),
                 reason: "Mind the queue".to_owned(),
             }

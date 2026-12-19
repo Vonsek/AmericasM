@@ -23,9 +23,9 @@ test('requires a valid identity and an exact, bounded reason and duration', () =
   assert.throws(() => moderationBody(target, 'ban', 'Reason', 0, false));
   assert.throws(() => moderationBody(target, 'ban', 'Reason', 525601, false));
   assert.throws(() => moderationBody(target, 'other', 'Reason', 60, false));
-  assert.equal(JSON.stringify(moderationBody(target, 'ban', ' Reason ', 60, false)), '{"player_id":12,"reason":"Reason","minutes":60}');
-  assert.equal(JSON.stringify(moderationBody(target, 'ban', 'Reason', 60, true)), '{"player_id":12,"reason":"Reason"}');
-  assert.equal(JSON.stringify(moderationBody(target, 'warn', 'Reason', 60, false)), '{"player_id":12,"reason":"Reason"}');
+  assert.equal(JSON.stringify(moderationBody(target, 'ban', ' Reason ', 60, false)), '{"player_id":12,"expected_identity_id":"identity-a","reason":"Reason","minutes":60}');
+  assert.equal(JSON.stringify(moderationBody(target, 'ban', 'Reason', 60, true)), '{"player_id":12,"expected_identity_id":"identity-a","reason":"Reason"}');
+  assert.equal(JSON.stringify(moderationBody(target, 'warn', 'Reason', 60, false)), '{"player_id":12,"expected_identity_id":"identity-a","reason":"Reason"}');
 });
 test('does not send a write when confirmation is cancelled or target is stale', async () => {
   const { executeModeration } = helpers();
