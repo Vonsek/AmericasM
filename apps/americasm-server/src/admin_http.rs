@@ -5884,7 +5884,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   }
 
   function benchmarkReport(data) {
-    if (!data || data.schema !== "americasm.loadtest.qualification/1" || !Array.isArray(data.stages)) {
+    if (!data || typeof data !== "object" || Array.isArray(data) || data.schema !== "americasm.loadtest.qualification/1" || !Array.isArray(data.stages)) {
       throw new Error("Expected a version 1 benchmark qualification report.");
     }
     function count(value) {
@@ -5896,7 +5896,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       return value === "Not measured" ? value : value + " (" + samples + (samples === 1 ? " sample)" : " samples)");
     }
     const rows = data.stages.map(function (stage) {
-      if (!stage || typeof stage.stage !== "string" || !/^[A-Za-z0-9_-]+$/.test(stage.stage)) {
+      if (!stage || typeof stage !== "object" || Array.isArray(stage) || typeof stage.stage !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(stage.stage)) {
         throw new Error("Invalid stage in benchmark report.");
       }
       return [stage.stage, count(stage.requested_players),
@@ -5913,8 +5913,11 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     };
   }
   function benchmarkMetric(value, unit) {
-    return typeof value === "number" && Number.isFinite(value) && value >= 0
-      ? String(Number(value.toPrecision(6))) + unit : "Not measured";
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > Number.MAX_SAFE_INTEGER) {
+      return "Not measured";
+    }
+    const normalized = value === 0 ? 0 : Number(value.toPrecision(6));
+    return String(normalized) + unit;
   }
   function wireBenchmarkReport() {
     const input = el("benchmark-report-file");
@@ -5927,7 +5930,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       results.classList.add("hidden");
       body.replaceChildren();
       status.textContent = "No report loaded.";
-      const file = input.files[0];
+      const file = input.files && input.files[0];
       if (!file) { return; }
       if (file.size > 2 * 1024 * 1024) {
         status.textContent = "Benchmark report exceeds 2 MiB.";
@@ -7950,5 +7953,7 @@ mod tests {
         // Preserve strict CSP & Flat Design #2 invariants.
         assert!(!BUILTIN_PANEL_JS.contains("innerHTML"));
         assert!(!BUILTIN_PANEL_JS.to_ascii_lowercase().contains("gradient("));
+        assert!(!BUILTIN_PANEL_CSS.to_ascii_lowercase().contains("gradient("));
+        assert!(!BUILTIN_PANEL_CSS.to_ascii_lowercase().contains("box-shadow"));
     }
 }

@@ -94,4 +94,47 @@ test('file selection renders only the current read and hides stale results after
   input.files = [{size: 2 * 1024 * 1024 + 1, text: () => assert.fail('oversize file read')}];
   await input.change();
   assert.match(status.textContent, /exceeds/);
+  input.files = undefined;
+  await input.change();
+  assert.equal(status.textContent, 'No report loaded.');
+});
+
+test('panel rejects array root/stages, huge unsafe metrics, and enforces flat UI without gradients or box-shadow', () => {
+  const { benchmarkReport, benchmarkMetric } = helpers();
+  const arrRoot = [];
+  arrRoot.schema = 'americasm.loadtest.qualification/1';
+  arrRoot.stages = [];
+  assert.throws(() => benchmarkReport(arrRoot));
+  const arrStage = [];
+  arrStage.stage = 'p0064';
+  assert.throws(() => benchmarkReport({ ...fixture, stages: [arrStage] }));
+  assert.equal(benchmarkMetric(Number.MAX_SAFE_INTEGER + 1, ' ms'), 'Not measured');
+  assert.equal(benchmarkMetric(-0, ' ms'), '0 ms');
+  const css = source.split('pub const BUILTIN_PANEL_CSS: &str = r#"')[1].split('"#;')[0];
+  const html = source.split('pub const BUILTIN_PANEL_HTML: &str = r#"')[1].split('"#;')[0];
+  for (const part of [css, html, js]) {
+    assert.doesNotMatch(part, /gradient\(|box-shadow/i);
+  }
+  const benchReport = benchmarkReport({
+    schema: 'americasm.loadtest.qualification/1',
+    configured_player_cap: null,
+    largest_qualified_simulated_stage: null,
+    longest_observed_crash_free_hours: null,
+    recorded_git_sha: null,
+    stages: [{
+      stage: 'p0064',
+      requested_players: 64,
+      observed_crash_free_hours: null,
+      tick_p99_ms_max: 2.0938,
+      tick_samples: 2,
+      rtt_p95_ms: null,
+      rtt_samples: null,
+      added_rtt_p95_ms: null,
+      added_rtt_samples: null,
+      qualified_simulated_stage: false
+    }]
+  });
+  assert.deepEqual(Array.from(benchReport.summary), ['Not measured', 'Not measured', 'Not measured']);
+  assert.equal(benchReport.revision, 'Not recorded');
+  assert.deepEqual(Array.from(benchReport.rows[0]), ['p0064', '64', 'Not qualified', 'Not measured', '2.0938 ms (2 samples)', 'Not measured', 'Not measured']);
 });
