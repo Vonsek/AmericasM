@@ -528,12 +528,12 @@ local function processPurchase(playerId, itemId, rawQty)
             committed = false,
         }
         pendingStyling[pid] = order
-        SetStateBag(
-            "player:" .. tostring(pid),
-            "shop:styling_paid",
-            tostring(zone.id) .. ":" .. tostring(item.kind) .. ":" .. tostring(totalCost),
-            false
-        )
+        -- `<zone>:<kind>:<price>:<slot>`: the server only lets the paid slot change.
+        local paidToken = tostring(zone.id) .. ":" .. tostring(item.kind) .. ":" .. tostring(totalCost)
+        if type(item.slot) == "string" and item.slot ~= "" and string.find(item.slot, ":", 1, true) == nil then
+            paidToken = paidToken .. ":" .. item.slot
+        end
+        SetStateBag("player:" .. tostring(pid), "shop:styling_paid", paidToken, false)
         TriggerClientEvent("cta:shops:purchaseResult", pid, {
             ok = true,
             pending = true,

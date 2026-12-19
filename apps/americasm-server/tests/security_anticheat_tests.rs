@@ -1610,6 +1610,118 @@ fn sec_high_02_raw_shop_appearance_without_paid_order_is_rejected_when_shops_act
 }
 
 #[test]
+fn paid_styling_may_only_change_the_paid_slot_and_is_not_charged_otherwise() {
+    const BARBER_POS: [f32; 3] = [-815.0, -184.0, 37.5];
+    let mut cfg = ServerConfig {
+        enable_anticheat: false,
+        resources_dir: bundled_resources_dir(),
+        ensured_resources: vec![
+            "americasm-lib".to_owned(),
+            "americasm-economy".to_owned(),
+            "americasm-shops".to_owned(),
+        ],
+        lua_sandbox: roomy_sandbox(),
+        ..ServerConfig::default()
+    };
+    cfg.shop_zones.push(americasm_proto::ShopZone {
+        id: "midtown_barber_1".to_owned(),
+        kind: americasm_proto::ShopKind::Barber,
+        name: "Midtown Barber".to_owned(),
+        pos: BARBER_POS,
+        radius: 12.0,
+    });
+    let mut sim = TestSim::new(cfg);
+    let cash_of = |server: &Server, pid: PlayerId| -> i64 {
+        let Some(BagValue::Str(json)) = server
+            .state_bags()
+            .get(BagTarget::Player(pid), americasm_server::ECONOMY_BAG_KEY)
+        else {
+            panic!("expected economy:balance state bag");
+        };
+        let rest = json.split("\"cash\":").nth(1).expect("cash field");
+        let digits: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        digits.parse::<i64>().expect("parse cash int")
+    };
+    // A locked character at the barber with $500, who orders `item` through the real shop.
+    let customer = |sim: &mut TestSim, name: &str, item: &str| -> (usize, PlayerId) {
+        let idx = sim.join(name);
+        let pid = sim.id(idx);
+        let _ = sim.clients[idx].send_character_create(&americasm_proto::CharacterCreateRequest {
+            appearance: americasm_proto::CharacterAppearance {
+                first_name: "Barber".to_owned(),
+                last_name: "Customer".to_owned(),
+                ped_model: 0x682F_7549_0EDA_43FB,
+                top_drawable: 3,
+                ..americasm_proto::CharacterAppearance::default()
+            },
+        });
+        sim.send_pos(idx, BARBER_POS);
+        sim.pump(Duration::from_millis(120));
+        let give = americasm_server::ServerCommand::parse(&format!("givecash {} 500", pid.raw()))
+            .unwrap()
+            .unwrap();
+        let _ = sim.server.execute_command(give);
+        sim.pump(Duration::from_millis(150));
+        let buy = encode_script_args(&[ScriptValue::Str(item.to_owned()), ScriptValue::Int(1)])
+            .unwrap();
+        let _ = sim.clients[idx].send_net_event("cta:shops:buy", &buy);
+        sim.pump(Duration::from_millis(200));
+        (idx, pid)
+    };
+    let send = |sim: &mut TestSim, idx: usize, req: &ShopAppearanceRequest| {
+        sim.world_events[idx].clear();
+        let _ = sim.clients[idx].send_shop_appearance(req);
+        sim.pump(Duration::from_millis(150));
+        sim.world_events[idx]
+            .iter()
+            .find_map(|e| match e {
+                WorldSyncEvent::CharacterResult(a) => Some(a.clone()),
+                _ => None,
+            })
+            .expect("server must answer ShopAppearance")
+    };
+
+    // A beard purchase that changes only the beard is taken and charged.
+    let (beard_idx, beard_pid) = customer(&mut sim, "BeardBuyer", "barber_beard");
+    let before = cash_of(&sim.server, beard_pid);
+    let mut beard = ShopAppearanceRequest::barber("midtown_barber_1");
+    beard.beard_style = Some(5);
+    let ack = send(&mut sim, beard_idx, &beard);
+    assert!(ack.accepted, "beard purchase: {ack:?}");
+    assert_eq!(ack.appearance.as_ref().map(|a| a.beard_style), Some(5));
+    assert_eq!(cash_of(&sim.server, beard_pid), before - 45);
+
+    // A haircut that also changes the top is refused before anything is charged.
+    let (hair_idx, hair_pid) = customer(&mut sim, "HairBuyer", "barber_fade");
+    let before = cash_of(&sim.server, hair_pid);
+    let mut hair_and_top = ShopAppearanceRequest::barber("midtown_barber_1");
+    hair_and_top.hair_style = Some(9);
+    hair_and_top.top_drawable = Some(40);
+    let ack = send(&mut sim, hair_idx, &hair_and_top);
+    assert!(!ack.accepted, "hair + top must be refused: {ack:?}");
+    assert!(ack.reason.contains("top"), "{}", ack.reason);
+    let app = ack.appearance.expect("appearance");
+    assert_eq!((app.hair_style, app.top_drawable), (0, 3), "nothing applied");
+    assert_eq!(cash_of(&sim.server, hair_pid), before, "not charged");
+    // A haircut that also changes the beard is refused the same way.
+    let mut hair_and_beard = ShopAppearanceRequest::barber("midtown_barber_1");
+    hair_and_beard.hair_style = Some(9);
+    hair_and_beard.beard_style = Some(2);
+    let ack = send(&mut sim, hair_idx, &hair_and_beard);
+    assert!(!ack.accepted && ack.reason.contains("beard"), "{ack:?}");
+    assert_eq!(cash_of(&sim.server, hair_pid), before, "not charged");
+    // The same order with only the haircut still goes through, charged once.
+    let mut hair = ShopAppearanceRequest::barber("midtown_barber_1");
+    hair.hair_style = Some(9);
+    let ack = send(&mut sim, hair_idx, &hair);
+    assert!(ack.accepted, "haircut: {ack:?}");
+    assert_eq!(cash_of(&sim.server, hair_pid), before - 60);
+}
+
+#[test]
 fn sec_high_03_lethal_pvp_hit_in_flight_non_dead_packet_does_not_false_kick_godmode() {
     let mut sim = TestSim::new(ServerConfig {
         enable_anticheat: true,

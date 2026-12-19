@@ -8066,9 +8066,12 @@ impl Server {
         let Some(identity_id) = self.clients.get(&target_id).map(|c| c.identity_id.clone()) else {
             return;
         };
-        let res = self
-            .character_store
-            .apply_script_appearance(identity_id.as_str(), patch);
+        let resource_mgr = &self.resource_mgr;
+        let res = self.character_store.apply_script_appearance(
+            identity_id.as_str(),
+            patch,
+            &|m| resource_mgr.is_streamed_model(m),
+        );
         let Some(app) = res.appearance.clone().filter(|_| res.accepted) else {
             tracing::info!(player = %target_id, reason = %res.reason, "script appearance change refused");
             return;
@@ -12308,7 +12311,11 @@ impl Server {
         // refused at join and can still be picked in the Creator. A refused model becomes 0
         // (no model yet), the same as a client that sent none.
         let hello_ped_model = if ped_model != 0
-            && let Some(reason) = self.character_model_refusal(player_id, ped_model)
+            && let Some(reason) = self.character_model_refusal(
+                player_id,
+                ped_model,
+                persisted_char.as_ref().map(|a| a.ped_model),
+            )
         {
             tracing::warn!(
                 security_event = "hello_model_refused",
@@ -14506,7 +14513,12 @@ impl Server {
                 // Same model policy as character creation: a refused model is neither stored
                 // nor broadcast, so the player keeps the current model. Server scripts change
                 // models through `apply_script_appearance`, not through this message.
-                if let Some(reason) = self.character_model_refusal(client_id, ped_model) {
+                let saved_model = self
+                    .character_store
+                    .get(identity_id.as_str())
+                    .map(|rec| rec.appearance.ped_model);
+                if let Some(reason) = self.character_model_refusal(client_id, ped_model, saved_model)
+                {
                     tracing::warn!(
                         security_event = "set_model_refused",
                         %client_id,
@@ -15424,7 +15436,15 @@ impl Server {
                     self.apply_client_strike_action(client_id, "character create flood", action);
                     return;
                 }
-                let res = match self.character_model_refusal(client_id, req.appearance.ped_model) {
+                let saved_model = self
+                    .character_store
+                    .get(identity_id.as_str())
+                    .map(|rec| rec.appearance.ped_model);
+                let res = match self.character_model_refusal(
+                    client_id,
+                    req.appearance.ped_model,
+                    saved_model,
+                ) {
                     Some(reason) => CharacterResult {
                         accepted: false,
                         locked: false,
@@ -15542,19 +15562,46 @@ impl Server {
                         americasm_proto::ShopKind::Barber => "barber",
                     }
                 );
-                let authorized_price: Option<i64> = if !shops_enabled {
-                    Some(0)
+                // The token is `<shop>:<kind>:<price>`, with `:<slot>` (the item's slot) when
+                // the shop names one.
+                let (authorized_price, paid_slot): (Option<i64>, Option<String>) =
+                    if !shops_enabled {
+                        (Some(0), None)
+                    } else {
+                        match self
+                            .state_bags
+                            .get(BagTarget::Player(client_id), "shop:styling_paid")
+                        {
+                            Some(BagValue::Str(token)) => {
+                                match token.strip_prefix(&expected_prefix) {
+                                    Some(rest) => {
+                                        let (price, slot) = match rest.split_once(':') {
+                                            Some((p, s)) => (p, Some(s.to_owned())),
+                                            None => (rest, None),
+                                        };
+                                        (price.parse::<i64>().ok().filter(|&p| p >= 0), slot)
+                                    }
+                                    None => (None, None),
+                                }
+                            }
+                            _ => (None, None),
+                        }
+                    };
+                // A paid styling change may only touch what was paid for (a haircut does not
+                // also change the top): checked before anything is charged.
+                let outside_paid_slot = if shops_enabled && authorized_price.is_some() {
+                    self.character_store
+                        .get(identity_id.as_str())
+                        .and_then(|rec| {
+                            crate::character_store::styling_change_outside_paid_slot(
+                                &rec.appearance,
+                                &req,
+                                req.kind,
+                                paid_slot.as_deref(),
+                            )
+                        })
                 } else {
-                    match self
-                        .state_bags
-                        .get(BagTarget::Player(client_id), "shop:styling_paid")
-                    {
-                        Some(BagValue::Str(token)) => token
-                            .strip_prefix(&expected_prefix)
-                            .and_then(|p| p.parse::<i64>().ok())
-                            .filter(|&p| p >= 0),
-                        _ => None,
-                    }
+                    None
                 };
                 let mut settled_payment: Option<(&'static str, i64, i64)> = None;
                 let res = if !has_state {
@@ -15564,6 +15611,21 @@ impl Server {
                         locked: existing.is_some_and(|r| r.locked),
                         appearance: existing.map(|r| r.appearance.clone()),
                         reason: "player position not yet synchronized".to_owned(),
+                    }
+                } else if let Some(field) = outside_paid_slot {
+                    let existing = self.character_store.get(identity_id.as_str());
+                    CharacterResult {
+                        accepted: false,
+                        locked: existing.is_some_and(|r| r.locked),
+                        appearance: existing.map(|r| r.appearance.clone()),
+                        reason: format!(
+                            "this purchase does not cover a change to your {}; nothing was charged",
+                            match field {
+                                "acc" => "accessories",
+                                "under" => "undershirt",
+                                other => other,
+                            }
+                        ),
                     }
                 } else if let Some(price) = authorized_price {
                     // Atomically debit authoritative funds BEFORE persisting styling to
@@ -21405,14 +21467,31 @@ impl Server {
     }
 
     /// Why `ped_model` may not be this player's new character, or `None` when it may: one of
-    /// the four player bodies, or (with `[characters] game_characters`) a listed game character
-    /// whose group is open or for which the player holds `character.group.<name>`.
-    fn character_model_refusal(&self, client_id: PlayerId, ped_model: u64) -> Option<String> {
+    /// the four player bodies, an add-on model a running resource streams that a server script
+    /// already gave this character (`saved_model`, the saved character's model), or (with
+    /// `[characters] game_characters`) a listed game character whose group is open or for which
+    /// the player holds `character.group.<name>`. A player cannot pick a streamed model
+    /// themselves.
+    fn character_model_refusal(
+        &self,
+        client_id: PlayerId,
+        ped_model: u64,
+        saved_model: Option<u64>,
+    ) -> Option<String> {
         use americasm_proto::ped_catalog::{is_creator_body, ped_model_info};
         if is_creator_body(ped_model) {
             return None;
         }
         let Some(info) = ped_model_info(ped_model) else {
+            if self.resource_mgr.is_streamed_model(ped_model) {
+                if saved_model == Some(ped_model) {
+                    return None;
+                }
+                if !self.config.game_characters {
+                    return Some("this server only allows the player bodies".to_owned());
+                }
+                return Some("that character can only be given by the server".to_owned());
+            }
             return Some("that character is not available on this server".to_owned());
         };
         if !self.config.game_characters {
@@ -26744,6 +26823,101 @@ end)
         assert_eq!(c.ped_model, CREATOR_BODIES[2]);
         assert_eq!(c.latest_state.ped_model, CREATOR_BODIES[2]);
         server.shutdown();
+    }
+
+    #[test]
+    fn set_model_takes_a_streamed_model_only_when_a_script_assigned_it() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm_addon_ped_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let res_dir = root.join("addon-peds");
+        std::fs::create_dir_all(res_dir.join("stream")).unwrap();
+        std::fs::write(
+            res_dir.join("resource.toml"),
+            "[resource]\nname = \"addon-peds\"\nversion = \"1.0.0\"\n[stream]\nassets = [\"stream/my_addon_ped.yft\", \"stream/my_addon_ped.ymt\", \"stream/my_addon_car.yft\"]\n",
+        )
+        .unwrap();
+        std::fs::write(res_dir.join("stream/my_addon_ped.yft"), b"yft").unwrap();
+        std::fs::write(res_dir.join("stream/my_addon_ped.ymt"), b"ymt").unwrap();
+        std::fs::write(res_dir.join("stream/my_addon_car.yft"), b"yft").unwrap();
+        let mut server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            asset_http_bind: None,
+            web_panel_bind: None,
+            enable_anticheat: true,
+            resources_dir: root.clone(),
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        let _ = server.resource_mgr.refresh();
+        server.resource_mgr.start("addon-peds").unwrap();
+        let addon = americasm_proto::weapon_drops::rage9_model_key_u64("my_addon_ped");
+        let car = americasm_proto::weapon_drops::rage9_model_key_u64("my_addon_car");
+        assert!(server.resource_mgr.is_streamed_model(addon));
+        assert!(!server.resource_mgr.is_streamed_model(car), "a .yft without a .ymt is no ped");
+        let body = americasm_proto::ped_catalog::CREATOR_BODIES[0];
+        let (pid, _c1) = review_connect(&mut server);
+        let identity = server.clients.get(&pid).unwrap().identity_id.as_str().to_owned();
+        let mut now = server.started_at + Duration::from_secs(1);
+        let mut set_model = |server: &mut Server, ped_model: u64| {
+            now += Duration::from_secs(1);
+            server.handle_client_reliable(
+                pid,
+                ReliableMsg::SetModel {
+                    player_id: pid,
+                    ped_model,
+                },
+                now,
+            );
+            server.clients.get(&pid).unwrap().ped_model
+        };
+        let saved_as = |server: &mut Server, ped_model: u64| {
+            server.character_store =
+                crate::character_store::CharacterStore::from_records(vec![
+                    crate::character_store::CharacterRecord {
+                        cta_id: identity.clone(),
+                        locked: false,
+                        appearance: americasm_proto::CharacterAppearance {
+                            first_name: "Add".to_owned(),
+                            last_name: "On".to_owned(),
+                            ped_model,
+                            ..americasm_proto::CharacterAppearance::default()
+                        },
+                    },
+                ]);
+        };
+        assert_eq!(set_model(&mut server, 0xdead_beef_cafe_babe), 0, "unknown model refused");
+        // The player cannot pick a streamed model themselves.
+        assert_eq!(set_model(&mut server, addon), 0, "self-selected add-on model refused");
+        assert_eq!(
+            server.character_model_refusal(pid, addon, Some(body)).as_deref(),
+            Some("that character can only be given by the server")
+        );
+        // A server script gave the character the add-on model: the client's echo is taken.
+        saved_as(&mut server, addon);
+        assert_eq!(set_model(&mut server, addon), addon, "script-assigned add-on model taken");
+        // Without game characters, a self-selected add-on model gets the player-bodies refusal.
+        server.config.game_characters = false;
+        saved_as(&mut server, body);
+        assert_eq!(set_model(&mut server, body), body);
+        assert_eq!(set_model(&mut server, addon), body, "refused without game characters");
+        assert_eq!(
+            server.character_model_refusal(pid, addon, Some(body)).as_deref(),
+            Some("this server only allows the player bodies")
+        );
+        assert_eq!(server.character_model_refusal(pid, addon, Some(addon)), None);
+        server.config.game_characters = true;
+        // Once the resource stops, its model is unknown again, even when saved.
+        saved_as(&mut server, addon);
+        assert!(server.resource_mgr.stop("addon-peds").unwrap());
+        assert_eq!(set_model(&mut server, addon), body, "no longer streamed");
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

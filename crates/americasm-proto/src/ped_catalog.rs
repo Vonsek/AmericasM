@@ -126,6 +126,38 @@ pub fn is_playable(key: u64) -> bool {
     is_creator_body(key) || ped_model_info(key).is_some()
 }
 
+/// The ped model keys one resource's streamed files add: a `.yft` model counts as a ped only
+/// when the same resource also streams a `.ymt` (its ped metadata) with the same file name, so a
+/// streamed vehicle or prop is not a model a player can be. Names compare in any case; each key
+/// is the file name without its extension, hashed like every model key.
+pub fn stream_ped_model_keys<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<u64> {
+    let mut yft = Vec::new();
+    let mut ymt = std::collections::HashSet::new();
+    for path in paths {
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let Some((stem, ext)) = name.rsplit_once('.') else {
+            continue;
+        };
+        if stem.is_empty() {
+            continue;
+        }
+        let stem = stem.to_ascii_lowercase();
+        if ext.eq_ignore_ascii_case("yft") {
+            yft.push(stem);
+        } else if ext.eq_ignore_ascii_case("ymt") {
+            ymt.insert(stem);
+        }
+    }
+    let mut keys: Vec<u64> = yft
+        .iter()
+        .filter(|stem| ymt.contains(*stem))
+        .map(|stem| crate::weapon_drops::rage9_model_key_u64(stem))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
 /// The playable model with this key.
 pub fn ped_model_info(key: u64) -> Option<&'static PedModelInfo> {
     let idx = index();
@@ -204,6 +236,23 @@ mod tests {
             assert_eq!(ped_model_position(m.key), Some(i));
         }
         assert!(ped_model_info(0).is_none());
+    }
+
+    #[test]
+    fn streamed_peds_need_a_yft_and_a_ymt_of_the_same_name() {
+        let m = &PED_MODELS[10];
+        let yft = format!("stream/peds/{}.YFT", m.model);
+        let ymt = format!("stream/meta/{}.ymt", m.model);
+        let ydd = format!("stream/peds/{}.ydd", m.model);
+        assert_eq!(
+            stream_ped_model_keys([yft.as_str(), ymt.as_str(), ydd.as_str()]),
+            vec![m.key]
+        );
+        // A streamed vehicle (a .yft with no ped metadata) is not a ped model.
+        assert!(stream_ped_model_keys(["stream/adder.yft", "stream/adder.ytd"]).is_empty());
+        // Drawables or metadata alone add nothing either.
+        assert!(stream_ped_model_keys([ydd.as_str(), ymt.as_str()]).is_empty());
+        assert!(stream_ped_model_keys(["noext", "stream/.yft", "stream/.ymt"]).is_empty());
     }
 
     #[test]

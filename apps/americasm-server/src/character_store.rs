@@ -444,10 +444,12 @@ impl CharacterStore {
 
     /// Applies a server script's appearance change (`SetPlayerAppearance`). Unlike shop edits there
     /// is no zone check: server scripts are trusted. The player must already have a character.
+    /// `is_streamed` says whether a running resource streams a model (an add-on model).
     pub fn apply_script_appearance(
         &mut self,
         cta_id: &str,
         patch: &AppearancePatch,
+        is_streamed: &dyn Fn(u64) -> bool,
     ) -> CharacterResult {
         let key = normalize_id(cta_id);
         let Some(rec) = self.records.get_mut(&key) else {
@@ -458,12 +460,12 @@ impl CharacterStore {
                 reason: "player has no character yet".to_owned(),
             };
         };
-        // A model the game has no playable character for (a misspelt name hashes to one) would
-        // be saved and the player's client could never swap to it: the change is refused.
-        if let Some(v) = patch
-            .ped_model
-            .filter(|m| *m != 0 && !americasm_proto::ped_catalog::is_playable(*m))
-        {
+        // A model that is neither a game character nor streamed by a running resource (a
+        // misspelt name hashes to one) would be saved and the player's client could never swap
+        // to it: the change is refused.
+        if let Some(v) = patch.ped_model.filter(|m| {
+            *m != 0 && !americasm_proto::ped_catalog::is_playable(*m) && !is_streamed(*m)
+        }) {
             return CharacterResult {
                 accepted: false,
                 locked: rec.locked,
@@ -610,6 +612,75 @@ impl CharacterStore {
         out.push_str("\n]\n");
         out
     }
+}
+
+/// The appearance fields (by their `character:appearance` key) a styling purchase of `slot`
+/// (the shop item's slot, from the payment token) may change. With no slot, or one this server
+/// does not know, every field of the shop's kind.
+fn paid_styling_fields(kind: ShopKind, slot: Option<&str>) -> &'static [&'static str] {
+    const BARBER: &[&str] = &["hair", "beard"];
+    const CLOTHING: &[&str] = &["top", "under", "outfit", "pants", "shoes", "acc", "hat", "glasses"];
+    match slot.map(str::trim) {
+        Some("hair") => &["hair"],
+        Some("beard") => &["beard"],
+        Some("top") => &["top", "under", "outfit"],
+        Some("pants") => &["pants"],
+        Some("shoes") => &["shoes"],
+        Some("accessories" | "acc") => &["acc", "hat", "glasses"],
+        _ => match kind {
+            ShopKind::Barber => BARBER,
+            ShopKind::Clothing => CLOTHING,
+        },
+    }
+}
+
+/// The first appearance field (its `character:appearance` key) `req` would change outside what
+/// a styling purchase of `kind`/`slot` pays for, or `None` when the change stays inside it.
+pub fn styling_change_outside_paid_slot(
+    current: &CharacterAppearance,
+    req: &ShopAppearanceRequest,
+    kind: ShopKind,
+    slot: Option<&str>,
+) -> Option<&'static str> {
+    fn differs<T: PartialEq + Copy>(new: Option<T>, old: T) -> bool {
+        new.is_some_and(|v| v != old)
+    }
+    let c = current;
+    let changed = [
+        (
+            "hair",
+            differs(req.hair_style, c.hair_style) || differs(req.hair_color, c.hair_color),
+        ),
+        ("beard", differs(req.beard_style, c.beard_style)),
+        (
+            "top",
+            differs(req.top_drawable, c.top_drawable) || differs(req.top_texture, c.top_texture),
+        ),
+        ("under", differs(req.undershirt, c.undershirt)),
+        ("outfit", differs(req.outfit, c.outfit)),
+        (
+            "pants",
+            differs(req.pants_drawable, c.pants_drawable)
+                || differs(req.pants_texture, c.pants_texture),
+        ),
+        (
+            "shoes",
+            differs(req.shoes_drawable, c.shoes_drawable)
+                || differs(req.shoes_texture, c.shoes_texture),
+        ),
+        (
+            "acc",
+            differs(req.accessories_drawable, c.accessories_drawable)
+                || differs(req.accessories_texture, c.accessories_texture),
+        ),
+        ("hat", differs(req.hat, c.hat)),
+        ("glasses", differs(req.glasses, c.glasses)),
+    ];
+    let paid = paid_styling_fields(kind, slot);
+    changed
+        .into_iter()
+        .find(|(field, changed)| *changed && !paid.contains(field))
+        .map(|(field, _)| field)
 }
 
 fn normalize_id(cta_id: &str) -> String {
@@ -997,7 +1068,7 @@ mod tests {
             top: Some(7),
             ..Default::default()
         };
-        let r = store.apply_script_appearance(cta, &bad);
+        let r = store.apply_script_appearance(cta, &bad, &|_| false);
         assert!(!r.accepted, "an unknown model is refused");
         assert!(r.reason.contains("not a playable"), "{}", r.reason);
         let app = r.appearance.expect("appearance");
@@ -1009,8 +1080,30 @@ mod tests {
             ped_model: Some(other),
             ..Default::default()
         };
-        let r = store.apply_script_appearance(cta, &good);
+        let r = store.apply_script_appearance(cta, &good, &|_| false);
         assert_eq!(r.appearance.expect("appearance").ped_model, other);
+        // An add-on model a running resource streams is taken; another unknown one is not.
+        let addon = americasm_proto::weapon_drops::rage9_model_key_u64("my_addon_ped");
+        let streamed = |m: u64| m == addon;
+        let r = store.apply_script_appearance(
+            cta,
+            &AppearancePatch {
+                ped_model: Some(addon),
+                ..Default::default()
+            },
+            &streamed,
+        );
+        assert!(r.accepted, "{}", r.reason);
+        assert_eq!(r.appearance.expect("appearance").ped_model, addon);
+        let r = store.apply_script_appearance(
+            cta,
+            &AppearancePatch {
+                ped_model: Some(0x5555_6666),
+                ..Default::default()
+            },
+            &streamed,
+        );
+        assert!(!r.accepted, "an unknown hash is still refused");
     }
 
     #[test]
