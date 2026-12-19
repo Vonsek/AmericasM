@@ -19,7 +19,7 @@ use americasm_scripting::blips::{
     self, BLIP_NAME_MAX_BYTES, BlipLook, BlipNameBuilder, clamp_radius, clamp_scale, colour_rgb,
     fivem_sprite_for_style, style_for_fivem_sprite,
 };
-use mlua::{Lua, Table, Value};
+use mlua::{FromLua, Lua, MultiValue, Table, Value};
 
 use crate::{
     BlipOp, BridgeState, LockRecover, MAX_BLIPS_PER_RESOURCE, MAX_PENDING_OPS, parse_lua_hash_u32,
@@ -243,6 +243,38 @@ fn set_colour(blip: &mut ScriptBlip, value: u32) {
     }
 }
 
+/// Reads one coordinate component from a vector/table by field name (`x`/`y`/`z`) or 1-based index.
+fn parse_coord_field(lua: &Lua, t: &Table, name: &str, index: i64) -> mlua::Result<f64> {
+    let val = match t.get::<Value>(name)? {
+        Value::Nil => t.get::<Value>(index)?,
+        v => v,
+    };
+    f64::from_lua(val, lua)
+}
+
+/// Parses either `(table_or_vector3, ...)` or `(x, y, z, ...)` and returns the coords plus remaining args.
+fn parse_coords(
+    lua: &Lua,
+    args: MultiValue,
+) -> mlua::Result<([f32; 3], std::vec::IntoIter<Value>)> {
+    let mut it = args.into_vec().into_iter();
+    let first = it.next().unwrap_or(Value::Nil);
+    let pos = match first {
+        Value::Table(t) => [
+            parse_coord_field(lua, &t, "x", 1)? as f32,
+            parse_coord_field(lua, &t, "y", 2)? as f32,
+            parse_coord_field(lua, &t, "z", 3)? as f32,
+        ],
+        x_val => {
+            let x = f64::from_lua(x_val, lua)?;
+            let y = f64::from_lua(it.next().unwrap_or(Value::Nil), lua)?;
+            let z = f64::from_lua(it.next().unwrap_or(Value::Nil), lua)?;
+            [x as f32, y as f32, z as f32]
+        }
+    };
+    Ok((pos, it))
+}
+
 /// Builds the FiveM-style `vector3` the script expects, or a `{x, y, z}` table without one.
 fn vec3_value(lua: &Lua, p: [f32; 3]) -> mlua::Result<Value> {
     let (x, y, z) = (f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
@@ -263,27 +295,21 @@ pub fn install(lua: &Lua, globals: &Table, res: &Arc<str>, bridge: &Bridge) -> m
         let (res, bridge) = (Arc::clone(res), bridge.clone());
         globals.set(
             "AddBlipForCoord",
-            lua.create_function(
-                move |_,
-                      (x, y, z, label, sprite, colour): (
-                    f64,
-                    f64,
-                    f64,
-                    Option<String>,
-                    Option<Value>,
-                    Option<Value>,
-                )| {
-                    let mut blip = new_blip(&res, [x as f32, y as f32, z as f32]);
-                    blip.label = label.unwrap_or_default();
-                    if let Some(s) = sprite.and_then(parse_lua_hash_u32) {
-                        blip.sprite = style_for_fivem_sprite(s);
-                    }
-                    if let Some(c) = colour.and_then(parse_lua_hash_u32) {
-                        set_colour(&mut blip, c);
-                    }
-                    Ok(i64::from(add(&bridge, &res, blip)))
-                },
-            )?,
+            lua.create_function(move |lua, args: MultiValue| {
+                let (pos, mut rest) = parse_coords(lua, args)?;
+                let label = Option::<String>::from_lua(rest.next().unwrap_or(Value::Nil), lua)?;
+                let sprite = Option::<Value>::from_lua(rest.next().unwrap_or(Value::Nil), lua)?;
+                let colour = Option::<Value>::from_lua(rest.next().unwrap_or(Value::Nil), lua)?;
+                let mut blip = new_blip(&res, pos);
+                blip.label = label.unwrap_or_default();
+                if let Some(s) = sprite.and_then(parse_lua_hash_u32) {
+                    blip.sprite = style_for_fivem_sprite(s);
+                }
+                if let Some(c) = colour.and_then(parse_lua_hash_u32) {
+                    set_colour(&mut blip, c);
+                }
+                Ok(i64::from(add(&bridge, &res, blip)))
+            })?,
         )?;
     }
     {
@@ -321,11 +347,13 @@ pub fn install(lua: &Lua, globals: &Table, res: &Arc<str>, bridge: &Bridge) -> m
         let (res, bridge) = (Arc::clone(res), bridge.clone());
         globals.set(
             "AddBlipForRadius",
-            lua.create_function(move |_, (x, y, z, radius): (f64, f64, f64, f64)| {
+            lua.create_function(move |lua, args: MultiValue| {
+                let (pos, mut rest) = parse_coords(lua, args)?;
+                let radius = f64::from_lua(rest.next().unwrap_or(Value::Nil), lua)?;
                 let Some(radius) = clamp_radius(radius) else {
                     return Ok(0i64);
                 };
-                let mut blip = new_blip(&res, [x as f32, y as f32, z as f32]);
+                let mut blip = new_blip(&res, pos);
                 blip.look.radius = Some(radius);
                 Ok(i64::from(add(&bridge, &res, blip)))
             })?,
@@ -494,8 +522,8 @@ pub fn install(lua: &Lua, globals: &Table, res: &Arc<str>, bridge: &Bridge) -> m
         let (res, bridge) = (Arc::clone(res), bridge.clone());
         globals.set(
             "SetBlipCoords",
-            lua.create_function(move |_, (id, x, y, z): (Value, f64, f64, f64)| {
-                let pos = [x as f32, y as f32, z as f32];
+            lua.create_function(move |lua, (id, args): (Value, MultiValue)| {
+                let (pos, _) = parse_coords(lua, args)?;
                 if !valid_coords(pos) {
                     return Ok(false);
                 }
