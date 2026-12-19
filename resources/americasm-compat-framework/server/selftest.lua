@@ -71,6 +71,8 @@ exports("SelfTest", function(src)
         check(p.Functions.AddItem("water", 2) and p.Functions.GetItemByName("water").amount == 2, "Player.Functions.AddItem")
         check(p.Functions.SetJob("mechanic", 1) and p.PlayerData.job.name == "mechanic", "Player.Functions.SetJob")
         check(p.Functions.SetMetaData("hunger", 80) and p.Functions.GetMetaData("hunger") == 80, "Player.Functions.SetMetaData")
+        check(p.SetMetaData("ishandcuffed", true) and p.GetMetaData("ishandcuffed") == true, "Player.SetMetaData dot call")
+        check(p:SetMetaData("ishandcuffed", false) and p:GetMetaData("ishandcuffed") == false, "Player:SetMetaData colon call")
     end
 
     local qbx_ = exports.qbx_core

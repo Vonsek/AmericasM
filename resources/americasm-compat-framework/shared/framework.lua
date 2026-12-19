@@ -579,6 +579,14 @@ if IS_SERVER then
         function F.Notify(text, kind)
             safeBridge("Notify", src, text, kind or "primary")
         end
+        for name, fn in pairs(F) do
+            p[name] = function(first, ...)
+                if first == p then
+                    return fn(...)
+                end
+                return fn(first, ...)
+            end
+        end
         return p
     end
 
