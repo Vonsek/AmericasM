@@ -494,11 +494,14 @@ function lib.showTextUI(text, opts)
     opts = type(opts) == "table" and opts or {}
     textUiOpen = true
     textUiCurrent = msg
-    sendLibNui("showTextUI", {
+    local sent = sendLibNui("showTextUI", {
         text = msg,
         key = opts.key and tostring(opts.key) or nil,
     })
-    if type(ShowHelpText) == "function" then
+    -- The prompt stays up until hideTextUI. The game's hint box (ShowHelpText) is timed, queues
+    -- every new text and cannot be taken down: a countdown fell behind there and stayed on
+    -- screen after the hide. Only a fallback for when the NUI prompt cannot be sent.
+    if not sent and type(ShowHelpText) == "function" then
         ShowHelpText(msg)
     end
     return true
