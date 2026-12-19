@@ -1161,3 +1161,150 @@ fn harness_resolves_transitive_provider_aliases_from_the_discovered_pool() {
     assert_eq!(report.loaded_resources, ["probe-require", "probe-middle", "probe-app"]);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn guarded_optional_exports_emit_warning_only_when_not_in_dependencies() {
+    let root = unique_tmp_dir("guarded_optional");
+
+    write_resource(
+        &root,
+        "hard-dep",
+        r#"
+[resource]
+api_version = 2
+name = "hard-dep"
+version = "1.0.0"
+
+[exports]
+server = [{ name = "Present", params = [], returns = "boolean" }]
+"#,
+        &[],
+    );
+
+    write_resource(
+        &root,
+        "opt-present",
+        r#"
+[resource]
+api_version = 2
+name = "opt-present"
+version = "1.0.0"
+
+[exports]
+client = [{ name = "Defined", params = [], returns = "boolean" }]
+"#,
+        &[],
+    );
+
+    // Consumer 1: all missing/unexported calls are explicitly guarded and not in dependencies.
+    write_resource(
+        &root,
+        "clean-consumer",
+        r#"
+[resource]
+api_version = 2
+name = "clean-consumer"
+version = "1.0.0"
+dependencies = ["hard-dep"]
+
+[scripts]
+server = ["s_pcall.lua", "s_cfg.lua"]
+client = ["c_cfg.lua", "c_state.lua"]
+"#,
+        &[
+            (
+                "s_pcall.lua",
+                "local ok, inv = pcall(function() return exports.opt_missing:Inventory() end)\n\
+                 if GetResourceState('opt_prison') == 'started' then\n\
+                     exports.opt_prison:JailPlayer(1, 5)\n\
+                 end\n\
+                 local x = exports['hard-dep']:Present()\n",
+            ),
+            (
+                "s_cfg.lua",
+                "if Config.CustomInventory ~= 'ox' then return end\n\
+                 exports.opt_missing:SetPlayerInventory(1)\n",
+            ),
+            (
+                "c_cfg.lua",
+                "if not Config.UseTarget then return end\n\
+                 function AddZone() exports['opt-present']:AddBoxZone({}) end\n",
+            ),
+            (
+                "c_state.lua",
+                "function RunProgress()\n\
+                     if GetResourceState('progressbar') ~= 'started' then error('missing') end\n\
+                     exports['progressbar']:Progress({})\n\
+                 end\n\
+                 if config.useTarget then\n\
+                     CreateThread(function()\n\
+                         exports['opt-present']:AddLocalEntity(1, {})\n\
+                     end)\n\
+                 end\n",
+            ),
+        ],
+    );
+
+    let clean_report = run_conflicts_check(&root.join("clean-consumer"), Some(&root))
+        .expect("clean-consumer conflict check");
+    assert_eq!(
+        clean_report.error_count(),
+        0,
+        "guarded optional exports outside dependencies must not emit ERRORs: {:?}",
+        clean_report.diagnostics
+    );
+    assert!(
+        clean_report.warning_count() >= 6,
+        "guarded optional missing exports should still surface as WARNINGs: {:?}",
+        clean_report.diagnostics
+    );
+    assert!(
+        clean_report
+            .diagnostics
+            .iter()
+            .all(|d| d.kind != ConflictKind::MissingExport || d.severity == ConflictSeverity::Warning),
+        "all MissingExport diagnostics for clean-consumer should be Warning: {:?}",
+        clean_report.diagnostics
+    );
+
+    // Consumer 2: hard-dep + unguarded + inverted/mismatched guards MUST remain ERRORs.
+    write_resource(
+        &root,
+        "strict-consumer",
+        r#"
+[resource]
+api_version = 2
+name = "strict-consumer"
+version = "1.0.0"
+dependencies = ["hard-dep"]
+
+[scripts]
+server = ["server.lua"]
+"#,
+        &[(
+            "server.lua",
+            "local ok = pcall(function() return exports['hard-dep']:MissingHard() end)\n\
+             if type == 'house' and not exports['qb-houses']:hasKey(1, Config.Houses) then end\n\
+             if GetResourceState('inv-res') == 'started' then return end\n\
+             exports['inv-res']:AfterPositiveReturn()\n\
+             if GetResourceState('other-res') == 'started' then\n\
+                 exports['wrong-res']:Mismatch()\n\
+             end\n",
+        )],
+    );
+
+    let strict_report = run_conflicts_check(&root.join("strict-consumer"), Some(&root))
+        .expect("strict-consumer conflict check");
+    let strict_errors: BTreeSet<&str> = strict_report
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == ConflictSeverity::Error && d.kind == ConflictKind::MissingExport)
+        .map(|d| d.identifier.as_str())
+        .collect();
+    assert!(strict_errors.contains("hard-dep:MissingHard"), "{strict_errors:?}");
+    assert!(strict_errors.contains("qb-houses:hasKey"), "{strict_errors:?}");
+    assert!(strict_errors.contains("inv-res:AfterPositiveReturn"), "{strict_errors:?}");
+    assert!(strict_errors.contains("wrong-res:Mismatch"), "{strict_errors:?}");
+
+    let _ = fs::remove_dir_all(&root);
+}
