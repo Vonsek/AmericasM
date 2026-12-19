@@ -501,6 +501,18 @@ fn run_server() -> std::result::Result<(), String> {
         tracing::warn!(version = env!("CARGO_PKG_VERSION"), "{warning}");
     }
     let _ = writeln!(io::stdout(), "\n{welcome_block}\n");
+    let join_hint = if local_addr.ip().is_unspecified() {
+        format!("127.0.0.1:{}", local_addr.port())
+    } else {
+        local_addr.to_string()
+    };
+    let _ = writeln!(
+        io::stdout(),
+        "Server listening on UDP {} (port {}) -- join locally at {}\n",
+        local_addr,
+        local_addr.port(),
+        join_hint,
+    );
     if let Some(link) = panel_link.as_deref()
         && first_launch
         && !cli.no_browser

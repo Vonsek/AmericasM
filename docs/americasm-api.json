@@ -8759,15 +8759,15 @@
       ],
       "returnValues": [
         {
-          "description": "",
-          "name": "",
+          "description": "The weapon hashes, or nil.",
+          "name": "weapons",
           "optional": true,
           "type": "integer[]",
           "variadic": false
         },
         {
-          "description": "",
-          "name": "",
+          "description": "Why it failed.",
+          "name": "error",
           "optional": true,
           "type": "string",
           "variadic": false

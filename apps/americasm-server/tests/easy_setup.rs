@@ -137,7 +137,7 @@ fn first_run_generates_default_server_cfg_prints_join_info_and_keeps_running() {
     assert_eq!(loaded.name, "AmericasM 3.0 Official Server");
     assert!(loaded.ensured_resources.contains(&"americasm-lib".to_owned()));
     assert!(
-        stdout.contains("Resources Loaded : ") && !stdout.contains("Resources Loaded : 0 running"),
+        stdout.contains("Scripts running: ") && !stdout.contains("Scripts running: 0 "),
         "the default resources start:\n{stdout}"
     );
     assert!(stderr.contains("server.cfg") || stdout.contains("server.cfg"), "logs which file is used");
