@@ -3565,4 +3565,264 @@ if isClientVm then
     end
 end
 
+-- ============================================================================
+-- xLib compatibility layer (`@esx_lib/imports.lua` -> `@americasm-lib/init.lua`)
+-- ============================================================================
+if type(xLib) ~= "table" then
+    local function convarStr(name, fallback)
+        if type(GetConvar) == "function" then
+            return GetConvar(name, fallback)
+        end
+        return fallback
+    end
+
+    local xNui = { defer = {} }
+    function xNui.ok(data)
+        return { ok = true, data = data }
+    end
+    function xNui.fail(errorMessage, code)
+        return { ok = false, error = errorMessage, code = code }
+    end
+    function xNui.send(message, data)
+        if type(SendNUIMessage) ~= "function" then
+            return
+        end
+        if type(message) == "table" then
+            SendNUIMessage(message)
+        else
+            SendNUIMessage({ action = message, data = data })
+        end
+    end
+    function xNui.focus(hasFocus, hasCursor, keepInput)
+        if type(SetNuiFocus) == "function" then
+            SetNuiFocus(hasFocus == true, hasCursor == nil and (hasFocus == true) or (hasCursor == true))
+        end
+        if keepInput ~= nil and type(SetNuiFocusKeepInput) == "function" then
+            SetNuiFocusKeepInput(keepInput == true)
+        end
+    end
+    function xNui.open(message, focus, cursor, keepInput)
+        if message ~= nil then
+            xNui.send(message)
+        end
+        if focus ~= false then
+            xNui.focus(true, cursor, keepInput)
+        end
+    end
+    function xNui.close(message)
+        if message ~= nil then
+            xNui.send(message)
+        end
+        xNui.focus(false, false, false)
+    end
+    function xNui.register(name, handler)
+        if type(RegisterNUICallback) ~= "function" then
+            return
+        end
+        RegisterNUICallback(name, function(data, cb)
+            local replied = false
+            local function reply(response)
+                if replied then
+                    return
+                end
+                replied = true
+                if type(cb) == "function" then
+                    cb(response == nil and xNui.ok() or response)
+                end
+            end
+            local ok, response = pcall(handler, data or {}, reply)
+            if not ok then
+                reply(xNui.fail(tostring(response)))
+                return
+            end
+            if response == xNui.defer then
+                if not replied and type(SetTimeout) == "function" then
+                    SetTimeout(10000, function()
+                        if not replied then
+                            reply(xNui.fail("timeout", "timeout"))
+                        end
+                    end)
+                end
+                return
+            end
+            if not replied then
+                reply(response)
+            end
+        end)
+    end
+
+    local xCallback = {}
+    function xCallback.register(name, handler)
+        return lib.callback.register(name, handler)
+    end
+    function xCallback.registerCompat(name, handler)
+        return lib.callback.register(name, function(src, ...)
+            local packed
+            handler(src, function(...)
+                packed = table.pack(...)
+            end, ...)
+            if not packed or packed.n == 0 then
+                return nil
+            end
+            if packed.n == 1 then
+                return packed[1]
+            end
+            return { __xlib = true, n = packed.n, args = packed }
+        end)
+    end
+    function xCallback.await(name, _delay, ...)
+        local res, err = lib.callback.await(name, ...)
+        if type(res) == "table" and res.__xlib then
+            return table.unpack(res.args, 1, res.n)
+        end
+        return res, err
+    end
+    setmetatable(xCallback, {
+        __call = function(_, name, _delay, cb, ...)
+            return lib.callback.trigger(name, function(ok, res)
+                if not ok or type(cb) ~= "function" then
+                    return
+                end
+                if type(res) == "table" and res.__xlib then
+                    cb(table.unpack(res.args, 1, res.n))
+                else
+                    cb(res)
+                end
+            end, ...)
+        end,
+    })
+
+    local xColors = {
+        brand = convarStr("esx:brand-color", "#FB9B04"),
+        darkest = convarStr("esx:darkest-color", "#161616"),
+        dark = convarStr("esx:dark-color", "#252525"),
+        mid = convarStr("esx:mid-color", "#383838"),
+        light = convarStr("esx:light-color", "#969696"),
+        lightest = convarStr("esx:lightest-color", "#F2F2F2"),
+    }
+    function xColors.getESXTheme(defaults)
+        defaults = defaults or {}
+        return {
+            primaryColor = convarStr("esx:ui:primaryColor", defaults.primaryColor or xColors.brand),
+            secondaryColor = convarStr("esx:ui:secondaryColor", defaults.secondaryColor or xColors.dark),
+            backgroundColor = convarStr("esx:ui:backgroundColor", defaults.backgroundColor or xColors.darkest),
+            accentColor = convarStr("esx:ui:accentColor", defaults.accentColor or xColors.mid),
+            logoUrl = convarStr("esx:ui:logoUrl", defaults.logoUrl or ""),
+        }
+    end
+
+    local function createRateLimiter(options)
+        if type(options) ~= "table" then
+            error("[xLib] rateLimiter requires an options table", 2)
+        end
+        local capacity = math.max(1, tonumber(options.capacity) or 1)
+        local refill = math.max(0.001, tonumber(options.refill) or 1)
+        local interval = math.max(1, floor(tonumber(options.interval) or 1000))
+        local buckets = {}
+        local count = 0
+        local function nowMs()
+            return type(GetGameTimer) == "function" and GetGameTimer() or (os.time() * 1000)
+        end
+        local function refillBucket(b, now)
+            local elapsed = now - b.updated
+            if elapsed > 0 then
+                b.tokens = min(capacity, b.tokens + (elapsed / interval) * refill)
+                b.updated = now
+            end
+        end
+        local limiter = {}
+        function limiter:consume(key, cost)
+            local k = tostring(key)
+            local c = math.ceil(tonumber(cost) or 1)
+            local now = nowMs()
+            local b = buckets[k]
+            if not b then
+                b = { tokens = capacity, updated = now }
+                buckets[k] = b
+                count = count + 1
+            else
+                refillBucket(b, now)
+            end
+            if b.tokens >= c then
+                b.tokens = b.tokens - c
+                return true, 0
+            end
+            local deficit = c - b.tokens
+            return false, math.ceil((deficit / refill) * interval)
+        end
+        function limiter:reset(key)
+            local k = tostring(key)
+            if buckets[k] then
+                buckets[k] = nil
+                count = count - 1
+                return true
+            end
+            return false
+        end
+        function limiter:clear()
+            buckets = {}
+            count = 0
+        end
+        function limiter:retryAfter(key, cost)
+            local b = buckets[tostring(key)]
+            if not b then
+                return 0
+            end
+            refillBucket(b, nowMs())
+            local c = math.ceil(tonumber(cost) or 1)
+            if b.tokens >= c then
+                return 0
+            end
+            return math.ceil(((c - b.tokens) / refill) * interval)
+        end
+        function limiter:size()
+            return count
+        end
+        return limiter
+    end
+
+    xLib = {
+        name = lib.resource,
+        side = isServerSide and "server" or "client",
+        require = lib.require,
+        waitFor = lib.waitFor,
+        addKeybind = lib.addKeybind,
+        table = lib.table,
+        string = lib.string,
+        math = lib.math,
+        cache = lib.cache,
+        array = lib.array,
+        raycast = lib.raycast,
+        timeout = {
+            setTimeout = function(ms, fn)
+                if type(SetTimeout) == "function" then
+                    return SetTimeout(ms, fn)
+                end
+            end,
+        },
+        nui = xNui,
+        colors = xColors,
+        callback = xCallback,
+        rateLimiter = createRateLimiter,
+        streaming = {
+            requestModel = function(model, cb)
+                local h = lib.requestModel(model)
+                return cb and h and cb(h) or h
+            end,
+            requestAnimDict = function(dict, cb)
+                local d = lib.requestAnimDict(dict)
+                return cb and d and cb(d) or d
+            end,
+            requestAnimSet = function(set, cb)
+                local s = lib.requestAnimSet(set)
+                return cb and s and cb(s) or s
+            end,
+            requestNamedPtfxAsset = function(asset, cb)
+                local a = lib.requestNamedPtfxAsset(asset)
+                return cb and a and cb(a) or a
+            end,
+        },
+    }
+end
+
 return lib

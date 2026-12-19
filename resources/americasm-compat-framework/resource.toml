@@ -13,6 +13,9 @@ shared = ["shared/framework.lua", "shared/locale.lua"]
 server = ["server/main.lua", "server/selftest.lua"]
 client = ["client/main.lua"]
 
+[files]
+paths = ["client/wrapper.lua"]
+
 [exports]
 server = [
     { name = "IsPlayerLoaded", params = ["src: integer"], returns = "boolean", description = "True once the bridge holds data for the player." },

@@ -42,11 +42,20 @@ pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const DEPENDENCY_ALIASES: &[(&str, &str, &[(&str, &str)])] = &[
     ("ox_lib", "americasm-lib", &[("init.lua", "init.lua")]),
     (
+        "esx_lib",
+        "americasm-lib",
+        &[
+            ("imports.lua", "init.lua"),
+            ("imports/catalog/bootstrap.lua", "shared/esx_catalog.lua"),
+        ],
+    ),
+    (
         "es_extended",
         FRAMEWORK_BRIDGE_RESOURCE,
         &[
             ("imports.lua", "shared/framework.lua"),
             ("locale.lua", "shared/locale.lua"),
+            ("client/modules/wrapper.lua", "client/wrapper.lua"),
         ],
     ),
     (
@@ -847,6 +856,36 @@ fn is_stream_folder_game_asset(path: &str) -> bool {
             .is_some_and(|(_, ext)| EXTENSIONS.contains(&ext))
 }
 
+/// Non-NUI resource files declared in `files {}` (such as `.lua` modules/imports or `.json`/data
+/// files outside web UI folders) must not be classified as `nui.files` (`FileKind::NuiFile`).
+fn is_non_nui_resource_file(path: &str, ui_page: Option<&str>, loadscreen: Option<&str>) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let ext = lower
+        .rsplit_once('.')
+        .map(|(_, e)| e)
+        .unwrap_or_default();
+    if ext == "lua" {
+        return true;
+    }
+    const DATA_EXTENSIONS: &[&str] = &["json", "xml", "txt", "cfg", "yml", "yaml", "toml", "sql"];
+    if !DATA_EXTENSIONS.contains(&ext) {
+        return false;
+    }
+    const WEB_PREFIXES: &[&str] = &["html/", "ui/", "nui/", "web/"];
+    if WEB_PREFIXES.iter().any(|prefix| lower.starts_with(prefix)) {
+        return false;
+    }
+    for page in [ui_page, loadscreen].into_iter().flatten() {
+        if let Some((dir, _)) = page.rsplit_once('/') {
+            let dir_lower = dir.to_ascii_lowercase();
+            if !dir_lower.is_empty() && lower.starts_with(&format!("{dir_lower}/")) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Splits script entries into local paths and `@resource/path` imports.
 fn split_imports(entries: Vec<String>) -> (Vec<String>, Vec<String>) {
     let (imports, local): (Vec<String>, Vec<String>) =
@@ -1262,11 +1301,18 @@ pub fn convert_fxmanifest(
         .map(|s| s.to_ascii_lowercase())
         .collect();
     files.retain(|f| !script_set.contains(&f.to_ascii_lowercase()));
-    // FiveM often explicitly lists map archetypes (and other stream files) in `files`.
-    // Leaving those entries in NUI suppresses automatic stream indexing on both sides.
-    (manifest.stream.assets, manifest.nui.files) = files
+    // FiveM often explicitly lists map archetypes (and other stream files) in `files`, as well as
+    // importable Lua modules (`imports.lua`, `imports/**/client.lua`) and data files (`locales/*.json`).
+    // Leaving those in NUI exposes scripts over the NUI host and breaks `@dep/file` import checks.
+    let (stream_assets, remaining): (Vec<String>, Vec<String>) = files
         .into_iter()
         .partition(|path| is_stream_folder_game_asset(path));
+    manifest.stream.assets = stream_assets;
+    let ui_page = manifest.nui.page.as_deref();
+    let loadscreen = manifest.nui.loadscreen.as_deref();
+    (manifest.files.paths, manifest.nui.files) = remaining
+        .into_iter()
+        .partition(|path| is_non_nui_resource_file(path, ui_page, loadscreen));
     if !manifest.stream.assets.is_empty() {
         manifest.capabilities.stream = true;
     }
@@ -1609,6 +1655,11 @@ pub fn render_resource_toml(
             out.push_str("lazy = true\n");
         }
         out.push_str(&format!("files = {}\n", toml_array(&n.files)));
+    }
+
+    if !manifest.files.paths.is_empty() {
+        out.push_str("\n[files]\n");
+        out.push_str(&format!("paths = {}\n", toml_array(&manifest.files.paths)));
     }
 
     if !manifest.stream.assets.is_empty() || !manifest.stream.dirs.is_empty() {

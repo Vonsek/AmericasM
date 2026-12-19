@@ -806,3 +806,139 @@ fn spawnmanager_dependency_maps_to_americasm_spawnmanager() {
         Some("americasm-spawnmanager")
     );
 }
+
+#[test]
+fn files_lua_and_data_entries_do_not_become_nui_files() {
+    let root = unique_temp_dir("files_non_nui");
+    write(
+        &root,
+        "fxmanifest.lua",
+        r#"
+fx_version 'cerulean'
+game 'gta5'
+ui_page 'html/medal.html'
+files {
+    'imports.lua',
+    'imports/**/client.lua',
+    'imports/**/shared.lua',
+    'locales/en.json',
+    'html/medal.html',
+    'html/medal.js',
+    'html/locales/en.json',
+}
+"#,
+    );
+    write(&root, "imports.lua", "return {}");
+    write(&root, "imports/nui/client.lua", "return {}");
+    write(&root, "imports/colors/shared.lua", "return {}");
+    write(&root, "locales/en.json", "{\"hello\":\"world\"}");
+    write(&root, "html/medal.html", "<!doctype html><html></html>");
+    write(&root, "html/medal.js", "console.log('ok');");
+    write(&root, "html/locales/en.json", "{\"ui\":\"ok\"}");
+
+    let conv = convert_fxmanifest_dir(&root, "lib_demo").unwrap();
+    let m = &conv.manifest;
+    for path in [
+        "imports.lua",
+        "imports/nui/client.lua",
+        "imports/colors/shared.lua",
+        "locales/en.json",
+    ] {
+        assert!(
+            !m.nui.files.iter().any(|f| f == path),
+            "{path} must not be classified as nui.files: {:?}",
+            m.nui.files
+        );
+        assert!(
+            m.files.paths.iter().any(|f| f == path),
+            "{path} must be classified under [files].paths: {:?}",
+            m.files.paths
+        );
+    }
+    for path in ["html/medal.html", "html/medal.js", "html/locales/en.json"] {
+        assert!(
+            m.nui.files.iter().any(|f| f == path),
+            "{path} must remain in nui.files: {:?}",
+            m.nui.files
+        );
+    }
+
+    let text = render_resource_toml(m, conv.runtime, &[]);
+    fs::write(root.join("resource.toml"), &text).unwrap();
+    let reparsed = parse_resource_toml(&text).unwrap();
+    assert_eq!(&reparsed, m);
+
+    let bundle = americasm_resources::ResourceBundle::load_from_dir(&root).unwrap();
+    assert_eq!(
+        bundle.files["imports.lua"].kind,
+        americasm_resources::FileKind::ResourceFile
+    );
+    assert_eq!(
+        bundle.files["locales/en.json"].kind,
+        americasm_resources::FileKind::ResourceFile
+    );
+    assert_eq!(
+        bundle.files["html/medal.html"].kind,
+        americasm_resources::FileKind::NuiFile
+    );
+    assert_eq!(
+        bundle.files["html/locales/en.json"].kind,
+        americasm_resources::FileKind::NuiFile
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn esx_lib_and_es_extended_wrapper_imports_rewrite_and_validate() {
+    let root = unique_temp_dir("esx_wrapper_alias");
+    write(
+        &root,
+        "fxmanifest.lua",
+        r#"
+fx_version 'cerulean'
+game 'gta5'
+shared_script '@esx_lib/imports.lua'
+server_script '@esx_lib/imports/catalog/bootstrap.lua'
+client_scripts {
+    '@es_extended/imports.lua',
+    '@es_extended/client/modules/wrapper.lua',
+    'client/main.lua',
+}
+dependency 'es_extended'
+"#,
+    );
+    write(&root, "client/main.lua", "print('menu')");
+
+    let conv = convert_fxmanifest_dir(&root, "esx_menu_dialog").unwrap();
+    let m = &conv.manifest;
+    let deps: Vec<&str> = m.resource.dependencies.iter().map(|d| d.name.as_str()).collect();
+    assert!(deps.contains(&"americasm-lib"), "{deps:?}");
+    assert!(deps.contains(&"americasm-compat-framework"), "{deps:?}");
+    assert!(!deps.contains(&"esx_lib"), "{deps:?}");
+    assert!(!deps.contains(&"es_extended"), "{deps:?}");
+    assert!(
+        m.imports.shared.iter().any(|i| i == "@americasm-lib/init.lua"),
+        "{:?}",
+        m.imports.shared
+    );
+    assert!(
+        m.imports
+            .server
+            .iter()
+            .any(|i| i == "@americasm-lib/shared/esx_catalog.lua"),
+        "{:?}",
+        m.imports.server
+    );
+    assert!(
+        m.imports
+            .client
+            .iter()
+            .any(|i| i == "@americasm-compat-framework/client/wrapper.lua"),
+        "{:?}",
+        m.imports.client
+    );
+    let mut validated = m.clone();
+    validated.validate().unwrap();
+    let _ = fs::remove_dir_all(&root);
+}

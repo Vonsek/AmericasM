@@ -180,6 +180,43 @@ function ESX.GetItemLabel(item)
     return tostring(item)
 end
 
+ESX.Math = ESX.Math or {}
+function ESX.Math.Round(value, numDecimalPlaces)
+    local n = tonumber(value)
+    if not n then
+        return 0
+    end
+    if numDecimalPlaces then
+        local power = 10 ^ numDecimalPlaces
+        return math.floor((n * power) + 0.5) / power
+    end
+    return math.floor(n + 0.5)
+end
+
+function ESX.Math.Trim(value)
+    if value == nil then
+        return nil
+    end
+    local str = tostring(value)
+    local first = str:find("%S")
+    if first == nil then
+        return ""
+    end
+    local last = #str
+    while str:sub(last, last):find("%s") do
+        last = last - 1
+    end
+    return str:sub(first, last)
+end
+
+function ESX.Math.GroupDigits(value)
+    local left, num, right = string.match(tostring(value), "^([^%d]*%d)(%d*)(.-)$")
+    if not left then
+        return tostring(value)
+    end
+    return left .. (num:reverse():gsub("(%d%d%d)", "%1,"):reverse()) .. right
+end
+
 QBCore.Debug = function(value)
     print(("[QBCore] %s"):format(tostring(value)))
 end
@@ -738,6 +775,130 @@ if not IS_SERVER then
             return true
         end
         return countIn(AmFramework.raw, items) >= amount
+    end
+
+    -- Minimal ESX.UI.Menu registry compatible with esx_menu_default / esx_menu_dialog / esx_menu_list.
+    ESX.UI = ESX.UI or {}
+    ESX.UI.Menu = ESX.UI.Menu or {}
+    ESX.UI.Menu.RegisteredTypes = ESX.UI.Menu.RegisteredTypes or {}
+    ESX.UI.Menu.Opened = ESX.UI.Menu.Opened or {}
+
+    function ESX.UI.Menu.RegisterType(menuType, open, close)
+        ESX.UI.Menu.RegisteredTypes[menuType] = {
+            open = open,
+            close = close,
+        }
+    end
+
+    function ESX.UI.Menu.Open(menuType, namespace, name, data, submit, cancel, change, close)
+        local registered = ESX.UI.Menu.RegisteredTypes[menuType]
+        if not registered then
+            return nil
+        end
+        local menu = {
+            type = menuType,
+            namespace = namespace,
+            name = name,
+            data = data or {},
+            submit = submit,
+            cancel = cancel,
+            change = change,
+            close = function()
+                ESX.UI.Menu.Close(menuType, namespace, name)
+            end,
+            update = function(query, newData)
+                for _, el in ipairs(menu.data.elements or {}) do
+                    local match = true
+                    for k, v in pairs(query or {}) do
+                        if el[k] ~= v then
+                            match = false
+                            break
+                        end
+                    end
+                    if match then
+                        for k, v in pairs(newData or {}) do
+                            el[k] = v
+                        end
+                    end
+                end
+            end,
+            refresh = function()
+                if registered.open then
+                    registered.open(namespace, name, menu.data)
+                end
+            end,
+            setElement = function(i, key, val)
+                if menu.data.elements and menu.data.elements[i] then
+                    menu.data.elements[i][key] = val
+                end
+            end,
+            setElements = function(newElements)
+                menu.data.elements = newElements
+            end,
+            setTitle = function(val)
+                menu.data.title = val
+            end,
+            removeElement = function(query)
+                local elements = menu.data.elements or {}
+                for i = #elements, 1, -1 do
+                    local match = true
+                    for k, v in pairs(query or {}) do
+                        if elements[i][k] ~= v then
+                            match = false
+                            break
+                        end
+                    end
+                    if match then
+                        table.remove(elements, i)
+                    end
+                end
+            end,
+        }
+        table.insert(ESX.UI.Menu.Opened, menu)
+        if registered.open then
+            registered.open(namespace, name, menu.data)
+        end
+        return menu
+    end
+
+    function ESX.UI.Menu.Close(menuType, namespace, name)
+        for i = #ESX.UI.Menu.Opened, 1, -1 do
+            local m = ESX.UI.Menu.Opened[i]
+            if m.type == menuType and m.namespace == namespace and m.name == name then
+                table.remove(ESX.UI.Menu.Opened, i)
+                local registered = ESX.UI.Menu.RegisteredTypes[menuType]
+                if registered and registered.close then
+                    registered.close(namespace, name)
+                end
+                if type(m.closeCb) == "function" then
+                    m.closeCb(m)
+                end
+            end
+        end
+    end
+
+    function ESX.UI.Menu.CloseAll()
+        for i = #ESX.UI.Menu.Opened, 1, -1 do
+            local m = table.remove(ESX.UI.Menu.Opened, i)
+            local registered = ESX.UI.Menu.RegisteredTypes[m.type]
+            if registered and registered.close then
+                registered.close(m.namespace, m.name)
+            end
+        end
+    end
+
+    function ESX.UI.Menu.GetOpened(menuType, namespace, name)
+        for i = #ESX.UI.Menu.Opened, 1, -1 do
+            local m = ESX.UI.Menu.Opened[i]
+            if m.type == menuType and m.namespace == namespace and m.name == name then
+                return m
+            end
+        end
+        return nil
+    end
+
+    function ESX.UI.Menu.GetOpenedMenus()
+        return ESX.UI.Menu.Opened
     end
 end
 

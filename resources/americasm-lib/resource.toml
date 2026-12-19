@@ -14,6 +14,9 @@ shared = ["shared/config.lua", "init.lua", "shared/locale.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
 
+[files]
+paths = ["shared/esx_catalog.lua"]
+
 [nui]
 page = "ui/index.html"
 layer = "modal"
