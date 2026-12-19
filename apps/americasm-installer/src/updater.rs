@@ -868,6 +868,11 @@ pub fn perform_signed_github_update_with_progress(
         | crate::SignedInstallState::Unknown { .. } => "0.0.0".to_owned(),
     };
     on_progress(18, "Checking for the latest version...");
+    // New host forks and game builds come as signed catalogs between releases. Best effort:
+    // a missing or bad catalog changes nothing and never stops the update.
+    if api_url.is_none() {
+        let _ = crate::catalog_update::refresh_best_effort(expected_pubkey_hex);
+    }
     let channel = read_update_channel();
     let check = check_github_release_for_channel(&current_version, api_url, channel)?;
     match plan_signed_update_from_state(&install_state, &check.release, force, channel) {

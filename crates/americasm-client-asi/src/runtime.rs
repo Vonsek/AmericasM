@@ -7533,6 +7533,12 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 let _ = rt
                     .transport
                     .send_net_event(EVENT_LMP3_HELLO, &hello_payload);
+                // Tell the server what the game runs on (Series X/S, host, game files, OS).
+                // Servers up to 3.5 drop `__americasm:lmp3:*` events they don't know.
+                let env = crate::client_env::for_connect();
+                let _ = rt
+                    .transport
+                    .send_net_event(americasm_proto::EVENT_CLIENT_ENV, &env.encode());
                 if let Some(server_addr) = rt.transport.server_addr() {
                     let cache_dir = rt
                         .effective_config_path()

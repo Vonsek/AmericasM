@@ -188,6 +188,25 @@ enum Commands {
         #[arg(long)]
         resources_dir: Option<PathBuf>,
     },
+    /// Identify a game program (SHA-256, size, PE identity) and name its known build.
+    TitleId {
+        /// Path to game_scarlett_master.exe.
+        exe: PathBuf,
+        /// title-builds.toml to match against (default: the table built into this CLI).
+        #[arg(long)]
+        table: Option<PathBuf>,
+        /// Print a [[build]] entry with this name for title-builds.toml when the build is unknown.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Sign host-profiles.toml or title-builds.toml with the release key (writes <file>.sig).
+    SignCatalog {
+        /// host-profiles.toml or title-builds.toml.
+        file: PathBuf,
+        /// Release key file (32-byte seed, same as americasm-sign).
+        #[arg(long)]
+        key: PathBuf,
+    },
     /// Verify every [[signatures]] entry in an AOB TOML profile against a PE binary's .text section.
     SigVerify {
         /// Path to the target PE binary (.exe / .dll).
@@ -735,6 +754,56 @@ fn dispatch(cli: Cli) -> ExitCode {
                 }
             }
         }
+        Commands::TitleId { exe, table, name } => {
+            let table = match table {
+                Some(p) => match std::fs::read_to_string(&p)
+                    .map_err(|e| e.to_string())
+                    .and_then(|t| {
+                        americasm_aob::TitleBuildTable::parse(&t).map_err(|e| e.to_string())
+                    }) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        eprintln!("error: {}: {err}", p.display());
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => americasm_aob::TitleBuildTable::builtin(),
+            };
+            match americasm_cli::catalog::title_id(&exe, &table) {
+                Ok(id) => {
+                    println!("sha256: {}", id.sha256);
+                    println!("size:   {}", id.size);
+                    if let Some((stamp, image)) = id.pe {
+                        println!("pe:     TimeDateStamp=0x{stamp:08x} SizeOfImage=0x{image:x}");
+                    }
+                    match (&id.build, name) {
+                        (Some(b), _) => println!("build:  {b}"),
+                        (None, Some(n)) => {
+                            println!("build:  unknown; add this to title-builds.toml:\n");
+                            print!("{}", americasm_cli::catalog::table_entry(&id, &n));
+                        }
+                        (None, None) => {
+                            println!("build:  unknown (pass --name to print a table entry)");
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::SignCatalog { file, key } => match americasm_cli::catalog::sign_file(&file, &key) {
+            Ok(line) => {
+                println!("{line}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Commands::SigVerify { pe, toml } => match verify_signatures(&pe, &toml) {
             Ok(report) => {
                 println!(

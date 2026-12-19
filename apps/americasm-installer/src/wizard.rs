@@ -1103,7 +1103,7 @@ fn build_game_launch_spec_for_console(
     args.push("--".to_owned());
     args.push("-skipToIIS".to_owned());
     // A profile file may give a host that is not of the larp line its own command line.
-    if let Some(custom) = host.custom_launch_args(&game_exe, target_dir) {
+    if let Some(custom) = host.custom_launch_args_for(&game_exe, target_dir, series_s_mode) {
         args = custom;
     }
 
@@ -1244,6 +1244,27 @@ pub fn build_game_launch_spec_with_appdata(
         &mut spec.env,
         &spec.env_prefix,
         None,
+    );
+    // Which game build the dump is, for the mod's environment report (best effort: a launch
+    // never fails because the hash couldn't be read).
+    let cache_dir = spec.env.get("AMERICASM_DATA_DIR").map(PathBuf::from);
+    if let Ok(fp) = crate::title_build::fingerprint(
+        &spec.game_exe,
+        cache_dir.as_deref().filter(|d| d.is_dir()),
+        &crate::title_build::table_for_install(target_dir),
+    ) {
+        crate::title_build::apply_env(&fp, &mut spec.env);
+    }
+    crate::host_version::apply_env(
+        &spec.larp_exe,
+        cache_dir.as_deref().filter(|d| d.is_dir()),
+        &mut spec.env,
+    );
+    // The mode the launcher asked for, so the mod can report it even on hosts whose command
+    // line doesn't carry `--console` (the title's own flag still wins in the mod).
+    spec.env.insert(
+        americasm_proto::CONSOLE_ENV.to_owned(),
+        if series_s_mode { "series-s" } else { "series-x" }.to_owned(),
     );
     // Last, so the host's extra variables can only add to the final environment.
     host.apply_extra_env(&mut spec.env);

@@ -62,6 +62,11 @@ pub enum HookError {
     PeerThreadInPatchWindow { addr: usize },
     #[error("process exceeded maximum suspendable peer thread table ({max})")]
     TooManyThreads { max: usize },
+    #[error("another program already patched 0x{addr:016x} ({kind:?}); leaving it alone")]
+    ForeignPatch {
+        addr: usize,
+        kind: crate::clash::ForeignPatchKind,
+    },
 }
 
 /// Owned executable trampoline buffer allocated within ±2 GiB of a hook site.

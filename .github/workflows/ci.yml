@@ -293,6 +293,7 @@ jobs:
           -p americasm-script-wasm
           -p americasm-pcap
           -p americasm-bench
+          -p americasm-assetconv
           -- -D warnings
       - name: Validate bundled 29-resource V2 RP pack & check conflicts
         if: matrix.part == 2

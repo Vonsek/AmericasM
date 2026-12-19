@@ -60,7 +60,7 @@ use americasm_proto::combat_sync::{
 };
 // Crossplay: forward-compatible decoding and the post-handshake build descriptor.
 use americasm_proto::{
-    BuildInfo, DecodedPacket, EVENT_COMPAT_BUILD, SkippedPacket, decode_packet_compat,
+    BuildInfo, ClientEnv, DecodedPacket, EVENT_CLIENT_ENV, EVENT_COMPAT_BUILD, SkippedPacket, decode_packet_compat,
     protocol_version_supported,
 };
 // Drivers' inputs relayed beside the vehicle snapshots.
@@ -2808,6 +2808,14 @@ struct ClientSlot {
     build_info: Option<BuildInfo>,
     /// Set once the handshake build descriptor was taken (it is exempt from the event budget once).
     build_info_seen: bool,
+    /// Environment descriptor (host, game files, Series X/S, OS); `None` for clients up to 3.5.
+    client_env: Option<ClientEnv>,
+    /// Set once the environment descriptor was taken (only the first one is kept).
+    client_env_seen: bool,
+    /// When the client joined, for the `[compat]` descriptor grace.
+    joined_at: Instant,
+    /// The `[compat]` rules were applied to this client (allowed or refused).
+    compat_checked: bool,
     federated_identities: Vec<String>,
     /// Per-viewer shared NPC replication & damage rate-limit tracking (`V3_SHARED_NPCS`).
     viewer_npcs: ViewerNpcState,
@@ -3353,6 +3361,8 @@ pub struct Server {
     config: ServerConfig,
     /// Steam and Discord identifier checks (off when the owner set up neither).
     identity_checker: crate::identity::IdentityChecker,
+    /// `[compat]` rules: who may join by build, host, Series X/S and game build (open by default).
+    compat_policy: crate::compat_policy::CompatPolicy,
     socket: Arc<UdpSocket>,
     local_addr: SocketAddr,
     resources: Vec<String>,
@@ -4517,7 +4527,18 @@ impl Server {
         let weapon_drop_ttl_ms = config.weapon_drop_expiry_secs.saturating_mul(1_000);
 
         let identity_checker = crate::identity::checker_for(&config);
+        let compat_policy = config
+            .config_path
+            .as_deref()
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("toml")))
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|text| crate::compat_policy::CompatPolicy::from_toml_text(&text))
+            .unwrap_or_default();
+        if let Some(rules) = compat_policy.summary() {
+            tracing::info!(%rules, "[compat] join rules");
+        }
         let mut server = Self {
+            compat_policy,
             config,
             identity_checker,
             socket: Arc::new(socket),
@@ -11483,6 +11504,7 @@ impl Server {
             self.sync_onesync_zone_population_owners();
         }
 
+        self.enforce_compat_policy(now);
         phases[1] = take_lap_us(&mut lap);
         // 3. Broadcast tick (fixed-phase deadline prevents sawtooth jitter; clamp only on >2 tick overrun).
         if now.saturating_duration_since(self.last_broadcast) >= self.tick_interval {
@@ -13209,6 +13231,10 @@ impl Server {
                 sent_scoped_bag_targets: BTreeSet::new(),
                 build_info: None,
                 build_info_seen: false,
+                client_env: None,
+                client_env_seen: false,
+                joined_at: now,
+                compat_checked: false,
                 federated_identities: Vec::new(),
                 viewer_npcs: ViewerNpcState::default(),
             },
@@ -15261,9 +15287,20 @@ impl Server {
                         .clients
                         .get(&client_id)
                         .is_some_and(|c| c.build_info.is_none() && !c.build_info_seen);
+                // The environment descriptor is sent once per session, also exempt once.
+                let env_descriptor = target == EventTarget::Server
+                    && name == EVENT_CLIENT_ENV
+                    && self
+                        .clients
+                        .get(&client_id)
+                        .is_some_and(|c| !c.client_env_seen);
                 let action = match self.clients.get_mut(&client_id) {
                     Some(c) if handshake_descriptor => {
                         c.build_info_seen = true;
+                        StrikeAction::Allow
+                    }
+                    Some(c) if env_descriptor => {
+                        c.client_env_seen = true;
                         StrikeAction::Allow
                     }
                     Some(c) => c.guard.allow_event(&policy, now),
@@ -17226,6 +17263,7 @@ impl Server {
 
         // F08 Pre-Spawn Gate: block gameplay NetEvents / RPCs until rules are accepted.
         if name != EVENT_COMPAT_BUILD
+            && name != EVENT_CLIENT_ENV
             && self.is_blocked_by_rules_gate(
                 sender_id,
                 if name == americasm_scripting::EVENT_RPC_REQUEST {
@@ -17339,6 +17377,32 @@ impl Server {
                 }
                 Err(err) => {
                     tracing::debug!(%sender_id, %err, "ignoring malformed client build descriptor");
+                }
+            }
+            return;
+        }
+
+        // Environment descriptor (host, game files, Series X/S, OS). Only the first one of a
+        // session counts; it is logged once and kept for the panel, policies and scripts.
+        if target == EventTarget::Server && name == EVENT_CLIENT_ENV {
+            match ClientEnv::decode(&payload) {
+                Ok(env) => {
+                    if let Some(client) = self.clients.get_mut(&sender_id)
+                        && client.client_env.is_none()
+                    {
+                        tracing::info!(
+                            %sender_id,
+                            console = env.console.short(),
+                            host = %env.host,
+                            title = %env.title_name,
+                            client_env = %env,
+                            "client environment"
+                        );
+                        client.client_env = Some(env);
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(%sender_id, %err, "ignoring malformed client environment");
                 }
             }
             return;
@@ -19358,6 +19422,61 @@ impl Server {
                     && shooter_id != PlayerId::SERVER
                     && c.has_actor_in_scope(shooter_id))
         });
+    }
+
+    /// Environment descriptor a connected client sent (host, game files, Series X/S, OS), or
+    /// `None` when it predates the exchange (3.5 and older) or hasn't sent it yet.
+    pub fn client_env(&self, player_id: PlayerId) -> Option<&ClientEnv> {
+        self.clients
+            .get(&player_id)
+            .and_then(|c| c.client_env.as_ref())
+    }
+
+    /// Replaces the `[compat]` join rules (tests, scripts, a config reload).
+    pub fn set_compat_policy(&mut self, policy: crate::compat_policy::CompatPolicy) {
+        self.compat_policy = policy;
+        for client in self.clients.values_mut() {
+            client.compat_checked = false;
+        }
+    }
+
+    /// The `[compat]` join rules in force.
+    pub fn compat_policy(&self) -> &crate::compat_policy::CompatPolicy {
+        &self.compat_policy
+    }
+
+    /// Applies the `[compat]` rules to clients not judged yet: once their build and environment
+    /// descriptors are in, or [`crate::compat_policy::DESCRIPTOR_GRACE`] after they joined.
+    /// Nothing runs while the rules are open (the default).
+    fn enforce_compat_policy(&mut self, now: Instant) {
+        if self.compat_policy.is_open() {
+            return;
+        }
+        use crate::compat_policy::{DESCRIPTOR_GRACE, Verdict};
+        let mut refused = Vec::new();
+        for client in self.clients.values_mut() {
+            let id = client.player_id;
+            if client.compat_checked {
+                continue;
+            }
+            let grace_over = now.saturating_duration_since(client.joined_at) >= DESCRIPTOR_GRACE;
+            match self.compat_policy.check(
+                client.build_info.as_ref(),
+                client.client_env.as_ref(),
+                grace_over,
+            ) {
+                Verdict::Wait => {}
+                Verdict::Allow => client.compat_checked = true,
+                Verdict::Refuse(reason) => {
+                    client.compat_checked = true;
+                    refused.push((id, reason));
+                }
+            }
+        }
+        for (id, reason) in refused {
+            tracing::info!(%id, %reason, "refused by [compat] join rules");
+            self.kick(id, &reason);
+        }
     }
 
     /// Build descriptor a connected client sent, or `None` when it predates the exchange.

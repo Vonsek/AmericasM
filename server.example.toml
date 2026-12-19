@@ -272,3 +272,14 @@ locked_groups = []
 [shop_zones]
 harbor_clothing_1 = "clothing | Harbor Outfitters | -5284.2, 3466.2, 65.9 | 8"
 harbor_barber_1 = "barber | Back Alley Barber | -5364.0, 3456.1, 66.8 | 8"
+
+# Who may join, by AmericasM build, host runtime (VODKA, larp, Kelvaroq, ...), Xbox Series X or
+# Series S mode and game build. Open by default: leave the table out to let everyone in.
+# Players who don't match are refused with a message that says what to change.
+# [compat]
+# min_client_release = "4.0.0"      # older clients are asked to update
+# allowed_forks = ["americasm"]     # empty = every fork of AmericasM
+# allowed_hosts = []                # empty = every host runtime
+# blocked_hosts = []                # host runtimes to refuse
+# console_policy = "any"            # "any", "x" (Series X only) or "s" (Series S only)
+# title_policy = "warn"             # "warn" or "require-known" (only known game builds)

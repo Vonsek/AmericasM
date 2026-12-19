@@ -8,6 +8,7 @@
 //!   boundary decoding and automatic original-byte restoration on `Drop`
 
 pub mod asm;
+pub mod clash;
 pub mod registry;
 pub mod trampoline;
 
@@ -19,6 +20,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use iced_x86::{Decoder, DecoderOptions, FlowControl};
 
 pub use asm::{HookCallback, HookRegs};
+pub use clash::{
+    ForeignPatchKind, HostConflict, detect_foreign_entry, foreign_patches, verify_patches,
+};
 pub use registry::{
     DEFAULT_CIRCUIT_BREAKER_THRESHOLD, HookCriticality, HookMetricsSnapshot, HookRegistry,
     HookSlot, ffi_guard_slot, global_registry, register_hook,
@@ -554,6 +558,13 @@ impl CallSiteHook {
         patch[1..5].copy_from_slice(&disp.to_le_bytes());
 
         let orig = unsafe { patch_code(call_site, &patch)? };
+        let name = safe_boxes
+            .iter()
+            .flatten()
+            .map(|b| b.slot.name())
+            .next()
+            .or_else(|| safe_pair.as_ref().map(|p| p.before.slot.name()));
+        clash::remember_own_patch(clash::feature_name(name, call_site), call_site, &patch);
         let mut original_bytes = [0u8; 5];
         original_bytes.copy_from_slice(&orig);
 
@@ -587,6 +598,7 @@ impl CallSiteHook {
             unsafe {
                 let _ = patch_code(self.call_site, &self.original_bytes)?;
             }
+            clash::forget_own_patch(self.call_site);
             self.active = false;
         }
         Ok(())
@@ -737,6 +749,31 @@ impl EntryDetour {
         }
         // SAFETY: `is_code_readable` verified all 32 bytes are committed & readable.
         let entry_slice = unsafe { std::slice::from_raw_parts(target_fn as *const u8, 32) };
+        let feature = clash::feature_name(safe_box.as_ref().map(|b| b.slot.name()), target_fn);
+        // H6: never overwrite another program's hook at this entry.
+        let before: &[u8] = if target_fn >= 5 && is_code_readable(target_fn - 5, 5) {
+            // SAFETY: `is_code_readable` verified the 5 bytes in front of the entry.
+            unsafe { std::slice::from_raw_parts((target_fn - 5) as *const u8, 5) }
+        } else {
+            &[]
+        };
+        let own_base = clash::allocation_base(target_fn);
+        if let Some((kind, dest)) =
+            clash::detect_foreign_entry(entry_slice, before, target_fn, |d| {
+                own_base.is_none() || clash::allocation_base(d) == own_base
+            })
+        {
+            clash::record_conflict(clash::HostConflict {
+                feature,
+                addr: target_fn,
+                kind: Some(kind),
+                dest,
+            });
+            return Err(HookError::ForeignPatch {
+                addr: target_fn,
+                kind,
+            });
+        }
         let prologue_len = compute_safe_prologue_len(target_fn, entry_slice)?;
         let prologue_bytes = &entry_slice[..prologue_len];
         let resume_addr = target_fn + prologue_len;
@@ -752,6 +789,7 @@ impl EntryDetour {
         // The prologue window holds several original instructions: always suspend peers (hook-02).
         let original_bytes =
             unsafe { crate::trampoline::patch_code_multi_insn(target_fn, &patch)? };
+        clash::remember_own_patch(feature, target_fn, &patch);
 
         Ok(Self {
             target_fn,
@@ -781,6 +819,7 @@ impl EntryDetour {
             unsafe {
                 let _ = patch_code(self.target_fn, &self.original_bytes)?;
             }
+            clash::forget_own_patch(self.target_fn);
             self.active = false;
         }
         Ok(())

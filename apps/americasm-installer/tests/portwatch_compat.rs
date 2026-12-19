@@ -378,3 +378,105 @@ fn vi_aio_two_letter_prefix_requires_mod_loader_marker() {
     }
     assert_eq!(scan_host_program(invalid.as_bytes()), None);
 }
+
+/// Lays out a host install like its release zip: `program` under `rel_dir`, a game folder,
+/// `game-dir.txt`. Returns the install root.
+fn release_layout(label: &str, rel_dir: &str, program: &str, markers: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("am40d-{label}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let game = dir.join("Game Files");
+    let install = dir.join("Runtime");
+    let exe_dir = if rel_dir.is_empty() {
+        install.clone()
+    } else {
+        install.join(rel_dir)
+    };
+    fs::create_dir_all(&exe_dir).unwrap();
+    fs::create_dir_all(&game).unwrap();
+    fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+    fs::write(install.join("game-dir.txt"), game.to_str().unwrap()).unwrap();
+    fs::write(exe_dir.join(program), markers).unwrap();
+    install
+}
+
+/// Kelvaroq 0.3.1: the engine sits in `native\` beside the desktop launcher `Kelvaroq.exe`; it
+/// is started directly with larp's command line, gets `KELVAROQ_*` folders and loads only the
+/// `.dll` mods `KELVAROQ_MODS` names, from `%LOCALAPPDATA%\Kelvaroq\mods`.
+#[test]
+fn kelvaroq_engine_in_native_folder_gets_larp_line_and_named_dll_mod() {
+    let markers = "MZ run play execute console series-s series-x stream-budget \
+                   KELVAROQ_DATA_DIR KELVAROQ_CACHE_DIR KELVAROQ_MODS D3D12SDKPath";
+    let install = release_layout("kelvaroq", "native", "kelvaroq-engine.exe", markers);
+    // The desktop launcher in the root must not win over the engine.
+    fs::write(install.join("Kelvaroq.exe"), "MZ desktop launcher play").unwrap();
+
+    let host = detect_host(&install).unwrap();
+    assert_eq!(host.source, HostSource::BuiltIn);
+    assert_eq!(host.name, "kelvaroq");
+    assert_eq!(host.exe, install.join("native").join("kelvaroq-engine.exe"));
+    assert_eq!(host.env_prefix, "KELVAROQ");
+    assert_eq!(host.mod_files, ["americasm.dll"]);
+    assert!(host.mods_dirs[0].ends_with(r"\Kelvaroq\mods"));
+
+    for series_s in [false, true] {
+        let spec = build_game_launch_spec_with_appdata(&install, None, series_s, None).unwrap();
+        assert_eq!(
+            spec.env["KELVAROQ_DATA_DIR"],
+            install.join("data-mp").to_string_lossy()
+        );
+        assert_eq!(spec.env["KELVAROQ_MODS"], "americasm.dll");
+        let console = if series_s { "series-s" } else { "series-x" };
+        assert_eq!(spec.env["AMERICASM_CONSOLE"], console);
+        assert_eq!(spec.args[0], "run");
+        assert!(spec.args.windows(2).any(|w| w == ["--console", console]));
+        assert!(spec.args.iter().any(|a| a == "--execute"));
+    }
+    fs::remove_dir_all(install.parent().unwrap()).unwrap();
+}
+
+/// Yotikz v2.13: `bin\yotikz.exe` takes larp's command line, `YOTIKZ_*` folders, and loads the
+/// `.asi` / `.dll` files of `mods\` beside its launcher (the folder above `bin\`).
+#[test]
+fn yotikz_layer_in_bin_gets_larp_line_and_root_mods() {
+    let markers = "MZ run execute console series-s series-x stream-budget \
+                   YOTIKZ_DATA_DIR YOTIKZ_CACHE_DIR YOTIKZ_NO_MODS LARP_NO_MODS";
+    let install = release_layout("yotikz", "bin", "yotikz.exe", markers);
+    fs::write(install.join("Yotikz.exe"), "MZ launcher").unwrap();
+
+    let host = detect_host(&install).unwrap();
+    assert_eq!(host.source, HostSource::BuiltIn);
+    assert_eq!(host.name, "yotikz");
+    assert_eq!(host.exe, install.join("bin").join("yotikz.exe"));
+    assert_eq!(host.mods_dirs, [r"{root}\mods"]);
+    assert_eq!(host.mod_files, ["americasm.asi"]);
+
+    let spec = build_game_launch_spec_with_appdata(&install, None, true, None).unwrap();
+    assert_eq!(
+        spec.env["YOTIKZ_DATA_DIR"],
+        install.join("data-mp").to_string_lossy()
+    );
+    assert_eq!(spec.args[0], "run");
+    assert!(spec.args.windows(2).any(|w| w == ["--console", "series-s"]));
+    assert_eq!(spec.args.last().map(String::as_str), Some("-skipToIIS"));
+    fs::remove_dir_all(install.parent().unwrap()).unwrap();
+}
+
+/// A fork with its own `play` command line, described in a profile file, gets the console
+/// mode through `{console}`.
+#[test]
+fn play_cli_profile_fills_console_placeholder() {
+    let markers = "MZ play preload console series-s series-x PLAYFORK_DATA_DIR";
+    let install = release_layout("playfork", "", "playfork.exe", markers);
+    fs::write(
+        install.join("americasm-hosts.toml"),
+        "[[host]]\nexe = \"playfork.exe\"\nenv_prefix = \"PLAYFORK\"\n\
+         launch_args = [\"play\", \"--console\", \"{console}\", \"{game_dir}\"]\n",
+    )
+    .unwrap();
+    for (series_s, console) in [(false, "series-x"), (true, "series-s")] {
+        let spec = build_game_launch_spec_with_appdata(&install, None, series_s, None).unwrap();
+        let game_dir = spec.game_exe.parent().unwrap().to_string_lossy().into_owned();
+        assert_eq!(spec.args, ["play", "--console", console, game_dir.as_str()]);
+    }
+    fs::remove_dir_all(install.parent().unwrap()).unwrap();
+}

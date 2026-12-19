@@ -89,6 +89,44 @@ pub struct HostSpec {
     /// The variable the host reads its save folder from is known. When `false` the launch
     /// moves the host's per-user folders into the multiplayer data folder instead.
     pub isolation_known: bool,
+    /// Catalog advice shown before Play (plan H8), e.g. a release with a broken loader.
+    pub advice: Option<HostAdvice>,
+}
+
+/// How strongly the launcher advises against a host release (plan H8).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AdviceLevel {
+    /// Shown as a warning; Play still works.
+    Warn,
+    /// Known not to work with AmericasM; Play still works, the warning says why.
+    Blocked,
+}
+
+/// Catalog advice for a host, with the reason shown to the player.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostAdvice {
+    pub level: AdviceLevel,
+    pub reason: String,
+}
+
+impl HostAdvice {
+    /// `advice = "warn" | "blocked"` with its reason; `"ok"`, empty or unknown give `None`.
+    pub fn parse(level: &str, reason: &str) -> Option<Self> {
+        let level = match level.trim().to_ascii_lowercase().as_str() {
+            "warn" | "warning" => AdviceLevel::Warn,
+            "blocked" | "block" | "broken" => AdviceLevel::Blocked,
+            _ => return None,
+        };
+        let reason: String = reason
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect();
+        Some(Self {
+            level,
+            reason: reason.trim().to_owned(),
+        })
+    }
 }
 
 /// The hosts whose sources were read and compared.
@@ -104,6 +142,7 @@ pub fn builtin_specs() -> Vec<HostSpec> {
         extra_env: Vec::new(),
         mod_loader_known: true,
         isolation_known: true,
+        advice: None,
     };
     vec![
         // Upstream larp, the CNF build, larp-dilih: `<root>\mods` is read wherever larp.exe is.
@@ -145,6 +184,27 @@ pub fn builtin_specs() -> Vec<HostSpec> {
                 ASI_FILENAME,
             )
         },
+        // Kelvaroq 0.3.1 (Stellarr Studio, last release; sources mirrored by the community):
+        // the engine `native\kelvaroq-engine.exe` takes larp's `run <exe> --console .. --execute
+        // -- ..` and reads `KELVAROQ_DATA_DIR` / `KELVAROQ_CACHE_DIR`. It loads only `.dll` mods
+        // from `%LOCALAPPDATA%\Kelvaroq\mods`, and only those `KELVAROQ_MODS` names (`;`-list, or
+        // `all`). The desktop launcher `Kelvaroq.exe` / `kelvaroq-cli.exe play` is not used: the
+        // engine is started directly, like the launcher itself does.
+        HostSpec {
+            extra_env: vec![format!("KELVAROQ_MODS={ASI_AS_DLL_FILENAME}")],
+            ..spec(
+                "kelvaroq",
+                "kelvaroq-engine.exe",
+                "KELVAROQ",
+                r"{localappdata}\Kelvaroq\mods",
+                ASI_AS_DLL_FILENAME,
+            )
+        },
+        // Yotikz (Kosko4578/yotikz, v2.10+): `bin\yotikz.exe` takes larp's command line and reads
+        // `YOTIKZ_DATA_DIR` / `YOTIKZ_CACHE_DIR`. It loads the `.dll` and `.asi` files of `mods\`
+        // beside its launcher (the folder above `bin\`) once its own hooks are in, and maps the
+        // title under larp's `larp-image-<hash>.dll` name while mods are present.
+        spec("yotikz", "yotikz.exe", "YOTIKZ", r"{root}\mods", ASI_FILENAME),
         // Ravana (iamsandakelum/ravana) is a clean-room Windows runtime with its own CLI
         // (`ravana run --plain --game-dir <dir>`) and `RAVANA_SAVES` save isolation rather than
         // `<PREFIX>_DATA_DIR` / `<PREFIX>_CACHE_DIR`. It has no built-in mod loader.
@@ -164,6 +224,7 @@ pub fn builtin_specs() -> Vec<HostSpec> {
             extra_env: Vec::new(),
             mod_loader_known: false,
             isolation_known: true,
+            advice: None,
         },
     ]
 }
@@ -192,6 +253,7 @@ pub struct HostProfile {
     /// The variable the host reads its save folder from is known. When `false` the launch
     /// moves the host's per-user folders into the multiplayer data folder instead.
     pub isolation_known: bool,
+    pub advice: Option<HostAdvice>,
     pub source: HostSource,
 }
 
@@ -213,6 +275,8 @@ pub struct HostProfile {
 /// data_env = ["OTHERHOST_SAVE_PATH"]       # variables it reads its save folder from
 /// load = "proxy"                           # it has no mod loader: use the pass-through library
 /// extra_env = ["MYFORK_OPTION=0"]          # further KEY=VALUE variables for its launch
+/// advice = "warn"                          # "ok" | "warn" | "blocked", shown before Play
+/// advice_reason = "0.4.14 doesn't load mods; update to 0.4.15"
 /// ```
 ///
 /// Only `exe` is required. A host without `mods_dir` gets `{root}\mods`, without `mod_file`
@@ -280,6 +344,10 @@ pub fn parse_profiles(text: &str) -> Vec<HostSpec> {
             extra_env,
             mod_loader_known: !use_proxy,
             isolation_known,
+            advice: HostAdvice::parse(
+                &first_or(take("advice"), ""),
+                &first_or(take("advice_reason"), ""),
+            ),
         });
     };
 
@@ -726,6 +794,7 @@ pub fn spec_from_traits(exe_name: &str, traits: &ProgramTraits) -> HostSpec {
         extra_env: Vec::new(),
         mod_loader_known: traits.folder_mod_loader,
         isolation_known: true,
+        advice: None,
     }
 }
 
@@ -830,11 +899,22 @@ fn profile(spec: HostSpec, exe: PathBuf, source: HostSource) -> HostProfile {
         extra_env: spec.extra_env,
         mod_loader_known: spec.mod_loader_known,
         isolation_known: spec.isolation_known,
+        advice: spec.advice,
         source,
     }
 }
 
-/// First spec with a program in `bin\` or in the folder itself; `is_file` answers whether a
+/// Folders a host program sits in, best first: `bin\` (larp, Yotikz), `native\` (Kelvaroq's
+/// engine beside its desktop launcher), then the folder itself (VODKA).
+pub fn host_program_dirs(target_dir: &Path) -> [PathBuf; 3] {
+    [
+        target_dir.join("bin"),
+        target_dir.join("native"),
+        target_dir.to_path_buf(),
+    ]
+}
+
+/// First spec with a program in one of [`host_program_dirs`]; `is_file` answers whether a
 /// path is an existing file.
 pub fn find_by_name(
     target_dir: &Path,
@@ -842,7 +922,7 @@ pub fn find_by_name(
     is_file: impl Fn(&Path) -> bool,
 ) -> Option<(HostSpec, PathBuf)> {
     specs.iter().find_map(|spec| {
-        [target_dir.join("bin"), target_dir.to_path_buf()]
+        host_program_dirs(target_dir)
             .into_iter()
             .flat_map(|dir| spec.exe_names.iter().map(move |name| dir.join(name)))
             .find(|exe| is_file(exe))
@@ -884,6 +964,7 @@ fn guessed_profile(exe: PathBuf) -> Option<HostProfile> {
         extra_env: Vec::new(),
         mod_loader_known: false,
         isolation_known: false,
+        advice: None,
     };
     Some(profile(spec, exe, HostSource::Guessed))
 }
@@ -962,7 +1043,7 @@ fn detect_by_content_or_guess(target_dir: &Path) -> Option<HostProfile> {
 /// The `.exe` files of `bin\` and of the folder itself.
 fn programs_in(target_dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for dir in [target_dir.join("bin"), target_dir.to_path_buf()] {
+    for dir in host_program_dirs(target_dir) {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
@@ -1149,10 +1230,23 @@ impl HostProfile {
 impl HostProfile {
     /// The host's own command line from its profile, or `None` for larp's.
     pub fn custom_launch_args(&self, game_exe: &Path, target_dir: &Path) -> Option<Vec<String>> {
+        self.custom_launch_args_for(game_exe, target_dir, false)
+    }
+
+    /// [`Self::custom_launch_args`] with the console mode filled in: `{console}` becomes
+    /// `series-s` or `series-x`, so a host with its own command line (a `play` CLI such as
+    /// `["play", "--console", "{console}", "{game_dir}"]`) gets the Series S switch too.
+    pub fn custom_launch_args_for(
+        &self,
+        game_exe: &Path,
+        target_dir: &Path,
+        series_s: bool,
+    ) -> Option<Vec<String>> {
         if self.launch_args.is_empty() {
             return None;
         }
         let game_dir = game_exe.parent().unwrap_or(Path::new(""));
+        let console = if series_s { "series-s" } else { "series-x" };
         Some(
             self.launch_args
                 .iter()
@@ -1160,6 +1254,7 @@ impl HostProfile {
                     arg.replace("{game_exe}", &game_exe.to_string_lossy())
                         .replace("{game_dir}", &game_dir.to_string_lossy())
                         .replace("{root}", &target_dir.to_string_lossy())
+                        .replace("{console}", console)
                 })
                 .collect(),
         )
@@ -1370,6 +1465,21 @@ mod tests {
     }
 
     #[test]
+    fn profile_advice_is_read() {
+        let specs = parse_profiles(
+            "[[host]]\nexe = \"old.exe\"\nadvice = \"blocked\"\nadvice_reason = \"no mod loader\"\n\n[[host]]\nexe = \"fine.exe\"\nadvice = \"ok\"\n",
+        );
+        assert_eq!(
+            specs[0].advice,
+            Some(HostAdvice {
+                level: AdviceLevel::Blocked,
+                reason: "no mod loader".to_owned()
+            })
+        );
+        assert_eq!(specs[1].advice, None);
+    }
+
+    #[test]
     fn builtin_hosts_get_the_mod_where_they_load_it() {
         let root = Path::new("root");
         let lad = Path::new("lad");
@@ -1473,6 +1583,7 @@ mod tests {
             extra_env: Vec::new(),
             mod_loader_known: true,
             isolation_known: true,
+            advice: None,
             source: HostSource::ProfileFile,
         };
         let root = Path::new("root");

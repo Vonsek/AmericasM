@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod asset_check;
+pub mod catalog;
 pub mod compat_report;
 pub mod conflicts;
 pub mod dev;

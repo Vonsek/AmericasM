@@ -3774,3 +3774,34 @@ pattern = "56 48 83 EC 20 85 C9 75 08 31 C0 48 83 C4 20 5E C3 89 CE 48 8D 0D ?? 
 resolve = "direct"
 offset = 0
 tier = "optional"
+
+# ---------------------------------------------------------------------------
+# Title flags and game radio globals (build 1.0.2.1 RVAs in comments)
+# ---------------------------------------------------------------------------
+
+# Byte that is 1 on the Series S title (0x92E32E0): `cmp byte ptr [rip+..], 1; jne`.
+[[signatures]]
+name = "title_console_flag"
+pattern = "80 3D ?? ?? ?? ?? 01 75 42 48 85 FF"
+resolve = "rip_rel32"
+disp_offset = 2
+instr_end_offset = 7
+tier = "optional"
+
+# Global holding the radio object (0xAB5CDF8): `mov rax, [rip+..]; cmp byte ptr [rax+0xFFC], 1`.
+[[signatures]]
+name = "game_radio_global"
+pattern = "48 8B 05 ?? ?? ?? ?? 80 B8 FC 0F 00 00 01"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+tier = "optional"
+
+# The radio object's vtable (0x61DA110), stored by its constructor: `lea rax, [rip+..]; mov [rcx], rax`.
+[[signatures]]
+name = "game_radio_vtable"
+pattern = "48 8D 05 ?? ?? ?? ?? 48 89 CE 48 89 01 48 81 C1 3C 09 00 00"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+tier = "optional"

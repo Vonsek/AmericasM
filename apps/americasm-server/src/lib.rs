@@ -9,6 +9,7 @@ pub mod anticheat;
 pub mod asset_http;
 pub mod bans;
 pub mod character_store;
+pub mod compat_policy;
 pub mod config;
 pub mod connect_page;
 pub mod db;
