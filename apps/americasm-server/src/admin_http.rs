@@ -400,6 +400,10 @@ pub enum AdminApiRequest {
     UploadResource {
         pack: UploadedPack,
     },
+    ArchiveResource {
+        resource: String,
+        expected: crate::resource_store::StoreRevision,
+    },
 }
 
 enum Phase {
@@ -1741,6 +1745,22 @@ impl AdminHttpServer {
                     return build_json_response(400, r#"{"error":"missing resource name"}"#);
                 };
                 AdminApiRequest::RestartResource { resource }
+            }
+            ("POST", "/v1/resources/remove") => {
+                let Some((resource, expected)) = serde_json::from_str::<serde_json::Value>(body_str)
+                    .ok()
+                    .and_then(|v| {
+                        let name = v["resource"].as_str()?;
+                        americasm_resources::validate_resource_name(name).ok()?;
+                        if name.trim() != name {
+                            return None;
+                        }
+                        Some((name.to_owned(), crate::resource_store::StoreRevision::from_json(&v)?))
+                    })
+                else {
+                    return build_json_response(400, r#"{"error":"missing or invalid installed revision"}"#);
+                };
+                AdminApiRequest::ArchiveResource { resource, expected }
             }
             ("POST", UPLOAD_ROUTE) => match parse_upload_pack(body_bytes) {
                 Ok(pack) => AdminApiRequest::UploadResource { pack },
@@ -3951,6 +3971,14 @@ fn sensitive_action_for_request(
         AdminApiRequest::StopResource { resource } => {
             params.insert("resource".to_owned(), resource.clone());
             Some((SensitiveAction::StopResource, resource.clone(), params))
+        }
+        AdminApiRequest::ArchiveResource { resource, expected } => {
+            params.insert("resource".to_owned(), resource.clone());
+            params.insert("operation".to_owned(), "remove".to_owned());
+            params.insert("id".to_owned(), expected.id.to_string());
+            params.insert("repo".to_owned(), expected.repo.clone());
+            params.insert("sha".to_owned(), expected.sha.clone());
+            Some((SensitiveAction::UploadResource, resource.clone(), params))
         }
         AdminApiRequest::UploadResource { pack } => {
             params.insert("resource".to_owned(), pack.name.clone());
@@ -7109,6 +7137,45 @@ mod tests {
         for path in [".americasm-store.json", ".AmericasM-STORE.json"] {
             assert!(validate_upload_path(path).is_err());
         }
+    }
+
+    #[test]
+    fn store_removal_requires_auth_and_a_complete_source_identity() {
+        let mut http = AdminHttpServer::bind("127.0.0.1:0", "test-admin").unwrap();
+        let mut actions = Vec::new();
+        let mut dispatch = |token: &str, body: &str| {
+            let req = format!(
+                "POST /v1/resources/remove HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
+                http.local_addr(), body.len()
+            );
+            let response = http.process_request(
+                req.as_bytes(), "127.0.0.1".parse().unwrap(),
+                std::time::Instant::now(), false, false,
+                &mut |request| {
+                    actions.push(request);
+                    (200, "{}".to_owned())
+                },
+            );
+            String::from_utf8(response).unwrap()
+        };
+        let valid = r#"{"resource":"radio","repo":"studio/radio","id":42,"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+        assert!(dispatch("wrong", valid).starts_with("HTTP/1.1 401"));
+        let response = dispatch("test-admin", valid);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        for invalid in [
+            valid.replace("42", "0"),
+            valid.replace("studio/", "../"),
+            valid.replace("aaaaaaaa", "a"),
+            valid.replace("radio\",", "../radio\","),
+        ] {
+            assert!(dispatch("test-admin", &invalid).starts_with("HTTP/1.1 400"));
+        }
+        assert_eq!(actions.len(), 1);
+        let (action, name, params) = sensitive_action_for_request(&actions[0]).unwrap();
+        assert_eq!(action, SensitiveAction::UploadResource);
+        assert_eq!(name, "radio");
+        assert_eq!(params["operation"], "remove");
+        assert_eq!(params["sha"], "a".repeat(40));
     }
 
     #[test]

@@ -5836,6 +5836,65 @@ impl Server {
         Ok(stopped)
     }
 
+    /// Only catalog installs have a receipt. Keep the entire folder outside
+    /// discovery, including untracked data the operator may want to recover.
+    fn archive_store_resource(
+        &mut self,
+        name: &str,
+        expected: &crate::resource_store::StoreRevision,
+    ) -> (u16, String) {
+        use crate::resource_store::{StoreRevision, check_dependencies};
+        let fail = |status, reason: &str| (status, serde_json::json!({"error":reason}).to_string());
+        if americasm_resources::validate_resource_name(name).is_err()
+            || name.to_ascii_lowercase().starts_with("americasm")
+        {
+            return fail(400, "invalid or bundled resource");
+        }
+        let resources = &self.config.resources_dir;
+        let path = resources.join(name);
+        let Ok(root) = resources.canonicalize() else {
+            return fail(409, "resource root unavailable");
+        };
+        if resources.file_name().is_none() || path.parent() != Some(resources.as_path())
+            || !std::fs::symlink_metadata(&path).is_ok_and(|s| s.is_dir())
+            || path.canonicalize().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+                != Some(root)
+            || StoreRevision::read(&path).as_ref() != Some(expected)
+        {
+            return fail(409, "source changed or not a store installation");
+        }
+        let _ = self.resource_mgr.refresh();
+        let catalog = self.resource_mgr.catalog();
+        if !catalog.discovered().get(name).is_some_and(|b| b.root_dir == path) {
+            return fail(409, "catalog path changed");
+        }
+        if self.config.ensured_resources.iter().chain(&self.config.enabled_resources)
+            .any(|entry| entry.eq_ignore_ascii_case(name))
+        {
+            return fail(409, "remove the resource from startup configuration first");
+        }
+        if let Err(e) = check_dependencies(catalog, name, None) {
+            return fail(409, &e);
+        }
+        let was_running = catalog.is_running(name);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let archive = resources.with_file_name(format!(".store-{name}-{stamp}"));
+        if was_running && let Err(e) = self.stop_resource(name) {
+            return fail(409, &e);
+        }
+        if let Err(e) = std::fs::rename(&path, &archive) {
+            if was_running && let Err(restore) = self.start_resource(name) {
+                return fail(500, &format!("archive failed ({e}), restart failed ({restore})"));
+            }
+            return fail(500, &format!("archive failed: {e}"));
+        }
+        let _ = self.resource_mgr.refresh();
+        self.audit_log.record("admin_http", "archive_resource", name, format!("{} {}", expected.repo, expected.sha));
+        self.log_buffer.push("INFO", "resources", format!("archived '{name}' to .store-{name}-{stamp}"));
+        (200, serde_json::json!({"ok":true,"resource":name,"archive":format!(".store-{name}-{stamp}")}).to_string())
+    }
+
     /// Installs a resource pack uploaded through the web panel (`POST /v1/resources/upload`).
     ///
     /// Files are written into a staging folder next to `resources_dir` (never inside it, so a
@@ -7623,6 +7682,9 @@ impl Server {
                 )
             }
             AdminApiRequest::UploadResource { pack } => self.install_uploaded_resource(pack),
+            AdminApiRequest::ArchiveResource { resource, expected } => {
+                self.archive_store_resource(&resource, &expected)
+            }
             AdminApiRequest::StartResource { resource } => match self.start_resource(&resource) {
                 Ok(started) => {
                     self.audit_log.record(
@@ -23678,6 +23740,24 @@ mod tests {
         assert_eq!(after["packages"]["radio"]["version"], "1.1.0");
         assert_eq!(after["packages"]["radio"]["store"]["sha"], b);
         assert!(server.resource_mgr.catalog().is_running("radio"));
+        let remove = |s: &mut Server, name: &str, id, sha: &str| {
+            let expected = crate::resource_store::StoreRevision {
+                id, repo: format!("owner/{name}"), sha: sha.to_owned(),
+            };
+            s.archive_store_resource(name, &expected)
+        };
+        assert_eq!(remove(&mut server, "radio", 42, &b).0, 409);
+        assert_eq!(remove(&mut server, "music", 43, &b).0, 409);
+        assert_eq!(remove(&mut server, "music", 43, &a).0, 200);
+        server.config.ensured_resources.push("radio".into());
+        assert_eq!(remove(&mut server, "radio", 42, &b).0, 409);
+        server.config.ensured_resources.pop();
+        let (status, msg) = remove(&mut server, "radio", 42, &b);
+        assert_eq!(status, 200, "{msg}");
+        let record: serde_json::Value = serde_json::from_str(&msg).unwrap();
+        assert!(root.join(record["archive"].as_str().unwrap()).join("resource.toml").is_file());
+        assert!(!resources_dir.join("radio").exists());
+        assert!(snapshot(&mut server)["packages"]["radio"].is_null());
         drop(server);
         std::fs::remove_dir_all(root).unwrap();
     }
