@@ -30,6 +30,16 @@ Use a fresh destination under private scratch storage outside the checkout.
 cargo run --locked --release -p americasm-assetconv -- building test_prop INPUT.ydr INPUT.ytd NEW_DIRECTORY
 ```
 
-Reads a PC RSC7 v165 high-detail drawable with 36 or 52 byte vertices, its embedded images and a v13 dictionary. Accepts BC1, BC3, BC4 and BC5. The single-building limits are 128 MiB of linear image blocks, 4096 geometries and one million vertices and triangles each. Writes a standalone ZDR, synthetic ZTYP and raw-chunk TTPF. Before writing, the converter reads all three back to check geometry, material indices, diffuse keys, archetype bounds and every mip. Discard the destination if a filesystem write fails.
+Reads a PC RSC7 v165 high-detail drawable with 36 or 52 byte vertices, its embedded images and a v13 dictionary. Accepts BC1, BC3, BC4 and BC5. The single-building limits are 128 MiB of linear image blocks, 4096 geometries and one million vertices and triangles each. Writes a standalone ZDR, synthetic ZTYP and raw-chunk TTPF. Before writing, the converter reads all three back to check geometry, material indices, diffuse keys, archetype identity, bounds and bounding sphere, and every mip. After writing it reads the files from disk, requires identical bytes and repeats every check. A failed write or readback removes the new directory.
 
-Only diffuse keys are bound to the target prop shader. The auxiliary count reports unbound normal and specular references. Lower detail models, collision, runtime registration, rendering and lighting are outside this offline command. Keep inputs and outputs local.
+Only diffuse keys are bound to the target prop shader. The auxiliary count reports unbound normal and specular references. `source_collision` reports the header of a bound embedded in the source drawable. Lower detail models, collision, runtime registration, rendering and lighting are outside this offline command. Keep inputs and outputs local.
+
+## Offline static prop resource
+
+```text
+cargo run --locked --release -p americasm-assetconv -- bundle test_prop INPUT.ydr INPUT.ytd NEW_RESOURCE_DIRECTORY [COLLISION.ybn]
+```
+
+Runs the building conversion, then writes a resource folder: `resource.toml` (`api_version = 2`, the `stream` capability and the three files under `[stream].assets`) and `stream/test_prop.{zdr,ztyp,ttpf}`. The name must also be a valid resource name, so Windows device names such as `con` are refused. Collision is checked, never converted, because no RAGE9 static bounds writer has been verified. A bound embedded in the drawable and an optional `.ybn` must have a known shape type, finite and ordered bounds, and overlap the drawable bounds. After writing, the command reads back the manifest, requires exactly those four entries and verifies the three binaries again. Any failure removes the new folder.
+
+The client registrar on `4657e957` skips `.ttpf`, so the textures are delivered but not registered until the client accepts that extension. Without collision the prop has no physics in the game. Test the resource in a game session before publishing it.
