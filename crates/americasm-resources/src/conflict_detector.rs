@@ -638,7 +638,16 @@ fn scan_directories(
         }
         // Keep the installed bridge names for virtual exports. Only scan script
         // declarations for providers actually referenced by the startup set.
-        if facts.export_calls.iter().any(|call| call.target_resource == provider.name) {
+        if facts.export_calls.iter().any(|call| {
+            call.target_resource == provider.name
+                || (!by_name.contains_key(&call.target_resource)
+                    && provider
+                        .manifest
+                        .resource
+                        .provides
+                        .iter()
+                        .any(|alias| alias == &call.target_resource))
+        }) {
             let mut exports = CollectedScriptFacts::default();
             scan_resource_scripts(&provider, &mut exports, &mut report)?;
             let symbols = facts.declared_exports.entry(provider.name.clone()).or_default();
@@ -890,6 +899,35 @@ fn check_conflicting_resource_names(loaded: &[LoadedResource], report: &mut Conf
     }
 }
 
+enum LoadedProvider<'a> {
+    Resolved(usize),
+    Missing,
+    Ambiguous(Vec<&'a str>),
+}
+
+/// Resolves `name` to an index in `loaded`, giving an actual resource name precedence
+/// over a unique `[resource].provides` alias.
+fn resolve_loaded_provider<'a>(
+    loaded: &'a [LoadedResource],
+    by_name: &BTreeMap<String, usize>,
+    name: &str,
+) -> LoadedProvider<'a> {
+    if let Some(&idx) = by_name.get(name) {
+        return LoadedProvider::Resolved(idx);
+    }
+    let matches: Vec<(usize, &'a str)> = loaded
+        .iter()
+        .enumerate()
+        .filter(|(_, res)| res.manifest.resource.provides.iter().any(|alias| alias == name))
+        .map(|(idx, res)| (idx, res.name.as_str()))
+        .collect();
+    match matches.as_slice() {
+        [] => LoadedProvider::Missing,
+        [(idx, _)] => LoadedProvider::Resolved(*idx),
+        _ => LoadedProvider::Ambiguous(matches.into_iter().map(|(_, n)| n).collect()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 2. Circular dependency detection (discovers all distinct cycles)
 // ---------------------------------------------------------------------------
@@ -938,13 +976,19 @@ fn dfs_cycles(
     if let Some(&idx) = by_name.get(name) {
         let res = &loaded[idx];
         for dep in &res.manifest.resource.dependencies {
-            if on_stack.contains(&dep.name) {
-                if let Some(pos) = stack.iter().position(|n| n == &dep.name) {
+            let LoadedProvider::Resolved(dep_idx) =
+                resolve_loaded_provider(loaded, by_name, &dep.name)
+            else {
+                continue;
+            };
+            let dep_name = &loaded[dep_idx].name;
+            if on_stack.contains(dep_name) {
+                if let Some(pos) = stack.iter().position(|n| n == dep_name) {
                     let cycle_nodes = &stack[pos..];
                     let canonical = canonicalize_cycle(cycle_nodes);
                     if reported_cycles.insert(canonical) {
                         let mut display_chain = cycle_nodes.to_vec();
-                        display_chain.push(dep.name.clone());
+                        display_chain.push(dep_name.clone());
                         let owners = build_cycle_owners(cycle_nodes, loaded, by_name);
                         let chain_str = display_chain.join(" -> ");
                         report.diagnostics.push(ConflictDiagnostic {
@@ -960,9 +1004,9 @@ fn dfs_cycles(
                         });
                     }
                 }
-            } else if by_name.contains_key(&dep.name) && !visited.contains(&dep.name) {
+            } else if !visited.contains(dep_name) {
                 dfs_cycles(
-                    &dep.name,
+                    dep_name,
                     loaded,
                     by_name,
                     visited,
@@ -1039,9 +1083,14 @@ fn check_dependency_version_conflicts(
     for res in loaded.iter().filter(|r| r.is_target) {
         for dep in &res.manifest.resource.dependencies {
             let line = find_dependency_line(&res.raw_manifest, &dep.name);
+            let resolved = resolve_loaded_provider(loaded, by_name, &dep.name);
+            let constraint_key = match &resolved {
+                LoadedProvider::Resolved(idx) => loaded[*idx].name.clone(),
+                LoadedProvider::Missing | LoadedProvider::Ambiguous(_) => dep.name.clone(),
+            };
             if let Some(req) = &dep.version_req {
                 constraints_by_dep
-                    .entry(dep.name.clone())
+                    .entry(constraint_key)
                     .or_default()
                     .push(DepConstraintRef {
                         consumer: res.name.clone(),
@@ -1050,29 +1099,58 @@ fn check_dependency_version_conflicts(
                     });
             }
 
-            let Some(&dep_idx) = by_name.get(&dep.name) else {
-                report.diagnostics.push(ConflictDiagnostic {
-                    kind: ConflictKind::DependencyVersionConflict,
-                    severity: ConflictSeverity::Error,
-                    code: ConflictKind::DependencyVersionConflict.code().to_owned(),
-                    identifier: format!("{} -> {}", res.name, dep.name),
-                    message: format!(
-                        "resource '{}' depends on missing resource '{}'",
-                        res.name, dep.name
-                    ),
-                    remediation: format!(
-                        "Install resource '{}' or remove it from [resource].dependencies in {}/resource.toml.",
-                        dep.name, res.name
-                    ),
-                    owners: vec![ConflictOwner {
-                        resource: res.name.clone(),
-                        file: "resource.toml".to_owned(),
-                        line,
-                        side: ConflictSide::Manifest,
-                        detail: format!("requires '{dep}'"),
-                    }],
-                });
-                continue;
+            let dep_idx = match resolved {
+                LoadedProvider::Resolved(idx) => idx,
+                LoadedProvider::Missing => {
+                    report.diagnostics.push(ConflictDiagnostic {
+                        kind: ConflictKind::DependencyVersionConflict,
+                        severity: ConflictSeverity::Error,
+                        code: ConflictKind::DependencyVersionConflict.code().to_owned(),
+                        identifier: format!("{} -> {}", res.name, dep.name),
+                        message: format!(
+                            "resource '{}' depends on missing resource '{}'",
+                            res.name, dep.name
+                        ),
+                        remediation: format!(
+                            "Install resource '{}' or remove it from [resource].dependencies in {}/resource.toml.",
+                            dep.name, res.name
+                        ),
+                        owners: vec![ConflictOwner {
+                            resource: res.name.clone(),
+                            file: "resource.toml".to_owned(),
+                            line,
+                            side: ConflictSide::Manifest,
+                            detail: format!("requires '{dep}'"),
+                        }],
+                    });
+                    continue;
+                }
+                LoadedProvider::Ambiguous(providers) => {
+                    report.diagnostics.push(ConflictDiagnostic {
+                        kind: ConflictKind::DependencyVersionConflict,
+                        severity: ConflictSeverity::Error,
+                        code: ConflictKind::DependencyVersionConflict.code().to_owned(),
+                        identifier: format!("{} -> {}", res.name, dep.name),
+                        message: format!(
+                            "resource '{}' depends on '{}', which has multiple providers: {}",
+                            res.name,
+                            dep.name,
+                            providers.join(", ")
+                        ),
+                        remediation: format!(
+                            "Keep only one provider for '{}' or install a resource named '{}'.",
+                            dep.name, dep.name
+                        ),
+                        owners: vec![ConflictOwner {
+                            resource: res.name.clone(),
+                            file: "resource.toml".to_owned(),
+                            line,
+                            side: ConflictSide::Manifest,
+                            detail: format!("requires '{dep}'"),
+                        }],
+                    });
+                    continue;
+                }
             };
 
             let dep_res = &loaded[dep_idx];
@@ -2852,7 +2930,9 @@ fn check_missing_exports(
             continue;
         }
 
-        let Some(&target_idx) = by_name.get(&call.target_resource) else {
+        let LoadedProvider::Resolved(target_idx) =
+            resolve_loaded_provider(loaded, by_name, &call.target_resource)
+        else {
             report.diagnostics.push(ConflictDiagnostic {
                 kind: ConflictKind::MissingExport,
                 severity: ConflictSeverity::Error,
@@ -2877,7 +2957,7 @@ fn check_missing_exports(
         let target_res = &loaded[target_idx];
         let export_found = facts
             .declared_exports
-            .get(&call.target_resource)
+            .get(&target_res.name)
             .is_some_and(|set| {
                 set.iter()
                     .any(|(name, exp_side)| name == &call.export_name && exp_side.overlaps(call.owner.side))
@@ -2886,7 +2966,7 @@ fn check_missing_exports(
         if !export_found {
             if facts
                 .dynamic_export_providers
-                .contains(&call.target_resource)
+                .contains(&target_res.name)
             {
                 report.diagnostics.push(ConflictDiagnostic {
                     kind: ConflictKind::UnresolvedDynamicRegistration,

@@ -12,14 +12,14 @@
 #[path = "profile_budget.rs"]
 pub mod profile_budget;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use americasm_proto::{EventTarget, PlayerId};
 use americasm_resources::{
-    ConflictDetectorConfig, ConflictReport, ResourceBundle, ResourceManifest,
+    ConflictDetectorConfig, ConflictReport, ResourceBundle, ResourceError, ResourceManifest,
     detect_startup_conflicts_in_dirs, resolve_start_order,
 };
 use americasm_script_lua::LuaScriptRuntime;
@@ -651,29 +651,21 @@ pub fn run_resource_tests_profiled(
     }
     pool.insert(target_name.clone(), target_bundle);
 
-    // Compute transitive dependency closure for target_name.
-    let mut closure: BTreeSet<String> = BTreeSet::new();
-    let mut stack = vec![target_name.clone()];
-    while let Some(cur) = stack.pop() {
-        if !closure.insert(cur.clone()) {
-            continue;
-        }
-        let Some(bundle) = pool.get(&cur) else {
-            return Err(format!(
-                "missing dependency '{cur}' required by '{target_name}' (pass --resources-dir)"
-            ));
-        };
-        for dep in &bundle.manifest.resource.dependencies {
-            stack.push(dep.name.clone());
-        }
-    }
-
-    let manifests: BTreeMap<String, ResourceManifest> = closure
+    // Resolve transitive dependency closure and start order (including `provides` aliases).
+    let manifests: BTreeMap<String, ResourceManifest> = pool
         .iter()
-        .filter_map(|n| pool.get(n).map(|b| (n.clone(), b.manifest.clone())))
+        .map(|(n, b)| (n.clone(), b.manifest.clone()))
         .collect();
     let load_order = resolve_start_order(&manifests, std::slice::from_ref(&target_name))
-        .map_err(|e| format!("dependency resolution failed: {e}"))?;
+        .map_err(|e| match e {
+            ResourceError::MissingDependency {
+                resource,
+                dependency,
+            } => format!(
+                "missing dependency '{dependency}' required by '{resource}' (pass --resources-dir)"
+            ),
+            other => format!("dependency resolution failed: {other}"),
+        })?;
 
     // Static & manifest conflict preflight across the target resource and its dependency closure,
     // using the full discovered pool for optional cross-resource export resolution.

@@ -1135,3 +1135,29 @@ client = ["client.lua"]
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn harness_resolves_transitive_provider_aliases_from_the_discovered_pool() {
+    let root = unique_tmp_dir("provider_aliases");
+    let resource = |name: &str, declarations: &str| {
+        let manifest = format!("[resource]\nname = '{name}'\nversion = '1.0.0'\n{declarations}\n");
+        write_resource(&root, name, &manifest, &[])
+    };
+    let target = resource("probe-app", "dependencies = ['probe-middle']");
+    resource("probe-middle", "dependencies = ['probe-require']");
+    let missing = run_resource_tests(&target, Some(&root)).unwrap_err();
+    assert!(missing.contains("missing") && missing.contains("'probe-require'"), "{missing}");
+
+    resource("probe-cfxlua", "provides = ['probe-require']");
+    let report = run_resource_tests(&target, Some(&root)).expect("unique provider");
+    assert_eq!(report.loaded_resources, ["probe-cfxlua", "probe-middle", "probe-app"]);
+
+    resource("probe-other", "provides = ['probe-require']");
+    let ambiguous = run_resource_tests(&target, Some(&root)).unwrap_err();
+    assert!(ambiguous.contains("multiple providers for 'probe-require'"), "{ambiguous}");
+
+    resource("probe-require", "");
+    let report = run_resource_tests(&target, Some(&root)).expect("real resource wins");
+    assert_eq!(report.loaded_resources, ["probe-require", "probe-middle", "probe-app"]);
+    fs::remove_dir_all(root).unwrap();
+}
