@@ -6439,7 +6439,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     const info = packages[name];
     if (!info || typeof info.version !== "string") return name;
     const deps = Array.isArray(info.dependencies) ? info.dependencies : [];
-    return name + " · " + info.version + (deps.length ? " · Requires " + deps.join(", ") : "");
+    return name + " · " + info.version + (info.protected === true ? " · Protected" : "") + (deps.length ? " · Requires " + deps.join(", ") : "");
   }
   async function resourceAction(action, name, btn) {
     btn.disabled = true;

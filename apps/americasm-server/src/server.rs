@@ -5945,6 +5945,22 @@ impl Server {
         if !resources_dir.is_dir() {
             return err(500, "resources folder does not exist");
         }
+        // A missing licence must not turn a protected name into an upload target.
+        let sealed = format!("{name}.amprot");
+        let Ok(entries) = std::fs::read_dir(&resources_dir) else {
+            return err(500, "cannot inspect the resources folder");
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return err(500, "cannot inspect a resource entry");
+            };
+            if entry.file_name().eq_ignore_ascii_case(std::ffi::OsStr::new(&sealed)) {
+                return err(409, "name reserved for a protected package");
+            }
+        }
+        if americasm_resources::overlay::is_root(&resources_dir.join(&name)) {
+            return err(409, "name reserved for a protected package");
+        }
         let _ = self.resource_mgr.refresh();
         let existing_root = self
             .resource_mgr
@@ -7237,7 +7253,9 @@ impl Server {
                     .iter()
                     .map(|(name, bundle)| {
                         let mut details = admin_package_details(&bundle.manifest);
-                        if let Some(store) = crate::resource_store::StoreRevision::read(&bundle.root_dir) {
+                        if americasm_resources::overlay::is_root(&bundle.root_dir) {
+                            details["protected"] = serde_json::Value::Bool(true);
+                        } else if let Some(store) = crate::resource_store::StoreRevision::read(&bundle.root_dir) {
                             details["store"] = store.json();
                         }
                         (name.clone(), details)
@@ -23905,6 +23923,41 @@ mod tests {
         drop(server);
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(observed, [(409, true); 3]);
+    }
+
+    #[test]
+    fn store_keeps_protected_package_names_reserved() {
+        use crate::admin_http::{AdminApiRequest, parse_upload_pack};
+        let root = std::env::temp_dir().join(format!("store-paid-{}", std::process::id()));
+        let resources_dir = root.join("resources");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&resources_dir).unwrap();
+        let mut server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            asset_http_bind: None,
+            web_panel_bind: None,
+            resources_dir: resources_dir.clone(),
+            ..ServerConfig::default()
+        }).unwrap();
+        let manifest = "[resource]\nname='paid-shop'\nversion='1.0.0'\n";
+        // An unavailable licence must not turn a protected name into a free slot.
+        std::fs::write(resources_dir.join("paid-shop.amprot"), b"unavailable").unwrap();
+        let body = format!(
+            "AMPACK1\nname paid-shop\noverwrite 1\nstart 1\nfile {} resource.toml\n{manifest}end\n", manifest.len()
+        );
+        assert_eq!(server.install_uploaded_resource(parse_upload_pack(body.as_bytes()).unwrap()).0, 409);
+        assert!(!resources_dir.join("paid-shop").exists());
+        server.resource_mgr.catalog().overlays().register(
+            &resources_dir.join("paid-shop"),
+            vec![("resource.toml".to_owned(), manifest.as_bytes().to_vec())]
+        ).unwrap();
+        let _ = server.resource_mgr.refresh();
+        let (_, body) = server.handle_admin_api_request(AdminApiRequest::Resources);
+        let resources: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(resources["packages"]["paid-shop"]["protected"], true);
+        assert!(resources["packages"]["paid-shop"].get("store").is_none());
+        drop(server);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -75,6 +75,13 @@ test('the browser script fits the embedding Rust raw string', () => {
 const sha = 'a'.repeat(40);
 const script = { id: 8, repo: 'team/radio', title: 'Radio' };
 const manifest = { path: 'resource.toml', type: 'blob', size: 3 };
+test('resource labels distinguish licensed packages and show version requirements', () => {
+  const part = js.slice(js.indexOf('  function packageLabel('), js.indexOf('  async function resourceAction('));
+  const label = vm.runInNewContext(part + '\npackageLabel');
+  const data = { version: '1.0.0', dependencies: ['core'] };
+  assert.equal(label('shop', { shop: data }), 'shop · 1.0.0 · Requires core');
+  assert.equal(label('shop', { shop: { ...data, protected: true } }), 'shop · 1.0.0 · Protected · Requires core');
+});
 function scriptsPanel({ packages = {}, tree = [manifest], truncated = false, raw, refuse, localStatus = 200, pageStatus = 200 } = {}) {
   const elements = new Map(), writes = [];
   function node() {
