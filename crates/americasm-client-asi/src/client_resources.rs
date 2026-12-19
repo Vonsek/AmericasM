@@ -1072,21 +1072,27 @@ impl ClientResourceManager {
         self.nui.user_emergency_release_focus_at(Instant::now());
     }
 
-    /// Unloads a single client resource cleanly: fires `onClientResourceStop`, disposes all
-    /// `ResourceOwnershipRegistry` handles, unmounts VFS, and unregisters its NUI frame/focus lease.
+    /// Unloads a single client resource cleanly: fires `onClientResourceStop` and
+    /// `onResourceStop`, disposes all `ResourceOwnershipRegistry` handles, unmounts VFS, and
+    /// unregisters its NUI frame/focus lease.
     pub fn unload_resource(&mut self, name: &str) {
         for cmd in self.duis.drop_resource(name) {
             self.nui.send_dui_cmd(cmd);
         }
-        if let Err(e) = self.runtime.dispatch_event(
-            &ScriptEvent {
-                name: "onClientResourceStop".to_owned(),
-                source: None,
-                args: vec![ScriptValue::Str(name.to_owned())],
-            },
-            &self.host,
-        ) {
-            self.note_script_error(&e);
+        // Both names, as at start: bundled client scripts clean up in `onResourceStop` (hide
+        // their prompts and cards), and with only the FiveM client name a restarted
+        // americasm-death-respawn left its "You're down" card on a revived player.
+        for event in ["onClientResourceStop", "onResourceStop"] {
+            if let Err(e) = self.runtime.dispatch_event(
+                &ScriptEvent {
+                    name: event.to_owned(),
+                    source: None,
+                    args: vec![ScriptValue::Str(name.to_owned())],
+                },
+                &self.host,
+            ) {
+                self.note_script_error(&e);
+            }
         }
         if self
             .runtime
@@ -6233,6 +6239,48 @@ mod loadscreen_tests {
             true,
             t0 + LINGER + Duration::from_millis(100)
         ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_stopping_client_script_hears_on_resource_stop() {
+        let root = std::env::temp_dir().join(format!(
+            "am_client_stop_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let mut mgr = ClientResourceManager::new();
+        mgr.load_verified_bundle(write_resource_with(
+            &root,
+            "card-host",
+            false,
+            "AddEventHandler('test:hide', function(who) SendNUIMessage({ hidden = who }) end)\n",
+        ))
+        .unwrap();
+        mgr.load_verified_bundle(write_resource_with(
+            &root,
+            "card-owner",
+            false,
+            "AddEventHandler('onResourceStop', function(res)\n\
+             if res == 'card-owner' then TriggerEvent('test:hide', 'shared-name') end\n\
+             end)\n\
+             AddEventHandler('onClientResourceStop', function(res)\n\
+             if res == 'card-owner' then TriggerEvent('test:hide', 'client-name') end\n\
+             end)\n",
+        ))
+        .unwrap();
+        let _ = mgr.nui_mut().drain_outbound_resource_messages();
+        mgr.unload_resource("card-owner");
+        let sent = mgr.nui_mut().drain_outbound_resource_messages();
+        let to_host: Vec<&str> = sent
+            .iter()
+            .filter(|(res, _)| res == "card-host")
+            .map(|(_, json)| json.as_str())
+            .collect();
+        assert!(to_host.iter().any(|j| j.contains("shared-name")), "{sent:?}");
+        assert!(to_host.iter().any(|j| j.contains("client-name")), "{sent:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
