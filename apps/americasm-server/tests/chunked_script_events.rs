@@ -70,22 +70,64 @@ fn temp_resources(tag: &str) -> PathBuf {
     root
 }
 
-fn bind_server(root: &Path) -> Server {
-    Server::bind(ServerConfig {
+fn transfer_config(root: &Path) -> ServerConfig {
+    ServerConfig {
         bind: "127.0.0.1:0".to_owned(),
         tick_rate_hz: 50,
         resources_dir: root.to_path_buf(),
         ensured_resources: vec!["bigpush".to_owned()],
-        // Unoptimized test builds run Lua many times slower than a release server. The
-        // largest allowed budget keeps the watchdog (which logs loudly) out of this test.
-        lua_sandbox: americasm_script_lua::sandbox::LuaSandboxConfig {
-            hard_budget_us: 20_000,
-            warn_budget_us: 20_000,
-            ..ServerConfig::default().lua_sandbox
-        },
+        // Use the real server watchdog. A 20 ms override interrupted the Lua producer
+        // on busy debug runners before all 1,498 parts could reach the transport.
         ..ServerConfig::default()
-    })
-    .expect("bind server")
+    }
+}
+
+fn bind_server(root: &Path) -> Server {
+    Server::bind(transfer_config(root)).expect("bind server")
+}
+
+#[test]
+fn lua_produces_the_whole_mebibyte_before_transport() {
+    use americasm_proto::PlayerId;
+    use americasm_resources::ResourceBundle;
+    use americasm_script_lua::LuaScriptRuntime;
+    use americasm_scripting::{
+        InMemoryHostApi, OutboundEvent, ScriptEvent, ScriptRuntime, ScriptSide,
+    };
+
+    let root = temp_resources("producer");
+    let bundle = ResourceBundle::load_from_dir(&root.join("bigpush")).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut runtime = LuaScriptRuntime::new(ScriptSide::Server, transfer_config(&root).lua_sandbox);
+    runtime.load_resource(&bundle, &host).unwrap();
+    let size = 1024 * KIB;
+    let request = ScriptEvent {
+        name: "big:req".to_owned(),
+        source: Some(PlayerId(1)),
+        args: vec![
+            ScriptValue::Int(5),
+            ScriptValue::Int(size),
+            ScriptValue::Int(PART_BYTES),
+        ],
+    };
+    let result = runtime.dispatch_event(&request, &host);
+    let events = host.drain_outbound_events();
+    assert!(
+        result.is_ok(),
+        "producer stopped after {} parts: {result:?}",
+        events.len()
+    );
+    let parts = (size + PART_BYTES - 1) / PART_BYTES;
+    assert_eq!(events.len(), usize::try_from(parts).unwrap());
+    for (index, event) in events.iter().enumerate() {
+        let OutboundEvent::Client { name, args, .. } = event else {
+            panic!("expected a client event");
+        };
+        assert_eq!(name, "big:part");
+        assert_eq!(args[1], ScriptValue::Int(i64::try_from(index).unwrap() + 1));
+        assert_eq!(args[2], ScriptValue::Int(parts));
+    }
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 /// What one client has received of one transfer.

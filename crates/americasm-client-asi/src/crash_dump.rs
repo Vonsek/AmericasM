@@ -1,6 +1,7 @@
 //! A small crash dump when the game dies, kept on the player's PC.
 //!
 //! The final unhandled-exception filter (`crash.rs`) calls [`write_dump`] after the text report.
+//! Only a player who starts the client with `AMERICASM_CRASH_DUMPS=1` enables the writer.
 //! It writes `<data-mp>/last-crash.dmp` with:
 //!
 //! - the module list (file names only, never folder paths: `MiniDumpFilterModulePaths`),
@@ -206,6 +207,46 @@ mod win {
         1
     }
 
+    // Run each case in a fresh process. The crash filter keeps process-wide
+    // state, and changing the parent's environment would race parallel tests.
+    #[test]
+    fn local_dumps_require_opt_in() {
+        use std::{env, fs, process::Command};
+
+        const CASE: &str = "AMERICASM_DUMP_TEST_CASE";
+        const FLAG: &str = "AMERICASM_CRASH_DUMPS";
+        if let Ok(case) = env::var(CASE) {
+            let dir = env::temp_dir().join(format!("am-dump-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            super::prepare(&dir);
+            super::write_exit_mark();
+            let marker = fs::read(dir.join(EXIT_MARK_FILENAME)).unwrap();
+            fs::remove_file(dir.join(EXIT_MARK_FILENAME)).unwrap();
+            fs::remove_dir(&dir).unwrap();
+            assert_eq!(marker, b"clean\n");
+            let enabled = case == "1";
+            assert_eq!(READY.load(Ordering::Acquire), enabled, "case {case}");
+            assert_eq!(WRITE_DUMP.load(Ordering::Acquire) != 0, enabled);
+            return;
+        }
+        for case in ["unset", "0", "true", "1"] {
+            let mut probe = Command::new(env::current_exe().unwrap());
+            probe.args(["--exact", "crash_dump::win::local_dumps_require_opt_in"])
+                .env(CASE, case)
+                .env_remove(FLAG);
+            if case != "unset" {
+                probe.env(FLAG, case);
+            }
+            let result = probe.output().unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "case {case}: {stdout} {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+
     pub fn prepare(data_mp_dir: &Path) {
         if let Ok(p) =
             crate::sp_isolation::guard_mp_write_path(&data_mp_dir.join(EXIT_MARK_FILENAME))
@@ -213,12 +254,17 @@ mod win {
             EXIT_READY.store(false, Ordering::Release);
             EXIT_READY.store(store_path(&EXIT_PATH, &p), Ordering::Release);
         }
+        // Decide before the handler runs. A normal exit still needs its marker
+        // even when dump collection is off or the dump path cannot be used.
+        READY.store(false, Ordering::Release);
+        if std::env::var("AMERICASM_CRASH_DUMPS").as_deref() != Ok("1") {
+            return;
+        }
         let Ok(path) =
             crate::sp_isolation::guard_mp_write_path(&data_mp_dir.join(DUMP_FILENAME))
         else {
             return;
         };
-        READY.store(false, Ordering::Release);
         let stored = store_path(&PATH, &path);
         if WRITE_DUMP.load(Ordering::Acquire) == 0 {
             let name: Vec<u16> = "dbghelp.dll\0".encode_utf16().collect();
@@ -295,7 +341,7 @@ mod win {
     }
 }
 
-/// Prepares the dump path and `dbghelp.dll` (from `install_veh_crash_handler`).
+/// Prepares the exit marker and, with local consent, the dump path and `dbghelp.dll`.
 pub fn prepare(data_mp_dir: &Path) {
     #[cfg(all(windows, target_arch = "x86_64"))]
     win::prepare(data_mp_dir);

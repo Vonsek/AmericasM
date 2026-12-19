@@ -119,6 +119,11 @@ behaviour with a generous bound; the real performance limit is checked in releas
 nightly tier. A test that fails only because the machine was busy is a broken test, not a slow
 build: fix the test.
 
+The multipart delivery tests use the default server watchdog. A 20 ms override
+stopped the Lua producer on busy Windows runners, sometimes after 1,463 of
+1,498 parts. The producer test checks the full batch before transport. The
+loopback tests check every byte, part order, connection and recipient.
+
 ## Known flaky tests
 
 Tests that failed on CI without a code change, with the thread that owns the fix. Remove a line
