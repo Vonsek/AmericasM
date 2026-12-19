@@ -652,7 +652,7 @@ impl EngineStreamState {
             .map(|rd| {
                 rd.filter_map(Result::ok)
                     .filter_map(|e| e.file_name().into_string().ok())
-                    .filter(|n| is_engine_stream_file(n) && is_valid_stream_file_name(n))
+                    .filter(|n| is_loose_registrar_file(n) && is_valid_stream_file_name(n))
                     .collect()
             })
             .unwrap_or_default();

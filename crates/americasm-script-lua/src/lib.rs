@@ -2235,14 +2235,17 @@ impl LuaScriptRuntime {
     }
 
     /// Registers a loaded asset-only (non-script) resource so `GetResourceState`,
-    /// `GetResourceMetadata`, and dependency-checked `LoadResourceFile` see it while loaded.
+    /// `GetResourceMetadata`, `GetNumResources`, and dependency-checked `LoadResourceFile`
+    /// see it while loaded.
     pub fn register_asset_resource(&mut self, res: &ResourceBundle) {
         let name = res.name().to_owned();
+        self.quarantined.lock_recover().remove(&name);
         self.metadata
             .lock_recover()
             .insert(name.clone(), resource_metadata(res));
         {
             let mut aliases = self.aliases.lock_recover();
+            aliases.retain(|_, provider| provider != &name);
             for alias in &res.manifest.resource.provides {
                 aliases.entry(alias.clone()).or_insert_with(|| name.clone());
             }
@@ -5246,18 +5249,19 @@ impl LuaScriptRuntime {
                 })?,
             )?;
         }
-        // `GetNumResources()` / `GetResourceByFindIndex(i)`: the loaded resources, sorted by name,
-        // counting the calling resource (its VM is not in the map while its script first runs).
+        // `GetNumResources()` / `GetResourceByFindIndex(i)`: the loaded resources (scripted and
+        // asset-only), sorted by name, counting the calling resource (its VM is not in the map
+        // while its script first runs).
         {
             let vms = self.vms.clone();
+            let bundles = self.bundles.clone();
             let own = resource_name.to_owned();
             let names = move || -> Vec<String> {
-                let mut all: Vec<String> = vms.lock_recover().keys().cloned().collect();
-                if !all.contains(&own) {
-                    all.push(own.clone());
-                    all.sort();
-                }
-                all
+                let mut set: std::collections::BTreeSet<String> =
+                    vms.lock_recover().keys().cloned().collect();
+                set.extend(bundles.lock_recover().keys().cloned());
+                set.insert(own.clone());
+                set.into_iter().collect()
             };
             let list = names.clone();
             globals.set(
@@ -10495,21 +10499,20 @@ impl ScriptRuntime for LuaScriptRuntime {
 
     fn unload_resource(&mut self, name: &str) -> Result<(), ScriptError> {
         self.typed_events.unregister_resource(name);
-        self.bundles.lock_recover().remove(name);
+        let removed_bundle = self.bundles.lock_recover().remove(name);
         let removed = self.vms.lock_recover().remove(name);
         func_ref::purge_resource(&self.func_refs, name);
         self.aliases.lock_recover().retain(|_, provider| provider != name);
         self.metadata.lock_recover().remove(name);
         self.command_names.lock_recover().remove(name);
-        let Some(vm_arc) = removed else {
-            return Err(ScriptError::ResourceNotLoaded(name.to_owned()));
-        };
-        {
+        if let Some(vm_arc) = removed {
             let mut vm = vm_arc.lock().expect("vm lock");
             // The resource's assemblies stop before its Lua state goes.
             drop(vm.assemblies.take());
             // Stop GC before dropping the VM so unguarded finalizers can never hang host teardown (`SEC-04`).
             vm.lua.gc_stop();
+        } else if removed_bundle.is_none() {
+            return Err(ScriptError::ResourceNotLoaded(name.to_owned()));
         }
         let mut br = self.bridge.lock_recover();
         br.blips.retain(|_, owner| owner.as_ref() != name);

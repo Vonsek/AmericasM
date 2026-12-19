@@ -9634,9 +9634,16 @@ client = ["client/main.lua"]
         probe_dir.join("client/main.lua"),
         r#"
 exports("check", function()
+    local found = false
+    for i = 0, GetNumResources() - 1 do
+        if GetResourceByFindIndex(i) == "stream_pack" then
+            found = true
+        end
+    end
     return GetResourceState("stream_pack")
         .. "|" .. GetResourceState("stream_pack_alias")
         .. "|" .. tostring(GetResourceMetadata("stream_pack", "version", 0))
+        .. "|" .. tostring(found)
 end)
 "#,
     )
@@ -9652,7 +9659,10 @@ end)
     let before = client
         .call_export("state_probe", "check", vec![], &host)
         .unwrap();
-    assert_eq!(before, ScriptValue::Str("started|started|2.1.0".to_owned()));
+    assert_eq!(
+        before,
+        ScriptValue::Str("started|started|2.1.0|true".to_owned())
+    );
 
     client
         .unload_resource_with_host("stream_pack", &host)
@@ -9660,7 +9670,21 @@ end)
     let after = client
         .call_export("state_probe", "check", vec![], &host)
         .unwrap();
-    assert_eq!(after, ScriptValue::Str("missing|missing|nil".to_owned()));
+    assert_eq!(
+        after,
+        ScriptValue::Str("missing|missing|nil|false".to_owned())
+    );
+
+    // Also verify hostless ScriptRuntime::unload_resource symmetry on re-registered asset pack.
+    client.register_asset_resource(&pack_bundle);
+    client.unload_resource("stream_pack").unwrap();
+    let after_trait = client
+        .call_export("state_probe", "check", vec![], &host)
+        .unwrap();
+    assert_eq!(
+        after_trait,
+        ScriptValue::Str("missing|missing|nil|false".to_owned())
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
