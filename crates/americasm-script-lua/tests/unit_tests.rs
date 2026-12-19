@@ -8982,3 +8982,151 @@ end)
     );
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn load_resource_file_enforces_dependency_side_confinement_and_blake3() {
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_loadfile_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let dep_dir = dir.join("dep_a");
+    let app_dir = dir.join("app_b");
+    let un_dir = dir.join("undeclared_c");
+    for p in [
+        "locales",
+        "imports/mod",
+        "server",
+        "client",
+        "html",
+    ] {
+        fs::create_dir_all(dep_dir.join(p)).unwrap();
+    }
+    fs::create_dir_all(app_dir.join("locales")).unwrap();
+    fs::create_dir_all(app_dir.join("server")).unwrap();
+    fs::create_dir_all(&un_dir).unwrap();
+
+    fs::write(dep_dir.join("locales/en.json"), "{\"hello\":\"world\"}").unwrap();
+    fs::write(dep_dir.join("imports/mod/server.lua"), "return 'srv'").unwrap();
+    fs::write(dep_dir.join("server/secret.lua"), "SECRET = 1").unwrap();
+    fs::write(dep_dir.join("client/helper.lua"), "CLIENT_OK = 1").unwrap();
+    fs::write(dep_dir.join("html/ui.html"), "<html></html>").unwrap();
+    fs::write(
+        dep_dir.join("resource.toml"),
+        r#"
+[resource]
+name = "dep_a"
+version = "1.0.0"
+
+[scripts]
+server = ["server/secret.lua"]
+client = ["client/helper.lua"]
+
+[files]
+paths = ["locales/en.json", "imports/mod/server.lua"]
+
+[nui]
+files = ["html/ui.html"]
+"#,
+    )
+    .unwrap();
+
+    fs::write(app_dir.join("locales/data.json"), "{\"own\":42}").unwrap();
+    fs::write(app_dir.join("server/priv.lua"), "return 99").unwrap();
+    fs::write(
+        app_dir.join("client.lua"),
+        r#"
+assert(load == nil, "load must stay stripped")
+exports("readOwn", function() return LoadResourceFile("app_b", "locales/data.json") end)
+exports("readDep", function() return LoadResourceFile("dep_a", "locales/en.json") end)
+exports("readMissing", function() return LoadResourceFile("app_b", "locales/missing.json") == nil end)
+exports("readServerScript", function() local ok = pcall(LoadResourceFile, "dep_a", "server/secret.lua") return ok end)
+exports("readServerData", function() local ok = pcall(LoadResourceFile, "dep_a", "imports/mod/server.lua") return ok end)
+exports("readManifest", function() local ok = pcall(LoadResourceFile, "app_b", "resource.toml") return ok end)
+exports("readTraversal", function() local ok = pcall(LoadResourceFile, "app_b", "../dep_a/locales/en.json") return ok end)
+exports("modServer", function() local ok = pcall(LoadResourceModule, "server/priv.lua") return ok end)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("resource.toml"),
+        r#"
+[resource]
+name = "app_b"
+version = "1.0.0"
+dependencies = ["dep_a"]
+
+[scripts]
+client = ["client.lua"]
+server = ["server/priv.lua"]
+
+[files]
+paths = ["locales/data.json"]
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        un_dir.join("client.lua"),
+        "exports('readUndeclared', function() local ok = pcall(LoadResourceFile, 'dep_a', 'locales/en.json') return ok end)\n",
+    )
+    .unwrap();
+    fs::write(
+        un_dir.join("resource.toml"),
+        "[resource]\nname = \"undeclared_c\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client.lua\"]\n",
+    )
+    .unwrap();
+
+    let dep_bundle = ResourceBundle::load_from_dir(&dep_dir).unwrap();
+    let app_bundle = ResourceBundle::load_from_dir(&app_dir).unwrap();
+    let un_bundle = ResourceBundle::load_from_dir(&un_dir).unwrap();
+
+    let host = InMemoryHostApi::new();
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    client.load_resource(&dep_bundle, &host).unwrap();
+    client.load_resource(&app_bundle, &host).unwrap();
+    client.load_resource(&un_bundle, &host).unwrap();
+
+    assert_eq!(
+        client.call_export("app_b", "readOwn", vec![], &host).unwrap(),
+        ScriptValue::Str("{\"own\":42}".to_owned())
+    );
+    assert_eq!(
+        client.call_export("app_b", "readDep", vec![], &host).unwrap(),
+        ScriptValue::Str("{\"hello\":\"world\"}".to_owned())
+    );
+    assert_eq!(
+        client.call_export("app_b", "readMissing", vec![], &host).unwrap(),
+        ScriptValue::Bool(true)
+    );
+    for blocked in [
+        "readServerScript",
+        "readServerData",
+        "readManifest",
+        "readTraversal",
+        "modServer",
+    ] {
+        assert_eq!(
+            client.call_export("app_b", blocked, vec![], &host).unwrap(),
+            ScriptValue::Bool(false),
+            "{blocked} must be refused on client VM"
+        );
+    }
+    assert_eq!(
+        client
+            .call_export("undeclared_c", "readUndeclared", vec![], &host)
+            .unwrap(),
+        ScriptValue::Bool(false),
+        "undeclared cross-resource LoadResourceFile must be refused"
+    );
+
+    // Tampering with dep_a/locales/en.json on disk must trigger BLAKE3 verification failure.
+    fs::write(dep_dir.join("locales/en.json"), "{\"hello\":\"tampered\"}").unwrap();
+    let tampered = client.call_export("app_b", "readDep", vec![], &host);
+    assert!(tampered.is_err(), "tampered file must fail BLAKE3 verification: {tampered:?}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

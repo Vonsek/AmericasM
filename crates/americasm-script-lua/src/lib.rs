@@ -1771,6 +1771,7 @@ pub struct LuaScriptRuntime {
     node_loader: Option<Arc<dyn AssemblyLoader>>,
     config: LuaSandboxConfig,
     vms: SharedVmMap,
+    bundles: Arc<Mutex<HashMap<String, Arc<ResourceBundle>>>>,
     quarantined: Mutex<HashMap<String, ResourceMetrics>>,
     bridge: Arc<Mutex<BridgeState>>,
     export_call_depth: Arc<AtomicUsize>,
@@ -1866,6 +1867,7 @@ impl LuaScriptRuntime {
             node_loader: None,
             config,
             vms: Arc::new(Mutex::new(BTreeMap::new())),
+            bundles: Arc::new(Mutex::new(HashMap::new())),
             quarantined: Mutex::new(HashMap::new()),
             bridge: Arc::new(Mutex::new(BridgeState::default())),
             export_call_depth: Arc::new(AtomicUsize::new(0)),
@@ -9887,7 +9889,11 @@ const MAX_MODULE_BYTES: usize = 4 * 1024 * 1024;
 /// `LoadResourceModule(path[, resource])`: runs a Lua file of this resource (one indexed with
 /// it, so a signed resource only runs verified bytes) and returns its result. What
 /// `lib.require` / `require` of ox_lib-style scripts use; only the resource's own files.
-fn install_module_loader(lua: &Lua, res: &ResourceBundle) -> mlua::Result<()> {
+fn install_module_loader(
+    lua: &Lua,
+    res: &ResourceBundle,
+    side: ScriptSide,
+) -> mlua::Result<()> {
     let bundle = Arc::new(res.clone());
     let own = res.name().to_owned();
     let f = lua.create_function(move |lua, (path, resource): (String, Option<String>)| {
@@ -9901,7 +9907,39 @@ fn install_module_loader(lua: &Lua, res: &ResourceBundle) -> mlua::Result<()> {
                 "LoadResourceModule: '{path}' is not a .lua file"
             )));
         }
-        let bytes = bundle.read_verified_file(&path).map_err(|e| {
+        let norm = americasm_resources::validate_relative_path(&path).map_err(|e| {
+            mlua::Error::RuntimeError(format!("LoadResourceModule: invalid path '{path}': {e}"))
+        })?;
+        let Some(entry) = bundle.files.get(&norm) else {
+            return Err(mlua::Error::RuntimeError(format!(
+                "module '{path}' not found in '{own}'"
+            )));
+        };
+        let side_allowed = match side {
+            ScriptSide::Client => matches!(
+                entry.kind,
+                americasm_resources::FileKind::SharedScript
+                    | americasm_resources::FileKind::ClientScript
+                    | americasm_resources::FileKind::ResourceFile
+                    | americasm_resources::FileKind::NuiFile
+            ),
+            ScriptSide::Server => matches!(
+                entry.kind,
+                americasm_resources::FileKind::SharedScript
+                    | americasm_resources::FileKind::ServerScript
+                    | americasm_resources::FileKind::ClientScript
+                    | americasm_resources::FileKind::ResourceFile
+                    | americasm_resources::FileKind::ServerResourceFile
+                    | americasm_resources::FileKind::NuiFile
+            ),
+        };
+        if !side_allowed {
+            return Err(mlua::Error::RuntimeError(format!(
+                "LoadResourceModule: '{path}' ({}) cannot load on {side:?}",
+                entry.kind.as_str()
+            )));
+        }
+        let bytes = bundle.read_verified_file(&norm).map_err(|e| {
             mlua::Error::RuntimeError(format!("module '{path}' not found in '{own}': {e}"))
         })?;
         if bytes.len() > MAX_MODULE_BYTES {
@@ -9920,6 +9958,109 @@ fn install_module_loader(lua: &Lua, res: &ResourceBundle) -> mlua::Result<()> {
             .call::<Value>(())
     })?;
     lua.globals().set("LoadResourceModule", f)
+}
+
+/// `LoadResourceFile(resourceName, fileName)`: reads verified data/script bytes from the owning
+/// resource or a declared dependency while enforcing path confinement, side boundaries, size caps,
+/// and live BLAKE3 integrity verification. Missing files return `nil` (FiveM semantics); security
+/// boundary violations or digest mismatches raise a Lua error.
+fn install_resource_file_loader(
+    lua: &Lua,
+    own_bundle: &Arc<ResourceBundle>,
+    side: ScriptSide,
+    bundles: &Arc<Mutex<HashMap<String, Arc<ResourceBundle>>>>,
+    aliases: &SharedAliases,
+) -> mlua::Result<()> {
+    let own = own_bundle.name().to_owned();
+    let own_arc = Arc::clone(own_bundle);
+    let bundles = Arc::clone(bundles);
+    let aliases = Arc::clone(aliases);
+    let f = lua.create_function(move |lua, (resource_name, file_name): (String, String)| {
+        let is_own = resource_name == own;
+        let target_bundle = if is_own {
+            Arc::clone(&own_arc)
+        } else {
+            let canonical = aliases.lock_recover().get(&resource_name).cloned();
+            let declared = own_arc.manifest.resource.has_dependency(&resource_name)
+                || canonical
+                    .as_ref()
+                    .is_some_and(|c| own_arc.manifest.resource.has_dependency(c));
+            if !declared {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "LoadResourceFile: '{own}' cannot read undeclared dependency '{resource_name}'"
+                )));
+            }
+            let lookup_name = canonical.as_deref().unwrap_or(&resource_name);
+            let found = {
+                let guard = bundles.lock_recover();
+                guard
+                    .get(&resource_name)
+                    .or_else(|| guard.get(lookup_name))
+                    .cloned()
+            };
+            let Some(dep) = found else {
+                return Ok(Value::Nil);
+            };
+            dep
+        };
+
+        let norm = americasm_resources::validate_relative_path(&file_name).map_err(|e| {
+            mlua::Error::RuntimeError(format!("LoadResourceFile: invalid path '{file_name}': {e}"))
+        })?;
+        let Some(entry) = target_bundle.files.get(&norm) else {
+            return Ok(Value::Nil);
+        };
+
+        use americasm_resources::FileKind;
+        let side_allowed = match (side, is_own) {
+            (ScriptSide::Client, _) => matches!(
+                entry.kind,
+                FileKind::SharedScript
+                    | FileKind::ClientScript
+                    | FileKind::NuiFile
+                    | FileKind::ResourceFile
+            ),
+            (ScriptSide::Server, true) => matches!(
+                entry.kind,
+                FileKind::SharedScript
+                    | FileKind::ServerScript
+                    | FileKind::ClientScript
+                    | FileKind::NuiFile
+                    | FileKind::ResourceFile
+                    | FileKind::ServerResourceFile
+            ),
+            (ScriptSide::Server, false) => matches!(
+                entry.kind,
+                FileKind::SharedScript
+                    | FileKind::NuiFile
+                    | FileKind::ResourceFile
+                    | FileKind::ServerResourceFile
+            ),
+        };
+        if !side_allowed {
+            return Err(mlua::Error::RuntimeError(format!(
+                "LoadResourceFile: '{file_name}' ({}) is not readable on {side:?}",
+                entry.kind.as_str()
+            )));
+        }
+        if entry.size_bytes > MAX_MODULE_BYTES as u64 {
+            return Err(mlua::Error::RuntimeError(format!(
+                "LoadResourceFile: '{file_name}' is larger than {MAX_MODULE_BYTES} bytes"
+            )));
+        }
+        let bytes = target_bundle.read_verified_file(&norm).map_err(|e| {
+            mlua::Error::RuntimeError(format!(
+                "LoadResourceFile: failed integrity check for '{resource_name}/{norm}': {e}"
+            ))
+        })?;
+        if bytes.len() > MAX_MODULE_BYTES {
+            return Err(mlua::Error::RuntimeError(format!(
+                "LoadResourceFile: '{file_name}' is larger than {MAX_MODULE_BYTES} bytes"
+            )));
+        }
+        Ok(Value::String(lua.create_string(&bytes)?))
+    })?;
+    lua.globals().set("LoadResourceFile", f)
 }
 
 /// Resumes a scheduler-owned coroutine with the CPU watchdog hooked on it, then moves the hook
@@ -10082,7 +10223,10 @@ impl ScriptRuntime for LuaScriptRuntime {
             });
         }
 
-        if let Err(e) = install_module_loader(&lua, res) {
+        let bundle_arc = Arc::new(res.clone());
+        if let Err(e) = install_module_loader(&lua, res, self.side).and_then(|()| {
+            install_resource_file_loader(&lua, &bundle_arc, self.side, &self.bundles, &self.aliases)
+        }) {
             self.typed_events.unregister_resource(&name);
             return Err(ScriptError::Runtime {
                 resource: name.clone(),
@@ -10264,6 +10408,9 @@ impl ScriptRuntime for LuaScriptRuntime {
                 aliases.entry(alias.clone()).or_insert_with(|| name.clone());
             }
         }
+        self.bundles
+            .lock_recover()
+            .insert(name.clone(), bundle_arc);
         self.vms
             .lock_recover()
             .insert(name, Arc::new(Mutex::new(vm)));
@@ -10273,6 +10420,7 @@ impl ScriptRuntime for LuaScriptRuntime {
 
     fn unload_resource(&mut self, name: &str) -> Result<(), ScriptError> {
         self.typed_events.unregister_resource(name);
+        self.bundles.lock_recover().remove(name);
         let removed = self.vms.lock_recover().remove(name);
         func_ref::purge_resource(&self.func_refs, name);
         self.aliases.lock_recover().retain(|_, provider| provider != name);
