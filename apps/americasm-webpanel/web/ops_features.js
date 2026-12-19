@@ -101,6 +101,7 @@
   }
 
   function hideAllOpsViews() {
+    stopOverview();
     opsState.activeOpsView = null;
     document.querySelectorAll(".ops-view-section").forEach(function (sec) {
       sec.classList.add("hidden");
@@ -112,6 +113,7 @@
   }
 
   function openOpsView(viewId) {
+    stopOverview();
     document.querySelectorAll("main.main > section.view").forEach(function (sec) {
       sec.classList.add("hidden");
     });
@@ -131,6 +133,8 @@
       loadResourceConfigList();
     } else if (viewId === "webhooks") {
       loadWebhookDeliveries();
+    } else if (viewId === "live-overview") {
+      refreshOverview(overviewVisit);
     }
   }
 
@@ -1084,6 +1088,193 @@
     await loadWebhookDeliveries();
   }
 
+  // ---- Live player positions and report history ----
+
+  const overviewWindowMs = 180000;
+  let overviewSamples = [];
+  let overviewTimer = null;
+  let overviewVisit = 0;
+  let overviewPending = false;
+
+  function playerMapPoints(players) {
+    const valid = players.filter(p => p && Array.isArray(p.pos) && p.pos.length === 3 && p.pos.every(Number.isFinite));
+    if (!valid.length) return [];
+    const xs = valid.map(p => p.pos[0]);
+    const ys = valid.map(p => p.pos[1]);
+    const minX = Math.min(...xs), maxX = Math.max(...xs);
+    const minY = Math.min(...ys), maxY = Math.max(...ys);
+    const scale = Math.min(608 / Math.max(50, maxX - minX), 288 / Math.max(50, maxY - minY));
+    return valid.map(p => ({
+      player: p,
+      x: 320 + (p.pos[0] - minX - (maxX - minX) / 2) * scale,
+      y: 160 - (p.pos[1] - minY - (maxY - minY) / 2) * scale,
+    }));
+  }
+
+  function appendTickSample(samples, time, report) {
+    function milliseconds(value) {
+      return Number.isFinite(value) && value >= 0 ? value / 1000 : null;
+    }
+    return samples.concat({ time, ema: milliseconds(report && report.tick_ema_us), p99: milliseconds(report && report.tick_p99_us) })
+      .filter(s => s.time >= time - overviewWindowMs).slice(-61);
+  }
+
+  function tickSeries(samples, field, now) {
+    const segments = [];
+    let segment = [];
+    for (const sample of samples) {
+      if (sample.time < now - overviewWindowMs) continue;
+      if (sample[field] === null) {
+        if (segment.length) segments.push(segment);
+        segment = [];
+      } else {
+        segment.push(sample);
+      }
+    }
+    if (segment.length) segments.push(segment);
+    return segments;
+  }
+
+  function svgNode(tag, attrs, value) {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [key, val] of Object.entries(attrs)) node.setAttribute(key, String(val));
+    if (value !== undefined) node.textContent = String(value);
+    return node;
+  }
+
+  function overviewSvg(label, height) {
+    return svgNode("svg", { viewBox: "0 0 640 " + height, width: "100%", role: "img", "aria-label": label });
+  }
+
+  function renderPlayerMap(players) {
+    const host = document.getElementById("ops-player-map");
+    const svg = overviewSvg("Player world coordinates, positive X right and positive Y up", 320);
+    svg.appendChild(svgNode("rect", { x: 0, y: 0, width: 640, height: 320, fill: "none", stroke: "currentColor", "stroke-opacity": 0.3 }));
+    for (let x = 80; x < 640; x += 80) svg.appendChild(svgNode("line", { x1: x, y1: 0, x2: x, y2: 320, stroke: "currentColor", "stroke-opacity": .12 }));
+    for (let y = 80; y < 320; y += 80) svg.appendChild(svgNode("line", { x1: 0, y1: y, x2: 640, y2: y, stroke: "currentColor", "stroke-opacity": .12 }));
+    const points = playerMapPoints(players);
+    const rows = [];
+    for (const point of points) {
+      const p = point.player;
+      const dot = svgNode("circle", { cx: point.x, cy: point.y, r: 5, fill: "#37a9d8", stroke: "currentColor" });
+      dot.appendChild(svgNode("title", {}, "#" + p.id + " " + (p.nickname || "Player")));
+      svg.appendChild(dot);
+      const row = el("tr");
+      row.appendChild(el("td", "", "#" + p.id + " " + (p.nickname || "Player")));
+      for (const coordinate of p.pos) row.appendChild(el("td", "mono", coordinate.toFixed(2)));
+      rows.push(row);
+    }
+    if (!points.length) svg.appendChild(svgNode("text", { x: 320, y: 160, "text-anchor": "middle", fill: "currentColor" }, "No reported player positions"));
+    host.replaceChildren(svg);
+    document.getElementById("ops-map-rows").replaceChildren(...rows);
+    document.getElementById("ops-map-count").textContent = points.length + " of " + players.length + " player positions";
+  }
+
+  function renderTickHistory(now) {
+    const host = document.getElementById("ops-tick-history");
+    const svg = overviewSvg("Server average and p99 tick time in milliseconds over the last three minutes", 220);
+    const values = overviewSamples.flatMap(s => [s.ema, s.p99]).filter(Number.isFinite);
+    const max = Math.max(1, ...values);
+    const x = t => 48 + Math.max(0, Math.min(1, (t - now + overviewWindowMs) / overviewWindowMs)) * 572;
+    const y = ms => 190 - ms / max * 170;
+    for (const fraction of [0, .5, 1]) {
+      const lineY = y(max * fraction);
+      svg.appendChild(svgNode("line", { x1: 48, x2: 620, y1: lineY, y2: lineY, stroke: "currentColor", "stroke-opacity": 0.2 }));
+      svg.appendChild(svgNode("text", { x: 42, y: lineY + 4, "text-anchor": "end", fill: "currentColor", "font-size": 12 }, (max * fraction).toFixed(1)));
+    }
+    svg.appendChild(svgNode("text", { x: 48, y: 210, fill: "currentColor", "font-size": 12 }, "3 min ago"));
+    svg.appendChild(svgNode("text", { x: 620, y: 210, "text-anchor": "end", fill: "currentColor", "font-size": 12 }, "Now"));
+    for (const [field, color] of [["ema", "#37a9d8"], ["p99", "#eab65b"]]) {
+      for (const segment of tickSeries(overviewSamples, field, now)) {
+        svg.appendChild(svgNode("polyline", { points: segment.map(s => x(s.time) + "," + y(s[field])).join(" "), stroke: color, "stroke-width": 2, fill: "none" }));
+        for (const s of segment) svg.appendChild(svgNode("circle", { cx: x(s.time), cy: y(s[field]), r: 2, fill: color }));
+      }
+    }
+    if (!values.length) svg.appendChild(svgNode("text", { x: 320, y: 100, "text-anchor": "middle", fill: "currentColor" }, "Waiting for performance measurements"));
+    host.replaceChildren(svg);
+    const last = overviewSamples[overviewSamples.length - 1];
+    const value = n => Number.isFinite(n) ? n.toFixed(2) + " ms" : "Unavailable";
+    document.getElementById("ops-tick-summary").textContent = last ? "Average " + value(last.ema) + " · p99 " + value(last.p99) : "No samples";
+  }
+
+  function buildOverviewSection() {
+    const section = el("section", "view ops-view-section hidden");
+    section.id = "view-ops-live-overview";
+    const map = el("div", "card panel-card");
+    map.appendChild(el("h3", "", "Live player map"));
+    map.appendChild(el("p", "muted", "Server coordinates, auto-scaled. All reported players share the same plot; instance boundaries and street geography are unavailable."));
+    const count = el("p", "muted", "Waiting for positions");
+    count.id = "ops-map-count";
+    count.setAttribute("role", "status");
+    map.appendChild(count);
+    const mapHost = el("div");
+    mapHost.id = "ops-player-map";
+    map.appendChild(mapHost);
+    const wrap = el("div", "table-wrap");
+    const table = el("table");
+    const header = el("thead");
+    const columns = el("tr");
+    for (const label of ["Player", "X", "Y", "Z"]) columns.appendChild(el("th", "", label));
+    header.appendChild(columns);
+    table.appendChild(header);
+    const body = el("tbody");
+    body.id = "ops-map-rows";
+    table.appendChild(body);
+    wrap.appendChild(table);
+    map.appendChild(wrap);
+    section.appendChild(map);
+    const performance = el("div", "card panel-card");
+    performance.appendChild(el("h3", "", "Server tick history"));
+    performance.appendChild(el("p", "muted", "Average (blue) and p99 (amber), milliseconds. Refreshed every three seconds while this view is open."));
+    const summary = el("p", "mono", "Waiting for performance data");
+    summary.id = "ops-tick-summary";
+    performance.appendChild(summary);
+    const history = el("div");
+    history.id = "ops-tick-history";
+    performance.appendChild(history);
+    section.appendChild(performance);
+    return section;
+  }
+
+  function overviewVisible() {
+    const shell = document.getElementById("app-shell");
+    const view = document.getElementById("view-ops-live-overview");
+    return opsState.activeOpsView === "live-overview" && shell && !shell.classList.contains("hidden") && view && !view.classList.contains("hidden");
+  }
+
+  function stopOverview() {
+    window.clearTimeout(overviewTimer);
+    overviewVisit++;
+    overviewPending = false;
+    overviewSamples = [];
+    if (document.getElementById("ops-map-count")) {
+      renderPlayerMap([]);
+      renderTickHistory(Date.now());
+    }
+  }
+
+  async function refreshOverview(visit) {
+    if (visit !== overviewVisit) return;
+    if (!overviewVisible()) { stopOverview(); return; }
+    if (overviewPending) return;
+    overviewPending = true;
+    const results = await Promise.allSettled([opsFetch("/api/players"), opsFetch("/api/resmon")]);
+    if (visit !== overviewVisit) return;
+    overviewPending = false;
+    if (!overviewVisible()) { stopOverview(); return; }
+    function report(result) {
+      return result.status === "fulfilled" && result.value.ok ? result.value.data : null;
+    }
+    const players = report(results[0]);
+    renderPlayerMap(Array.isArray(players) ? players : []);
+    if (!Array.isArray(players)) document.getElementById("ops-map-count").textContent = "Player positions unavailable";
+    const now = Date.now();
+    overviewSamples = appendTickSample(overviewSamples, now, report(results[1]));
+    renderTickHistory(now);
+    overviewTimer = window.setTimeout(() => refreshOverview(visit), 3000);
+  }
+
+
   function mountOpsFeatures() {
     const nav = document.querySelector("#panel-nav nav.nav");
     const main = document.querySelector("main.main");
@@ -1124,6 +1315,15 @@
     });
     nav.appendChild(whNavBtn);
 
+    const overviewNav = el("button", "nav-btn ops-nav-btn");
+    overviewNav.id = "ops-nav-live-overview";
+    overviewNav.type = "button";
+    overviewNav.setAttribute("data-ops-view", "live-overview");
+    overviewNav.appendChild(createSvgIcon("M3 3h18v18H3zM7 16h3l3-6 3 3 2-4"));
+    overviewNav.appendChild(el("span", "nav-label", "Live overview"));
+    overviewNav.addEventListener("click", () => openOpsView("live-overview"));
+    nav.appendChild(overviewNav);
+    main.appendChild(buildOverviewSection());
     main.appendChild(buildResourceConfigSection());
     main.appendChild(buildWebhooksSection());
   }

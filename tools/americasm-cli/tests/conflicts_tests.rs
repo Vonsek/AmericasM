@@ -629,6 +629,57 @@ server = ["server.js"]
 }
 
 #[test]
+fn harness_only_registers_commands_from_resources_it_starts() {
+    let root = unique_tmp_dir("inactive_provider");
+    for name in ["active-core", "other-core"] {
+        write_resource(
+            &root,
+            name,
+            &format!(
+                r#"
+[resource]
+api_version = 2
+name = "{name}"
+version = "1.0.0"
+[scripts]
+server = ["server.lua"]
+"#
+            ),
+            &[("server.lua", "RegisterCommand('job', function() end, false)\n")],
+        );
+    }
+
+    let target = root.join("active-core");
+    let report = run_resource_tests(&target, Some(&root)).expect("other-core is not started");
+    assert!(!report.conflict_report.has_conflicts());
+    let full = run_conflicts_check(&target, Some(&root)).expect("explicit collection scan");
+    assert!(full.has_conflicts(), "both providers still conflict when scanned together");
+    fs::remove_dir_all(&root).expect("cleanup");
+}
+
+#[test]
+fn harness_checks_optional_exports_without_starting_the_provider() {
+    let root = unique_tmp_dir("optional_provider");
+    let provider = write_resource(
+        &root,
+        "extras",
+        "[resource]\napi_version=2\nname='extras'\nversion='1.0.0'\n[scripts]\nserver=['server.lua']\n",
+        &[("server.lua", "exports('lookup', function() return 42 end)\nerror('not a dependency')\n")],
+    );
+    let target = write_resource(
+        &root,
+        "consumer",
+        "[resource]\napi_version=2\nname='consumer'\nversion='1.0.0'\n[scripts]\nserver=['server.lua']\n",
+        &[("server.lua", "function optionalLookup() return exports.extras:lookup() end\n")],
+    );
+    run_resource_tests(&target, Some(&root)).expect("optional provider remains discoverable");
+    fs::write(provider.join("server.lua"), "return 42\n").unwrap();
+    let err = run_resource_tests(&target, Some(&root)).expect_err("missing export");
+    assert!(err.contains("AM-CONF-007"), "{err}");
+    fs::remove_dir_all(&root).expect("cleanup");
+}
+
+#[test]
 fn validate_and_harness_fail_on_confirmed_conflicts() {
     let root = unique_tmp_dir("validate_harness_integration");
 
@@ -1080,6 +1131,269 @@ client = ["client.lua"]
     assert_eq!(
         provider_owner.line, 8,
         "client-side missing export should point to [exports].client line (8)"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn harness_resolves_transitive_provider_aliases_from_the_discovered_pool() {
+    let root = unique_tmp_dir("provider_aliases");
+    let resource = |name: &str, declarations: &str| {
+        let manifest = format!("[resource]\nname = '{name}'\nversion = '1.0.0'\n{declarations}\n");
+        write_resource(&root, name, &manifest, &[])
+    };
+    let target = resource("probe-app", "dependencies = ['probe-middle']");
+    resource("probe-middle", "dependencies = ['probe-require']");
+    let missing = run_resource_tests(&target, Some(&root)).unwrap_err();
+    assert!(missing.contains("missing") && missing.contains("'probe-require'"), "{missing}");
+
+    resource("probe-cfxlua", "provides = ['probe-require']");
+    let report = run_resource_tests(&target, Some(&root)).expect("unique provider");
+    assert_eq!(report.loaded_resources, ["probe-cfxlua", "probe-middle", "probe-app"]);
+
+    resource("probe-other", "provides = ['probe-require']");
+    let ambiguous = run_resource_tests(&target, Some(&root)).unwrap_err();
+    assert!(ambiguous.contains("multiple providers for 'probe-require'"), "{ambiguous}");
+
+    resource("probe-require", "");
+    let report = run_resource_tests(&target, Some(&root)).expect("real resource wins");
+    assert_eq!(report.loaded_resources, ["probe-require", "probe-middle", "probe-app"]);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn guarded_optional_exports_emit_warning_only_when_not_in_dependencies() {
+    let root = unique_tmp_dir("guarded_optional");
+
+    write_resource(
+        &root,
+        "hard-dep",
+        r#"
+[resource]
+api_version = 2
+name = "hard-dep"
+version = "1.0.0"
+
+[exports]
+server = [{ name = "Present", params = [], returns = "boolean" }]
+"#,
+        &[],
+    );
+
+    write_resource(
+        &root,
+        "opt-present",
+        r#"
+[resource]
+api_version = 2
+name = "opt-present"
+version = "1.0.0"
+
+[exports]
+client = [{ name = "Defined", params = [], returns = "boolean" }]
+"#,
+        &[],
+    );
+
+    // Consumer 1: all missing/unexported calls are explicitly guarded and not in dependencies.
+    write_resource(
+        &root,
+        "clean-consumer",
+        r#"
+[resource]
+api_version = 2
+name = "clean-consumer"
+version = "1.0.0"
+dependencies = ["hard-dep"]
+
+[scripts]
+server = ["s_pcall.lua", "s_cfg.lua"]
+client = ["c_cfg.lua", "c_state.lua"]
+"#,
+        &[
+            (
+                "s_pcall.lua",
+                "local ok, inv = pcall(function() return exports.opt_missing:Inventory() end)\n\
+                 if GetResourceState('opt_prison') == 'started' then\n\
+                     exports.opt_prison:JailPlayer(1, 5)\n\
+                 end\n\
+                 local x = exports['hard-dep']:Present()\n",
+            ),
+            (
+                "s_cfg.lua",
+                "if Config.CustomInventory ~= 'ox' then return end\n\
+                 exports.opt_missing:SetPlayerInventory(1)\n",
+            ),
+            (
+                "c_cfg.lua",
+                "if not Config.UseTarget then return end\n\
+                 function AddZone() exports['opt-present']:AddBoxZone({}) end\n",
+            ),
+            (
+                "c_state.lua",
+                "function RunProgress()\n\
+                     if GetResourceState('progressbar') ~= 'started' then error('missing') end\n\
+                     exports['progressbar']:Progress({})\n\
+                 end\n\
+                 if config.useTarget then\n\
+                     CreateThread(function()\n\
+                         exports['opt-present']:AddLocalEntity(1, {})\n\
+                     end)\n\
+                 end\n",
+            ),
+        ],
+    );
+
+    let clean_report = run_conflicts_check(&root.join("clean-consumer"), Some(&root))
+        .expect("clean-consumer conflict check");
+    assert_eq!(
+        clean_report.error_count(),
+        0,
+        "guarded optional exports outside dependencies must not emit ERRORs: {:?}",
+        clean_report.diagnostics
+    );
+    assert!(
+        clean_report.warning_count() >= 6,
+        "guarded optional missing exports should still surface as WARNINGs: {:?}",
+        clean_report.diagnostics
+    );
+    assert!(
+        clean_report
+            .diagnostics
+            .iter()
+            .all(|d| d.kind != ConflictKind::MissingExport || d.severity == ConflictSeverity::Warning),
+        "all MissingExport diagnostics for clean-consumer should be Warning: {:?}",
+        clean_report.diagnostics
+    );
+
+    // Consumer 2: hard-dep + unguarded + inverted/mismatched guards MUST remain ERRORs.
+    write_resource(
+        &root,
+        "strict-consumer",
+        r#"
+[resource]
+api_version = 2
+name = "strict-consumer"
+version = "1.0.0"
+dependencies = ["hard-dep"]
+
+[scripts]
+server = ["server.lua"]
+"#,
+        &[(
+            "server.lua",
+            "local ok = pcall(function() return exports['hard-dep']:MissingHard() end)\n\
+             if type == 'house' and not exports['qb-houses']:hasKey(1, Config.Houses) then end\n\
+             if GetResourceState('inv-res') == 'started' then return end\n\
+             exports['inv-res']:AfterPositiveReturn()\n\
+             if GetResourceState('other-res') == 'started' then\n\
+                 exports['wrong-res']:Mismatch()\n\
+             end\n",
+        )],
+    );
+
+    let strict_report = run_conflicts_check(&root.join("strict-consumer"), Some(&root))
+        .expect("strict-consumer conflict check");
+    let strict_errors: BTreeSet<&str> = strict_report
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == ConflictSeverity::Error && d.kind == ConflictKind::MissingExport)
+        .map(|d| d.identifier.as_str())
+        .collect();
+    assert!(strict_errors.contains("hard-dep:MissingHard"), "{strict_errors:?}");
+    assert!(strict_errors.contains("qb-houses:hasKey"), "{strict_errors:?}");
+    assert!(strict_errors.contains("inv-res:AfterPositiveReturn"), "{strict_errors:?}");
+    assert!(strict_errors.contains("wrong-res:Mismatch"), "{strict_errors:?}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn optional_export_guards_handle_neq_and_repeat_blocks_without_leaking() {
+    let root = unique_tmp_dir("optional_export_neq_repeat");
+
+    write_resource(
+        &root,
+        "neq-clean",
+        r#"
+[resource]
+api_version = 2
+name = "neq-clean"
+version = "1.0.0"
+
+[scripts]
+server = ["server.lua"]
+"#,
+        &[(
+            "server.lua",
+            "if GetResourceState('opt-neq') ~= 'missing' then\n\
+                 exports['opt-neq']:Add()\n\
+             end\n\
+             if Config.UseTarget ~= false then\n\
+                 exports['opt-cfg']:Add()\n\
+             end\n\
+             if Config.UseTarget ~= nil then\n\
+                 exports['opt-cfg-nil']:Add()\n\
+             end\n\
+             function early_neq_guard()\n\
+                 if GetResourceState('opt-early') == 'missing' then return end\n\
+                 exports['opt-early']:Run()\n\
+             end\n",
+        )],
+    );
+
+    let clean_report = run_conflicts_check(&root.join("neq-clean"), Some(&root))
+        .expect("neq-clean conflict check");
+    assert_eq!(
+        clean_report.error_count(),
+        0,
+        "positive ~= guards must not emit ERRORs: {:?}",
+        clean_report.diagnostics
+    );
+
+    write_resource(
+        &root,
+        "neq-strict",
+        r#"
+[resource]
+api_version = 2
+name = "neq-strict"
+version = "1.0.0"
+
+[scripts]
+server = ["server.lua"]
+"#,
+        &[(
+            "server.lua",
+            "function early_inv()\n\
+                 if GetResourceState('inv-neq') ~= 'missing' then return end\n\
+                 exports['inv-neq']:AfterPresentReturn()\n\
+             end\n\
+             function repeat_leak()\n\
+                 repeat\n\
+                     if not Config.X then return end\n\
+                 until true\n\
+             end\n\
+             exports['after-repeat']:Unguarded()\n",
+        )],
+    );
+
+    let strict_report = run_conflicts_check(&root.join("neq-strict"), Some(&root))
+        .expect("neq-strict conflict check");
+    let strict_errors: BTreeSet<&str> = strict_report
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == ConflictSeverity::Error && d.kind == ConflictKind::MissingExport)
+        .map(|d| d.identifier.as_str())
+        .collect();
+    assert!(
+        strict_errors.contains("inv-neq:AfterPresentReturn"),
+        "expected inverted ~= 'missing' early return to stay ERROR: {strict_errors:?}"
+    );
+    assert!(
+        strict_errors.contains("after-repeat:Unguarded"),
+        "expected repeat-block guard not to leak to file scope: {strict_errors:?}"
     );
 
     let _ = fs::remove_dir_all(&root);

@@ -331,3 +331,36 @@ end, false)
     assert_eq!(bag(&host, "after_move_x"), Some(BagValue::Float(123.0)));
     assert_eq!(bag(&host, "after_move_y"), Some(BagValue::Float(456.0)));
 }
+
+#[test]
+fn banking_location_vector_creates_a_blip_at_its_coordinates() {
+    let (_rt, host) = load_client(
+        "banking-blip",
+        concat!(
+            "local compat = (function()\n",
+            include_str!("../../../resources/americasm-compat-fivem/shared/compat.lua"),
+            "\nend)()\n",
+            r#"
+local vector3 = compat.vector3
+local Config = { locations = { vector3(149.05, -1041.3, 29.37) } }
+for i = 1, #Config.locations do
+    local blip = AddBlipForCoord(Config.locations[i])
+    assert(DoesBlipExist(blip))
+end
+local styled = AddBlipForCoord({ x = 1, y = 2, z = 3 }, "Branch", 50, 3)
+assert(GetBlipSprite(styled) == 50)
+assert(GetBlipColour(styled) == 3)
+assert(not pcall(AddBlipForCoord, { x = 10, y = 20 }))
+assert(AddBlipForCoord({ x = 0/0, y = 20, z = 30 }) == 0)
+"#,
+        ),
+    );
+    let blips = host.blips();
+    assert_eq!(blips.len(), 2);
+    assert!(blips.iter().any(|b| b.pos == [149.05, -1041.3, 29.37]));
+    assert!(
+        blips
+            .iter()
+            .any(|b| b.pos == [1.0, 2.0, 3.0] && b.label == "Branch")
+    );
+}

@@ -514,6 +514,30 @@
             </table>
           </div>
         </div>
+        <div id="compat-report" class="card panel-card compat-report">
+          <div class="card-head">
+            <h3>FiveM compatibility report</h3>
+            <p class="muted">Import a version 1 JSON report from your computer. The file stays in this browser.</p>
+            <p class="muted">Static mappings only. A "works" status indicates a static mapping, without gameplay certification.</p>
+          </div>
+          <label for="compat-report-file" class="field-label">Compatibility report (.json)</label>
+          <input id="compat-report-file" class="input compat-file" type="file" accept=".json,application/json">
+          <p id="compat-report-status" class="muted" role="status">No report loaded.</p>
+          <p id="compat-report-error" class="error-text hidden" role="alert"></p>
+          <div id="compat-report-results" class="table-wrap hidden">
+            <table>
+              <thead>
+                <tr>
+                  <th>Resource</th>
+                  <th>Static status</th>
+                  <th>Missing natives</th>
+                  <th>Notes</th>
+                </tr>
+              </thead>
+              <tbody id="compat-report-body"></tbody>
+            </table>
+          </div>
+        </div>
       </section>
 
       <!-- View 5: Bans Manager -->
@@ -629,7 +653,7 @@
           <div class="card-head toolbar">
             <div>
               <h3>Server logs</h3>
-              <p class="muted">Filter messages by resource or level. Pause updates to read a specific entry.</p>
+              <p class="muted">Filter by resource or level, or search loaded messages. Load older entries to widen the search.</p>
             </div>
             <div class="action-group">
               <span class="badge badge-ok">Tokens hidden</span>
@@ -640,6 +664,7 @@
                 <option value="ERROR">ERROR</option>
               </select>
               <input id="logs-target-filter" class="input btn-sm" type="text" maxlength="64" placeholder="Resource / target" aria-label="Log resource filter">
+              <input id="logs-message-search" class="input btn-sm" type="search" maxlength="128" placeholder="Search loaded logs" aria-label="Search loaded log messages">
               <button id="logs-older-btn" type="button" class="btn btn-sm" disabled>Load older</button>
               <button id="logs-pause-btn" type="button" class="btn btn-sm">Pause updates</button>
               <button id="logs-clear-btn" type="button" class="btn btn-sm btn-ghost">Clear view</button>
@@ -1004,6 +1029,7 @@
   </div>
 
   <script src="/app.js"></script>
+  <script src="/compat_report.js"></script>
   <script src="/whitelist_apps.js"></script>
   <script src="/server_rules.js"></script>
   <script src="/ops_features.js"></script>

@@ -483,6 +483,23 @@ pub fn detect_conflicts_in_dirs(
     target_dirs: &[PathBuf],
     config: &ConflictDetectorConfig,
 ) -> Result<ConflictReport, String> {
+    scan_directories(target_dirs, config, false)
+}
+
+/// Check one resolved startup set. Optional providers can satisfy export lookups
+/// without registering commands, callbacks or UI layers in a VM that never starts.
+pub fn detect_startup_conflicts_in_dirs(
+    target_dirs: &[PathBuf],
+    config: &ConflictDetectorConfig,
+) -> Result<ConflictReport, String> {
+    scan_directories(target_dirs, config, true)
+}
+
+fn scan_directories(
+    target_dirs: &[PathBuf],
+    config: &ConflictDetectorConfig,
+    startup_only: bool,
+) -> Result<ConflictReport, String> {
     let mut report = ConflictReport::new();
 
     // Canonicalize target set so we know which resources are primary targets vs context pool.
@@ -568,6 +585,13 @@ pub fn detect_conflicts_in_dirs(
         });
     }
 
+    // The target directories precede the deduplicated discovery pool.
+    let optional = if startup_only {
+        loaded.split_off(loaded.partition_point(|res| res.is_target))
+    } else {
+        Vec::new()
+    };
+
     // 1. Conflicting resource names (exact + case-insensitive) among loaded resources.
     check_conflicting_resource_names(&loaded, &mut report);
 
@@ -589,23 +613,8 @@ pub fn detect_conflicts_in_dirs(
     // 5. Static script scan for commands, keybinds, callbacks, exports, and shared event listeners.
     let mut facts = CollectedScriptFacts::default();
 
-    // Seed declared [exports] from every loaded resource (targets + pool) so cross-resource
-    // export calls against pool dependencies resolve accurately.
     for res in &loaded {
-        for exp in res.manifest.exports.on_server() {
-            facts
-                .declared_exports
-                .entry(res.name.clone())
-                .or_default()
-                .insert((exp.name.clone(), ConflictSide::Server));
-        }
-        for exp in res.manifest.exports.on_client() {
-            facts
-                .declared_exports
-                .entry(res.name.clone())
-                .or_default()
-                .insert((exp.name.clone(), ConflictSide::Client));
-        }
+        record_manifest_exports(res, &mut facts);
     }
 
     for res in &loaded {
@@ -623,6 +632,34 @@ pub fn detect_conflicts_in_dirs(
     check_conflicting_keybinds(&facts, &target_names, &mut report);
     check_exclusive_callbacks(&facts, &target_names, &mut report);
     check_nui_callback_collisions(&facts, &target_names, &mut report);
+    for provider in optional {
+        if by_name.contains_key(&provider.name) {
+            continue;
+        }
+        // Keep the installed bridge names for virtual exports. Only scan script
+        // declarations for providers actually referenced by the startup set.
+        if facts.export_calls.iter().any(|call| {
+            call.target_resource == provider.name
+                || (!by_name.contains_key(&call.target_resource)
+                    && provider
+                        .manifest
+                        .resource
+                        .provides
+                        .iter()
+                        .any(|alias| alias == &call.target_resource))
+        }) {
+            let mut exports = CollectedScriptFacts::default();
+            scan_resource_scripts(&provider, &mut exports, &mut report)?;
+            let symbols = facts.declared_exports.entry(provider.name.clone()).or_default();
+            if let Some(script_exports) = exports.declared_exports.remove(&provider.name) {
+                symbols.extend(script_exports);
+            }
+            record_manifest_exports(&provider, &mut facts);
+            facts.dynamic_export_providers.extend(exports.dynamic_export_providers);
+        }
+        by_name.insert(provider.name.clone(), loaded.len());
+        loaded.push(provider);
+    }
     check_missing_exports(&loaded, &by_name, &facts, &target_names, &mut report);
     collect_shared_event_listeners(&facts, &target_names, &mut report);
 
@@ -862,6 +899,35 @@ fn check_conflicting_resource_names(loaded: &[LoadedResource], report: &mut Conf
     }
 }
 
+enum LoadedProvider<'a> {
+    Resolved(usize),
+    Missing,
+    Ambiguous(Vec<&'a str>),
+}
+
+/// Resolves `name` to an index in `loaded`, giving an actual resource name precedence
+/// over a unique `[resource].provides` alias.
+fn resolve_loaded_provider<'a>(
+    loaded: &'a [LoadedResource],
+    by_name: &BTreeMap<String, usize>,
+    name: &str,
+) -> LoadedProvider<'a> {
+    if let Some(&idx) = by_name.get(name) {
+        return LoadedProvider::Resolved(idx);
+    }
+    let matches: Vec<(usize, &'a str)> = loaded
+        .iter()
+        .enumerate()
+        .filter(|(_, res)| res.manifest.resource.provides.iter().any(|alias| alias == name))
+        .map(|(idx, res)| (idx, res.name.as_str()))
+        .collect();
+    match matches.as_slice() {
+        [] => LoadedProvider::Missing,
+        [(idx, _)] => LoadedProvider::Resolved(*idx),
+        _ => LoadedProvider::Ambiguous(matches.into_iter().map(|(_, n)| n).collect()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 2. Circular dependency detection (discovers all distinct cycles)
 // ---------------------------------------------------------------------------
@@ -910,13 +976,19 @@ fn dfs_cycles(
     if let Some(&idx) = by_name.get(name) {
         let res = &loaded[idx];
         for dep in &res.manifest.resource.dependencies {
-            if on_stack.contains(&dep.name) {
-                if let Some(pos) = stack.iter().position(|n| n == &dep.name) {
+            let LoadedProvider::Resolved(dep_idx) =
+                resolve_loaded_provider(loaded, by_name, &dep.name)
+            else {
+                continue;
+            };
+            let dep_name = &loaded[dep_idx].name;
+            if on_stack.contains(dep_name) {
+                if let Some(pos) = stack.iter().position(|n| n == dep_name) {
                     let cycle_nodes = &stack[pos..];
                     let canonical = canonicalize_cycle(cycle_nodes);
                     if reported_cycles.insert(canonical) {
                         let mut display_chain = cycle_nodes.to_vec();
-                        display_chain.push(dep.name.clone());
+                        display_chain.push(dep_name.clone());
                         let owners = build_cycle_owners(cycle_nodes, loaded, by_name);
                         let chain_str = display_chain.join(" -> ");
                         report.diagnostics.push(ConflictDiagnostic {
@@ -932,9 +1004,9 @@ fn dfs_cycles(
                         });
                     }
                 }
-            } else if by_name.contains_key(&dep.name) && !visited.contains(&dep.name) {
+            } else if !visited.contains(dep_name) {
                 dfs_cycles(
-                    &dep.name,
+                    dep_name,
                     loaded,
                     by_name,
                     visited,
@@ -1011,9 +1083,14 @@ fn check_dependency_version_conflicts(
     for res in loaded.iter().filter(|r| r.is_target) {
         for dep in &res.manifest.resource.dependencies {
             let line = find_dependency_line(&res.raw_manifest, &dep.name);
+            let resolved = resolve_loaded_provider(loaded, by_name, &dep.name);
+            let constraint_key = match &resolved {
+                LoadedProvider::Resolved(idx) => loaded[*idx].name.clone(),
+                LoadedProvider::Missing | LoadedProvider::Ambiguous(_) => dep.name.clone(),
+            };
             if let Some(req) = &dep.version_req {
                 constraints_by_dep
-                    .entry(dep.name.clone())
+                    .entry(constraint_key)
                     .or_default()
                     .push(DepConstraintRef {
                         consumer: res.name.clone(),
@@ -1022,29 +1099,58 @@ fn check_dependency_version_conflicts(
                     });
             }
 
-            let Some(&dep_idx) = by_name.get(&dep.name) else {
-                report.diagnostics.push(ConflictDiagnostic {
-                    kind: ConflictKind::DependencyVersionConflict,
-                    severity: ConflictSeverity::Error,
-                    code: ConflictKind::DependencyVersionConflict.code().to_owned(),
-                    identifier: format!("{} -> {}", res.name, dep.name),
-                    message: format!(
-                        "resource '{}' depends on missing resource '{}'",
-                        res.name, dep.name
-                    ),
-                    remediation: format!(
-                        "Install resource '{}' or remove it from [resource].dependencies in {}/resource.toml.",
-                        dep.name, res.name
-                    ),
-                    owners: vec![ConflictOwner {
-                        resource: res.name.clone(),
-                        file: "resource.toml".to_owned(),
-                        line,
-                        side: ConflictSide::Manifest,
-                        detail: format!("requires '{dep}'"),
-                    }],
-                });
-                continue;
+            let dep_idx = match resolved {
+                LoadedProvider::Resolved(idx) => idx,
+                LoadedProvider::Missing => {
+                    report.diagnostics.push(ConflictDiagnostic {
+                        kind: ConflictKind::DependencyVersionConflict,
+                        severity: ConflictSeverity::Error,
+                        code: ConflictKind::DependencyVersionConflict.code().to_owned(),
+                        identifier: format!("{} -> {}", res.name, dep.name),
+                        message: format!(
+                            "resource '{}' depends on missing resource '{}'",
+                            res.name, dep.name
+                        ),
+                        remediation: format!(
+                            "Install resource '{}' or remove it from [resource].dependencies in {}/resource.toml.",
+                            dep.name, res.name
+                        ),
+                        owners: vec![ConflictOwner {
+                            resource: res.name.clone(),
+                            file: "resource.toml".to_owned(),
+                            line,
+                            side: ConflictSide::Manifest,
+                            detail: format!("requires '{dep}'"),
+                        }],
+                    });
+                    continue;
+                }
+                LoadedProvider::Ambiguous(providers) => {
+                    report.diagnostics.push(ConflictDiagnostic {
+                        kind: ConflictKind::DependencyVersionConflict,
+                        severity: ConflictSeverity::Error,
+                        code: ConflictKind::DependencyVersionConflict.code().to_owned(),
+                        identifier: format!("{} -> {}", res.name, dep.name),
+                        message: format!(
+                            "resource '{}' depends on '{}', which has multiple providers: {}",
+                            res.name,
+                            dep.name,
+                            providers.join(", ")
+                        ),
+                        remediation: format!(
+                            "Keep only one provider for '{}' or install a resource named '{}'.",
+                            dep.name, dep.name
+                        ),
+                        owners: vec![ConflictOwner {
+                            resource: res.name.clone(),
+                            file: "resource.toml".to_owned(),
+                            line,
+                            side: ConflictSide::Manifest,
+                            detail: format!("requires '{dep}'"),
+                        }],
+                    });
+                    continue;
+                }
             };
 
             let dep_res = &loaded[dep_idx];
@@ -1868,6 +1974,7 @@ struct KeybindRegistration {
 struct ExportCall {
     target_resource: String,
     export_name: String,
+    optional_guarded: bool,
     owner: ConflictOwner,
 }
 
@@ -2034,6 +2141,11 @@ fn analyze_tokens(
     facts: &mut CollectedScriptFacts,
     report: &mut ConflictReport,
 ) {
+    let guard_contexts = if res.is_target {
+        compute_export_guard_contexts(tokens, res.runtime_lang)
+    } else {
+        BTreeMap::new()
+    };
     let mut i = 0usize;
     while i < tokens.len() {
         let preceded_by_member_op =
@@ -2082,13 +2194,31 @@ fn analyze_tokens(
                 }
                 // `exports["target"]:Fn(...)` or `exports["target"].Fn(...)` or `exports["target"]["Fn"](...)`
                 TokKind::LBracket => {
-                    analyze_exports_bracket_call(res, rel_file, side, tokens, i, facts, report);
+                    analyze_exports_bracket_call(
+                        res,
+                        rel_file,
+                        side,
+                        tokens,
+                        i,
+                        guard_contexts.get(&i),
+                        facts,
+                        report,
+                    );
                     i += 1;
                     continue;
                 }
                 // `exports.target:Fn(...)` or `exports.target.Fn(...)`
                 TokKind::Dot => {
-                    analyze_exports_dot_call(res, rel_file, side, tokens, i, facts, report);
+                    analyze_exports_dot_call(
+                        res,
+                        rel_file,
+                        side,
+                        tokens,
+                        i,
+                        guard_contexts.get(&i),
+                        facts,
+                        report,
+                    );
                     i += 1;
                     continue;
                 }
@@ -2131,12 +2261,14 @@ fn analyze_tokens(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_exports_bracket_call(
     res: &LoadedResource,
     rel_file: &str,
     side: ConflictSide,
     tokens: &[Token],
     exports_idx: usize,
+    guard_ctx: Option<&GuardContext>,
     facts: &mut CollectedScriptFacts,
     report: &mut ConflictReport,
 ) {
@@ -2174,9 +2306,12 @@ fn analyze_exports_bracket_call(
             {
                 match resolve_string_arg(res_arg) {
                     ArgResolution::Literal(target_res) => {
+                        let optional_guarded =
+                            guard_ctx.is_some_and(|ctx| ctx.guards_target(&target_res));
                         facts.export_calls.push(ExportCall {
                             target_resource: target_res.clone(),
                             export_name: fn_name.clone(),
+                            optional_guarded,
                             owner: ConflictOwner {
                                 resource: res.name.clone(),
                                 file: rel_file.to_owned(),
@@ -2223,9 +2358,12 @@ fn analyze_exports_bracket_call(
                 let fn_arg = &tokens[after + 1..rbr2];
                 match (resolve_string_arg(res_arg), resolve_string_arg(fn_arg)) {
                     (ArgResolution::Literal(target_res), ArgResolution::Literal(fn_name)) => {
+                        let optional_guarded =
+                            guard_ctx.is_some_and(|ctx| ctx.guards_target(&target_res));
                         facts.export_calls.push(ExportCall {
                             target_resource: target_res.clone(),
                             export_name: fn_name.clone(),
+                            optional_guarded,
                             owner: ConflictOwner {
                                 resource: res.name.clone(),
                                 file: rel_file.to_owned(),
@@ -2257,12 +2395,14 @@ fn analyze_exports_bracket_call(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_exports_dot_call(
     res: &LoadedResource,
     rel_file: &str,
     side: ConflictSide,
     tokens: &[Token],
     exports_idx: usize,
+    guard_ctx: Option<&GuardContext>,
     facts: &mut CollectedScriptFacts,
     _report: &mut ConflictReport,
 ) {
@@ -2284,9 +2424,11 @@ fn analyze_exports_dot_call(
             Some(TokKind::LParen)
         )
     {
+        let optional_guarded = guard_ctx.is_some_and(|ctx| ctx.guards_target(target_res));
         facts.export_calls.push(ExportCall {
             target_resource: target_res.clone(),
             export_name: fn_name.clone(),
+            optional_guarded,
             owner: ConflictOwner {
                 resource: res.name.clone(),
                 file: rel_file.to_owned(),
@@ -2296,6 +2438,544 @@ fn analyze_exports_dot_call(
             },
         });
     }
+}
+
+#[derive(Clone, Default)]
+struct GuardContext {
+    in_pcall: bool,
+    config_guarded: bool,
+    guarded_resources: BTreeSet<String>,
+}
+
+impl GuardContext {
+    fn guards_target(&self, target_resource: &str) -> bool {
+        self.in_pcall
+            || self.config_guarded
+            || self.guarded_resources.contains(target_resource)
+    }
+}
+
+#[derive(Clone, Default)]
+struct CondGuard {
+    positive_config: bool,
+    negative_config: bool,
+    positive_resources: BTreeSet<String>,
+    negative_resources: BTreeSet<String>,
+}
+
+enum LuaBlock {
+    Scope {
+        config_guarded: bool,
+        guarded_resources: BTreeSet<String>,
+    },
+    Repeat {
+        config_guarded: bool,
+        guarded_resources: BTreeSet<String>,
+    },
+    If {
+        active_config: bool,
+        active_resources: BTreeSet<String>,
+        else_config: bool,
+        else_resources: BTreeSet<String>,
+        tail_config: bool,
+        tail_resources: BTreeSet<String>,
+        has_else: bool,
+        branch_exits: bool,
+    },
+}
+
+fn is_member_op_at(tokens: &[Token], idx: usize) -> bool {
+    idx > 0 && matches!(tokens[idx - 1].kind, TokKind::Dot | TokKind::Colon)
+}
+
+fn is_lua_keyword_at(tokens: &[Token], idx: usize) -> bool {
+    if is_member_op_at(tokens, idx) {
+        return false;
+    }
+    // Skip table-constructor keys like `{ end = 1 }` (`=` but not `==`).
+    !matches!(
+        (
+            tokens.get(idx + 1).map(|t| &t.kind),
+            tokens.get(idx + 2).map(|t| &t.kind)
+        ),
+        (Some(TokKind::Other('=')), other) if !matches!(other, Some(TokKind::Other('=')))
+    )
+}
+
+fn is_eq_op(tokens: &[Token], idx: usize) -> bool {
+    matches!(
+        (
+            tokens.get(idx).map(|t| &t.kind),
+            tokens.get(idx + 1).map(|t| &t.kind)
+        ),
+        (Some(TokKind::Other('=')), Some(TokKind::Other('=')))
+    )
+}
+
+fn is_neq_op(tokens: &[Token], idx: usize) -> bool {
+    matches!(
+        (
+            tokens.get(idx).map(|t| &t.kind),
+            tokens.get(idx + 1).map(|t| &t.kind)
+        ),
+        (
+            Some(TokKind::Other('~') | TokKind::Other('!')),
+            Some(TokKind::Other('='))
+        )
+    )
+}
+
+fn is_negation_token(tok: &Token) -> bool {
+    matches!(&tok.kind, TokKind::Ident(id) if id == "not")
+        || matches!(tok.kind, TokKind::Other('!'))
+}
+
+fn find_lua_then(tokens: &[Token], start: usize) -> Option<usize> {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut i = start;
+    while i < tokens.len() {
+        match &tokens[i].kind {
+            TokKind::LParen => paren += 1,
+            TokKind::RParen => paren = paren.saturating_sub(1),
+            TokKind::LBracket => bracket += 1,
+            TokKind::RBracket => bracket = bracket.saturating_sub(1),
+            TokKind::LBrace => brace += 1,
+            TokKind::RBrace => brace = brace.saturating_sub(1),
+            TokKind::Ident(id)
+                if paren == 0
+                    && bracket == 0
+                    && brace == 0
+                    && id == "then"
+                    && is_lua_keyword_at(tokens, i) =>
+            {
+                return Some(i);
+            }
+            TokKind::Ident(id)
+                if paren == 0
+                    && bracket == 0
+                    && brace == 0
+                    && matches!(id.as_str(), "end" | "elseif" | "else")
+                    && is_lua_keyword_at(tokens, i) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_exports_expr(tokens: &[Token], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            TokKind::Dot | TokKind::Colon => {
+                i += 2;
+            }
+            TokKind::LBracket => {
+                let mut depth = 1usize;
+                i += 1;
+                while i < tokens.len() && depth > 0 {
+                    match tokens[i].kind {
+                        TokKind::LBracket => depth += 1,
+                        TokKind::RBracket => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            TokKind::LParen => {
+                if let Some((_, rparen)) = extract_call_args(tokens, i) {
+                    return rparen + 1;
+                }
+                return i + 1;
+            }
+            _ => return i,
+        }
+    }
+    i
+}
+
+fn classify_lua_guard_condition(cond: &[Token]) -> CondGuard {
+    let mut out = CondGuard::default();
+    let mut i = 0usize;
+    while i < cond.len() {
+        if !is_member_op_at(cond, i)
+            && matches!(&cond[i].kind, TokKind::Ident(id) if id == "exports")
+        {
+            i = skip_exports_expr(cond, i);
+            continue;
+        }
+
+        if !is_member_op_at(cond, i)
+            && matches!(&cond[i].kind, TokKind::Ident(id) if id == "GetResourceState")
+            && matches!(cond.get(i + 1).map(|t| &t.kind), Some(TokKind::LParen))
+            && let Some(Token {
+                kind: TokKind::Str(res_name),
+                ..
+            }) = cond.get(i + 2)
+            && matches!(cond.get(i + 3).map(|t| &t.kind), Some(TokKind::RParen))
+        {
+            let neg_before = (i >= 1 && is_negation_token(&cond[i - 1]))
+                || (i >= 2
+                    && matches!(cond[i - 1].kind, TokKind::LParen)
+                    && is_negation_token(&cond[i - 2]));
+            let after = i + 4;
+            let mut is_positive = !neg_before;
+            let mut is_negative = neg_before;
+            if let Some(Token {
+                kind: TokKind::Str(state),
+                ..
+            }) = cond.get(after + 2)
+                && (is_eq_op(cond, after) || is_neq_op(cond, after))
+            {
+                let effective_neg = neg_before ^ is_neq_op(cond, after);
+                match state.as_str() {
+                    "started" | "starting" => {
+                        is_positive = !effective_neg;
+                        is_negative = effective_neg;
+                    }
+                    "missing" | "stopped" | "uninitialized" | "unknown" => {
+                        is_positive = effective_neg;
+                        is_negative = !effective_neg;
+                    }
+                    _ => {}
+                }
+            } else if is_neq_op(cond, after) {
+                is_positive = neg_before;
+                is_negative = !neg_before;
+            }
+            if is_positive {
+                out.positive_resources.insert(res_name.clone());
+            }
+            if is_negative {
+                out.negative_resources.insert(res_name.clone());
+            }
+            i = after;
+            continue;
+        }
+
+        if !is_member_op_at(cond, i)
+            && matches!(
+                &cond[i].kind,
+                TokKind::Ident(id) if matches!(id.as_str(), "Config" | "config" | "Shared" | "sharedConfig")
+            )
+            && matches!(
+                cond.get(i + 1).map(|t| &t.kind),
+                Some(TokKind::Dot | TokKind::LBracket)
+            )
+        {
+            let neg_before = (i >= 1 && is_negation_token(&cond[i - 1]))
+                || (i >= 2
+                    && matches!(cond[i - 1].kind, TokKind::LParen)
+                    && is_negation_token(&cond[i - 2]));
+            let mut end = i + 1;
+            while end < cond.len() {
+                match cond[end].kind {
+                    TokKind::Dot => end += 2,
+                    TokKind::LBracket => {
+                        let mut depth = 1usize;
+                        end += 1;
+                        while end < cond.len() && depth > 0 {
+                            match cond[end].kind {
+                                TokKind::LBracket => depth += 1,
+                                TokKind::RBracket => depth -= 1,
+                                _ => {}
+                            }
+                            end += 1;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            let neg_after = if is_neq_op(cond, end) {
+                !matches!(
+                    cond.get(end + 2).map(|t| &t.kind),
+                    Some(TokKind::Ident(v)) if v == "false" || v == "nil"
+                )
+            } else {
+                is_eq_op(cond, end)
+                    && matches!(
+                        cond.get(end + 2).map(|t| &t.kind),
+                        Some(TokKind::Ident(v)) if v == "false" || v == "nil"
+                    )
+            };
+            let negated = neg_before ^ neg_after;
+            if negated {
+                out.negative_config = true;
+            } else {
+                out.positive_config = true;
+            }
+            i = end;
+            continue;
+        }
+
+        i += 1;
+    }
+    out
+}
+
+fn short_circuit_guard_before(tokens: &[Token], exports_idx: usize) -> CondGuard {
+    if exports_idx == 0 {
+        return CondGuard::default();
+    }
+    let has_and_before = matches!(
+        &tokens[exports_idx - 1].kind,
+        TokKind::Ident(id) if id == "and"
+    );
+    if !has_and_before {
+        return CondGuard::default();
+    }
+    let mut start = exports_idx - 1;
+    let floor = exports_idx.saturating_sub(24);
+    let mut paren_balance = 0isize;
+    while start > floor {
+        let prev = start - 1;
+        match &tokens[prev].kind {
+            TokKind::RParen => paren_balance += 1,
+            TokKind::LParen => {
+                if paren_balance == 0 {
+                    break;
+                }
+                paren_balance -= 1;
+            }
+            TokKind::LBrace | TokKind::Comma | TokKind::Other(';') => break,
+            TokKind::Other('=') if prev == 0 || !matches!(tokens[prev - 1].kind, TokKind::Other('=' | '~' | '!' | '<' | '>')) => {
+                break;
+            }
+            TokKind::Ident(id)
+                if !is_member_op_at(tokens, prev)
+                    && matches!(
+                        id.as_str(),
+                        "if" | "elseif" | "then" | "do" | "else" | "end" | "return" | "local" | "function"
+                    ) =>
+            {
+                break;
+            }
+            _ => {}
+        }
+        start = prev;
+    }
+    classify_lua_guard_condition(&tokens[start..exports_idx - 1])
+}
+
+/// Computes optional-integration guard contexts at every `exports` token position.
+fn compute_export_guard_contexts(
+    tokens: &[Token],
+    lang: ScriptLang,
+) -> BTreeMap<usize, GuardContext> {
+    let mut contexts = BTreeMap::new();
+    if lang != ScriptLang::Lua {
+        return contexts;
+    }
+
+    let mut paren_is_pcall: Vec<bool> = Vec::new();
+    let mut blocks: Vec<LuaBlock> = Vec::new();
+    let mut pending_then: BTreeMap<usize, (bool, CondGuard)> = BTreeMap::new();
+    let mut file_config = false;
+    let mut file_resources: BTreeSet<String> = BTreeSet::new();
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        if let Some((is_elseif, cond_guard)) = pending_then.remove(&idx) {
+            if is_elseif {
+                if let Some(LuaBlock::If {
+                    active_config,
+                    active_resources,
+                    else_config,
+                    else_resources,
+                    has_else,
+                    branch_exits,
+                    ..
+                }) = blocks.last_mut()
+                {
+                    *has_else = true;
+                    *branch_exits = false;
+                    *active_config = cond_guard.positive_config;
+                    *active_resources = cond_guard.positive_resources;
+                    *else_config = false;
+                    else_resources.clear();
+                }
+            } else {
+                blocks.push(LuaBlock::If {
+                    active_config: cond_guard.positive_config,
+                    active_resources: cond_guard.positive_resources,
+                    else_config: cond_guard.negative_config,
+                    else_resources: cond_guard.negative_resources,
+                    tail_config: false,
+                    tail_resources: BTreeSet::new(),
+                    has_else: false,
+                    branch_exits: false,
+                });
+            }
+            continue;
+        }
+
+        match &tok.kind {
+            TokKind::LParen => {
+                let is_pcall = idx > 0
+                    && !is_member_op_at(tokens, idx - 1)
+                    && matches!(
+                        &tokens[idx - 1].kind,
+                        TokKind::Ident(id) if id == "pcall" || id == "xpcall"
+                    );
+                paren_is_pcall.push(is_pcall);
+            }
+            TokKind::RParen => {
+                paren_is_pcall.pop();
+            }
+            TokKind::Ident(id) if id == "exports" && !is_member_op_at(tokens, idx) => {
+                let mut ctx = GuardContext {
+                    in_pcall: paren_is_pcall.iter().any(|&p| p),
+                    config_guarded: file_config,
+                    guarded_resources: file_resources.clone(),
+                };
+                for blk in &blocks {
+                    match blk {
+                        LuaBlock::Scope {
+                            config_guarded,
+                            guarded_resources,
+                        }
+                        | LuaBlock::Repeat {
+                            config_guarded,
+                            guarded_resources,
+                        } => {
+                            ctx.config_guarded |= *config_guarded;
+                            ctx.guarded_resources.extend(guarded_resources.iter().cloned());
+                        }
+                        LuaBlock::If {
+                            active_config,
+                            active_resources,
+                            tail_config,
+                            tail_resources,
+                            ..
+                        } => {
+                            ctx.config_guarded |= *active_config || *tail_config;
+                            ctx.guarded_resources.extend(active_resources.iter().cloned());
+                            ctx.guarded_resources.extend(tail_resources.iter().cloned());
+                        }
+                    }
+                }
+                let sc = short_circuit_guard_before(tokens, idx);
+                ctx.config_guarded |= sc.positive_config;
+                ctx.guarded_resources.extend(sc.positive_resources);
+                contexts.insert(idx, ctx);
+            }
+            TokKind::Ident(id) if is_lua_keyword_at(tokens, idx) => match id.as_str() {
+                "function" | "do" => blocks.push(LuaBlock::Scope {
+                    config_guarded: false,
+                    guarded_resources: BTreeSet::new(),
+                }),
+                "repeat" => blocks.push(LuaBlock::Repeat {
+                    config_guarded: false,
+                    guarded_resources: BTreeSet::new(),
+                }),
+                "until" => {
+                    while let Some(popped) = blocks.pop() {
+                        if matches!(popped, LuaBlock::Repeat { .. }) {
+                            break;
+                        }
+                    }
+                }
+                "if" => {
+                    if let Some(then_idx) = find_lua_then(tokens, idx + 1) {
+                        let cond_guard = classify_lua_guard_condition(&tokens[idx + 1..then_idx]);
+                        pending_then.insert(then_idx, (false, cond_guard));
+                    }
+                }
+                "elseif" => {
+                    if let Some(then_idx) = find_lua_then(tokens, idx + 1) {
+                        let cond_guard = classify_lua_guard_condition(&tokens[idx + 1..then_idx]);
+                        pending_then.insert(then_idx, (true, cond_guard));
+                    }
+                }
+                "else" => {
+                    if let Some(LuaBlock::If {
+                        active_config,
+                        active_resources,
+                        else_config,
+                        else_resources,
+                        has_else,
+                        branch_exits,
+                        ..
+                    }) = blocks.last_mut()
+                    {
+                        *has_else = true;
+                        *branch_exits = false;
+                        *active_config = *else_config;
+                        *active_resources = std::mem::take(else_resources);
+                    }
+                }
+                "return" => {
+                    if let Some(LuaBlock::If {
+                        has_else: false,
+                        branch_exits,
+                        ..
+                    }) = blocks.last_mut()
+                    {
+                        *branch_exits = true;
+                    }
+                }
+                "error"
+                    if matches!(tokens.get(idx + 1).map(|t| &t.kind), Some(TokKind::LParen)) =>
+                {
+                    if let Some(LuaBlock::If {
+                        has_else: false,
+                        branch_exits,
+                        ..
+                    }) = blocks.last_mut()
+                    {
+                        *branch_exits = true;
+                    }
+                }
+                "end" => {
+                    if let Some(LuaBlock::If {
+                        has_else: false,
+                        branch_exits: true,
+                        else_config,
+                        else_resources,
+                        ..
+                    }) = blocks.pop()
+                        && (else_config || !else_resources.is_empty())
+                    {
+                        match blocks.last_mut() {
+                            Some(
+                                LuaBlock::Scope {
+                                    config_guarded,
+                                    guarded_resources,
+                                }
+                                | LuaBlock::Repeat {
+                                    config_guarded,
+                                    guarded_resources,
+                                },
+                            ) => {
+                                *config_guarded |= else_config;
+                                guarded_resources.extend(else_resources);
+                            }
+                            Some(LuaBlock::If {
+                                tail_config,
+                                tail_resources,
+                                ..
+                            }) => {
+                                *tail_config |= else_config;
+                                tail_resources.extend(else_resources);
+                            }
+                            None => {
+                                file_config |= else_config;
+                                file_resources.extend(else_resources);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    contexts
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2788,6 +3468,51 @@ fn check_nui_callback_collisions(
     }
 }
 
+fn record_manifest_exports(res: &LoadedResource, facts: &mut CollectedScriptFacts) {
+    let symbols = facts.declared_exports.entry(res.name.clone()).or_default();
+    for exp in res.manifest.exports.on_server() {
+        symbols.insert((exp.name.clone(), ConflictSide::Server));
+    }
+    for exp in res.manifest.exports.on_client() {
+        symbols.insert((exp.name.clone(), ConflictSide::Client));
+    }
+}
+
+fn is_hard_dependency(
+    caller: &LoadedResource,
+    target_resource: &str,
+    loaded: &[LoadedResource],
+    by_name: &BTreeMap<String, usize>,
+) -> bool {
+    let target_resolved = match resolve_loaded_provider(loaded, by_name, target_resource) {
+        LoadedProvider::Resolved(idx) => Some(idx),
+        _ => None,
+    };
+    caller.manifest.resource.dependencies.iter().any(|dep| {
+        if dep.name == target_resource {
+            return true;
+        }
+        if let LoadedProvider::Resolved(dep_idx) =
+            resolve_loaded_provider(loaded, by_name, &dep.name)
+        {
+            if Some(dep_idx) == target_resolved {
+                return true;
+            }
+            if loaded[dep_idx].name == target_resource
+                || loaded[dep_idx]
+                    .manifest
+                    .resource
+                    .provides
+                    .iter()
+                    .any(|alias| alias == target_resource)
+            {
+                return true;
+            }
+        }
+        false
+    })
+}
+
 fn check_missing_exports(
     loaded: &[LoadedResource],
     by_name: &BTreeMap<String, usize>,
@@ -2814,24 +3539,53 @@ fn check_missing_exports(
             continue;
         }
 
-        let Some(&target_idx) = by_name.get(&call.target_resource) else {
-            report.diagnostics.push(ConflictDiagnostic {
-                kind: ConflictKind::MissingExport,
-                severity: ConflictSeverity::Error,
-                code: ConflictKind::MissingExport.code().to_owned(),
-                identifier: format!("{}:{}", call.target_resource, call.export_name),
-                message: format!(
-                    "resource '{}' calls export '{}:{}', but target resource '{}' was not found",
-                    call.owner.resource,
-                    call.target_resource,
-                    call.export_name,
-                    call.target_resource
-                ),
-                remediation: format!(
-                    "Install resource '{}' (and add it to [resource].dependencies) or fix the target resource name.",
-                    call.target_resource
-                ),
-                owners: vec![call.owner.clone()],
+        let caller_res = by_name.get(&call.owner.resource).map(|&idx| &loaded[idx]);
+        let optional_guarded = call.optional_guarded
+            && caller_res.is_some_and(|caller| {
+                !is_hard_dependency(caller, &call.target_resource, loaded, by_name)
+            });
+
+        let LoadedProvider::Resolved(target_idx) =
+            resolve_loaded_provider(loaded, by_name, &call.target_resource)
+        else {
+            report.diagnostics.push(if optional_guarded {
+                ConflictDiagnostic {
+                    kind: ConflictKind::MissingExport,
+                    severity: ConflictSeverity::Warning,
+                    code: ConflictKind::MissingExport.code().to_owned(),
+                    identifier: format!("{}:{}", call.target_resource, call.export_name),
+                    message: format!(
+                        "optional export '{}:{}' called by '{}' is guarded, and target resource '{}' was not found",
+                        call.target_resource,
+                        call.export_name,
+                        call.owner.resource,
+                        call.target_resource
+                    ),
+                    remediation: format!(
+                        "Optional integration with '{}' remains inactive unless '{}' is installed.",
+                        call.target_resource, call.target_resource
+                    ),
+                    owners: vec![call.owner.clone()],
+                }
+            } else {
+                ConflictDiagnostic {
+                    kind: ConflictKind::MissingExport,
+                    severity: ConflictSeverity::Error,
+                    code: ConflictKind::MissingExport.code().to_owned(),
+                    identifier: format!("{}:{}", call.target_resource, call.export_name),
+                    message: format!(
+                        "resource '{}' calls export '{}:{}', but target resource '{}' was not found",
+                        call.owner.resource,
+                        call.target_resource,
+                        call.export_name,
+                        call.target_resource
+                    ),
+                    remediation: format!(
+                        "Install resource '{}' (and add it to [resource].dependencies) or fix the target resource name.",
+                        call.target_resource
+                    ),
+                    owners: vec![call.owner.clone()],
+                }
             });
             continue;
         };
@@ -2839,7 +3593,7 @@ fn check_missing_exports(
         let target_res = &loaded[target_idx];
         let export_found = facts
             .declared_exports
-            .get(&call.target_resource)
+            .get(&target_res.name)
             .is_some_and(|set| {
                 set.iter()
                     .any(|(name, exp_side)| name == &call.export_name && exp_side.overlaps(call.owner.side))
@@ -2848,7 +3602,7 @@ fn check_missing_exports(
         if !export_found {
             if facts
                 .dynamic_export_providers
-                .contains(&call.target_resource)
+                .contains(&target_res.name)
             {
                 report.diagnostics.push(ConflictDiagnostic {
                     kind: ConflictKind::UnresolvedDynamicRegistration,
@@ -2876,33 +3630,56 @@ fn check_missing_exports(
                 };
                 let target_line =
                     find_manifest_line(&target_res.raw_manifest, "exports", export_key);
-                report.diagnostics.push(ConflictDiagnostic {
-                    kind: ConflictKind::MissingExport,
-                    severity: ConflictSeverity::Error,
-                    code: ConflictKind::MissingExport.code().to_owned(),
-                    identifier: format!("{}:{}", call.target_resource, call.export_name),
-                    message: format!(
-                        "missing export '{}': '{}' calls {}:{}, which is not exported on side '{}'",
-                        call.export_name,
-                        call.owner.resource,
-                        call.target_resource,
-                        call.export_name,
-                        call.owner.side.as_str()
-                    ),
-                    remediation: format!(
-                        "Register exports(\"{}\", ...) and declare it in {}/resource.toml [exports], or fix the call site.",
-                        call.export_name, call.target_resource
-                    ),
-                    owners: vec![
-                        call.owner.clone(),
-                        ConflictOwner {
-                            resource: target_res.name.clone(),
-                            file: "resource.toml".to_owned(),
-                            line: target_line,
-                            side: ConflictSide::Manifest,
-                            detail: format!("missing export '{}'", call.export_name),
-                        },
-                    ],
+                report.diagnostics.push(if optional_guarded {
+                    ConflictDiagnostic {
+                        kind: ConflictKind::MissingExport,
+                        severity: ConflictSeverity::Warning,
+                        code: ConflictKind::MissingExport.code().to_owned(),
+                        identifier: format!("{}:{}", call.target_resource, call.export_name),
+                        message: format!(
+                            "optional export '{}:{}' called by '{}' is guarded, and '{}' does not export '{}' on side '{}'",
+                            call.target_resource,
+                            call.export_name,
+                            call.owner.resource,
+                            target_res.name,
+                            call.export_name,
+                            call.owner.side.as_str()
+                        ),
+                        remediation: format!(
+                            "Optional integration with '{}' remains gated unless '{}' exports '{}'.",
+                            call.target_resource, target_res.name, call.export_name
+                        ),
+                        owners: vec![call.owner.clone()],
+                    }
+                } else {
+                    ConflictDiagnostic {
+                        kind: ConflictKind::MissingExport,
+                        severity: ConflictSeverity::Error,
+                        code: ConflictKind::MissingExport.code().to_owned(),
+                        identifier: format!("{}:{}", call.target_resource, call.export_name),
+                        message: format!(
+                            "missing export '{}': '{}' calls {}:{}, which is not exported on side '{}'",
+                            call.export_name,
+                            call.owner.resource,
+                            call.target_resource,
+                            call.export_name,
+                            call.owner.side.as_str()
+                        ),
+                        remediation: format!(
+                            "Register exports(\"{}\", ...) and declare it in {}/resource.toml [exports], or fix the call site.",
+                            call.export_name, call.target_resource
+                        ),
+                        owners: vec![
+                            call.owner.clone(),
+                            ConflictOwner {
+                                resource: target_res.name.clone(),
+                                file: "resource.toml".to_owned(),
+                                line: target_line,
+                                side: ConflictSide::Manifest,
+                                detail: format!("missing export '{}'", call.export_name),
+                            },
+                        ],
+                    }
                 });
             }
         }
@@ -2918,7 +3695,14 @@ fn is_virtual_compat_export(
 ) -> bool {
     if has_compat_framework
         && ((target_resource == "es_extended" && export_name == "getSharedObject")
-            || (target_resource == "qb-core" && export_name == "GetCoreObject")
+            || (target_resource == "qb-core"
+                && (matches!(export_name, "GetCoreObject" | "GetShared")
+                    || (caller_side == ConflictSide::Server && export_name == "GetPlayer")
+                    || (caller_side == ConflictSide::Client
+                        && matches!(
+                            export_name,
+                            "DrawText" | "ChangeText" | "HideText" | "KeyPressed"
+                        ))))
             // Every `exports.qbx_core:*` call is answered inside the caller's VM by framework.lua.
             || target_resource == "qbx_core")
     {
@@ -3063,6 +3847,33 @@ mod tests {
         assert_eq!(d.owners[1].resource, "beta");
         assert_eq!(d.owners[1].line, 3);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn qb_shared_lookup_requires_the_framework_adapter() {
+        for side in [ConflictSide::Client, ConflictSide::Server] {
+            assert!(is_virtual_compat_export("qb-core", "GetShared", side, true, false));
+            assert!(!is_virtual_compat_export("qb-core", "GetShared", side, false, false));
+            assert!(!is_virtual_compat_export("qb-core", "GetSharedMissing", side, true, false));
+        }
+    }
+
+    #[test]
+    fn qb_server_get_player_requires_server_and_framework_adapter() {
+        assert!(is_virtual_compat_export("qb-core", "GetPlayer", ConflictSide::Server, true, false));
+        assert!(!is_virtual_compat_export("qb-core", "GetPlayer", ConflictSide::Client, true, false));
+        assert!(!is_virtual_compat_export("qb-core", "GetPlayer", ConflictSide::Shared, true, false));
+        assert!(!is_virtual_compat_export("qb-core", "GetPlayer", ConflictSide::Server, false, false));
+    }
+
+    #[test]
+    fn qb_client_draw_text_requires_client_and_framework_adapter() {
+        for export in ["DrawText", "ChangeText", "HideText", "KeyPressed"] {
+            assert!(is_virtual_compat_export("qb-core", export, ConflictSide::Client, true, false));
+            assert!(!is_virtual_compat_export("qb-core", export, ConflictSide::Server, true, false));
+            assert!(!is_virtual_compat_export("qb-core", export, ConflictSide::Shared, true, false));
+            assert!(!is_virtual_compat_export("qb-core", export, ConflictSide::Client, false, false));
+        }
     }
 
     #[test]

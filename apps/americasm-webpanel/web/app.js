@@ -460,30 +460,10 @@
     }
     state.activeView = viewName;
     if (byId("panel-nav").classList.contains("open")) setNavigation(false);
-    const views = [
-      "dashboard",
-      "presets",
-      "players",
-      "resources",
-      "resmon",
-      "bans",
-      "whitelist",
-      "console",
-      "schedule",
-      "switches",
-      "admins",
-      "audit",
-    ];
-    for (const v of views) {
-      const el = byId("view-" + v);
-      if (el) {
-        if (v === viewName) {
-          el.classList.remove("hidden");
-        } else {
-          el.classList.add("hidden");
-        }
-      }
-    }
+    // Feature scripts mount additional sections after the core panel starts.
+    document.querySelectorAll("main.main > section.view").forEach(function (section) {
+      section.classList.toggle("hidden", section.id !== "view-" + viewName);
+    });
     document.querySelectorAll(".nav-btn").forEach(function (btn) {
       if (btn.dataset.view === viewName) {
         btn.classList.add("active");
@@ -1470,7 +1450,8 @@
     const opener = document.activeElement;
     state.pendingModal = {
       kind: kind,
-      player: player,
+      playerId: player.id,
+      identityId: player.identity_id,
       returnKey: opener && opener.dataset ? opener.dataset.focusKey || "" : "",
       returnEl: opener,
     };
@@ -2224,12 +2205,14 @@
     if (!out) {
       return;
     }
-    const filtered = state.logs;
+    const search = byId("logs-message-search").value.trim().toLowerCase();
+    const filtered = search ? state.logs.filter(entry =>
+      String(entry.message || "").toLowerCase().includes(search)) : state.logs;
     byId("logs-older-btn").disabled = !state.logsHasMore;
     if (filtered.length === 0) {
       const empty = document.createElement("div");
       empty.className = "console-line sys";
-      empty.textContent = "No log entries match these filters.";
+      empty.textContent = search ? "No loaded log entries match this search." : "No log entries match these filters.";
       out.replaceChildren(empty);
       return;
     }
@@ -2411,6 +2394,12 @@
     const target = open ? sidebar.querySelector(".nav-btn.active") : mobileNavBtn;
     target.focus();
   }
+  // Feature-owned navigation buttons are mounted after the core click bindings.
+  // Close the drawer after their own handler selects the requested section too.
+  sidebar.addEventListener("click", event => {
+    const button = event.target.closest(".nav-btn");
+    if (button && sidebar.classList.contains("open")) setNavigation(false);
+  });
   mobileNavBtn.addEventListener("click", () => setNavigation(!sidebar.classList.contains("open")));
   byId("nav-close").addEventListener("click", () => setNavigation(false));
   sidebar.addEventListener("keydown", event => {
@@ -2558,6 +2547,7 @@
     state.logsTarget = String(ev.target.value || "").trim();
     resetLogs();
   });
+  byId("logs-message-search").addEventListener("input", renderLiveLogs);
   byId("logs-older-btn").addEventListener("click", function () {
     loadLogs(true);
   });
@@ -2904,7 +2894,7 @@
       return;
     }
     const rawVal = byId("modal-reason").value.trim();
-    const pid = Number(pending.player.id);
+    const pid = Number(pending.playerId);
     const confirmBtn = byId("modal-confirm");
     if (confirmBtn.disabled) {
       return;
@@ -2940,6 +2930,9 @@
           ? "/api/warn"
           : "/api/kick";
     const bodyObj = { player_id: pid, reason: rawVal };
+    if (pending.identityId != null && pending.identityId !== "") {
+      bodyObj.expected_identity_id = pending.identityId;
+    }
     if (pending.kind === "ban") {
       const duration = byId("modal-duration").value;
       if (!["0", "15", "60", "360", "1440", "10080", "43200"].includes(duration)) {

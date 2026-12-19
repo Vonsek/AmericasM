@@ -876,3 +876,312 @@ fn resource_names_that_are_windows_device_names_are_rejected() {
         assert!(validate_resource_name(good).is_ok(), "{good:?}");
     }
 }
+
+#[test]
+fn resource_file_imports_preserve_side_and_blake3_checks() {
+    let root = unique_temp_dir("res_file_imports");
+    let lib_dir = root.join("my_lib");
+    let app_dir = root.join("my_app");
+    fs::create_dir_all(lib_dir.join("imports/mod")).unwrap();
+    fs::create_dir_all(lib_dir.join("locales")).unwrap();
+    fs::create_dir_all(lib_dir.join("html")).unwrap();
+    fs::create_dir_all(&app_dir).unwrap();
+
+    fs::write(lib_dir.join("imports.lua"), "XLIB = 1\n").unwrap();
+    fs::write(lib_dir.join("imports/mod/client.lua"), "C = 1\n").unwrap();
+    fs::write(lib_dir.join("imports/mod/server.lua"), "S = 1\n").unwrap();
+    fs::write(lib_dir.join("imports/mod/shared.lua"), "SH = 1\n").unwrap();
+    fs::write(lib_dir.join("locales/en.json"), "{\"ok\":true}\n").unwrap();
+    fs::write(lib_dir.join("html/app.js"), "console.log(1)\n").unwrap();
+    fs::write(
+        lib_dir.join("resource.toml"),
+        r#"
+[resource]
+name = "my_lib"
+version = "1.0.0"
+
+[files]
+paths = [
+    "imports.lua",
+    "imports/mod/client.lua",
+    "imports/mod/server.lua",
+    "imports/mod/shared.lua",
+    "locales/en.json",
+]
+
+[nui]
+files = ["html/app.js"]
+"#,
+    )
+    .unwrap();
+
+    let lib_bundle = ResourceBundle::load_from_dir(&lib_dir).unwrap();
+    assert_eq!(lib_bundle.files["imports.lua"].kind, FileKind::ResourceFile);
+    assert_eq!(
+        lib_bundle.files["imports/mod/client.lua"].kind,
+        FileKind::ResourceFile
+    );
+    assert_eq!(
+        lib_bundle.files["imports/mod/server.lua"].kind,
+        FileKind::ServerResourceFile
+    );
+    assert!(!lib_bundle.files["imports/mod/server.lua"].kind.is_client_downloadable());
+    assert!(lib_bundle.files["imports.lua"].kind.is_client_downloadable());
+    assert_eq!(lib_bundle.files["html/app.js"].kind, FileKind::NuiFile);
+
+    let mut available = std::collections::BTreeMap::new();
+    available.insert("my_lib".to_owned(), lib_bundle);
+
+    // 1. Valid imports: root/shared .lua -> shared, client.lua -> client, server.lua -> server.
+    fs::write(
+        app_dir.join("resource.toml"),
+        r#"
+[resource]
+name = "my_app"
+version = "1.0.0"
+dependencies = ["my_lib"]
+
+[imports]
+shared = ["@my_lib/imports.lua", "@my_lib/imports/mod/shared.lua"]
+client = ["@my_lib/imports/mod/client.lua"]
+server = ["@my_lib/imports/mod/server.lua"]
+"#,
+    )
+    .unwrap();
+    let mut app_bundle = ResourceBundle::load_from_dir(&app_dir).unwrap();
+    app_bundle.resolve_imports_from(&available).unwrap();
+
+    // 2. Side checks: server.lua CANNOT enter client or shared; client.lua CANNOT enter server or shared.
+    for (section, spec) in [
+        ("shared", "@my_lib/imports/mod/server.lua"),
+        ("client", "@my_lib/imports/mod/server.lua"),
+        ("shared", "@my_lib/imports/mod/client.lua"),
+        ("server", "@my_lib/imports/mod/client.lua"),
+        ("shared", "@my_lib/locales/en.json"),
+        ("client", "@my_lib/html/app.js"),
+        ("shared", "@my_lib/html/app.js"),
+    ] {
+        fs::write(
+            app_dir.join("resource.toml"),
+            format!(
+                "[resource]\nname = \"my_app\"\nversion = \"1.0.0\"\ndependencies = [\"my_lib\"]\n[imports]\n{section} = [\"{spec}\"]\n"
+            ),
+        )
+        .unwrap();
+        let mut bad = ResourceBundle::load_from_dir(&app_dir).unwrap();
+        assert!(
+            bad.resolve_imports_from(&available).is_err(),
+            "import '{spec}' into {section} must be rejected"
+        );
+    }
+
+    // 3. Tamper check: changing imports.lua on disk after indexing fails BLAKE3 check.
+    fs::write(
+        app_dir.join("resource.toml"),
+        "[resource]\nname = \"my_app\"\nversion = \"1.0.0\"\ndependencies = [\"my_lib\"]\n[imports]\nshared = [\"@my_lib/imports.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(lib_dir.join("imports.lua"), "TAMPERED = 1\n").unwrap();
+    let mut tampered = ResourceBundle::load_from_dir(&app_dir).unwrap();
+    let err = tampered.resolve_imports_from(&available).unwrap_err();
+    assert!(err.to_string().contains("BLAKE3"), "{err}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn read_verified_file_resolves_content_addressed_cache_and_rejects_tamper_or_escape() {
+    use std::collections::BTreeMap;
+    use americasm_resources::{FileKind, IndexedFile};
+
+    let cache_dir = unique_temp_dir("content_cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    let mod_bytes = b"return { price = 42 }\n";
+    let mod_hex = blake3::hash(mod_bytes).to_hex().to_string();
+    let mod_path = cache_dir.join(&mod_hex);
+    fs::write(&mod_path, mod_bytes).unwrap();
+
+    let outside_dir = unique_temp_dir("content_cache_outside");
+    fs::create_dir_all(&outside_dir).unwrap();
+    let outside_bytes = b"escape";
+    let outside_hex = blake3::hash(outside_bytes).to_hex().to_string();
+    let outside_path = outside_dir.join(&outside_hex);
+    fs::write(&outside_path, outside_bytes).unwrap();
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "config.lua".to_owned(),
+        IndexedFile {
+            rel_path: "config.lua".to_owned(),
+            blake3_hex: mod_hex.clone(),
+            size_bytes: mod_bytes.len() as u64,
+            kind: FileKind::ResourceFile,
+            disk_path: mod_path.clone(),
+        },
+    );
+    files.insert(
+        "escape.txt".to_owned(),
+        IndexedFile {
+            rel_path: "escape.txt".to_owned(),
+            blake3_hex: outside_hex,
+            size_bytes: outside_bytes.len() as u64,
+            kind: FileKind::ResourceFile,
+            disk_path: outside_path,
+        },
+    );
+
+    let bundle = ResourceBundle {
+        root_dir: cache_dir.clone(),
+        manifest: parse_resource_toml("[resource]\nname = \"cached_res\"\nversion = \"1.0.0\"\n").unwrap(),
+        files,
+        resolved_imports: BTreeMap::new(),
+        compiled: None,
+    };
+
+    // Content-addressed cache file must verify BLAKE3 and return exact bytes even when
+    // `cache_dir/config.lua` does not exist on disk.
+    assert_eq!(bundle.read_verified_file("config.lua").unwrap(), mod_bytes);
+
+    // Path traversal or undeclared paths stay rejected.
+    assert!(bundle.read_verified_file("../config.lua").is_err());
+    assert!(bundle.read_verified_file("missing.lua").is_err());
+
+    // Entry pointing outside cache_dir must still be rejected.
+    assert!(bundle.read_verified_file("escape.txt").is_err());
+
+    // Tampered cache file must fail BLAKE3 verification.
+    fs::write(&mod_path, b"return { price = 99 }\n").unwrap();
+    assert!(bundle.read_verified_file("config.lua").is_err());
+
+    let _ = fs::remove_dir_all(&cache_dir);
+    let _ = fs::remove_dir_all(&outside_dir);
+}
+
+#[test]
+fn read_verified_file_resolves_companion_private_cache_and_rejects_other_siblings() {
+    use std::collections::BTreeMap;
+    use americasm_resources::{FileKind, IndexedFile};
+
+    let base = unique_temp_dir("priv_cache_companion");
+    let cache_dir = base.join("resource-cache");
+    let priv_dir = base.join("resource-cache-priv");
+    let evil_dir = base.join("resource-cache-evil");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&priv_dir).unwrap();
+    fs::create_dir_all(&evil_dir).unwrap();
+
+    let cfg_bytes = b"return { private_ok = true }\n";
+    let cfg_hex = blake3::hash(cfg_bytes).to_hex().to_string();
+    let cfg_path = priv_dir.join(&cfg_hex);
+    fs::write(&cfg_path, cfg_bytes).unwrap();
+
+    let evil_bytes = b"return { evil = true }\n";
+    let evil_hex = blake3::hash(evil_bytes).to_hex().to_string();
+    let evil_path = evil_dir.join(&evil_hex);
+    fs::write(&evil_path, evil_bytes).unwrap();
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "config.lua".to_owned(),
+        IndexedFile {
+            rel_path: "config.lua".to_owned(),
+            blake3_hex: cfg_hex,
+            size_bytes: cfg_bytes.len() as u64,
+            kind: FileKind::ResourceFile,
+            disk_path: cfg_path,
+        },
+    );
+    files.insert(
+        "evil.lua".to_owned(),
+        IndexedFile {
+            rel_path: "evil.lua".to_owned(),
+            blake3_hex: evil_hex,
+            size_bytes: evil_bytes.len() as u64,
+            kind: FileKind::ResourceFile,
+            disk_path: evil_path,
+        },
+    );
+
+    let bundle = ResourceBundle {
+        root_dir: cache_dir,
+        manifest: parse_resource_toml("[resource]\nname = \"priv_cached\"\nversion = \"1.0.0\"\n").unwrap(),
+        files,
+        resolved_imports: BTreeMap::new(),
+        compiled: None,
+    };
+
+    assert_eq!(bundle.read_verified_file("config.lua").unwrap(), cfg_bytes);
+    assert!(bundle.read_verified_file("evil.lua").is_err());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn read_verified_file_handles_canonicalized_cache_path_with_uncanonicalized_root() {
+    use std::collections::BTreeMap;
+    use americasm_resources::{FileKind, IndexedFile};
+
+    let base = unique_temp_dir("priv_cache_canon");
+    let cache_dir = base.join("resource-cache");
+    let priv_dir = base.join("resource-cache-priv");
+    let evil_dir = base.join("resource-cache-evil");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&priv_dir).unwrap();
+    fs::create_dir_all(&evil_dir).unwrap();
+
+    let cfg_bytes = b"return { canon_ok = true }\n";
+    let cfg_hex = blake3::hash(cfg_bytes).to_hex().to_string();
+    let cfg_path = fs::canonicalize(priv_dir.join(&cfg_hex)).unwrap_or_else(|_| {
+        fs::write(priv_dir.join(&cfg_hex), cfg_bytes).unwrap();
+        fs::canonicalize(priv_dir.join(&cfg_hex)).unwrap()
+    });
+    // Ensure bytes exist even if cfg_path pre-existed
+    fs::write(&cfg_path, cfg_bytes).unwrap();
+
+    let evil_bytes = b"return { evil = true }\n";
+    let evil_hex = blake3::hash(evil_bytes).to_hex().to_string();
+    let evil_raw = evil_dir.join(&evil_hex);
+    fs::write(&evil_raw, evil_bytes).unwrap();
+    let evil_path = fs::canonicalize(&evil_raw).unwrap();
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "config.lua".to_owned(),
+        IndexedFile {
+            rel_path: "config.lua".to_owned(),
+            blake3_hex: cfg_hex,
+            size_bytes: cfg_bytes.len() as u64,
+            kind: FileKind::ResourceFile,
+            disk_path: cfg_path,
+        },
+    );
+    files.insert(
+        "evil.lua".to_owned(),
+        IndexedFile {
+            rel_path: "evil.lua".to_owned(),
+            blake3_hex: evil_hex,
+            size_bytes: evil_bytes.len() as u64,
+            kind: FileKind::ResourceFile,
+            disk_path: evil_path,
+        },
+    );
+
+    // Strip any `\\?\` prefix on root_dir so root_dir is uncanonicalized while disk_path is canonicalized.
+    let uncanon_root = {
+        let s = cache_dir.to_string_lossy();
+        std::path::PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned())
+    };
+    let bundle = ResourceBundle {
+        root_dir: uncanon_root,
+        manifest: parse_resource_toml("[resource]\nname = \"priv_canon\"\nversion = \"1.0.0\"\n").unwrap(),
+        files,
+        resolved_imports: BTreeMap::new(),
+        compiled: None,
+    };
+
+    assert_eq!(bundle.read_verified_file("config.lua").unwrap(), cfg_bytes);
+    assert!(bundle.read_verified_file("evil.lua").is_err());
+
+    let _ = fs::remove_dir_all(&base);
+}

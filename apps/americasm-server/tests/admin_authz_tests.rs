@@ -1537,7 +1537,8 @@ fn f18_and_f20_admin_http_authoritative_endpoints_and_feature_route_gating() {
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             Instant::now(),
             &mut |req| {
-                if matches!(req, AdminApiRequest::Ban { .. }) {
+                if let AdminApiRequest::Ban { expected_identity_id, .. } = req {
+                    assert_eq!(expected_identity_id.as_deref(), Some("account-9"));
                     bans.fetch_add(1, Ordering::SeqCst);
                 }
                 (200, r#"{"ok":true}"#.to_owned())
@@ -1605,6 +1606,15 @@ fn f18_and_f20_admin_http_authoritative_endpoints_and_feature_route_gating() {
     assert_eq!(st, 409, "/v1/ops/resource-config/apply must be gated: {c_err}");
 
     // 3. Full authoritative F18 lifecycle via /v1/approvals/{propose,approve,amend,execute}.
+    let (invalid, _) = call(
+        &mut http,
+        "POST",
+        "/v1/approvals/propose",
+        alice_s1,
+        r#"{"action":"ban_permanent","target":"player:7","reason":"test","params":{"player_id":"7","expected_identity_id":null}}"#,
+        &ban_count,
+    );
+    assert_eq!(invalid, 400, "never coerce a missing identity to a string");
     let (st, prop_body) = call(
         &mut http,
         "POST",
@@ -1653,7 +1663,7 @@ fn f18_and_f20_admin_http_authoritative_endpoints_and_feature_route_gating() {
         "/v1/approvals/amend",
         alice_s1,
         &format!(
-            r#"{{"proposal_id":"{prop_id}","target":"player:9","reason":"updated","params":{{"player_id":"9","reason":"updated"}}}}"#
+            r#"{{"proposal_id":"{prop_id}","target":"player:9","reason":"updated","params":{{"player_id":"9","expected_identity_id":"account-9","reason":"updated"}}}}"#
         ),
         &ban_count,
     );

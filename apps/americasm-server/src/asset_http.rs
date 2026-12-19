@@ -445,7 +445,7 @@ enum AssetWorkerResult {
     Immediate(Vec<u8>),
     VerifiedStream {
         headers: Vec<u8>,
-        file: File,
+        file: Box<dyn Read + Send + Sync>,
         remaining: u64,
     },
 }
@@ -461,7 +461,7 @@ enum ConnPhase {
         id: u64,
     },
     StreamingAsset {
-        file: File,
+        file: Box<dyn Read + Send + Sync>,
         remaining: u64,
         chunk_buf: Vec<u8>,
         chunk_pos: usize,
@@ -1815,6 +1815,19 @@ fn verify_asset_streaming_job(
     job: &AssetReadJob,
     verified: &mut VerifiedAssets,
 ) -> AssetWorkerResult {
+    // Memory-backed files have no disk stamp. Always hash them and share the immutable
+    // bytes across concurrent downloads, including range requests.
+    if let Some(result) = americasm_resources::overlay::lookup(&job.disk_path) {
+        return match result {
+            Ok(bytes) => verify_asset_contents(job, verified, io::Cursor::new(bytes), None),
+            Err(_) => AssetWorkerResult::Immediate(build_http_response(
+                "404 Not Found",
+                "text/plain",
+                &[],
+                b"asset file unavailable",
+            )),
+        };
+    }
     let Ok(mut file) = File::open(&job.disk_path) else {
         return AssetWorkerResult::Immediate(build_http_response(
             "404 Not Found",
@@ -1845,6 +1858,15 @@ fn verify_asset_streaming_job(
         verified.read_through = verified.read_through.saturating_add(1);
         return serve_verified_asset(job, file, len);
     }
+    verify_asset_contents(job, verified, file, stamp)
+}
+
+fn verify_asset_contents(
+    job: &AssetReadJob,
+    verified: &mut VerifiedAssets,
+    mut file: impl Read + io::Seek + Send + Sync + 'static,
+    stamp: Option<(u64, SystemTime)>,
+) -> AssetWorkerResult {
     verified.hashed = verified.hashed.saturating_add(1);
     let mut hasher = blake3::Hasher::new();
     let mut chunk = [0u8; ASSET_READ_CHUNK_BYTES];
@@ -1885,7 +1907,7 @@ fn verify_asset_streaming_job(
             expected = %job.hash,
             actual = %actual_hash,
             path = %job.rel_path,
-            "refusing to serve asset whose disk contents changed since manifest hash"
+            "refusing to serve asset whose contents changed since manifest hash"
         );
         return AssetWorkerResult::Immediate(build_http_response(
             "409 Conflict",
@@ -1903,8 +1925,12 @@ fn verify_asset_streaming_job(
 }
 
 /// Builds the response for an asset whose contents match its manifest hash.
-fn serve_verified_asset(job: &AssetReadJob, mut file: File, total_bytes: u64) -> AssetWorkerResult {
-    use std::io::{Seek, SeekFrom};
+fn serve_verified_asset(
+    job: &AssetReadJob,
+    mut file: impl Read + io::Seek + Send + Sync + 'static,
+    total_bytes: u64,
+) -> AssetWorkerResult {
+    use std::io::SeekFrom;
 
     let etag = format!("\"{}\"", job.hash);
     if let Some(raw_range) = job.range_header.as_deref() {
@@ -1937,7 +1963,7 @@ fn serve_verified_asset(job: &AssetReadJob, mut file: File, total_bytes: u64) ->
         .into_bytes();
         return AssetWorkerResult::VerifiedStream {
             headers,
-            file,
+            file: Box::new(file),
             remaining: range_len,
         };
     }
@@ -1959,7 +1985,7 @@ fn serve_verified_asset(job: &AssetReadJob, mut file: File, total_bytes: u64) ->
 
     AssetWorkerResult::VerifiedStream {
         headers,
-        file,
+        file: Box::new(file),
         remaining: total_bytes,
     }
 }
@@ -2094,6 +2120,75 @@ mod tests {
         assert!(text.starts_with("HTTP/1.1 500 Internal Server Error\r\n"), "{text}");
         assert!(text.contains("Content-Type: text/plain; charset=utf-8\r\n"));
         assert_eq!(super::script_status_line(418), "418 Status");
+    }
+
+    #[test]
+    fn protected_asset_streams_verified_client_bytes_and_ranges_only() {
+        let dir = std::env::temp_dir().join(format!("am-asset-{}", std::process::id()));
+        let mut catalog = ResourceCatalog::new(&dir);
+        let manifest = br#"[resource]
+api_version = 2
+name = "paid-shop"
+version = "1.0.0"
+author = "Someone"
+description = "Protected resource"
+[scripts]
+server = ["server.lua"]
+client = ["client.lua"]
+"#;
+        catalog
+            .overlays()
+            .register(
+                &dir.join("paid-shop"),
+                vec![
+                    ("resource.toml".to_owned(), manifest.to_vec()),
+                    ("server.lua".to_owned(), b"private".to_vec()),
+                    ("client.lua".to_owned(), b"download".to_vec()),
+                ],
+            )
+            .unwrap();
+        assert_eq!(catalog.refresh().0, 1);
+        catalog.start_with_deps("paid-shop").unwrap();
+        let private = blake3::hash(b"private").to_hex();
+        assert!(catalog.lookup_client_asset_by_hash(&private).is_none());
+        let hash = blake3::hash(b"download").to_hex().to_string();
+        let entry = catalog.lookup_client_asset_by_hash(&hash).unwrap();
+        let mut job = AssetReadJob {
+            job_id: 1,
+            hash,
+            rel_path: entry.rel_path.clone(),
+            disk_path: entry.disk_path.clone(),
+            range_header: None,
+        };
+        let mut verified = VerifiedAssets::default();
+        for (range, status, expected) in
+            [(None, "200", "download"), (Some("bytes=1-3"), "206", "own")]
+        {
+            job.range_header = range.map(str::to_owned);
+            let AssetWorkerResult::VerifiedStream {
+                headers,
+                file,
+                remaining,
+            } = verify_asset_streaming_job(&job, &mut verified)
+            else {
+                panic!("expected a verified {status} stream");
+            };
+            assert!(
+                String::from_utf8(headers)
+                    .unwrap()
+                    .starts_with(&format!("HTTP/1.1 {status}"))
+            );
+            let mut output = Vec::new();
+            file.take(remaining).read_to_end(&mut output).unwrap();
+            assert_eq!(output, expected.as_bytes());
+        }
+        assert!(verified.by_path.is_empty());
+        job.hash = private.to_string();
+        let AssetWorkerResult::Immediate(error) = verify_asset_streaming_job(&job, &mut verified)
+        else {
+            panic!("a mismatched hash must not stream");
+        };
+        assert!(error.starts_with(b"HTTP/1.1 409"));
     }
 
     #[test]
@@ -2266,7 +2361,7 @@ mod tests {
             resp_buf: Vec::new(),
             resp_written: 0,
             phase: ConnPhase::StreamingAsset {
-                file: File::open(&path).unwrap(),
+                file: Box::new(File::open(&path).unwrap()),
                 remaining: size,
                 chunk_buf: vec![0u8; ASSET_READ_CHUNK_BYTES],
                 chunk_pos: 0,
@@ -2341,7 +2436,7 @@ mod tests {
             resp_buf: Vec::new(),
             resp_written: 0,
             phase: ConnPhase::StreamingAsset {
-                file: File::open(&path).unwrap(),
+                file: Box::new(File::open(&path).unwrap()),
                 remaining: size,
                 chunk_buf: vec![0u8; ASSET_READ_CHUNK_BYTES],
                 chunk_pos: 0,

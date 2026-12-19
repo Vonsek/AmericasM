@@ -8875,3 +8875,843 @@ exports("set", function(v) return SetPlayerArmour(v) end)
     );
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn register_server_origin_event_enforces_server_origin() {
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_server_origin_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("lua")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"origin\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"lua/client.lua\"]\nserver = [\"lua/server.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("lua/server.lua"),
+        "exports('absent', function() return RegisterServerOriginEvent == nil end)\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("lua/client.lua"),
+        r#"
+local secure_hits = {}
+local local_sources = {}
+local reserved_ok = pcall(function()
+    RegisterServerOriginEvent("__am:spoof", function() end)
+end)
+RegisterNetEvent("qa:mixed")
+AddEventHandler("qa:mixed", function(v)
+    local_sources[#local_sources + 1] = { v, source }
+end)
+RegisterServerOriginEvent("qa:mixed", function(a, b)
+    secure_hits[#secure_hits + 1] = { a, b, source }
+end)
+exports("spoof", function()
+    TriggerEvent("qa:mixed", "local-arg", "spoof")
+end)
+exports("stats", function()
+    return {
+        reserved_ok = reserved_ok,
+        secure_count = #secure_hits,
+        secure_first = secure_hits[1],
+        local_count = #local_sources,
+        local_first_src = local_sources[1] and local_sources[1][2] or -1,
+    }
+end)
+"#,
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+
+    let mut server = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    server.load_resource(&bundle, &host).unwrap();
+    assert_eq!(
+        server.call_export("origin", "absent", vec![], &host).unwrap(),
+        ScriptValue::Bool(true),
+        "RegisterServerOriginEvent is client-only"
+    );
+
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    client.load_resource(&bundle, &host).unwrap();
+
+    // Local TriggerEvent -> OutboundEvent::Local -> ScriptEvent { source: None }, Lua source == 0.
+    client.call_export("origin", "spoof", vec![], &host).unwrap();
+    for ev in host.drain_outbound_events() {
+        if let OutboundEvent::Local { name, args, .. } = ev {
+            client
+                .dispatch_event(
+                    &ScriptEvent {
+                        name,
+                        source: None,
+                        args,
+                    },
+                    &host,
+                )
+                .unwrap();
+        }
+    }
+
+    // Non-server network sender must also never trigger ServerOnly handlers.
+    client
+        .dispatch_event(
+            &ScriptEvent {
+                name: "qa:mixed".to_owned(),
+                source: Some(PlayerId(7)),
+                args: vec![ScriptValue::Str("peer".to_owned())],
+            },
+            &host,
+        )
+        .unwrap();
+
+    let ScriptValue::Map(before) = client.call_export("origin", "stats", vec![], &host).unwrap()
+    else {
+        panic!("expected stats map");
+    };
+    assert_eq!(before.get("reserved_ok"), Some(&ScriptValue::Bool(false)));
+    assert_eq!(before.get("secure_count"), Some(&ScriptValue::Int(0)));
+    assert_eq!(before.get("local_count"), Some(&ScriptValue::Int(2)));
+    assert_eq!(before.get("local_first_src"), Some(&ScriptValue::Int(0)));
+
+    // Only real server origin (Some(PlayerId::SERVER)) delivers to ServerOnly handlers.
+    client
+        .dispatch_event(
+            &ScriptEvent {
+                name: "qa:mixed".to_owned(),
+                source: Some(PlayerId::SERVER),
+                args: vec![
+                    ScriptValue::Str("hello".to_owned()),
+                    ScriptValue::Str("info".to_owned()),
+                ],
+            },
+            &host,
+        )
+        .unwrap();
+
+    let ScriptValue::Map(after) = client.call_export("origin", "stats", vec![], &host).unwrap()
+    else {
+        panic!("expected stats map");
+    };
+    assert_eq!(after.get("secure_count"), Some(&ScriptValue::Int(1)));
+    assert_eq!(
+        after.get("secure_first"),
+        Some(&ScriptValue::Array(vec![
+            ScriptValue::Str("hello".to_owned()),
+            ScriptValue::Str("info".to_owned()),
+            ScriptValue::Int(0),
+        ]))
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn load_resource_file_enforces_dependency_side_confinement_and_blake3() {
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_loadfile_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let dep_dir = dir.join("dep_a");
+    let app_dir = dir.join("app_b");
+    let un_dir = dir.join("undeclared_c");
+    for p in [
+        "locales",
+        "imports/mod",
+        "server",
+        "client",
+        "html",
+    ] {
+        fs::create_dir_all(dep_dir.join(p)).unwrap();
+    }
+    fs::create_dir_all(app_dir.join("locales")).unwrap();
+    fs::create_dir_all(app_dir.join("server")).unwrap();
+    fs::create_dir_all(&un_dir).unwrap();
+
+    fs::write(dep_dir.join("locales/en.json"), "{\"hello\":\"world\"}").unwrap();
+    fs::write(dep_dir.join("imports/mod/server.lua"), "return 'srv'").unwrap();
+    fs::write(dep_dir.join("server/secret.lua"), "SECRET = 1").unwrap();
+    fs::write(dep_dir.join("client/helper.lua"), "CLIENT_OK = 1").unwrap();
+    fs::write(dep_dir.join("html/ui.html"), "<html></html>").unwrap();
+    fs::write(
+        dep_dir.join("resource.toml"),
+        r#"
+[resource]
+name = "dep_a"
+version = "1.0.0"
+
+[scripts]
+server = ["server/secret.lua"]
+client = ["client/helper.lua"]
+
+[files]
+paths = ["locales/en.json", "imports/mod/server.lua"]
+
+[nui]
+files = ["html/ui.html"]
+"#,
+    )
+    .unwrap();
+
+    fs::write(app_dir.join("locales/data.json"), "{\"own\":42}").unwrap();
+    fs::write(app_dir.join("server/priv.lua"), "return 99").unwrap();
+    fs::write(
+        app_dir.join("client.lua"),
+        r#"
+assert(load == nil, "load must stay stripped")
+exports("readOwn", function() return LoadResourceFile("app_b", "locales/data.json") end)
+exports("readDep", function() return LoadResourceFile("dep_a", "locales/en.json") end)
+exports("readMissing", function() return LoadResourceFile("app_b", "locales/missing.json") == nil end)
+exports("readServerScript", function() local ok = pcall(LoadResourceFile, "dep_a", "server/secret.lua") return ok end)
+exports("readServerData", function() local ok = pcall(LoadResourceFile, "dep_a", "imports/mod/server.lua") return ok end)
+exports("readManifest", function() local ok = pcall(LoadResourceFile, "app_b", "resource.toml") return ok end)
+exports("readTraversal", function() local ok = pcall(LoadResourceFile, "app_b", "../dep_a/locales/en.json") return ok end)
+exports("modServer", function() local ok = pcall(LoadResourceModule, "server/priv.lua") return ok end)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("resource.toml"),
+        r#"
+[resource]
+name = "app_b"
+version = "1.0.0"
+dependencies = ["dep_a"]
+
+[scripts]
+client = ["client.lua"]
+server = ["server/priv.lua"]
+
+[files]
+paths = ["locales/data.json"]
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        un_dir.join("client.lua"),
+        "exports('readUndeclared', function() local ok = pcall(LoadResourceFile, 'dep_a', 'locales/en.json') return ok end)\n",
+    )
+    .unwrap();
+    fs::write(
+        un_dir.join("resource.toml"),
+        "[resource]\nname = \"undeclared_c\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client.lua\"]\n",
+    )
+    .unwrap();
+
+    let dep_bundle = ResourceBundle::load_from_dir(&dep_dir).unwrap();
+    let app_bundle = ResourceBundle::load_from_dir(&app_dir).unwrap();
+    let un_bundle = ResourceBundle::load_from_dir(&un_dir).unwrap();
+
+    let host = InMemoryHostApi::new();
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    client.load_resource(&dep_bundle, &host).unwrap();
+    client.load_resource(&app_bundle, &host).unwrap();
+    client.load_resource(&un_bundle, &host).unwrap();
+
+    assert_eq!(
+        client.call_export("app_b", "readOwn", vec![], &host).unwrap(),
+        ScriptValue::Str("{\"own\":42}".to_owned())
+    );
+    assert_eq!(
+        client.call_export("app_b", "readDep", vec![], &host).unwrap(),
+        ScriptValue::Str("{\"hello\":\"world\"}".to_owned())
+    );
+    assert_eq!(
+        client.call_export("app_b", "readMissing", vec![], &host).unwrap(),
+        ScriptValue::Bool(true)
+    );
+    for blocked in [
+        "readServerScript",
+        "readServerData",
+        "readManifest",
+        "readTraversal",
+        "modServer",
+    ] {
+        assert_eq!(
+            client.call_export("app_b", blocked, vec![], &host).unwrap(),
+            ScriptValue::Bool(false),
+            "{blocked} must be refused on client VM"
+        );
+    }
+    assert_eq!(
+        client
+            .call_export("undeclared_c", "readUndeclared", vec![], &host)
+            .unwrap(),
+        ScriptValue::Bool(false),
+        "undeclared cross-resource LoadResourceFile must be refused"
+    );
+
+    // Tampering with dep_a/locales/en.json on disk must trigger BLAKE3 verification failure.
+    fs::write(dep_dir.join("locales/en.json"), "{\"hello\":\"tampered\"}").unwrap();
+    let tampered = client.call_export("app_b", "readDep", vec![], &host);
+    assert!(tampered.is_err(), "tampered file must fail BLAKE3 verification: {tampered:?}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn event_handler_supports_wait_coroutine_without_leaking() {
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_event_wait_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("lua")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"ev_wait\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"lua/client.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("lua/client.lua"),
+        r#"
+local state = "init"
+RegisterNetEvent("ev:sync", function(tag)
+    state = "sync:" .. tostring(tag)
+end)
+RegisterNetEvent("ev:wait", function(tag)
+    state = "waiting:" .. tostring(tag)
+    Wait(40)
+    state = "done:" .. tostring(tag)
+end)
+exports("getState", function() return state end)
+"#,
+    )
+    .unwrap();
+
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, LuaSandboxConfig::default());
+    rt.load_resource(&bundle, &host).unwrap();
+
+    // Synchronous handler finishes immediately without yielding.
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "ev:sync".to_owned(),
+            source: Some(PlayerId::SERVER),
+            args: vec![ScriptValue::Str("a".to_owned())],
+        },
+        &host,
+    )
+    .unwrap();
+    assert_eq!(
+        rt.call_export("ev_wait", "getState", vec![], &host).unwrap(),
+        ScriptValue::Str("sync:a".to_owned())
+    );
+
+    // Event handler calling Wait(40) yields cleanly and resumes on tick.
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "ev:wait".to_owned(),
+            source: Some(PlayerId::SERVER),
+            args: vec![ScriptValue::Str("b".to_owned())],
+        },
+        &host,
+    )
+    .unwrap();
+    assert_eq!(
+        rt.call_export("ev_wait", "getState", vec![], &host).unwrap(),
+        ScriptValue::Str("waiting:b".to_owned())
+    );
+
+    rt.tick(20, &host).unwrap();
+    assert_eq!(
+        rt.call_export("ev_wait", "getState", vec![], &host).unwrap(),
+        ScriptValue::Str("waiting:b".to_owned())
+    );
+
+    rt.tick(30, &host).unwrap();
+    assert_eq!(
+        rt.call_export("ev_wait", "getState", vec![], &host).unwrap(),
+        ScriptValue::Str("done:b".to_owned())
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_resource_module_and_file_work_with_content_addressed_client_cache() {
+    let root = std::env::temp_dir().join(format!(
+        "cta_lua_test_client_cache_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let src_dir = root.join("src");
+    let cache_dir = root.join("cache");
+    fs::create_dir_all(src_dir.join("locales")).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    fs::write(
+        src_dir.join("resource.toml"),
+        "[resource]\napi_version = 2\nname = \"ox_cache_test\"\nversion = \"1.0.0\"\n[files]\npaths = [\"config.lua\", \"locales/en.json\"]\n[scripts]\nclient = [\"client.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(src_dir.join("config.lua"), "return { tax = 15 }\n").unwrap();
+    fs::write(src_dir.join("locales/en.json"), "{\"title\":\"Fuel\"}").unwrap();
+    fs::write(
+        src_dir.join("client.lua"),
+        r#"
+local cfg = LoadResourceModule("config.lua")
+local raw = LoadResourceFile("ox_cache_test", "locales/en.json")
+exports("check", function()
+    return type(cfg) == "table" and cfg.tax == 15 and type(raw) == "string" and raw:find("Fuel") ~= nil
+end)
+"#,
+    )
+    .unwrap();
+
+    let src_bundle = ResourceBundle::load_from_dir(&src_dir).unwrap();
+    let mut cached_files = std::collections::BTreeMap::new();
+    for (rel, mut entry) in src_bundle.files {
+        let bytes = fs::read(&entry.disk_path).unwrap();
+        let flat_path = cache_dir.join(&entry.blake3_hex);
+        fs::write(&flat_path, bytes).unwrap();
+        entry.disk_path = flat_path;
+        cached_files.insert(rel, entry);
+    }
+    let bundle = ResourceBundle {
+        root_dir: cache_dir.clone(),
+        manifest: src_bundle.manifest,
+        files: cached_files,
+        resolved_imports: std::collections::BTreeMap::new(),
+        compiled: None,
+    };
+
+    let host = InMemoryHostApi::new();
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, LuaSandboxConfig::default());
+    client.load_resource(&bundle, &host).unwrap();
+    assert_eq!(
+        client
+            .call_export("ox_cache_test", "check", vec![], &host)
+            .unwrap(),
+        ScriptValue::Bool(true)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn load_resource_file_does_not_bypass_dep_check_on_colliding_provides_alias() {
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_alias_collision_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let provider_dir = dir.join("provider");
+    let foo_dir = dir.join("foo");
+    let caller_dir = dir.join("caller");
+    fs::create_dir_all(&provider_dir).unwrap();
+    fs::create_dir_all(&foo_dir).unwrap();
+    fs::create_dir_all(&caller_dir).unwrap();
+
+    fs::write(provider_dir.join("own.json"), "{\"from\":\"provider\"}").unwrap();
+    fs::write(
+        provider_dir.join("client.lua"),
+        "exports('readOwnViaAlias', function() return LoadResourceFile('alias_only', 'own.json') end)\n",
+    )
+    .unwrap();
+    fs::write(
+        provider_dir.join("resource.toml"),
+        r#"[resource]
+name = "provider"
+version = "1.0.0"
+provides = ["foo", "alias_only"]
+
+[scripts]
+client = ["client.lua"]
+
+[files]
+paths = ["own.json"]
+"#,
+    )
+    .unwrap();
+
+    fs::write(foo_dir.join("secret.json"), "{\"from\":\"real_foo\"}").unwrap();
+    fs::write(
+        foo_dir.join("resource.toml"),
+        r#"[resource]
+name = "foo"
+version = "1.0.0"
+
+[files]
+paths = ["secret.json"]
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        caller_dir.join("client.lua"),
+        r#"
+exports('readRealFoo', function()
+    local ok = pcall(LoadResourceFile, 'foo', 'secret.json')
+    return ok
+end)
+exports('readAliasOnly', function()
+    return LoadResourceFile('alias_only', 'own.json')
+end)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        caller_dir.join("resource.toml"),
+        r#"[resource]
+name = "caller"
+version = "1.0.0"
+dependencies = ["provider"]
+
+[scripts]
+client = ["client.lua"]
+"#,
+    )
+    .unwrap();
+
+    let provider_bundle = ResourceBundle::load_from_dir(&provider_dir).unwrap();
+    let foo_bundle = ResourceBundle::load_from_dir(&foo_dir).unwrap();
+    let caller_bundle = ResourceBundle::load_from_dir(&caller_dir).unwrap();
+
+    let host = InMemoryHostApi::new();
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    // Load provider first so aliases["foo"] = "provider" before real "foo" loads.
+    client.load_resource(&provider_bundle, &host).unwrap();
+    client.load_resource(&foo_bundle, &host).unwrap();
+    client.load_resource(&caller_bundle, &host).unwrap();
+
+    let res = client
+        .call_export("caller", "readRealFoo", vec![], &host)
+        .unwrap();
+    assert_eq!(
+        res,
+        ScriptValue::Bool(false),
+        "caller depending only on provider must NOT read colliding real resource 'foo': {res:?}"
+    );
+
+    assert_eq!(
+        client
+            .call_export("provider", "readOwnViaAlias", vec![], &host)
+            .unwrap(),
+        ScriptValue::Str("{\"from\":\"provider\"}".to_owned()),
+        "resource must be able to read its own file via its own provides alias"
+    );
+    assert_eq!(
+        client
+            .call_export("caller", "readAliasOnly", vec![], &host)
+            .unwrap(),
+        ScriptValue::Str("{\"from\":\"provider\"}".to_owned()),
+        "caller depending on provider can still read via non-colliding provides alias"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compat_framework_chunk_nui_callback_handles_malformed_json_and_size_cap() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let wrapper_path = manifest_dir
+        .join("..")
+        .join("..")
+        .join("resources")
+        .join("americasm-compat-framework")
+        .join("client")
+        .join("wrapper.lua");
+    let wrapper_src = fs::read_to_string(&wrapper_path).expect("read wrapper.lua");
+
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_wrapper_chunk_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::write(
+        dir.join("client/wrapper.lua"),
+        format!(
+            "local received = {{}}\n\
+             json = {{ decode = function(s) if s == '{{\"ok\":true}}' then return {{ ok = true }} end error('bad json') end }}\n\
+             local nativeTrigger = TriggerEvent\n\
+             TriggerEvent = function(name, msg)\n\
+                 if name == 'chunk_test:message:demo' then received[#received + 1] = msg end\n\
+                 return nativeTrigger(name, msg)\n\
+             end\n\
+             exports('receivedCount', function() return #received end)\n\
+             {wrapper_src}"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        r#"[resource]
+name = "chunk_test"
+version = "1.0.0"
+api_version = 2
+
+[capabilities]
+nui = true
+
+[scripts]
+client = ["client/wrapper.lua"]
+"#,
+    )
+    .unwrap();
+
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    client.load_resource(&bundle, &host).unwrap();
+
+    // Malformed JSON must not raise an error and must still invoke cb("").
+    let (ok, reply) = client
+        .dispatch_nui_callback(
+            Some("chunk_test"),
+            "__chunk",
+            r#"{"id":"bad","__type":"demo","chunk":"{not-json","end":true}"#,
+            &host,
+        )
+        .unwrap();
+    assert!(ok, "malformed JSON must not fail __chunk callback: {reply}");
+    assert_eq!(reply, r#"{"result":""}"#);
+    assert_eq!(
+        client
+            .call_export("chunk_test", "receivedCount", vec![], &host)
+            .unwrap(),
+        ScriptValue::Int(0)
+    );
+
+    // Oversized (> 1 MiB) per-id buffer must be dropped without dispatching.
+    // Stay under MAX_NUI_JSON_BYTES (64 KiB) per callback frame.
+    let part = "a".repeat(48 * 1024);
+    let mid_payload = format!(r#"{{"id":"big","__type":"demo","chunk":"{part}","end":false}}"#);
+    for idx in 0..21 {
+        let (ok_i, r_i) = client
+            .dispatch_nui_callback(Some("chunk_test"), "__chunk", &mid_payload, &host)
+            .unwrap();
+        assert!(ok_i && r_i == r#"{"result":""}"#, "chunk {idx}: {ok_i} {r_i}");
+    }
+    let overflow_end = format!(r#"{{"id":"big","__type":"demo","chunk":"{part}","end":true}}"#);
+    let (ok_end, r_end) = client
+        .dispatch_nui_callback(Some("chunk_test"), "__chunk", &overflow_end, &host)
+        .unwrap();
+    assert!(
+        ok_end && r_end == r#"{"result":""}"#,
+        "overflow chunk: {ok_end} {r_end}"
+    );
+    assert_eq!(
+        client
+            .call_export("chunk_test", "receivedCount", vec![], &host)
+            .unwrap(),
+        ScriptValue::Int(0),
+        "oversized chunk buffer must be cleared without dispatching"
+    );
+    // Buffer for "big" was cleared, so a fresh small JSON chunk succeeds.
+    let (ok_fresh, r_fresh) = client
+        .dispatch_nui_callback(
+            Some("chunk_test"),
+            "__chunk",
+            r#"{"id":"big","__type":"demo","chunk":"{\"ok\":true}","end":true}"#,
+            &host,
+        )
+        .unwrap();
+    assert!(ok_fresh && r_fresh == r#"{"result":""}"#, "fresh chunk: {ok_fresh} {r_fresh}");
+    assert_eq!(
+        client
+            .call_export("chunk_test", "receivedCount", vec![], &host)
+            .unwrap(),
+        ScriptValue::Int(1),
+        "cleared chunk id must accept subsequent valid JSON message"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compat_framework_esx_ui_menu_invokes_close_callback() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fw_path = manifest_dir
+        .join("..")
+        .join("..")
+        .join("resources")
+        .join("americasm-compat-framework")
+        .join("shared")
+        .join("framework.lua");
+    let fw_src = fs::read_to_string(&fw_path).expect("read framework.lua");
+
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_esx_menu_close_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("shared")).unwrap();
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::write(dir.join("shared/framework.lua"), fw_src).unwrap();
+    fs::write(
+        dir.join("client/test.lua"),
+        r#"
+exports('testMenuClose', function()
+    ESX.UI.Menu.RegisterType('test_menu', function() end, function() end)
+    local closed = {}
+    local m1 = ESX.UI.Menu.Open('test_menu', 'ns', 'first', { title = 'One' }, nil, nil, nil, function(m)
+        closed[#closed + 1] = m.name
+    end)
+    assert(m1 ~= nil)
+    m1.close()
+    local m2 = ESX.UI.Menu.Open('test_menu', 'ns', 'second', { title = 'Two' }, nil, nil, nil, function(m)
+        closed[#closed + 1] = m.name
+    end)
+    assert(m2 ~= nil)
+    ESX.UI.Menu.CloseAll()
+    return tostring(#closed) .. ':' .. tostring(closed[1]) .. ':' .. tostring(closed[2])
+end)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        r#"[resource]
+name = "esx_menu_test"
+version = "1.0.0"
+api_version = 2
+
+[scripts]
+shared = ["shared/framework.lua"]
+client = ["client/test.lua"]
+"#,
+    )
+    .unwrap();
+
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    client.load_resource(&bundle, &host).unwrap();
+    let res = client
+        .call_export("esx_menu_test", "testMenuClose", vec![], &host)
+        .unwrap();
+    assert_eq!(
+        res,
+        ScriptValue::Str("2:first:second".to_owned()),
+        "ESX.UI.Menu close callback must fire on both menu.close() and CloseAll()"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn asset_only_resource_reports_started_metadata_and_unloads_cleanly() {
+    let dir = std::env::temp_dir().join(format!(
+        "am_asset_only_state_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let pack_dir = dir.join("stream_pack");
+    fs::create_dir_all(pack_dir.join("stream")).unwrap();
+    fs::write(pack_dir.join("stream/prop.zdr"), b"zdr").unwrap();
+    fs::write(
+        pack_dir.join("resource.toml"),
+        r#"[resource]
+name = "stream_pack"
+version = "2.1.0"
+api_version = 2
+provides = ["stream_pack_alias"]
+
+[stream]
+assets = ["stream/prop.zdr"]
+"#,
+    )
+    .unwrap();
+
+    let probe_dir = dir.join("state_probe");
+    fs::create_dir_all(probe_dir.join("client")).unwrap();
+    fs::write(
+        probe_dir.join("resource.toml"),
+        r#"[resource]
+name = "state_probe"
+version = "1.0.0"
+api_version = 2
+
+[scripts]
+client = ["client/main.lua"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        probe_dir.join("client/main.lua"),
+        r#"
+exports("check", function()
+    local found = false
+    for i = 0, GetNumResources() - 1 do
+        if GetResourceByFindIndex(i) == "stream_pack" then
+            found = true
+        end
+    end
+    return GetResourceState("stream_pack")
+        .. "|" .. GetResourceState("stream_pack_alias")
+        .. "|" .. tostring(GetResourceMetadata("stream_pack", "version", 0))
+        .. "|" .. tostring(found)
+end)
+"#,
+    )
+    .unwrap();
+
+    let pack_bundle = ResourceBundle::load_from_dir(&pack_dir).unwrap();
+    let probe_bundle = ResourceBundle::load_from_dir(&probe_dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    client.register_asset_resource(&pack_bundle);
+    client.load_resource(&probe_bundle, &host).unwrap();
+
+    let before = client
+        .call_export("state_probe", "check", vec![], &host)
+        .unwrap();
+    assert_eq!(
+        before,
+        ScriptValue::Str("started|started|2.1.0|true".to_owned())
+    );
+
+    client
+        .unload_resource_with_host("stream_pack", &host)
+        .unwrap();
+    let after = client
+        .call_export("state_probe", "check", vec![], &host)
+        .unwrap();
+    assert_eq!(
+        after,
+        ScriptValue::Str("missing|missing|nil|false".to_owned())
+    );
+
+    // Also verify hostless ScriptRuntime::unload_resource symmetry on re-registered asset pack.
+    client.register_asset_resource(&pack_bundle);
+    client.unload_resource("stream_pack").unwrap();
+    let after_trait = client
+        .call_export("state_probe", "check", vec![], &host)
+        .unwrap();
+    assert_eq!(
+        after_trait,
+        ScriptValue::Str("missing|missing|nil|false".to_owned())
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

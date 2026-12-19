@@ -3571,7 +3571,7 @@
   "counts": {
     "compatFunctions": 144,
     "events": 29,
-    "functions": 378,
+    "functions": 380,
     "importExports": 3,
     "imports": 2,
     "natives": 2124,
@@ -11419,6 +11419,96 @@
       ],
       "side": "client",
       "summary": "Whether a vehicle's alarm is armed (SetVehicleAlarm(veh, true)); IsVehicleAlarmActivated says whether it is sounding."
+    },
+    {
+      "aliases": [],
+      "category": "Vehicles",
+      "example": "print(GetVehicleHandlingGameValue(veh, 'CHandlingData', 'fBrakeForce'))",
+      "name": "GetVehicleHandlingGameValue",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Network ID, or the handle from GetVehicleNativeHandle.",
+          "name": "vehicle",
+          "optional": false,
+          "type": "integer|table"
+        },
+        {
+          "description": "GTA V handling class name, e.g. \"CHandlingData\".",
+          "name": "class",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "GTA V handling field name, e.g. \"fBrakeForce\".",
+          "name": "field",
+          "optional": false,
+          "type": "string"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": true,
+          "type": "number|number[]",
+          "variadic": false
+        }
+      ],
+      "returns": "number|number[]|nil",
+      "runtimes": [
+        "lua"
+      ],
+      "side": "client",
+      "summary": "A handling value as the game keeps it, by GTA V field name: a number, three numbers for a vector, or nil when the game has no such field. Shared by every car using that handling block. FiveM's GetVehicleHandlingFloat (compat layer) builds on it."
+    },
+    {
+      "aliases": [],
+      "category": "Vehicles",
+      "example": "SetVehicleHandlingGameValue(veh, 'CHandlingData', 'fBrakeForce', 1.5)",
+      "name": "SetVehicleHandlingGameValue",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Network ID, or the handle from GetVehicleNativeHandle.",
+          "name": "vehicle",
+          "optional": false,
+          "type": "integer|table"
+        },
+        {
+          "description": "GTA V handling class name, e.g. \"CHandlingData\".",
+          "name": "class",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "GTA V handling field name, e.g. \"fBrakeForce\".",
+          "name": "field",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "description": "The value, or { x, y, z } for a vector field.",
+          "name": "value",
+          "optional": false,
+          "type": "number|number[]"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "",
+          "name": "",
+          "optional": false,
+          "type": "boolean",
+          "variadic": false
+        }
+      ],
+      "returns": "boolean",
+      "runtimes": [
+        "lua"
+      ],
+      "side": "client",
+      "summary": "Writes a handling value the game keeps (checked range, finite only); false when the game has no such writable field. Changes every car using that handling block on this client, until it leaves the server."
     },
     {
       "aliases": [],
@@ -77525,6 +77615,151 @@
           ],
           "returns": "boolean",
           "scope": "client"
+        },
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "none"
+            },
+            "node": {
+              "kind": "none",
+              "type": "undefined"
+            }
+          },
+          "description": "Shows a QBCore-style interaction text prompt on the client.",
+          "name": "DrawText",
+          "otherSide": null,
+          "parameters": [
+            {
+              "name": "text",
+              "optional": false,
+              "type": "string"
+            },
+            {
+              "name": "position",
+              "optional": true,
+              "type": "string"
+            }
+          ],
+          "params": [
+            "text: string",
+            "position?: string"
+          ],
+          "resultCount": 0,
+          "returnValues": [],
+          "returns": "nil",
+          "scope": "client"
+        },
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "none"
+            },
+            "node": {
+              "kind": "none",
+              "type": "undefined"
+            }
+          },
+          "description": "Updates the active QBCore-style interaction text prompt.",
+          "name": "ChangeText",
+          "otherSide": null,
+          "parameters": [
+            {
+              "name": "text",
+              "optional": false,
+              "type": "string"
+            },
+            {
+              "name": "position",
+              "optional": true,
+              "type": "string"
+            }
+          ],
+          "params": [
+            "text: string",
+            "position?: string"
+          ],
+          "resultCount": 0,
+          "returnValues": [],
+          "returns": "nil",
+          "scope": "client"
+        },
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "none"
+            },
+            "node": {
+              "kind": "none",
+              "type": "undefined"
+            }
+          },
+          "description": "Hides the active QBCore-style interaction text prompt.",
+          "name": "HideText",
+          "otherSide": null,
+          "parameters": [],
+          "params": [],
+          "resultCount": 0,
+          "returnValues": [],
+          "returns": "nil",
+          "scope": "client"
+        },
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "none"
+            },
+            "node": {
+              "kind": "none",
+              "type": "undefined"
+            }
+          },
+          "description": "Marks the active QBCore-style prompt key as pressed and clears it shortly after.",
+          "name": "KeyPressed",
+          "otherSide": null,
+          "parameters": [
+            {
+              "name": "key",
+              "optional": true,
+              "type": "integer"
+            }
+          ],
+          "params": [
+            "key?: integer"
+          ],
+          "resultCount": 0,
+          "returnValues": [],
+          "returns": "nil",
+          "scope": "client"
+        },
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "value",
+              "type": "table"
+            },
+            "node": {
+              "kind": "value",
+              "type": "table"
+            }
+          },
+          "description": "Returns the current QBCore DrawText state { visible, text, position, keyPressed }.",
+          "name": "GetDrawTextState",
+          "otherSide": null,
+          "parameters": [],
+          "params": [],
+          "resultCount": 1,
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": false,
+              "type": "table",
+              "variadic": false
+            }
+          ],
+          "returns": "table",
+          "scope": "client"
         }
       ],
       "description": "Opt-in ESX-style and QBCore-style bridge for converted FiveM resources: getSharedObject / GetCoreObject, xPlayer / Player money, accounts, jobs, items, metadata, server callbacks, usable items, commands, notifications, player events and locales. Uses americasm-economy and americasm-inventory when they run; works on its own otherwise. Also answers exports.qbx_core (Qbox) with the qbx helpers. Converted resources that depend on es_extended, qb-core or qbx_core import it automatically.",
@@ -82029,7 +82264,7 @@
         }
       ],
       "shared": [],
-      "version": "1.0.0"
+      "version": "2.7.3"
     },
     {
       "client": [

@@ -15,6 +15,7 @@ pub mod graph;
 pub mod index;
 pub mod locale;
 pub mod manifest;
+pub mod overlay;
 pub mod private_cache;
 pub mod typed_events;
 
@@ -31,7 +32,7 @@ pub use conflict_detector::{
     CONFLICT_REPORT_SCHEMA_VERSION, ConflictDetectorConfig, ConflictDiagnostic, ConflictExitCode,
     ConflictKind, ConflictOwner, ConflictReport, ConflictSeverity, ConflictSide,
     MAX_SCANNED_SCRIPT_BYTES, SharedEventSummary, detect_conflicts_in_dirs,
-    detect_conflicts_in_path,
+    detect_conflicts_in_path, detect_startup_conflicts_in_dirs,
 };
 
 pub use fxmanifest::{
@@ -49,10 +50,11 @@ pub use index::{
 };
 pub use manifest::{
     CURRENT_API_VERSION, CapabilitiesManifest, DEFAULT_API_VERSION, DependencySpec,
-    ExportSignatureDoc, ExportsManifest, ImportsManifest, NuiLayer, NuiManifest, PlatformConstraint,
-    ResourceCapability, ResourceManifest, ResourceMeta, ScriptsManifest, Semver, SemverComparator,
-    SemverOp, SemverReq, StreamManifest, TypeCheck, TypeScriptManifest, parse_import_spec,
-    parse_resource_toml, resolve_confined_path, validate_relative_path, validate_resource_name,
+    ExportSignatureDoc, ExportsManifest, FilesManifest, ImportsManifest, NuiLayer, NuiManifest,
+    PlatformConstraint, ResourceCapability, ResourceManifest, ResourceMeta, ScriptsManifest, Semver,
+    SemverComparator, SemverOp, SemverReq, StreamManifest, TypeCheck, TypeScriptManifest,
+    parse_import_spec, parse_resource_toml, resolve_confined_path, validate_relative_path,
+    validate_resource_name,
 };
 pub use typed_events::{
     DEFAULT_TYPED_EVENT_MAX_COLLECTION_LEN, DEFAULT_TYPED_EVENT_MAX_PAYLOAD_BYTES,

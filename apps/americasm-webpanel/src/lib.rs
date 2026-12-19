@@ -697,6 +697,14 @@ impl WebPanelServer {
                     &[],
                 );
             }
+            ("GET", "/compat_report.js") => {
+                return build_http_response(
+                    200,
+                    "application/javascript; charset=utf-8",
+                    include_str!("../web/compat_report.js"),
+                    &[],
+                );
+            }
             ("GET", "/whitelist_apps.js") => {
                 return build_http_response(
                     200,
@@ -851,6 +859,12 @@ impl WebPanelServer {
             // see different `action` values in one body.
             if method == "POST" && http::has_duplicate_json_field(body_str, "action") {
                 return build_json_response(400, r#"{"error":"duplicate action field"}"#);
+            }
+            if method == "POST"
+                && matches!(path, "/api/approvals/propose" | "/api/approvals/amend")
+                && authz_features_routes::checked_proposal_params(body_str).is_err()
+            {
+                return build_json_response(400, r#"{"error":"invalid proposal params or expected_identity_id"}"#);
             }
             // SEC-HIGH-05: Superadmin-tier F18 actions (`console_command`, `modify_admin_account`,
             // `modify_approval_policy`, `modify_permissions`) MUST require PERMANENT `Superadmin` rank!
@@ -1252,6 +1266,9 @@ impl WebPanelServer {
                 self.proxy_admin_api("GET", &upstream_path, None)
             }
             ("POST", "/api/kick") => {
+                let Ok(guard) = moderation_guard(body) else {
+                    return build_json_response(400, r#"{"error":"invalid expected_identity_id"}"#);
+                };
                 let Some(pid) = parse_json_u16(body, "player_id").filter(|&id| id > 0) else {
                     return build_json_response(400, r#"{"error":"missing valid player_id"}"#);
                 };
@@ -1260,7 +1277,7 @@ impl WebPanelServer {
                     .filter(|r| !r.is_empty())
                     .unwrap_or_else(|| "Kicked via Web Admin Panel".to_owned());
                 let payload = format!(
-                    r#"{{"player_id":{},"reason":"{}","actor":"{}"}}"#,
+                    r#"{{"player_id":{},"reason":"{}","actor":"{}"{guard}}}"#,
                     pid,
                     escape_json_str(&reason),
                     escape_json_str(actor)
@@ -1271,6 +1288,9 @@ impl WebPanelServer {
                 resp
             }
             ("POST", "/api/ban") => {
+                let Ok(guard) = moderation_guard(body) else {
+                    return build_json_response(400, r#"{"error":"invalid expected_identity_id"}"#);
+                };
                 let Some(pid) = parse_json_u16(body, "player_id").filter(|&id| id > 0) else {
                     return build_json_response(400, r#"{"error":"missing valid player_id"}"#);
                 };
@@ -1288,7 +1308,7 @@ impl WebPanelServer {
                     .map(|m| format!(r#","minutes":{m}"#))
                     .unwrap_or_default();
                 let payload = format!(
-                    r#"{{"player_id":{pid},"reason":"{}","actor":"{}"{time_field}}}"#,
+                    r#"{{"player_id":{pid},"reason":"{}","actor":"{}"{time_field}{guard}}}"#,
                     escape_json_str(&reason),
                     escape_json_str(actor)
                 );
@@ -1302,6 +1322,9 @@ impl WebPanelServer {
                 resp
             }
             ("POST", "/api/warn") => {
+                let Ok(guard) = moderation_guard(body) else {
+                    return build_json_response(400, r#"{"error":"invalid expected_identity_id"}"#);
+                };
                 let Some(pid) = parse_json_u16(body, "player_id").filter(|&id| id > 0) else {
                     return build_json_response(400, r#"{"error":"missing valid player_id"}"#);
                 };
@@ -1315,7 +1338,7 @@ impl WebPanelServer {
                     );
                 };
                 let payload = format!(
-                    r#"{{"player_id":{},"reason":"{}","actor":"{}"}}"#,
+                    r#"{{"player_id":{},"reason":"{}","actor":"{}"{guard}}}"#,
                     pid,
                     escape_json_str(&reason),
                     escape_json_str(actor)
@@ -3029,7 +3052,10 @@ fn extract_top_level_json_object_panel(body: &str, field_name: &str) -> Option<S
     let idx = body.find(&needle)?;
     let rest = &body[idx + needle.len()..];
     let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
+    json_object_prefix(rest[colon + 1..].trim_start()).map(str::to_owned)
+}
+
+fn json_object_prefix(after: &str) -> Option<&str> {
     if !after.starts_with('{') {
         return None;
     }
@@ -3053,7 +3079,7 @@ fn extract_top_level_json_object_panel(body: &str, field_name: &str) -> Option<S
                 b'}' => {
                     depth = depth.saturating_sub(1);
                     if depth == 0 {
-                        return Some(after[..=i].to_owned());
+                        return Some(&after[..=i]);
                     }
                 }
                 _ => {}
@@ -3161,6 +3187,38 @@ fn route_permission_name(method: &str, path: &str) -> Option<&'static str> {
     }
 }
 
+const EXPECTED_IDENTITY: &str = "expected_identity_id";
+
+fn validated_identity(id: &str) -> Result<&str, &'static str> {
+    if id.is_empty() || id.len() > 256 || id.trim() != id || id.chars().any(char::is_control) {
+        return Err("invalid expected_identity_id");
+    }
+    Ok(id)
+}
+
+fn moderation_identity(body: &str) -> Result<Option<String>, &'static str> {
+    if !has_json_field(body, EXPECTED_IDENTITY) {
+        return Ok(None);
+    }
+    if http::has_duplicate_json_field(body, EXPECTED_IDENTITY) {
+        return Err("duplicate expected_identity_id");
+    }
+    let id = parse_json_str(body, EXPECTED_IDENTITY).ok_or("invalid expected_identity_id")?;
+    validated_identity(&id)?;
+    Ok(Some(id))
+}
+
+fn identity_field(id: &str) -> String {
+    format!(r#","expected_identity_id":"{}""#, escape_json_str(id))
+}
+
+fn moderation_guard(body: &str) -> Result<String, &'static str> {
+    Ok(moderation_identity(body)?
+        .as_deref()
+        .map(identity_field)
+        .unwrap_or_default())
+}
+
 /// Real single-use executor for approved F18 proposals invoked by `POST /api/approvals/execute`.
 ///
 /// Dispatches the actual upstream `americasm-server` HTTP API mutation or real panel state update,
@@ -3194,6 +3252,12 @@ fn execute_approved_panel_action(
         .map_err(|e| format!("upstream {path} failed: {e}"))?;
         if (200..300).contains(&status) {
             Ok(format!("upstream {path} HTTP {status}"))
+        } else if status == 409 && matches!(path, "/v1/ban" | "/v1/kick") {
+            Err(format!(
+                "{} {path}: {}",
+                authz_features_routes::MODERATION_CONFLICT,
+                resp_body.chars().take(160).collect::<String>()
+            ))
         } else {
             Err(format!(
                 "upstream {path} returned HTTP {status}: {}",
@@ -3215,18 +3279,28 @@ fn execute_approved_panel_action(
     };
 
     match action {
-        "ban_permanent" => {
+        "ban_permanent" | "mass_kick" | "kick" => {
+            let (path, default_reason) = if action == "ban_permanent" {
+                ("/v1/ban", "Approved permanent ban")
+            } else {
+                ("/v1/kick", "Approved kick")
+            };
             let pid = parse_pid()?;
             let reason = params
                 .get("reason")
                 .map(String::as_str)
-                .unwrap_or("Approved permanent ban");
+                .unwrap_or(default_reason);
+            let guard = params
+                .get(EXPECTED_IDENTITY)
+                .map(|id| validated_identity(id).map(identity_field))
+                .transpose()?
+                .unwrap_or_default();
             let payload = format!(
-                r#"{{"player_id":{pid},"reason":"{}","actor":"{}"}}"#,
+                r#"{{"player_id":{pid},"reason":"{}","actor":"{}"{guard}}}"#,
                 escape_json_str(reason),
                 escape_json_str(&executor.username)
             );
-            call_upstream("/v1/ban", Some(&payload))
+            call_upstream(path, Some(&payload))
         }
         "unban" => {
             let unban_target = params
@@ -3243,19 +3317,6 @@ fn execute_approved_panel_action(
                 escape_json_str(&executor.username)
             );
             call_upstream("/v1/unban", Some(&payload))
-        }
-        "mass_kick" | "kick" => {
-            let pid = parse_pid()?;
-            let reason = params
-                .get("reason")
-                .map(String::as_str)
-                .unwrap_or("Approved kick");
-            let payload = format!(
-                r#"{{"player_id":{pid},"reason":"{}","actor":"{}"}}"#,
-                escape_json_str(reason),
-                escape_json_str(&executor.username)
-            );
-            call_upstream("/v1/kick", Some(&payload))
         }
         "stop_resource" => {
             let resource = params

@@ -17,7 +17,15 @@ if AmFramework ~= nil then
 end
 
 local BRIDGE = "americasm-compat-framework"
-local IS_SERVER = type(TriggerClientEvent) == "function"
+local IS_SERVER
+if type(Compat) == "table" and type(Compat.IS_SERVER) == "boolean" then
+    IS_SERVER = Compat.IS_SERVER
+else
+    -- `TriggerClientEvent` exists on both Lua VMs here, and `Compat.IS_SERVER` is still nil during
+    -- `[imports] shared`; check genuine server-only globals so client shared imports take client mode.
+    IS_SERVER = type(RegisterServerCallback) == "function"
+        or type(SetNetEventRateLimit) == "function"
+end
 
 AmFramework = { BRIDGE = BRIDGE, IS_SERVER = IS_SERVER }
 
@@ -172,6 +180,43 @@ function ESX.GetItemLabel(item)
     return tostring(item)
 end
 
+ESX.Math = ESX.Math or {}
+function ESX.Math.Round(value, numDecimalPlaces)
+    local n = tonumber(value)
+    if not n then
+        return 0
+    end
+    if numDecimalPlaces then
+        local power = 10 ^ numDecimalPlaces
+        return math.floor((n * power) + 0.5) / power
+    end
+    return math.floor(n + 0.5)
+end
+
+function ESX.Math.Trim(value)
+    if value == nil then
+        return nil
+    end
+    local str = tostring(value)
+    local first = str:find("%S")
+    if first == nil then
+        return ""
+    end
+    local last = #str
+    while str:sub(last, last):find("%s") do
+        last = last - 1
+    end
+    return str:sub(first, last)
+end
+
+function ESX.Math.GroupDigits(value)
+    local left, num, right = string.match(tostring(value), "^([^%d]*%d)(%d*)(.-)$")
+    if not left then
+        return tostring(value)
+    end
+    return left .. (num:reverse():gsub("(%d%d%d)", "%1,"):reverse()) .. right
+end
+
 QBCore.Debug = function(value)
     print(("[QBCore] %s"):format(tostring(value)))
 end
@@ -186,6 +231,16 @@ local aliasProxies = {
     ["qb-core"] = {
         GetCoreObject = function()
             return QBCore
+        end,
+        GetShared = function(first, second, third)
+            local namespace, item = first, second
+            if type(first) == "table" then
+                namespace, item = second, third
+            end
+            local entries = QBCore.Shared[namespace]
+            if entries == nil then return nil end
+            -- QBCore returns the whole namespace when the requested key is absent.
+            return item and entries[item] or entries
         end,
     },
 }
@@ -524,12 +579,25 @@ if IS_SERVER then
         function F.Notify(text, kind)
             safeBridge("Notify", src, text, kind or "primary")
         end
+        for name, fn in pairs(F) do
+            p[name] = function(first, ...)
+                if first == p then
+                    return fn(...)
+                end
+                return fn(first, ...)
+            end
+        end
         return p
     end
 
     function QBCore.Functions.GetPlayer(src)
         src = tonumber(src)
         return src and makeQbPlayer(src) or nil
+    end
+
+    aliasProxies["qb-core"].GetPlayer = function(first, second)
+        local src = first == aliasProxies["qb-core"] and second or first
+        return QBCore.Functions.GetPlayer(src)
     end
 
     function QBCore.Functions.GetPlayerByCitizenId(citizenid)
@@ -614,6 +682,7 @@ end
 -- Client side --------------------------------------------------------------------------------
 
 if not IS_SERVER then
+    ESX.SecureNetEvent = RegisterServerOriginEvent
     local nativeTriggerServerCallback = TriggerServerCallback
 
     QBX = QBX or {}
@@ -719,6 +788,187 @@ if not IS_SERVER then
             return true
         end
         return countIn(AmFramework.raw, items) >= amount
+    end
+
+    local drawTextState = { visible = false, text = "", position = "left", keyPressed = false }
+    AmFramework.drawText = drawTextState
+
+    local function qbDrawArgs(first, second, third)
+        if first == aliasProxies["qb-core"] then
+            return second, third
+        end
+        return first, second
+    end
+
+    local function qbShowText(text, position)
+        local msg = tostring(text or "")
+        drawTextState.visible = true
+        drawTextState.text = msg
+        drawTextState.position = (type(position) == "string" and position ~= "") and position or "left"
+        drawTextState.keyPressed = false
+        if msg ~= "" and type(ShowHelpText) == "function" then
+            ShowHelpText(msg)
+        end
+    end
+
+    local function qbHideText()
+        drawTextState.visible = false
+        drawTextState.text = ""
+        drawTextState.keyPressed = false
+    end
+
+    aliasProxies["qb-core"].DrawText = function(first, second, third)
+        qbShowText(qbDrawArgs(first, second, third))
+    end
+
+    aliasProxies["qb-core"].ChangeText = function(first, second, third)
+        qbShowText(qbDrawArgs(first, second, third))
+    end
+
+    aliasProxies["qb-core"].HideText = function(_)
+        qbHideText()
+    end
+
+    aliasProxies["qb-core"].KeyPressed = function(_)
+        drawTextState.keyPressed = true
+        if type(CreateThread) == "function" and type(Wait) == "function" then
+            CreateThread(function()
+                Wait(500)
+                if drawTextState.keyPressed then
+                    qbHideText()
+                end
+            end)
+        else
+            qbHideText()
+        end
+    end
+
+    -- Minimal ESX.UI.Menu registry compatible with esx_menu_default / esx_menu_dialog / esx_menu_list.
+    ESX.UI = ESX.UI or {}
+    ESX.UI.Menu = ESX.UI.Menu or {}
+    ESX.UI.Menu.RegisteredTypes = ESX.UI.Menu.RegisteredTypes or {}
+    ESX.UI.Menu.Opened = ESX.UI.Menu.Opened or {}
+
+    function ESX.UI.Menu.RegisterType(menuType, open, close)
+        ESX.UI.Menu.RegisteredTypes[menuType] = {
+            open = open,
+            close = close,
+        }
+    end
+
+    function ESX.UI.Menu.Open(menuType, namespace, name, data, submit, cancel, change, close)
+        local registered = ESX.UI.Menu.RegisteredTypes[menuType]
+        if not registered then
+            return nil
+        end
+        local menu = {
+            type = menuType,
+            namespace = namespace,
+            name = name,
+            data = data or {},
+            submit = submit,
+            cancel = cancel,
+            change = change,
+            closeCb = close,
+            close = function()
+                ESX.UI.Menu.Close(menuType, namespace, name)
+            end,
+            update = function(query, newData)
+                for _, el in ipairs(menu.data.elements or {}) do
+                    local match = true
+                    for k, v in pairs(query or {}) do
+                        if el[k] ~= v then
+                            match = false
+                            break
+                        end
+                    end
+                    if match then
+                        for k, v in pairs(newData or {}) do
+                            el[k] = v
+                        end
+                    end
+                end
+            end,
+            refresh = function()
+                if registered.open then
+                    registered.open(namespace, name, menu.data)
+                end
+            end,
+            setElement = function(i, key, val)
+                if menu.data.elements and menu.data.elements[i] then
+                    menu.data.elements[i][key] = val
+                end
+            end,
+            setElements = function(newElements)
+                menu.data.elements = newElements
+            end,
+            setTitle = function(val)
+                menu.data.title = val
+            end,
+            removeElement = function(query)
+                local elements = menu.data.elements or {}
+                for i = #elements, 1, -1 do
+                    local match = true
+                    for k, v in pairs(query or {}) do
+                        if elements[i][k] ~= v then
+                            match = false
+                            break
+                        end
+                    end
+                    if match then
+                        table.remove(elements, i)
+                    end
+                end
+            end,
+        }
+        table.insert(ESX.UI.Menu.Opened, menu)
+        if registered.open then
+            registered.open(namespace, name, menu.data)
+        end
+        return menu
+    end
+
+    function ESX.UI.Menu.Close(menuType, namespace, name)
+        for i = #ESX.UI.Menu.Opened, 1, -1 do
+            local m = ESX.UI.Menu.Opened[i]
+            if m.type == menuType and m.namespace == namespace and m.name == name then
+                table.remove(ESX.UI.Menu.Opened, i)
+                local registered = ESX.UI.Menu.RegisteredTypes[menuType]
+                if registered and registered.close then
+                    registered.close(namespace, name)
+                end
+                if type(m.closeCb) == "function" then
+                    m.closeCb(m)
+                end
+            end
+        end
+    end
+
+    function ESX.UI.Menu.CloseAll()
+        for i = #ESX.UI.Menu.Opened, 1, -1 do
+            local m = table.remove(ESX.UI.Menu.Opened, i)
+            local registered = ESX.UI.Menu.RegisteredTypes[m.type]
+            if registered and registered.close then
+                registered.close(m.namespace, m.name)
+            end
+            if type(m.closeCb) == "function" then
+                m.closeCb(m)
+            end
+        end
+    end
+
+    function ESX.UI.Menu.GetOpened(menuType, namespace, name)
+        for i = #ESX.UI.Menu.Opened, 1, -1 do
+            local m = ESX.UI.Menu.Opened[i]
+            if m.type == menuType and m.namespace == namespace and m.name == name then
+                return m
+            end
+        end
+        return nil
+    end
+
+    function ESX.UI.Menu.GetOpenedMenus()
+        return ESX.UI.Menu.Opened
     end
 end
 

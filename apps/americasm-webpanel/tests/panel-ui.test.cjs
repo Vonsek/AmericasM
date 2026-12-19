@@ -156,17 +156,40 @@ for (const width of [320, 375, 820, 1024, 1440]) {
     const page = await panel(t, width);
     assert.equal(await page.locator("#kpi-players").innerText(), "27 / 64");
     assert.equal(await page.locator(".bot-cmd-btn:visible").count(), 5);
-    const views = await page.locator(".nav-btn").evaluateAll(nodes => nodes.map(n => n.dataset.view));
-    assert.equal(views.length, 12);
+    const coreViews = ["dashboard", "presets", "players", "resources", "resmon", "bans",
+      "whitelist", "console", "schedule", "switches", "admins", "audit"];
+    const dynamicViews = [
+      ["#nav-server-rules-btn", "server-rules"],
+      ["#ops-nav-resource-config", "ops-resource-config"],
+      ["#ops-nav-webhooks", "ops-webhooks"],
+      ["#mm-nav-btn", "map-markers"],
+      ["#nav-approvals-btn", "approvals"],
+      ["#nav-temp-perms-btn", "temp-perms"],
+      ["#ops-nav-live-overview", "ops-live-overview"],
+    ];
+    const core = coreViews.map(view => ['.nav-btn[data-view="' + view + '"]', view]);
+    const views = [...core, ...dynamicViews];
+    assert.equal(await page.locator("#panel-nav .nav-btn").count(), views.length);
     const overflow = [];
-    for (const view of views) {
+    async function navigate([selector, view]) {
       const menu = page.locator("#mobile-nav-toggle");
-      if (await menu.isVisible()) await menu.click();
-      await page.locator('[data-view="' + view + '"]').click();
+      const mobile = await menu.isVisible();
+      if (mobile && await menu.getAttribute("aria-expanded") !== "true") await menu.click();
+      const button = page.locator(selector);
+      assert.equal(await button.count(), 1, selector);
+      await button.click();
       await page.locator("#view-" + view).waitFor();
+      assert.equal(await page.locator("main.main > section.view:visible").count(), 1, view);
+      assert.equal(await button.getAttribute("aria-current"), "page", view);
+      if (mobile) assert.equal(await menu.getAttribute("aria-expanded"), "false", view);
       await capture(page, view);
       const size = await page.evaluate(() => document.documentElement.scrollWidth);
       if (size > width) overflow.push({view, size});
+    }
+    for (const entry of core) await navigate(entry);
+    for (const entry of dynamicViews) {
+      await navigate(entry);
+      await navigate(core[0]);
     }
     assert.deepEqual(overflow, []);
   });
@@ -236,4 +259,87 @@ test("an up-to-date server shows no update banner", async t => {
     }) },
   });
   assert.equal(await page.locator("#update-banner").isHidden(), true);
+});
+test("local FiveM report shows static mappings and safely displays imported text", async t => {
+  const page = await panel(t, 1280);
+  await page.locator('[data-view="resources"]').click();
+  const requests = [];
+  page.on("request", r => { if (r.method() !== "GET") requests.push(r.url()); });
+  const malicious = '<img src=x onerror=alert(1)>';
+  const report = { version: 1, resources: [
+    { name: malicious, status: "works", missing: [], notes: [malicious] },
+    { name: "garage", status: "partly", missing: ["MissingNative"], notes: [] },
+    { name: "jobs", status: "missing", missing: ["OtherNative"], notes: ["Manual review"] },
+  ] };
+  await page.locator("#compat-report-file").setInputFiles({
+    name: "compatibility.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(report)),
+  });
+  const rows = page.locator("#compat-report-results tbody tr");
+  await rows.nth(2).waitFor();
+  assert.equal(await rows.count(), 3);
+  assert.match(await rows.nth(0).innerText(), /Statically mapped/);
+  assert.match(await rows.nth(0).innerText(), /<img src=x onerror=alert\(1\)>/);
+  assert.equal(await rows.locator("img").count(), 0);
+  assert.match(await rows.nth(1).innerText(), /MissingNative/);
+  assert.match(await rows.nth(2).innerText(), /Manual review/);
+  assert.match(await page.locator("#compat-report").innerText(), /gameplay certification/i);
+  assert.deepEqual(requests, []);
+});
+
+test("invalid FiveM reports clear previous results and show an error", async t => {
+  const page = await panel(t, 1280);
+  await page.locator('[data-view="resources"]').click();
+  const picker = page.locator("#compat-report-file");
+  async function importText(text) {
+    await picker.setInputFiles({
+      name: "report.json", mimeType: "application/json", buffer: Buffer.from(text),
+    });
+  }
+  await importText(JSON.stringify({version: 1, resources: [
+    {name:"initial", status:"works", missing:[], notes:[]},
+  ]}));
+  await page.locator("#compat-report-results tbody tr").waitFor();
+  const invalid = [
+    "{", JSON.stringify({version: 2, resources: []}),
+    JSON.stringify({version: 1, resources: [{name:"bad", status:"works", missing:[4], notes:[]}]}),
+    JSON.stringify({version: 1, resources: [{name:"bad", status:"unknown", missing:[], notes:[]}]}),
+    JSON.stringify({version: 1, resources: [{name:"bad", status:["works"], missing:[], notes:[]}]}),
+  ];
+  for (const text of invalid) {
+    await importText(text);
+    await page.locator("#compat-report-error").waitFor();
+    assert.equal(await page.locator("#compat-report-results").isVisible(), false);
+  }
+  await importText(JSON.stringify({version: 1, resources: []}));
+  await page.locator("#compat-report-status").getByText("0 resources", {exact: false}).waitFor();
+  assert.equal(await page.locator("#compat-report-error").isVisible(), false);
+});
+
+for (const action of ["Warn", "Kick", "Ban"]) {
+  test("moderation retains the selected identity when a slot changes before " + action, async t => {
+    const players = [{ id: 7, nickname: "Kai", identity_id: 'sample-"one"' }];
+    const page = await panel(t, 1440, "superadmin", { players: { json: players } });
+    await page.locator('[data-view="players"]').click();
+    await page.locator("#players-tbody").getByRole("button", { name: action, exact: true }).click();
+    players[0] = { id: 7, nickname: "Reese", identity_id: "sample-two" };
+    await page.locator("#refresh-all-btn").evaluate(button => button.click());
+    await page.locator("#players-tbody").getByText("Reese", { exact: true }).waitFor();
+    assert.match(await page.locator("#modal-desc").innerText(), /sample-"one"/);
+    if (action === "Ban") await page.locator("#modal-duration").selectOption("60");
+    const request = page.waitForRequest("**/api/" + action.toLowerCase());
+    await page.locator("#modal-confirm").click();
+    const payload = (await request).postDataJSON();
+    assert.equal(payload.player_id, 7);
+    assert.equal(payload.expected_identity_id, 'sample-"one"');
+    if (action === "Ban") assert.equal(payload.minutes, 60);
+  });
+}
+
+test("moderation omits the identity for a bot without one", async t => {
+  const page = await panel(t, 1440, "superadmin", { players: { json: [{ id: 8, nickname: "Bot" }] } });
+  await page.locator('[data-view="players"]').click();
+  await page.locator("#players-tbody").getByRole("button", { name: "Kick", exact: true }).click();
+  const request = page.waitForRequest("**/api/kick");
+  await page.locator("#modal-confirm").click();
+  assert.deepEqual((await request).postDataJSON(), { player_id: 8, reason: "Kicked by administrator" });
 });

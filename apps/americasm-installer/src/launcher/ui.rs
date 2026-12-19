@@ -50,6 +50,17 @@ pub enum Id {
     Resume,
     HomeServer(usize),
     NewsTab(usize),
+    StoreCategory(americasm_installer::hub::community_store::Category),
+    StorePage(u32),
+    AddExistingHost,
+    HostScripts(americasm_installer::server_host::HostedServer),
+    ManageHost(americasm_installer::server_host::HostedServer),
+    StoreToken,
+    StoreSignIn,
+    StoreSignOut,
+    StoreAction(u64, u64, super::resource_actions::Change),
+    StoreRefresh,
+    StoreOpen(u64),
     Filter(u8),
     /// A language pill (`hub::language::LANGUAGE_FILTERS`).
     LangFilter(u8),
@@ -125,6 +136,7 @@ impl Id {
                 | Self::WhitelistDisplayName
                 | Self::WhitelistTextField(_)
                 | Self::BugNoteInput
+                | Self::StoreToken
         )
     }
 }

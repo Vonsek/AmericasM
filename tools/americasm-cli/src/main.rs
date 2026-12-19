@@ -28,8 +28,33 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Debug, clap::Args)]
+struct ImportServerArgs {
+    /// FiveM folder containing server.cfg and resources/.
+    source: PathBuf,
+    /// New destination with an existing parent directory.
+    #[arg(long)]
+    output: PathBuf,
+    /// Trusted AmericasM resources directory containing the compatibility adapters.
+    #[arg(long)]
+    adapters: PathBuf,
+    /// Explicit offline MySQL export (supported CREATE and INSERT statements).
+    #[arg(long)]
+    sql: Option<PathBuf>,
+    /// Let the imported framework own character selection instead of opening the built-in creator.
+    #[arg(long)]
+    script_characters: bool,
+    /// Run this installed server executable after import. Only use trusted scripts.
+    #[arg(long)]
+    start: Option<PathBuf>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Check whether server.cfg or an included file declares a MySQL connection.
+    InspectFivemConfig { source: PathBuf },
+    /// Import a trusted FiveM server into a new directory, leaving the source untouched.
+    ImportServer(ImportServerArgs),
     /// Scaffold a new api_version = 2 resource with Flat Industrial strict-CSP NUI and smoke tests.
     New {
         /// Canonical resource name (e.g. "my-coffee-shop").
@@ -389,8 +414,36 @@ enum I18nAction {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    dispatch(Cli::parse())
+}
+
+// Keep clap's generated parser and the command handlers on separate stack frames.
+#[inline(never)]
+fn dispatch(cli: Cli) -> ExitCode {
     match cli.command {
+        Commands::InspectFivemConfig { source } => {
+            match americasm_cli::import_server::needs_mysql_export(&source) {
+                Ok(required) => {
+                    println!("{}", if required { "mysql" } else { "none" });
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("FiveM config: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::ImportServer(ImportServerArgs { source, output, adapters, sql, script_characters, start }) => {
+            match americasm_cli::import_server::run(
+                &source, &output, &adapters, sql.as_deref(), script_characters, start.as_deref(),
+            ) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("FiveM import: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Commands::New {
             name,
             template,
@@ -742,6 +795,28 @@ fn main() -> ExitCode {
                             eprintln!("  [FAIL] {:<48} -> {reason}", outcome.virtual_path);
                         }
                     }
+                }
+                let counts: Vec<String> = report
+                    .category_counts()
+                    .iter()
+                    .map(|(category, n)| format!("{category} {n}"))
+                    .collect();
+                if !counts.is_empty() {
+                    println!("  Categories: {}", counts.join(", "));
+                }
+                if let Some(is_map) = report.is_map {
+                    println!(
+                        "  this_is_a_map: {}, data_file entries: {}",
+                        if is_map { "yes" } else { "no" },
+                        report.data_files.len()
+                    );
+                }
+                for d in &report.diagnostics {
+                    let tag = match d.severity {
+                        americasm_cli::asset_check::DiagnosticSeverity::Warn => "WARN",
+                        americasm_cli::asset_check::DiagnosticSeverity::Error => "ERROR",
+                    };
+                    eprintln!("  [{tag}] {}: {}", d.path, d.message);
                 }
                 if report.all_passed() {
                     ExitCode::SUCCESS

@@ -3360,6 +3360,15 @@ pub struct StandaloneOverlayUi {
     caret_epoch: Instant,
 }
 
+/// Returns `true` when a disconnect reason indicates a server Ed25519 / TOFU key mismatch.
+pub(crate) fn is_key_mismatch_reason(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("key mismatch")
+        || lower.contains("key changed")
+        || lower.contains("key rejected")
+        || lower.contains("mitm")
+}
+
 impl StandaloneOverlayUi {
     pub fn new(masterlist_url: impl Into<String>) -> Self {
         Self {
@@ -3561,6 +3570,24 @@ impl StandaloneOverlayUi {
             if changed {
                 let _ = store.save(&safe_path);
             }
+        }
+    }
+
+    /// Clears any stale TOFU Ed25519 key pin for `endpoint` when retrying after a key mismatch,
+    /// records the server in recent history, transitions to the Loading screen, and emits `Connect`.
+    fn reconnect_from_disconnect_card(&mut self, card: DisconnectCard) -> OverlayCommand {
+        if is_key_mismatch_reason(&card.reason) {
+            self.clear_tofu_pin_for_endpoint(&card.endpoint);
+        }
+        self.record_recent_server(
+            &card.endpoint,
+            &card.server_name,
+            ServerProfile::default(),
+        );
+        self.begin_loading(&card.endpoint, &card.server_name);
+        OverlayCommand::Connect {
+            endpoint: card.endpoint,
+            server_name: card.server_name,
         }
     }
 
@@ -4923,23 +4950,7 @@ impl StandaloneOverlayUi {
             }
             HitAction::ClickReconnectLast => {
                 let card = self.disconnect_card.take()?;
-                let lower = card.reason.to_ascii_lowercase();
-                let is_key_mismatch = lower.contains("key mismatch")
-                    || lower.contains("key changed")
-                    || lower.contains("mitm");
-                if is_key_mismatch {
-                    self.clear_tofu_pin_for_endpoint(&card.endpoint);
-                }
-                self.record_recent_server(
-                    &card.endpoint,
-                    &card.server_name,
-                    ServerProfile::default(),
-                );
-                self.begin_loading(&card.endpoint, &card.server_name);
-                Some(OverlayCommand::Connect {
-                    endpoint: card.endpoint,
-                    server_name: card.server_name,
-                })
+                Some(self.reconnect_from_disconnect_card(card))
             }
             HitAction::ClickDismissDisconnectCard => {
                 self.disconnect_card = None;
@@ -5875,11 +5886,7 @@ impl StandaloneOverlayUi {
         }
         if self.screen == OverlayScreen::StartupBrowser {
             if let Some(card) = self.disconnect_card.take() {
-                self.begin_loading(&card.endpoint, &card.server_name);
-                return Some(OverlayCommand::Connect {
-                    endpoint: card.endpoint,
-                    server_name: card.server_name,
-                });
+                return Some(self.reconnect_from_disconnect_card(card));
             }
             return self.submit_connect();
         }
@@ -12760,6 +12767,46 @@ mod u20_accessibility_tests {
             let lbl = stage.label().to_ascii_lowercase();
             assert!(!lbl.contains("vice city") && !lbl.contains("leonida") && !lbl.contains("miami"));
         }
+    }
+
+    #[test]
+    fn key_rejection_retry_via_enter_clears_tofu_pin_and_begins_loading() {
+        let dir = std::env::temp_dir().join(format!(
+            "americasm_key_reject_retry_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data_mp = dir.join("data-mp");
+        std::fs::create_dir_all(&data_mp).unwrap();
+        let known_path = data_mp.join("known_servers.json");
+
+        let mut store = americasm_proto::KnownServersStore::default();
+        store
+            .verify_or_trust("127.0.0.1:30120", &[0x11; 32])
+            .unwrap();
+        store.save(&known_path).unwrap();
+
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.configure_known_servers_path(&known_path);
+        ui.show_disconnect_card(
+            "127.0.0.1:30120".to_owned(),
+            "Local Test".to_owned(),
+            "Server identity key changed (TOFU mismatch): old key != new key".to_owned(),
+        );
+        let cmd = ui.on_enter();
+        assert!(matches!(
+            cmd,
+            Some(OverlayCommand::Connect { ref endpoint, .. }) if endpoint == "127.0.0.1:30120"
+        ));
+        assert_eq!(ui.screen, OverlayScreen::Loading);
+
+        let reloaded = americasm_proto::KnownServersStore::load(&known_path).unwrap();
+        assert_eq!(
+            reloaded.get("127.0.0.1:30120"),
+            None,
+            "Enter retry on a key mismatch card must clear the stale TOFU pin just like clicking Trust New Key"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -10,6 +10,8 @@ pub mod doctor;
 pub mod harness;
 pub mod i18n;
 pub mod import_fivem;
+pub mod import_server;
+pub mod import_sql;
 pub mod parity;
 pub mod scaffold;
 pub mod sig_verify;

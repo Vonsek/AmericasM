@@ -1,10 +1,15 @@
-//! Convert a single high-detail static building. Verify all generated files before emission.
+//! Convert a single high-detail static building. Verify all generated files before emission
+//! and again after reading them back from disk.
+mod bundle;
 mod legacy;
+pub use bundle::bundle;
+
+use crate::bounds::{self, BoundInfo};
 use crate::codec::murmur3::rage9_asset_key;
 use crate::model::{
     Aabb,
     drawable::{Drawable, write_standalone_drawable},
-    ztyp::{ZtypCloneSpec, ZtypDocument, build_synthetic_ztyp},
+    ztyp::{ASSET_TYPE_DRAWABLE, ZtypCloneSpec, ZtypDocument, build_synthetic_ztyp},
 };
 use crate::rsc::header::Rsc8Container;
 use crate::rsc7::decode;
@@ -34,11 +39,17 @@ fn pool(source: &Building) -> Result<Vec<u8>> {
     for texture in source.textures.values() {
         builder.add_texture(texture.clone())?;
     }
-    let bytes = builder.build(TtpfWriteOptions {
+    Ok(builder.build(TtpfWriteOptions {
         codec: ChunkCodec::Raw,
         ..Default::default()
-    })?;
-    let parsed = TtpfPool::parse(bytes.clone())?;
+    })?)
+}
+
+fn check_pool(source: &Building, bytes: &[u8]) -> Result<()> {
+    let parsed = TtpfPool::parse(bytes.to_vec())?;
+    if parsed.len() != source.textures.len() {
+        return Err("pool texture count changed".into());
+    }
     for original in source.textures.values() {
         let got = parsed.decode_by_key(original.key)?;
         if got.width != original.width
@@ -49,7 +60,7 @@ fn pool(source: &Building) -> Result<Vec<u8>> {
             return Err(format!("pool readback mismatch for key {:#x}", original.key).into());
         }
     }
-    Ok(bytes)
+    Ok(())
 }
 
 fn max_error<const N: usize>(a: &[[f32; N]], b: &[[f32; N]]) -> Result<f32> {
@@ -77,7 +88,7 @@ struct Measurement {
 fn check_drawable(source: &Building, bytes: &[u8], bounds: Aabb) -> Result<Measurement> {
     let container = Rsc8Container::from_rsc8_bytes(bytes)?;
     let dr = Drawable::parse(&container.sys, container.gfx.len(), 0)?;
-    if dr.bounds != bounds {
+    if dr.bounds != bounds || dr.bounding_radius != bounds.radius() {
         return Err("drawable bounds changed".into());
     }
     let shaders = dr.shader_group.ok_or("no shader group")?.shaders;
@@ -127,7 +138,92 @@ fn check_drawable(source: &Building, bytes: &[u8], bounds: Aabb) -> Result<Measu
     Ok(stats)
 }
 
-pub fn convert(name: &str, ydr: &Path, ytd: &Path, out: &Path) -> Result<String> {
+fn check_ztyp(name: &str, bytes: &[u8], bounds: Aabb) -> Result<()> {
+    let doc = ZtypDocument::parse_rsc8(bytes)?;
+    let [arch] = doc.archetypes.as_slice() else {
+        return Err("expected one archetype".into());
+    };
+    if arch.bb_min != bounds.min
+        || arch.bb_max != bounds.max
+        || arch.bs_centre != bounds.center()
+        || arch.bs_radius != bounds.radius()
+        || arch.model_key != rage9_asset_key(name)
+        || arch.drawable_key != arch.model_key
+        || arch.fragment_key != 0
+        || arch.bounds_key != 0
+        || arch.physics_dict_hash != 0
+        || arch.asset_type != ASSET_TYPE_DRAWABLE
+    {
+        return Err("archetype identity or bounds mismatch".into());
+    }
+    Ok(())
+}
+
+/// Verified in-memory output of one static building conversion.
+pub struct Artifacts {
+    pub name: String,
+    pub zdr: Vec<u8>,
+    pub ztyp: Vec<u8>,
+    pub ttpf: Vec<u8>,
+    pub bounds: Aabb,
+    /// Header of the bound the source drawable carries. Collision is not converted.
+    pub collision: Option<std::result::Result<BoundInfo, String>>,
+    source: Building,
+    stats: Measurement,
+}
+
+impl Artifacts {
+    /// `(extension, bytes)` in the order they are written.
+    pub fn files(&self) -> [(&'static str, &[u8]); 3] {
+        [("ttpf", &self.ttpf), ("zdr", &self.zdr), ("ztyp", &self.ztyp)]
+    }
+
+    /// Check bytes read back from disk: identical to the verified output, and every decoder
+    /// check passes again on them.
+    pub fn verify(&self, zdr: &[u8], ztyp: &[u8], ttpf: &[u8]) -> Result<()> {
+        if zdr != self.zdr || ztyp != self.ztyp || ttpf != self.ttpf {
+            return Err("readback differs from the verified output".into());
+        }
+        check_drawable(&self.source, zdr, self.bounds)?;
+        check_ztyp(&self.name, ztyp, self.bounds)?;
+        check_pool(&self.source, ttpf)
+    }
+
+    /// Read `dir/NAME.{zdr,ztyp,ttpf}` back and [`Self::verify`] them.
+    pub fn verify_dir(&self, dir: &Path) -> Result<()> {
+        let read = |ext: &str| fs::read(dir.join(format!("{}.{ext}", self.name)));
+        self.verify(&read("zdr")?, &read("ztyp")?, &read("ttpf")?)
+    }
+
+    pub fn report(&self) -> String {
+        let source = &self.source;
+        let collision = match &self.collision {
+            None => "none".to_owned(),
+            Some(Ok(b)) => format!("{}({})_{}", b.kind_name(), b.kind, b.status()),
+            Some(Err(e)) => format!("unreadable({e})"),
+        };
+        format!(
+            "meshes={} vertices={} triangles={} materials={} textures={} mips={} max_position_error={} max_uv_error={} auxiliary_samplers_unbound={} source_collision={collision} bounds={:?}",
+            source.meshes.len(),
+            self.stats.vertices,
+            self.stats.triangles,
+            source.diffuse.len(),
+            source.textures.len(),
+            source
+                .textures
+                .values()
+                .map(|t| t.mips.len())
+                .sum::<usize>(),
+            self.stats.position,
+            self.stats.uv,
+            source.auxiliary,
+            self.bounds
+        )
+    }
+}
+
+/// Convert and verify in memory. Nothing is written.
+pub fn build(name: &str, ydr: &Path, ytd: &Path) -> Result<Artifacts> {
     if name.is_empty()
         || name.len() > 63
         || !name
@@ -138,52 +234,59 @@ pub fn convert(name: &str, ydr: &Path, ytd: &Path, out: &Path) -> Result<String>
             "use a lowercase ASCII asset stem of 1-63 letters, digits or underscores".into(),
         );
     }
-    if out.try_exists()? {
-        return Err("choose a new output directory".into());
-    }
-    let source = legacy::import(name, &load(ydr, 165)?, &load(ytd, 13)?)?;
+    let drawable = load(ydr, 165)?;
+    let collision = bounds::drawable(&drawable).transpose();
+    let source = legacy::import(name, &drawable, &load(ytd, 13)?)?;
     let mut bounds = Aabb::empty();
     for mesh in &source.meshes {
         for &p in &mesh.vertices.positions {
             bounds.expand(p);
         }
     }
+    if !(0..3).all(|k| bounds.min[k].is_finite() && bounds.min[k] <= bounds.max[k])
+        || bounds.radius() <= 0.0
+    {
+        return Err("building bounds are empty or degenerate".into());
+    }
     let ttpf = pool(&source)?;
     let zdr = write_standalone_drawable(name, &source.meshes, &source.diffuse)?
         .to_rsc8_bytes_uncompressed()?;
-    let stats = check_drawable(&source, &zdr, bounds)?;
     let mut spec = ZtypCloneSpec::for_prop(name);
     spec.bounds = Some(bounds);
     let ztyp = build_synthetic_ztyp(&spec)?;
-    let doc = ZtypDocument::parse_rsc8(&ztyp)?;
-    let [arch] = doc.archetypes.as_slice() else {
-        return Err("expected one archetype".into());
-    };
-    if arch.bb_min != bounds.min
-        || arch.bb_max != bounds.max
-        || arch.model_key != rage9_asset_key(name)
-        || arch.drawable_key != arch.model_key
-    {
-        return Err("archetype identity or bounds mismatch".into());
+    let stats = check_drawable(&source, &zdr, bounds)?;
+    check_ztyp(name, &ztyp, bounds)?;
+    check_pool(&source, &ttpf)?;
+    Ok(Artifacts {
+        name: name.to_owned(),
+        zdr,
+        ztyp,
+        ttpf,
+        bounds,
+        collision,
+        source,
+        stats,
+    })
+}
+
+/// Write each file as a new file in an existing directory.
+fn emit(dir: &Path, artifacts: &Artifacts) -> Result<()> {
+    for (ext, bytes) in artifacts.files() {
+        fs::File::create_new(dir.join(format!("{}.{ext}", artifacts.name)))?.write_all(bytes)?;
     }
+    Ok(())
+}
+
+pub fn convert(name: &str, ydr: &Path, ytd: &Path, out: &Path) -> Result<String> {
+    if out.try_exists()? {
+        return Err("choose a new output directory".into());
+    }
+    let artifacts = build(name, ydr, ytd)?;
     fs::create_dir(out)?;
-    for (ext, bytes) in [("ttpf", ttpf), ("zdr", zdr), ("ztyp", ztyp)] {
-        fs::File::create_new(out.join(format!("{name}.{ext}")))?.write_all(&bytes)?;
+    if let Err(e) = emit(out, &artifacts).and_then(|()| artifacts.verify_dir(out)) {
+        // The directory is ours: it did not exist before this run.
+        let _ = fs::remove_dir_all(out);
+        return Err(e);
     }
-    Ok(format!(
-        "meshes={} vertices={} triangles={} materials={} textures={} mips={} max_position_error={} max_uv_error={} auxiliary_samplers_unbound={} bounds={bounds:?}",
-        source.meshes.len(),
-        stats.vertices,
-        stats.triangles,
-        source.diffuse.len(),
-        source.textures.len(),
-        source
-            .textures
-            .values()
-            .map(|t| t.mips.len())
-            .sum::<usize>(),
-        stats.position,
-        stats.uv,
-        source.auxiliary
-    ))
+    Ok(artifacts.report())
 }

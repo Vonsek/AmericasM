@@ -113,6 +113,9 @@ jobs:
           Copy-Item "americasm-signatures.toml" "$dist\americasm-signatures.toml"
           Copy-Item "server.example.toml" "$dist\server.example.toml"
           Copy-Item -Recurse "resources" "$dist\resources"
+          New-Item -ItemType Directory -Force -Path "$dist\tools" | Out-Null
+          Copy-Item "tools\import-fivem.ps1" "$dist\tools\import-fivem.ps1"
+          Copy-Item "tools\Import FiveM Server.cmd" "$dist\Import FiveM Server.cmd"
           Copy-Item "target\dotnet\AmericasM.Runtime.*" "$dist\dotnet\"
           Copy-Item "target\dotnet\CitizenFX.Core.Server.*" "$dist\dotnet\"
           $key = Join-Path $env:RUNNER_TEMP "release-signing.key"

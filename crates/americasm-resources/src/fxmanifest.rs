@@ -42,11 +42,20 @@ pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const DEPENDENCY_ALIASES: &[(&str, &str, &[(&str, &str)])] = &[
     ("ox_lib", "americasm-lib", &[("init.lua", "init.lua")]),
     (
+        "esx_lib",
+        "americasm-lib",
+        &[
+            ("imports.lua", "init.lua"),
+            ("imports/catalog/bootstrap.lua", "shared/esx_catalog.lua"),
+        ],
+    ),
+    (
         "es_extended",
         FRAMEWORK_BRIDGE_RESOURCE,
         &[
             ("imports.lua", "shared/framework.lua"),
             ("locale.lua", "shared/locale.lua"),
+            ("client/modules/wrapper.lua", "client/wrapper.lua"),
         ],
     ),
     (
@@ -833,6 +842,69 @@ fn expand_entries(
     Ok(out)
 }
 
+/// RAGE9 (`.z*`, `.ttpf`) and legacy GTA V (`.y*`) streamed resource extensions.
+const GAME_RESOURCE_EXTENSIONS: &[&str] = &[
+    "zft", "zdr", "zdd", "ztd", "zbn", "zmap", "ztyp", "zmt", "znv", "zld", "zvr", "zcd", "zpt",
+    "ttpf", "yft", "ydr", "ydd", "ytd", "ybn", "ymap", "ytyp", "ymt", "ynv", "yld", "yvr", "ycd",
+    "ypt",
+];
+
+/// Game data that `data_file` lines and the engine read (`vehicles.meta`, `carcols.meta`,
+/// `shop_ped_apparel.meta`, audio `.rel`/`.dat*`, `.awc` banks, name tables). Never a web asset.
+const GAME_DATA_EXTENSIONS: &[&str] = &["meta", "rel", "nametable", "awc", "oac", "gxt2", "ymf"];
+
+fn lower_ext(path: &str) -> String {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    file.rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// `true` for a game resource or game data file anywhere in the resource (`data/vehicles.meta`,
+/// `data/x.ytyp`, `audio/game.dat151.rel`). Such a file is delivered as a plain resource file,
+/// never served by the NUI host.
+fn is_game_file(path: &str) -> bool {
+    let ext = lower_ext(path);
+    GAME_RESOURCE_EXTENSIONS.contains(&ext.as_str())
+        || GAME_DATA_EXTENSIONS.contains(&ext.as_str())
+        || (ext.starts_with("dat") && ext[3..].bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Game files explicitly named in an fxmanifest `files` list still belong to the stream
+/// loader. Keep this limited to recognised RAGE9 and legacy GTA V resource extensions;
+/// an explicitly listed image or other UI file under `stream/` may have a separate purpose.
+fn is_stream_folder_game_asset(path: &str) -> bool {
+    path.to_ascii_lowercase().starts_with("stream/")
+        && GAME_RESOURCE_EXTENSIONS.contains(&lower_ext(path).as_str())
+}
+
+/// Non-NUI resource files declared in `files {}` (such as `.lua` modules/imports or `.json`/data
+/// files outside web UI folders) must not be classified as `nui.files` (`FileKind::NuiFile`).
+fn is_non_nui_resource_file(path: &str, ui_page: Option<&str>, loadscreen: Option<&str>) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let ext = lower_ext(path);
+    if ext == "lua" || is_game_file(path) {
+        return true;
+    }
+    const DATA_EXTENSIONS: &[&str] = &["json", "xml", "txt", "cfg", "yml", "yaml", "toml", "sql"];
+    if !DATA_EXTENSIONS.contains(&ext.as_str()) {
+        return false;
+    }
+    const WEB_PREFIXES: &[&str] = &["html/", "ui/", "nui/", "web/"];
+    if WEB_PREFIXES.iter().any(|prefix| lower.starts_with(prefix)) {
+        return false;
+    }
+    for page in [ui_page, loadscreen].into_iter().flatten() {
+        if let Some((dir, _)) = page.rsplit_once('/') {
+            let dir_lower = dir.to_ascii_lowercase();
+            if !dir_lower.is_empty() && lower.starts_with(&format!("{dir_lower}/")) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Splits script entries into local paths and `@resource/path` imports.
 fn split_imports(entries: Vec<String>) -> (Vec<String>, Vec<String>) {
     let (imports, local): (Vec<String>, Vec<String>) =
@@ -868,6 +940,22 @@ fn scripts_reference_mysql(root_dir: &Path, scripts: &crate::manifest::ScriptsMa
         root_dir,
         scripts,
         &["MySQL.", "oxmysql", "mysql-async", "ghmattimysql"],
+    )
+}
+
+/// `true` when a Lua script calls `exports.spawnmanager` / `exports['spawnmanager']`.
+fn scripts_reference_spawnmanager(
+    root_dir: &Path,
+    scripts: &crate::manifest::ScriptsManifest,
+) -> bool {
+    scripts_contain_any(
+        root_dir,
+        scripts,
+        &[
+            "exports.spawnmanager",
+            "exports['spawnmanager']",
+            "exports[\"spawnmanager\"]",
+        ],
     )
 }
 
@@ -1188,6 +1276,11 @@ pub fn convert_fxmanifest(
             }
         }
     }
+    let uses_spawnmanager = deps.iter().any(|d| d == "americasm-spawnmanager")
+        || scripts_reference_spawnmanager(root_dir, &manifest.scripts);
+    if lua_runtime && uses_spawnmanager && resource_name != "americasm-spawnmanager" {
+        push_dep("americasm-spawnmanager".to_owned(), &mut notes, &mut deps);
+    }
     manifest.imports.shared = imports_shared;
     manifest.imports.server = imports_server;
     manifest.imports.client = imports_client;
@@ -1248,7 +1341,50 @@ pub fn convert_fxmanifest(
         .map(|s| s.to_ascii_lowercase())
         .collect();
     files.retain(|f| !script_set.contains(&f.to_ascii_lowercase()));
-    manifest.nui.files = files;
+    // FiveM often explicitly lists map archetypes (and other stream files) in `files`, as well as
+    // importable Lua modules (`imports.lua`, `imports/**/client.lua`) and data files (`locales/*.json`).
+    // Leaving those in NUI exposes scripts over the NUI host and breaks `@dep/file` import checks.
+    let (stream_assets, remaining): (Vec<String>, Vec<String>) = files
+        .into_iter()
+        .partition(|path| is_stream_folder_game_asset(path));
+    manifest.stream.assets = stream_assets;
+    let ui_page = manifest.nui.page.as_deref();
+    let loadscreen = manifest.nui.loadscreen.as_deref();
+    (manifest.files.paths, manifest.nui.files) = remaining
+        .into_iter()
+        .partition(|path| is_non_nui_resource_file(path, ui_page, loadscreen));
+    // FiveM server scripts can `require` / `LoadResourceModule` server-only `.lua` modules
+    // (e.g. `server/service/*.lua`, `server/module/**/*.lua`) without listing them in `files {}`
+    // (which in FiveM ships files to clients). Index them in `[files].paths` so `ResourceBundle`
+    // classifies them as `FileKind::ServerResourceFile` (server-only, BLAKE3-verified, never sent to clients).
+    if walk_cache.is_none() {
+        walk_cache = Some(walk_files(root_dir)?);
+    }
+    if let Some(all_files) = walk_cache.as_deref() {
+        let mut known: std::collections::HashSet<String> = script_set
+            .iter()
+            .cloned()
+            .chain(manifest.files.paths.iter().map(|s| s.to_ascii_lowercase()))
+            .chain(manifest.nui.files.iter().map(|s| s.to_ascii_lowercase()))
+            .chain(manifest.stream.assets.iter().map(|s| s.to_ascii_lowercase()))
+            .collect();
+        for path in all_files {
+            let lower = path.to_ascii_lowercase();
+            if !lower.ends_with(".lua")
+                || !crate::index::is_server_resource_path(path)
+                || path.split('/').any(|seg| seg.starts_with('.'))
+                || known.contains(&lower)
+                || validate_relative_path(path).is_err()
+            {
+                continue;
+            }
+            known.insert(lower);
+            manifest.files.paths.push(path.clone());
+        }
+    }
+    if !manifest.stream.assets.is_empty() {
+        manifest.capabilities.stream = true;
+    }
     if manifest.nui.page.is_some() || manifest.nui.loadscreen.is_some() {
         manifest.capabilities.nui = true;
         // A loading screen always shows on the loading layer; `layer` is the page's.
@@ -1340,6 +1476,38 @@ pub fn convert_fxmanifest(
             data_entries.push((kind.clone(), path, vehicles));
         }
     }
+    // Keep every `data_file` line in `[stream].data_files`, and make sure its file is delivered:
+    // streamed archetypes / models stay on the stream plan, anything else (a `.meta`, `.dat`,
+    // `.rel`, even under `stream/`) becomes a plain resource file instead of a mount attempt.
+    let mut declared: std::collections::HashSet<String> = manifest
+        .scripts
+        .shared
+        .iter()
+        .chain(&manifest.scripts.server)
+        .chain(&manifest.scripts.client)
+        .chain(&manifest.nui.files)
+        .chain(&manifest.files.paths)
+        .chain(&manifest.stream.assets)
+        .map(|p| p.to_ascii_lowercase())
+        .collect();
+    for (kind, path, _) in &data_entries {
+        let entry = crate::manifest::DataFileEntry {
+            kind: kind.clone(),
+            path: path.clone(),
+        };
+        if !manifest.stream.data_files.contains(&entry) {
+            manifest.stream.data_files.push(entry);
+        }
+        if !is_stream_folder_game_asset(path) && declared.insert(path.to_ascii_lowercase()) {
+            manifest.files.paths.push(path.clone());
+        }
+    }
+    if let Some(flag) = fx.last_value(&["this_is_a_map"]) {
+        let flag = flag.trim();
+        manifest.stream.is_map = flag.eq_ignore_ascii_case("yes")
+            || flag.eq_ignore_ascii_case("true")
+            || flag == "1";
+    }
     if lua_runtime && !data_entries.is_empty() {
         generated_files.push((
             DATA_FILES_SCRIPT.to_owned(),
@@ -1406,6 +1574,7 @@ pub fn convert_fxmanifest(
         "loadscreen_cursor",
         "nui_callback_strict_mode",
         "data_file",
+        "this_is_a_map",
         "dependency",
         "dependencies",
         "export",
@@ -1424,7 +1593,7 @@ pub fn convert_fxmanifest(
                 "line {}: 'provide' supplies a dependency alias",
                 d.line
             )),
-            "this_is_a_map" | "replace_level_meta" | "before_level_meta" | "after_level_meta" => notes.push(format!(
+            "replace_level_meta" | "before_level_meta" | "after_level_meta" => notes.push(format!(
                 "line {}: '{}' (game data/map streaming) has no AmericasM equivalent and was skipped",
                 d.line, d.name
             )),
@@ -1590,13 +1759,30 @@ pub fn render_resource_toml(
         out.push_str(&format!("files = {}\n", toml_array(&n.files)));
     }
 
-    if !manifest.stream.assets.is_empty() || !manifest.stream.dirs.is_empty() {
+    if !manifest.files.paths.is_empty() {
+        out.push_str("\n[files]\n");
+        out.push_str(&format!("paths = {}\n", toml_array(&manifest.files.paths)));
+    }
+
+    let st = &manifest.stream;
+    if !st.assets.is_empty() || !st.dirs.is_empty() || st.is_map || !st.data_files.is_empty() {
         out.push_str("\n[stream]\n");
-        out.push_str(&format!("dirs = {}\n", toml_array(&manifest.stream.dirs)));
-        out.push_str(&format!(
-            "assets = {}\n",
-            toml_array(&manifest.stream.assets)
-        ));
+        out.push_str(&format!("dirs = {}\n", toml_array(&st.dirs)));
+        out.push_str(&format!("assets = {}\n", toml_array(&st.assets)));
+        if st.is_map {
+            out.push_str("is_map = true\n");
+        }
+        if !st.data_files.is_empty() {
+            out.push_str("data_files = [\n");
+            for d in &st.data_files {
+                out.push_str(&format!(
+                    "    {{ kind = {}, path = {} }},\n",
+                    toml_string(&d.kind),
+                    toml_string(&d.path)
+                ));
+            }
+            out.push_str("]\n");
+        }
     }
 
     let ex = &manifest.exports;

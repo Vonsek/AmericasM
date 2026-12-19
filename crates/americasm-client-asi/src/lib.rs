@@ -86,6 +86,7 @@ pub mod restart_hold;
 pub mod runtime;
 pub mod screen_effects;
 pub mod vehicle_gearbox;
+pub mod vehicle_handling;
 pub mod cfx_natives;
 pub mod cfx_vehicle;
 pub mod version_notice;

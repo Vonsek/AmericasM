@@ -1,4 +1,4 @@
-//! Painting for the sidebar, the five pages, alerts and toasts.
+//! Painting for the sidebar, launcher pages, alerts and toasts.
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -305,6 +305,8 @@ pub fn paint(st: &mut State, g: &mut Gfx) {
         Page::Servers => servers(st, g, y0),
         Page::Detail => detail(st, g, y0),
         Page::Direct => direct(st, g, y0),
+        Page::Host => host_page(st, g, y0),
+        Page::Store => store_page(st, g, y0),
         Page::Settings => settings(st, g, y0),
         Page::Graphics => graphics(st, g, y0),
         Page::Controls => controls(st, g, y0),
@@ -619,10 +621,12 @@ fn rail(st: &mut State, g: &mut Gfx, h: f32, rw: f32) {
         y += 24.0;
     }
 
-    let items: [(Page, &str, Icon); 7] = [
+    let items: [(Page, &str, Icon); 9] = [
         (Page::Home, "Home", Icon::Home),
         (Page::Servers, "Servers", Icon::Globe),
         (Page::Direct, "Direct Connect", Icon::Link),
+        (Page::Host, "Host", Icon::Lan),
+        (Page::Store, "Resources", Icon::Folder),
         (Page::Graphics, "Graphics", Icon::Display),
         (Page::Controls, "Controls", Icon::Keyboard),
         (Page::Performance, "Performance", Icon::Pulse),
@@ -633,8 +637,9 @@ fn rail(st: &mut State, g: &mut Gfx, h: f32, rw: f32) {
     } else {
         st.page
     };
-    let item_h = 44.0;
+    // Reserve room for the bottom status card at the minimum window height.
     let item_gap = 6.0;
+    let item_h = ((h - y - 104.0) / items.len() as f32 - item_gap).min(44.0);
     let pad_x = 12.0;
     let mut rects = Vec::with_capacity(items.len());
     for i in 0..items.len() {
@@ -828,6 +833,8 @@ fn topbar(st: &mut State, g: &mut Gfx, main_x: f32, main_w: f32, solid: f32) {
             Page::Servers => "Server Browser",
             Page::Detail => "Server Details",
             Page::Direct => "Direct Connect",
+            Page::Host => "Host",
+            Page::Store => "Resources",
             Page::Graphics => "Graphics",
             Page::Controls => "Controls",
             Page::Performance => "Performance",
@@ -4439,6 +4446,228 @@ fn settings(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         TEXT_3,
     );
     y + 60.0 - y0
+}
+
+#[path = "host_page.rs"]
+mod host_page;
+use host_page::host_page;
+#[path = "store_controls.rs"]
+mod store_controls;
+
+fn store_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
+    use americasm_installer::hub::community_store::Category;
+
+    let (x, w) = content_column(st, 860.0);
+    let mut y = y0 + 32.0;
+    g.text(
+        "Community resources",
+        R::new(x, y, w, 40.0),
+        left(ts::H1),
+        WHITE,
+    );
+    y += 46.0;
+    y += wrapped(
+        g,
+        "Browse scripts, maps and vehicles. Open a listing for the source, instructions and comments.",
+        x,
+        y,
+        w,
+        ts::BODY,
+        TEXT_2,
+    ) + 22.0;
+
+    y = store_controls::host_controls(st, g, x, y, w);
+    let loading = st.store_rx.is_some();
+    let mut bx = x;
+    for (category, label) in Category::CHOICES {
+        let bw = ui::button_width(g, label, false);
+        let r = R::new(bx, y, bw, 36.0);
+        let kind = if category == st.store_category {
+            BtnKind::Primary
+        } else {
+            BtnKind::Secondary
+        };
+        if loading {
+            ui::paint_button(
+                g,
+                r,
+                &Btn {
+                    label,
+                    icon: None,
+                    kind,
+                    hover: 0.0,
+                    press: 0.0,
+                    focus: false,
+                    enabled: false,
+                },
+            );
+        } else {
+            button(st, g, Id::StoreCategory(category), r, label, None, kind);
+        }
+        bx += bw + 8.0;
+    }
+    if !loading {
+        button_rtl(
+            st,
+            g,
+            Id::StoreRefresh,
+            x + w,
+            y,
+            36.0,
+            "Refresh",
+            Some(Icon::Refresh),
+            BtnKind::Ghost,
+        );
+    }
+    y += 52.0;
+
+    match st.store_catalog.clone() {
+        None if loading => {
+            g.text(
+                "Loading resources…",
+                R::new(x, y, w, 28.0),
+                left(ts::BODY),
+                TEXT_2,
+            );
+            y += 28.0;
+        }
+        None => {
+            g.text(
+                "Choose a category to browse.",
+                R::new(x, y, w, 28.0),
+                left(ts::BODY),
+                TEXT_2,
+            );
+            y += 28.0;
+        }
+        Some(Err(_)) => {
+            y += wrapped(
+                g,
+                "Couldn't load the resource catalog. Use Refresh to try again.",
+                x,
+                y,
+                w,
+                ts::BODY,
+                WARN,
+            );
+        }
+        Some(Ok(page)) => {
+            g.text(
+                &format!(
+                    "{} resources · Page {} of {}",
+                    page.total, page.page, page.pages
+                ),
+                R::new(x, y, w - 190.0, 36.0),
+                left(ts::SMALL),
+                TEXT_2,
+            );
+            let mut right = x + w;
+            if page.page < page.pages {
+                right = button_rtl(
+                    st,
+                    g,
+                    Id::StorePage(page.page + 1),
+                    right,
+                    y,
+                    36.0,
+                    "Next",
+                    None,
+                    BtnKind::Secondary,
+                ) - 8.0;
+            }
+            if page.page > 1 {
+                button_rtl(
+                    st,
+                    g,
+                    Id::StorePage(page.page - 1),
+                    right,
+                    y,
+                    36.0,
+                    "Previous",
+                    None,
+                    BtnKind::Secondary,
+                );
+            }
+            y += 48.0;
+            if page.items.is_empty() {
+                g.text(
+                    "No resources on this page.",
+                    R::new(x, y, w, 28.0),
+                    left(ts::BODY),
+                    TEXT_2,
+                );
+                y += 28.0;
+            }
+            for item in page.items {
+                let mut meta = format!("{} · {}", item.category, item.author);
+                if let Some(version) = &item.version {
+                    meta.push_str(&format!(" · Version {version}"));
+                } else {
+                    meta.push_str(" · Version unspecified");
+                }
+                if let Some(stars) = item.github_stars {
+                    meta.push_str(&format!(" · {stars} GitHub stars"));
+                }
+                meta.push_str(&format!(" · {} comments", item.comments));
+                let inner = w - 36.0;
+                let (_, summary_height) = g.measure(&item.summary, ts::BODY, inner);
+                let rating = item.rating_average.zip(item.rating_count);
+                let rating_height = if rating.is_some() { 24.0 } else { 0.0 };
+                let signed_in = st.resources.inventory.is_some();
+                let controls_height = if signed_in { 50.0 } else { 0.0 };
+                let r = R::new(x, y, w, 104.0 + summary_height + rating_height + controls_height);
+                g.round(r, 8.0, BG_SURFACE);
+                g.round_stroke(r, 8.0, BORDER, 1.0);
+                g.text(
+                    &item.title,
+                    R::new(x + 18.0, y + 12.0, inner - 170.0, 24.0),
+                    left(ts::H3),
+                    WHITE,
+                );
+                button_rtl(
+                    st,
+                    g,
+                    Id::StoreOpen(item.id),
+                    x + w - 18.0,
+                    y + 12.0,
+                    36.0,
+                    "View listing",
+                    Some(Icon::Link),
+                    BtnKind::Secondary,
+                );
+                g.text(
+                    &meta,
+                    R::new(x + 18.0, y + 50.0, inner, 22.0),
+                    left(ts::SMALL),
+                    TEXT_2,
+                );
+                if let Some((average, count)) = rating {
+                    let unit = if count == 1 { "rating" } else { "ratings" };
+                    g.text(
+                        &format!("{average:.2}/5 from {count} user {unit}"),
+                        R::new(x + 18.0, y + 74.0, inner, 22.0),
+                        left(ts::SMALL),
+                        WHITE,
+                    );
+                }
+                wrapped(
+                    g,
+                    &item.summary,
+                    x + 18.0,
+                    y + 78.0 + rating_height,
+                    inner,
+                    ts::BODY,
+                    TEXT,
+                );
+                if signed_in {
+                    let controls = R::new(x + 18.0, r.bottom() - 50.0, inner, 36.0);
+                    store_controls::listing_controls(st, g, &item, controls);
+                }
+                y += r.h + 12.0;
+            }
+        }
+    }
+    y + 32.0 - y0
 }
 
 fn group(g: &mut Gfx, title: &str, x: f32, y: f32, w: f32) -> f32 {

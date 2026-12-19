@@ -28,7 +28,7 @@ fn check_client_limits(
 ) -> Result<(), ResourceError> {
     let client_files: Vec<&IndexedFile> = files
         .values()
-        .filter(|f| f.kind != FileKind::ServerScript)
+        .filter(|f| !matches!(f.kind, FileKind::ServerScript | FileKind::ServerResourceFile))
         .collect();
     if client_files.len() > CLIENT_MAX_FILES_PER_RESOURCE {
         return Err(ResourceError::InvalidManifest(format!(
@@ -57,6 +57,10 @@ pub enum FileKind {
     ServerScript,
     ClientScript,
     NuiFile,
+    /// Non-NUI client/shared data or importable module file declared under `[files]`.
+    ResourceFile,
+    /// Non-NUI server-only data or importable module file declared under `[files]`.
+    ServerResourceFile,
     StreamAsset,
     /// The resource's own `resource.toml`: clients need its `[nui]` page/layer, script order,
     /// API version and capabilities to load the resource the same way the server does.
@@ -66,13 +70,14 @@ pub enum FileKind {
 impl FileKind {
     /// Returns true if clients are allowed to download this file over the BLAKE3 asset endpoint.
     ///
-    /// Server-only scripts (`ServerScript`) are **NEVER** exposed to clients!
+    /// Server-only scripts (`ServerScript`, `ServerResourceFile`) are **NEVER** exposed to clients!
     pub const fn is_client_downloadable(self) -> bool {
         matches!(
             self,
             Self::SharedScript
                 | Self::ClientScript
                 | Self::NuiFile
+                | Self::ResourceFile
                 | Self::StreamAsset
                 | Self::Manifest
         )
@@ -84,10 +89,32 @@ impl FileKind {
             Self::ServerScript => "server_script",
             Self::ClientScript => "client_script",
             Self::NuiFile => "nui_file",
+            Self::ResourceFile => "resource_file",
+            Self::ServerResourceFile => "server_resource_file",
             Self::StreamAsset => "stream_asset",
             Self::Manifest => "manifest",
         }
     }
+}
+
+/// Returns `true` when a `[files]` entry is server-scoped by FiveM path convention.
+pub fn is_server_resource_path(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    lower.starts_with("server/")
+        || lower.contains("/server/")
+        || lower == "server.lua"
+        || lower.ends_with("/server.lua")
+        || lower.ends_with(".server.lua")
+}
+
+/// Returns `true` when a `[files]` entry is client-scoped by FiveM path convention.
+pub fn is_client_resource_path(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    lower.starts_with("client/")
+        || lower.contains("/client/")
+        || lower == "client.lua"
+        || lower.ends_with("/client.lua")
+        || lower.ends_with(".client.lua")
 }
 
 /// Indexed file entry with verified BLAKE3 hash and confined disk path.
@@ -165,6 +192,9 @@ impl ResourceBundle {
         root_dir: &Path,
         hash_cache: Option<&FileHashCache>,
     ) -> Result<Self, ResourceError> {
+        if crate::overlay::is_root(root_dir) {
+            return Self::load_from_overlay(root_dir);
+        }
         let manifest_path = root_dir.join("resource.toml");
         let mut manifest = ResourceManifest::load(&manifest_path)?;
         expand_script_globs(root_dir, &mut manifest)?;
@@ -174,6 +204,34 @@ impl ResourceBundle {
             source,
         })?;
         let mut files: BTreeMap<String, IndexedFile> = BTreeMap::new();
+        // A `data_file` the other lists do not name is still delivered (FiveM requires the file in
+        // `files {}` too; converted or hand-written manifests may omit it): confined, hashed, and
+        // server-only by path convention like any `[files]` entry.
+        let listed: std::collections::HashSet<&str> = manifest
+            .scripts
+            .shared
+            .iter()
+            .chain(&manifest.scripts.server)
+            .chain(&manifest.scripts.client)
+            .chain(&manifest.nui.files)
+            .chain(&manifest.files.paths)
+            .chain(&manifest.stream.assets)
+            .map(String::as_str)
+            .collect();
+        let data_only: Vec<(String, FileKind)> = manifest
+            .stream
+            .data_files
+            .iter()
+            .filter(|d| !listed.contains(d.path.as_str()))
+            .map(|d| {
+                let kind = if is_server_resource_path(&d.path) {
+                    FileKind::ServerResourceFile
+                } else {
+                    FileKind::ResourceFile
+                };
+                (d.path.clone(), kind)
+            })
+            .collect();
 
         let mut index_group = |paths: &[String], kind: FileKind| -> Result<(), ResourceError> {
             for rel in paths {
@@ -213,10 +271,108 @@ impl ResourceBundle {
         index_group(&manifest.scripts.server, FileKind::ServerScript)?;
         index_group(&manifest.scripts.client, FileKind::ClientScript)?;
         index_group(&manifest.nui.files, FileKind::NuiFile)?;
+        for rel in &manifest.files.paths {
+            let kind = if is_server_resource_path(rel) {
+                FileKind::ServerResourceFile
+            } else {
+                FileKind::ResourceFile
+            };
+            index_group(std::slice::from_ref(rel), kind)?;
+        }
         index_group(&manifest.stream.assets, FileKind::StreamAsset)?;
+        for (path, kind) in data_only {
+            index_group(std::slice::from_ref(&path), kind)?;
+        }
         index_group(&["resource.toml".to_owned()], FileKind::Manifest)?;
         check_client_limits(&manifest.resource.name, &files)?;
 
+        Ok(Self {
+            root_dir: root_dir.to_path_buf(),
+            manifest,
+            files,
+            resolved_imports: BTreeMap::new(),
+            compiled: None,
+        })
+    }
+
+    /// Indexes a resource that exists only in memory (a protected resource, see
+    /// [`crate::overlay`]). Same rules as a folder, but every file comes from the overlay.
+    fn load_from_overlay(root_dir: &Path) -> Result<Self, ResourceError> {
+        if !crate::overlay::vacant(root_dir) {
+            return Err(ResourceError::InvalidManifest(
+                "a protected resource conflicts with an existing folder".to_owned(),
+            ));
+        }
+        let files_mem = crate::overlay::files_of(root_dir)
+            .ok_or_else(|| ResourceError::MissingResource(root_dir.display().to_string()))?;
+        let manifest_bytes = files_mem.get("resource.toml").ok_or_else(|| {
+            ResourceError::InvalidManifest("protected resource has no resource.toml".to_owned())
+        })?;
+        if manifest_bytes.len() as u64 > crate::manifest::MAX_MANIFEST_BYTES {
+            return Err(ResourceError::InvalidManifest(
+                "resource.toml of a protected resource is too big".to_owned(),
+            ));
+        }
+        let text = std::str::from_utf8(manifest_bytes).map_err(|_| {
+            ResourceError::InvalidManifest("resource.toml is not valid UTF-8".to_owned())
+        })?;
+        let manifest = crate::manifest::parse_resource_toml(text)?;
+        if root_dir.file_name().and_then(|n| n.to_str()) != Some(&manifest.resource.name) {
+            return Err(ResourceError::InvalidManifest(
+                "protected file and manifest names must match".to_owned(),
+            ));
+        }
+        let mut files: BTreeMap<String, IndexedFile> = BTreeMap::new();
+        let mut index_group = |paths: &[String], kind: FileKind| -> Result<(), ResourceError> {
+            for rel in paths {
+                let norm = crate::manifest::validate_relative_path(rel)?;
+                let bytes = files_mem
+                    .get(&norm)
+                    .ok_or_else(|| ResourceError::UnsafePath(rel.clone()))?;
+                if let Some(existing) = files.get(&norm)
+                    && existing.kind != kind
+                {
+                    return Err(ResourceError::InvalidManifest(format!(
+                        "conflicting FileKind for '{norm}': {:?} vs {:?}",
+                        existing.kind, kind
+                    )));
+                }
+                files.insert(
+                    norm.clone(),
+                    IndexedFile {
+                        rel_path: norm.clone(),
+                        blake3_hex: blake3::hash(bytes).to_hex().to_string(),
+                        size_bytes: bytes.len() as u64,
+                        kind,
+                        disk_path: root_dir.join(&norm),
+                    },
+                );
+            }
+            Ok(())
+        };
+        index_group(&manifest.scripts.shared, FileKind::SharedScript)?;
+        index_group(&manifest.scripts.server, FileKind::ServerScript)?;
+        index_group(&manifest.scripts.client, FileKind::ClientScript)?;
+        index_group(&manifest.nui.files, FileKind::NuiFile)?;
+        for rel in &manifest.files.paths {
+            let kind = if is_server_resource_path(rel) {
+                FileKind::ServerResourceFile
+            } else {
+                FileKind::ResourceFile
+            };
+            index_group(std::slice::from_ref(rel), kind)?;
+        }
+        if !manifest.stream.assets.is_empty()
+            || !manifest.stream.dirs.is_empty()
+            || !manifest.stream.data_files.is_empty()
+        {
+            return Err(ResourceError::InvalidManifest(
+                "a protected resource cannot have stream assets or data files (the engine opens them by path)"
+                    .to_owned(),
+            ));
+        }
+        index_group(&["resource.toml".to_owned()], FileKind::Manifest)?;
+        check_client_limits(&manifest.resource.name, &files)?;
         Ok(Self {
             root_dir: root_dir.to_path_buf(),
             manifest,
@@ -357,19 +513,32 @@ impl ResourceBundle {
                     });
                 };
 
+                let is_lua = rel_path.to_ascii_lowercase().ends_with(".lua");
                 let kind_allowed = match target_kind {
-                    FileKind::SharedScript => dep_file.kind == FileKind::SharedScript,
+                    FileKind::SharedScript => {
+                        dep_file.kind == FileKind::SharedScript
+                            || (dep_file.kind == FileKind::ResourceFile
+                                && is_lua
+                                && !is_client_resource_path(&rel_path)
+                                && !is_server_resource_path(&rel_path))
+                    }
                     FileKind::ClientScript => {
                         matches!(
                             dep_file.kind,
                             FileKind::SharedScript | FileKind::ClientScript
-                        )
+                        ) || (dep_file.kind == FileKind::ResourceFile
+                            && is_lua
+                            && !is_server_resource_path(&rel_path))
                     }
                     FileKind::ServerScript => {
                         matches!(
                             dep_file.kind,
                             FileKind::SharedScript | FileKind::ServerScript
-                        )
+                        ) || (matches!(
+                            dep_file.kind,
+                            FileKind::ResourceFile | FileKind::ServerResourceFile
+                        ) && is_lua
+                            && !is_client_resource_path(&rel_path))
                     }
                     _ => false,
                 };
@@ -450,11 +619,44 @@ impl ResourceBundle {
     /// this, so the bytes they execute are the bytes that were indexed and, when signing is
     /// enforced, verified.
     pub fn read_verified_file(&self, rel: &str) -> Result<Vec<u8>, ResourceError> {
-        let (norm, _) = resolve_confined_path(&self.root_dir, rel)?;
+        let norm = crate::manifest::validate_relative_path(rel)?;
         let entry = self
             .files
             .get(&norm)
             .ok_or_else(|| ResourceError::UnsafePath(rel.to_owned()))?;
+        if !crate::overlay::is_root(&self.root_dir) {
+            let companion_priv_dir = match self.root_dir.file_name() {
+                Some(name) => self
+                    .root_dir
+                    .with_file_name(format!("{}-priv", name.to_string_lossy())),
+                None => self.root_dir.join("priv"),
+            };
+            let is_hashed_cache_name = entry.disk_path.file_name().and_then(|n| n.to_str())
+                == Some(entry.blake3_hex.as_str());
+            if is_hashed_cache_name {
+                // Downloaded client bundles store files flat under `<cache_dir>/<blake3_hex>` or
+                // `<cache_dir>-priv/<blake3_hex>`; canonicalize both sides to handle `\\?\` prefixes.
+                let canon_entry =
+                    fs::canonicalize(&entry.disk_path).map_err(|source| ResourceError::Io {
+                        path: entry.disk_path.display().to_string(),
+                        source,
+                    })?;
+                let canon_root = fs::canonicalize(&self.root_dir).ok();
+                let canon_priv = fs::canonicalize(&companion_priv_dir).ok();
+                let in_cache = canon_entry.is_file()
+                    && canon_entry.parent().is_some_and(|p| {
+                        canon_root.as_deref() == Some(p) || canon_priv.as_deref() == Some(p)
+                    });
+                if !in_cache {
+                    return Err(ResourceError::UnsafePath(rel.to_owned()));
+                }
+            } else {
+                let (confined_norm, _) = resolve_confined_path(&self.root_dir, rel)?;
+                if confined_norm != norm {
+                    return Err(ResourceError::UnsafePath(rel.to_owned()));
+                }
+            }
+        }
         self.read_indexed(entry, &norm)
     }
 
@@ -701,6 +903,7 @@ impl StagedStart {
 /// Scans a `resources/` directory, maintains discovered manifests, active running bundles,
 /// and a strict BLAKE3 hash -> confined disk path lookup table for client asset serving.
 pub struct ResourceCatalog {
+    overlays: crate::overlay::Scope,
     resources_dir: PathBuf,
     discovered: BTreeMap<String, ResourceBundle>,
     running: BTreeMap<String, ResourceBundle>,
@@ -745,6 +948,7 @@ fn expand_script_globs(
         .chain(&manifest.scripts.server)
         .chain(&manifest.scripts.client)
         .chain(&manifest.nui.files)
+        .chain(&manifest.files.paths)
         .chain(&manifest.stream.assets)
         .any(|e| crate::glob::is_glob(e));
     if !has_glob {
@@ -761,6 +965,7 @@ fn expand_script_globs(
     expand(&mut manifest.scripts.server, &ignore)?;
     expand(&mut manifest.scripts.client, &ignore)?;
     expand(&mut manifest.nui.files, &[])?;
+    expand(&mut manifest.files.paths, &[])?;
     let plain_stream: Vec<String> = manifest
         .stream
         .assets
@@ -800,6 +1005,7 @@ fn expand_stream_dirs(
         .chain(&manifest.scripts.server)
         .chain(&manifest.scripts.client)
         .chain(&manifest.nui.files)
+        .chain(&manifest.files.paths)
         .map(|p| p.to_ascii_lowercase())
         .collect();
     let Ok(canon_root) = fs::canonicalize(root_dir) else {
@@ -913,6 +1119,7 @@ fn collect_resource_dirs(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, Strin
 impl ResourceCatalog {
     pub fn new(resources_dir: impl Into<PathBuf>) -> Self {
         Self {
+            overlays: crate::overlay::Scope::default(),
             resources_dir: resources_dir.into(),
             discovered: BTreeMap::new(),
             running: BTreeMap::new(),
@@ -962,6 +1169,10 @@ impl ResourceCatalog {
             Some(prepare) => prepare(bundle, &self.discovered),
             None => Ok(()),
         }
+    }
+
+    pub fn overlays(&self) -> &crate::overlay::Scope {
+        &self.overlays
     }
 
     pub fn resources_dir(&self) -> &Path {
@@ -1137,6 +1348,29 @@ impl ResourceCatalog {
                 Err(err) => {
                     errors.push((dir_name, err));
                 }
+            }
+        }
+        // Protected resources that live only in memory under this folder.
+        for path in self.overlays.roots() {
+            if path.parent() != Some(self.resources_dir.as_path()) {
+                continue;
+            }
+            let dir_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match ResourceBundle::load_from_dir_cached(&path, None) {
+                Ok(bundle) if self.discovered.contains_key(bundle.name()) => errors.push((
+                    dir_name,
+                    ResourceError::InvalidManifest(format!(
+                        "duplicate resource name '{}'",
+                        bundle.name()
+                    )),
+                )),
+                Ok(bundle) => {
+                    self.discovered.insert(bundle.name().to_owned(), bundle);
+                }
+                Err(err) => errors.push((dir_name, err)),
             }
         }
         self.save_file_hash_cache();

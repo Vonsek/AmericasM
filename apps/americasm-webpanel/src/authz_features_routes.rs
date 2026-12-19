@@ -24,6 +24,9 @@ pub const AUTHZ_FEATURES_JS: &str = include_str!("../web/authz_features.js");
 /// Domain separator shared 1:1 with `americasm-server::admin_approval`.
 pub const PROPOSAL_HASH_DOMAIN: &[u8] = b"americasm-f18-approval-v1\0";
 
+// Local approval executors return text errors. Preserve moderation conflicts across this boundary.
+pub(crate) const MODERATION_CONFLICT: &str = "upstream moderation HTTP 409";
+
 const MIN_TTL_SECS: u64 = 30;
 const DEFAULT_TTL_SECS: u64 = 900;
 const MAX_TTL_SECS: u64 = 86_400;
@@ -1083,7 +1086,9 @@ impl AuthzFeaturesState {
         let reason = parse_json_str(body, "reason")
             .map(|r| sanitize_str(&r, 512))
             .unwrap_or_default();
-        let params = parse_json_params_object(body);
+        let Ok(params) = checked_proposal_params(body) else {
+            return build_json_response(400, r#"{"error":"invalid proposal params or expected_identity_id"}"#);
+        };
 
         // Single-owner opt-in guarantee: when disabled or action not required, execute directly!
         if !self.policy.requires_approval(&action, "webpanel") {
@@ -1495,8 +1500,11 @@ impl AuthzFeaturesState {
         let next_reason = parse_json_str(body, "reason")
             .map(|r| sanitize_str(&r, 512))
             .unwrap_or_else(|| rec.reason.clone());
-        let next_params = if find_top_level_json_field(body, "params").is_some() {
-            parse_json_params_object(body)
+        let next_params = if crate::http::has_json_field(body, "params") {
+            let Ok(params) = checked_proposal_params(body) else {
+                return build_json_response(400, r#"{"error":"invalid proposal params or expected_identity_id"}"#);
+            };
+            params
         } else {
             rec.params.clone()
         };
@@ -1775,8 +1783,13 @@ impl AuthzFeaturesState {
                     &finished.target,
                     &format!("id={} {}", finished.id, clean),
                 );
+                let status = if err.starts_with(MODERATION_CONFLICT) {
+                    409
+                } else {
+                    502
+                };
                 build_json_response(
-                    502,
+                    status,
                     &format!(
                         r#"{{"ok":false,"status":"execution_failed","error":"{}","proposal":{}}}"#,
                         escape_json_str(&clean),
@@ -2635,6 +2648,36 @@ fn sanitize_str(raw: &str, max_len: usize) -> String {
     out
 }
 
+pub(crate) fn checked_proposal_params(
+    body: &str,
+) -> Result<BTreeMap<String, String>, &'static str> {
+    if crate::http::has_duplicate_json_field(body, "params") {
+        return Err("duplicate params");
+    }
+    let mut params = parse_json_params_object(body);
+    // The generic parser converts scalars to strings and trims controls. Verify the
+    // original value and hash exactly the same identity that execution will use.
+    if crate::http::has_json_field(body, "params") {
+        let raw = find_top_level_json_field(body, "params").ok_or("invalid params")?;
+        if raw.starts_with('{') {
+            let object = crate::json_object_prefix(raw).ok_or("invalid params")?;
+            match crate::moderation_identity(object)? {
+                Some(id) => {
+                    if params.len() == 32 && !params.contains_key(crate::EXPECTED_IDENTITY) {
+                        return Err("too many params");
+                    }
+                    params.insert(crate::EXPECTED_IDENTITY.to_owned(), id);
+                }
+                None if params.contains_key(crate::EXPECTED_IDENTITY) => {
+                    return Err("invalid expected_identity_id");
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(params)
+}
+
 /// Parses a flat `"params":{...}` top-level JSON object safely without external deps.
 /// Tracks string literals, escapes, and nesting depth so embedded `"params"` inside strings
 /// cannot spoof the field.
@@ -3031,6 +3074,38 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(st, 403, "superadmin alias must not self-approve owner proposal");
+    }
+
+    #[test]
+    fn moderation_guard_preserves_exact_identity_and_legacy_omission() {
+        assert_eq!(crate::moderation_guard("{}").unwrap(), "");
+        let input = r#"{"expected_identity_id":"A\"B\\\u00e5"}"#;
+        let guard = crate::moderation_guard(input).unwrap();
+        assert_eq!(guard, r#","expected_identity_id":"A\"B\\å""#);
+        let params = checked_proposal_params(&format!(r#"{{"params":{input}}}"#)).unwrap();
+        assert_eq!(params[crate::EXPECTED_IDENTITY], "A\"B\\å");
+        let boundary = format!(r#"{{"expected_identity_id":"{}"}}"#, "å".repeat(128));
+        assert!(crate::moderation_guard(&boundary).is_ok());
+    }
+
+    #[test]
+    fn moderation_guard_rejects_malformed_values_before_sanitizing_or_forwarding() {
+        for input in [
+            r#"{"expected_identity_id":null}"#,
+            r#"{"expected_identity_id":123}"#,
+            r#"{"expected_identity_id":true}"#,
+            r#"{"expected_identity_id":[]}"#,
+            r#"{"expected_identity_id":{}}"#,
+            r#"{"expected_identity_id":""}"#,
+            r#"{"expected_identity_id":" a"}"#,
+            r#"{"expected_identity_id":"a "}"#,
+            r#"{"expected_identity_id":"a\u0000b"}"#,
+            r#"{"expected_identity_id":"a","expected_identity_\u0069d":"b"}"#,
+            &format!(r#"{{"expected_identity_id":"{}a"}}"#, "å".repeat(128)),
+        ] {
+            assert!(crate::moderation_guard(input).is_err(), "{input}");
+            assert!(checked_proposal_params(&format!(r#"{{"params":{input}}}"#)).is_err(), "{input}");
+        }
     }
 
     #[test]

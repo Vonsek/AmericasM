@@ -743,6 +743,25 @@ impl NuiManifest {
     }
 }
 
+/// `[files]` non-NUI data and importable module files (e.g. `imports.lua`, `locales/*.json`).
+/// Never executed automatically in the owning resource's VM and never served over NUI HTTP.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FilesManifest {
+    pub paths: Vec<String>,
+}
+
+/// One FiveM `data_file '<TYPE>' '<path>'` line, kept in `[stream].data_files`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub struct DataFileEntry {
+    /// Upper-case data file type, such as `VEHICLE_METADATA_FILE` or `DLC_ITYP_REQUEST`.
+    pub kind: String,
+    /// Confined resource-relative path of the file.
+    pub path: String,
+}
+
+/// Most `data_file` entries one resource may declare.
+pub const MAX_DATA_FILES: usize = 1024;
+
 /// `[stream]` custom asset files delivered to clients.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct StreamManifest {
@@ -750,6 +769,11 @@ pub struct StreamManifest {
     /// Folders whose files are all streamed (FiveM `stream/` convention). The server expands
     /// them into `assets` when it indexes the resource, so new files only need a refresh.
     pub dirs: Vec<String>,
+    /// FiveM `this_is_a_map 'yes'`: the resource carries map placements (`.zmap` / `.ymap`).
+    pub is_map: bool,
+    /// FiveM `data_file` lines in manifest order. Each file is indexed (BLAKE3, confined) even
+    /// when no other list names it.
+    pub data_files: Vec<DataFileEntry>,
 }
 
 /// Complete parsed `resource.toml` manifest.
@@ -760,6 +784,7 @@ pub struct ResourceManifest {
     pub imports: ImportsManifest,
     pub scripts: ScriptsManifest,
     pub nui: NuiManifest,
+    pub files: FilesManifest,
     pub hud: HudManifest,
     pub stream: StreamManifest,
     pub exports: ExportsManifest,
@@ -820,8 +845,10 @@ impl ResourceManifest {
             *pattern = crate::glob::check_glob_pattern(pattern)?;
         }
         normalize_list(&mut self.nui.files)?;
+        normalize_list(&mut self.files.paths)?;
         normalize_list(&mut self.stream.assets)?;
         normalize_list(&mut self.stream.dirs)?;
+        normalize_data_files(&mut self.stream.data_files)?;
 
         if let Some(page) = &mut self.nui.page {
             *page = validate_relative_path(page)?;
@@ -896,11 +923,12 @@ impl ResourceManifest {
         // (prevents e.g. a server-only script from being overwritten/leaked as a client script).
         let mut seen: std::collections::HashMap<String, &'static str> =
             std::collections::HashMap::new();
-        let groups: [(&'static str, &[String]); 5] = [
+        let groups: [(&'static str, &[String]); 6] = [
             ("scripts.shared", &self.scripts.shared),
             ("scripts.server", &self.scripts.server),
             ("scripts.client", &self.scripts.client),
             ("nui.files", &self.nui.files),
+            ("files.paths", &self.files.paths),
             ("stream.assets", &self.stream.assets),
         ];
         for (group_name, list) in groups {
@@ -1239,6 +1267,7 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
                 manifest.nui.privacy = NuiPrivacyClass::parse(&s)?;
             }
             ("nui", "files") => manifest.nui.files = parse_toml_string_array(val)?,
+            ("files", "paths") => manifest.files.paths = parse_toml_string_array(val)?,
             ("nui", "lazy") => manifest.nui.lazy = parse_toml_bool(val)?,
             ("nui" | "resource" | "", "callback_strict_mode" | "nui_callback_strict_mode") => {
                 manifest.nui.callback_strict_mode = Some(parse_toml_bool(val)?);
@@ -1248,6 +1277,12 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
             }
             ("stream", "assets") => manifest.stream.assets = parse_toml_string_array(val)?,
             ("stream", "dirs") => manifest.stream.dirs = parse_toml_string_array(val)?,
+            ("stream", "is_map" | "this_is_a_map") => {
+                manifest.stream.is_map = parse_toml_bool(val)?;
+            }
+            ("stream", "data_files") => {
+                manifest.stream.data_files = parse_toml_data_file_array(val)?;
+            }
             ("exports", "server") => {
                 manifest.exports.server = parse_toml_export_array(val)?;
             }
@@ -1378,6 +1413,76 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
     }
     manifest.validate()?;
     Ok(manifest)
+}
+
+/// Validates `data_file` entries: an identifier type (`[A-Za-z0-9_]`, stored upper case) and a
+/// confined relative path, without duplicates.
+fn normalize_data_files(list: &mut Vec<DataFileEntry>) -> Result<(), ResourceError> {
+    if list.len() > MAX_DATA_FILES {
+        return Err(ResourceError::InvalidManifest(format!(
+            "[stream].data_files declares {} entries (max {MAX_DATA_FILES})",
+            list.len()
+        )));
+    }
+    let mut out: Vec<DataFileEntry> = Vec::with_capacity(list.len());
+    for entry in list.iter() {
+        let kind = entry.kind.trim();
+        if kind.is_empty()
+            || kind.len() > 64
+            || !kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(ResourceError::InvalidManifest(format!(
+                "invalid [stream].data_files kind '{}' (expected a type such as VEHICLE_METADATA_FILE)",
+                entry.kind
+            )));
+        }
+        let norm = DataFileEntry {
+            kind: kind.to_ascii_uppercase(),
+            path: validate_relative_path(&entry.path)?,
+        };
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    *list = out;
+    Ok(())
+}
+
+fn parse_toml_data_file_array(val: &str) -> Result<Vec<DataFileEntry>, ResourceError> {
+    let trimmed = val.trim();
+    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return Err(ResourceError::InvalidManifest(format!(
+            "expected [stream].data_files array [...], got '{trimmed}'"
+        )));
+    };
+    let mut out = Vec::new();
+    for piece in split_top_level_comma(inner) {
+        let Some(body) = piece.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+            return Err(ResourceError::InvalidManifest(format!(
+                "expected {{ kind = \"...\", path = \"...\" }} in [stream].data_files, got '{piece}'"
+            )));
+        };
+        let (mut kind, mut path) = (None, None);
+        for field in split_top_level_comma(body) {
+            let Some((k, v)) = field.split_once('=') else {
+                return Err(ResourceError::InvalidManifest(format!(
+                    "invalid inline table field '{field}' in [stream].data_files"
+                )));
+            };
+            match k.trim().to_ascii_lowercase().as_str() {
+                "kind" | "type" => kind = Some(parse_toml_string(v)?),
+                "path" | "file" => path = Some(parse_toml_string(v)?),
+                _ => {}
+            }
+        }
+        let (Some(kind), Some(path)) = (kind, path) else {
+            return Err(ResourceError::InvalidManifest(format!(
+                "[stream].data_files entry '{piece}' needs both kind and path"
+            )));
+        };
+        out.push(DataFileEntry { kind, path });
+    }
+    Ok(out)
 }
 
 fn normalize_list(list: &mut Vec<String>) -> Result<(), ResourceError> {

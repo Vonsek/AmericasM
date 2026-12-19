@@ -105,6 +105,9 @@ pub const SCR_THREAD_PROG_HASH_OFF: usize = 0x2b8;
 /// `scrThread::m_State` (`u8`, offset `+0x344`).
 pub const SCR_THREAD_STATE_OFF: usize = 0x344;
 
+/// `scrThread::m_ThreadId` (`u32`, offset `+0x348`).
+pub const SCR_THREAD_ID_OFF: usize = 0x348;
+
 /// Value written to `scrThread::m_State` (`5`: terminated/killable; `GtaThread::Tick` skips and `CreateThread` recycles).
 pub const SCR_THREAD_STATE_KILLED: u8 = 5;
 
@@ -351,17 +354,17 @@ pub fn park_vm_context_if_blocked(vm_ctx: usize, enabled: bool) -> Option<u32> {
     stop_vm_context_if_blocked(vm_ctx, enabled, false)
 }
 
-fn stop_vm_context_if_blocked(vm_ctx: usize, enabled: bool, end_thread: bool) -> Option<u32> {
-    if !enabled || !is_plausible_user_ptr(vm_ctx) || !is_readable_range(vm_ctx, 0x18) {
+fn read_vm_ctx_parts(vm_ctx: usize) -> Option<(usize, u32, u32)> {
+    if !is_plausible_user_ptr(vm_ctx) || !is_readable_range(vm_ctx, 0x18) {
         return None;
     }
     // SAFETY: verified `[vm_ctx, vm_ctx + 0x18)` is committed & readable.
     let thread =
         unsafe { ((vm_ctx + SCR_VM_CTX_OWNER_THREAD_OFF) as *const usize).read_unaligned() };
-    if !is_plausible_user_ptr(thread) || !is_readable_range(thread, SCR_THREAD_STATE_OFF + 4) {
+    if !is_plausible_user_ptr(thread) || !is_readable_range(thread, SCR_THREAD_ID_OFF + 4) {
         return None;
     }
-    // SAFETY: verified `[thread, thread + 0x348)` is committed & readable.
+    // SAFETY: verified `[thread, thread + 0x34c)` is committed & readable.
     let mut prog_hash =
         unsafe { ((thread + SCR_THREAD_PROG_HASH_OFF) as *const u32).read_unaligned() };
     if prog_hash == 0 {
@@ -373,6 +376,15 @@ fn stop_vm_context_if_blocked(vm_ctx: usize, enabled: bool, end_thread: bool) ->
                 unsafe { ((prog_ptr + SCR_PROGRAM_HASH_OFF) as *const u32).read_unaligned() };
         }
     }
+    let thread_id = unsafe { ((thread + SCR_THREAD_ID_OFF) as *const u32).read_unaligned() };
+    Some((thread, prog_hash, thread_id))
+}
+
+fn stop_vm_context_if_blocked(vm_ctx: usize, enabled: bool, end_thread: bool) -> Option<u32> {
+    if !enabled {
+        return None;
+    }
+    let (thread, prog_hash, _thread_id) = read_vm_ctx_parts(vm_ctx)?;
     if is_allowlisted_script(prog_hash) {
         return None;
     }
@@ -700,11 +712,12 @@ extern "C" fn on_scr_thread_run_before(regs: *mut HookRegs, _user: usize) {
         }
         // SAFETY: `regs` is our valid 16-byte aligned `HookRegs` frame; `rcx = scrVMContext*`.
         let r = unsafe { &mut *regs };
+        let vm_identity = read_vm_ctx_parts(r.rcx as usize);
         // The story script's guard needs to know which script each native call comes from, and
         // so does the probe's trace (test only).
         let story = STORY_SCRIPT_WANTED.load(Ordering::Relaxed);
         if (story || crate::ability_probe::mp_trace_on())
-            && let Some(prog_hash) = running_prog_hash(r.rcx as usize)
+            && let Some((_, prog_hash, _)) = vm_identity
         {
             crate::ability_probe::note_running_script(prog_hash);
             if story {
@@ -722,31 +735,21 @@ extern "C" fn on_scr_thread_run_before(regs: *mut HookRegs, _user: usize) {
             }
         }
         if JUST_NO_SCRIPT_OBSERVE_ONLY.load(Ordering::Relaxed) {
-            let vm_ctx = r.rcx as usize;
-            if is_plausible_user_ptr(vm_ctx) && is_readable_range(vm_ctx, 0x18) {
-                let thread = unsafe {
-                    ((vm_ctx + SCR_VM_CTX_OWNER_THREAD_OFF) as *const usize).read_unaligned()
-                };
-                if is_plausible_user_ptr(thread)
-                    && is_readable_range(thread, SCR_THREAD_STATE_OFF + 4)
-                {
-                    let prog_hash = unsafe {
-                        ((thread + SCR_THREAD_PROG_HASH_OFF) as *const u32).read_unaligned()
-                    };
-                    let count = JUST_NO_SCRIPT_SUPPRESSED_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-                    // Each program once, so a test can see which ones start when a mode is used.
-                    if note_script_seen(prog_hash) {
-                        crate::diag_log::log(
-                            "just_no_script",
-                            &format!("seen prog_hash=0x{prog_hash:08x} total={count}"),
-                        );
-                    }
-                    if count <= 32 || count.is_multiple_of(256) {
-                        crate::diag_log::log(
-                            "just_no_script",
-                            &format!("observe prog_hash=0x{prog_hash:08x} total={count}"),
-                        );
-                    }
+            if let Some((_, prog_hash, thread_id)) = vm_identity {
+                crate::crash_context::enter_script_vm(prog_hash, thread_id);
+                let count = JUST_NO_SCRIPT_SUPPRESSED_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                // Each program once, so a test can see which ones start when a mode is used.
+                if note_script_seen(prog_hash) {
+                    crate::diag_log::log(
+                        "just_no_script",
+                        &format!("seen prog_hash=0x{prog_hash:08x} total={count}"),
+                    );
+                }
+                if count <= 32 || count.is_multiple_of(256) {
+                    crate::diag_log::log(
+                        "just_no_script",
+                        &format!("observe prog_hash=0x{prog_hash:08x} total={count}"),
+                    );
                 }
             }
             crate::script_thread_host::note_running();
@@ -758,10 +761,14 @@ extern "C" fn on_scr_thread_run_before(regs: *mut HookRegs, _user: usize) {
             suppress_vm_context_if_blocked(r.rcx as usize, true)
         };
         if stopped.is_none() {
+            if let Some((_, prog_hash, thread_id)) = vm_identity {
+                crate::crash_context::enter_script_vm(prog_hash, thread_id);
+            }
             // This script runs: what client scripts make can be filed under it this tick.
             crate::script_thread_host::note_running();
         }
         if let Some(prog_hash) = stopped {
+            crate::crash_context::leave_script_vm();
             r.skip_call = 1;
             note_script_stopped(prog_hash);
             let count = JUST_NO_SCRIPT_SUPPRESSED_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -798,27 +805,12 @@ extern "C" fn on_scr_thread_run_watch(regs: *mut HookRegs, _user: usize) {
         }
         // SAFETY: `regs` is our valid 16-byte aligned `HookRegs` frame; `rcx = scrVMContext*`.
         let vm_ctx = unsafe { (*regs).rcx } as usize;
-        if let Some(prog_hash) = running_prog_hash(vm_ctx) {
+        if let Some((_, prog_hash, thread_id)) = read_vm_ctx_parts(vm_ctx) {
+            crate::crash_context::enter_script_vm(prog_hash, thread_id);
             // SAFETY: on a game script thread, just before it runs a script.
             unsafe { crate::ability_probe::sp_on_script_run(prog_hash) };
         }
     });
-}
-
-/// The program hash of the script thread `vm_ctx` (`scrVMContext*`) is about to run, when its
-/// thread object can be read.
-fn running_prog_hash(vm_ctx: usize) -> Option<u32> {
-    if !is_plausible_user_ptr(vm_ctx) || !is_readable_range(vm_ctx, 0x18) {
-        return None;
-    }
-    // SAFETY: 0x18 readable bytes checked above.
-    let thread =
-        unsafe { ((vm_ctx + SCR_VM_CTX_OWNER_THREAD_OFF) as *const usize).read_unaligned() };
-    if !is_plausible_user_ptr(thread) || !is_readable_range(thread, SCR_THREAD_STATE_OFF + 4) {
-        return None;
-    }
-    // SAFETY: the thread object is readable up to its state byte, checked above.
-    Some(unsafe { ((thread + SCR_THREAD_PROG_HASH_OFF) as *const u32).read_unaligned() })
 }
 
 #[allow(dead_code)]

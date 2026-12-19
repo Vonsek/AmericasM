@@ -1,10 +1,11 @@
 [resource]
 api_version = 2
 name = "americasm-mysql"
-version = "1.0.0"
+version = "2.7.3"
 author = "AmericasM Core"
 description = "MySQL-style database API for converted FiveM resources: MySQL.query / single / scalar / insert / update / prepare / transaction (oxmysql style), MySQL.Async / MySQL.Sync (mysql-async style) and the oxmysql, mysql-async and ghmattimysql exports. MySQL-dialect statements run on the server's SQLite database in shared res_mysql__* tables. Converted resources that use MySQL import lib/MySQL.lua automatically."
 dependencies = []
+provides = ["oxmysql", "mysql-async", "ghmattimysql"]
 
 [capabilities]
 db = true
