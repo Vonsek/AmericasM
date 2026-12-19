@@ -101,5 +101,81 @@ class QualificationTests(unittest.TestCase):
         self.assertIsNone(result['longest_observed_crash_free_hours'])
         self.assertIsNone(result['largest_qualified_simulated_stage'])
 
+    def test_corrupt_utf8_and_nonpositive_pid_fail_closed(self):
+        (self.run / 'crashes.txt').write_bytes(b'\xff\xfe\xfd')
+        result = report_run(self.run)
+        self.assertFalse(result['crash_ledger_consistent'])
+        self.assertIsNone(result['stages'][0]['crash_events_in_stage'])
+        self.assertIsNone(result['longest_observed_crash_free_hours'])
+        self.assertIsNone(result['largest_qualified_simulated_stage'])
+        (self.run / 'crashes.txt').unlink()
+
+        self.write('monitor/proc.csv', f'ts,pid\n{self.stamp(0)},12\n{self.stamp(2)},0\n{self.stamp(4)},12\n{self.stamp(10)},12\n')
+        result = report_run(self.run)
+        self.assertIsNone(result['longest_observed_crash_free_hours'])
+        self.assertIsNone(result['largest_qualified_simulated_stage'])
+
+        (self.run / 'monitor/api/resmon.jsonl').write_bytes(b'\xff\xfe')
+        result = report_run(self.run)
+        self.assertIsNone(result['stages'][0]['tick_p99_ms_max'])
+        self.assertIsNone(result['largest_qualified_simulated_stage'])
+
+    def test_nan_inf_negative_and_unsafe_int_are_null_and_block(self):
+        self.write('environment.txt', f'run: example net=realistic\ngit: dev {"a" * 40}\ncaps: max-players={2**53}\n')
+        self.write('stages/p0064/summary.json', '{"players": 64, "peak_online": 64, "online_at_end": 64, "join_failures": 0, "unexpected_disconnects": 0, "generator_overloaded": false, "rtt_ms": {"n": 12, "p95": NaN}, "added_rtt_ms": {"n": 12, "p95": -1}}')
+        self.write('monitor/api/resmon.jsonl', ''.join(json.dumps({'ts': self.stamp(i), 'body': '{"tick_rate_hz": 50, "tick_p99_us": Infinity, "tick_deadline_misses": 0}'}) + '\n' for i in range(0, 11, 5)))
+        result = report_run(self.run)
+        self.assertIsNone(result['configured_player_cap'])
+        self.assertIsNone(result['largest_qualified_simulated_stage'])
+        row = result['stages'][0]
+        self.assertIsNone(row['rtt_p95_ms'])
+        self.assertIsNone(row['rtt_samples'])
+        self.assertIsNone(row['added_rtt_p95_ms'])
+        self.assertIsNone(row['added_rtt_samples'])
+        self.assertIsNone(row['tick_p99_ms_max'])
+        dumped = json.dumps(result, allow_nan=False)
+        self.assertNotIn('NaN', dumped)
+        self.assertNotIn('Infinity', dumped)
+
+    def test_overlapping_stage_marks_fail_run_completion(self):
+        stage2 = self.run / 'stages' / 'p0128'
+        stage2.mkdir()
+        self.write('stages/p0128/summary.json', json.dumps({**self.summary, 'players': 128, 'peak_online': 128, 'online_at_end': 128}))
+        self.write('stages/marks.txt', (
+            f'{self.stamp(0)} start p0064 players=64\n'
+            f'{self.stamp(10)} end p0064 rc=0\n'
+            f'{self.stamp(5)} start p0128 players=128\n'
+            f'{self.stamp(15)} end p0128 rc=0\n'
+        ))
+        result = report_run(self.run)
+        self.assertFalse(result['run_finished_sampling'])
+        self.assertIsNone(result['largest_qualified_simulated_stage'])
+
+    def test_synthetic_bench_artifacts_report_ticks_and_keep_unmeasured_null(self):
+        (self.run / 'monitor/proc.csv').unlink()
+        self.write('environment.txt', 'run: 2026-12-19T05:20:00.000001Z  onesync=lmp3-synthetic  net=synthetic-inproc  stages=[64]  ticks=20  tick=30\ncaps: mode=synthetic-lmp3\n')
+        self.write('stages/marks.txt', f'{self.stamp(0)}.000001Z start p0064 players=64\n{self.stamp(0)}.050000Z end p0064 rc=0\n'.replace('Z.', '.'))
+        self.write('stages/p0064/summary.json', json.dumps({'players': 64, 'clients': 64, 'ticks': 20, 'tick_rate_hz': 30, 'tick_p99_us': 2093.8}))
+        self.write('monitor/api/resmon.jsonl', (
+            json.dumps({'ts': f'{self.stamp(0)[:-1]}.010000Z', 'body': json.dumps({'tick_rate_hz': 30, 'tick_p99_us': 1800.0, 'tick_deadline_misses': 0})}) + '\n'
+            + json.dumps({'ts': f'{self.stamp(0)[:-1]}.040000Z', 'body': json.dumps({'tick_rate_hz': 30, 'tick_p99_us': 2093.8, 'tick_deadline_misses': 0})}) + '\n'
+        ))
+        self.write('crashes.txt', '')
+        self.write('run.log', '00:00:00 starting synthetic americasm-bench\n00:00:00 summarising\n')
+        result = report_run(self.run)
+        self.assertTrue(result['run_finished_sampling'])
+        self.assertTrue(result['crash_ledger_consistent'])
+        self.assertIsNone(result['configured_player_cap'])
+        self.assertIsNone(result['largest_qualified_simulated_stage'])
+        self.assertIsNone(result['longest_observed_crash_free_hours'])
+        row = result['stages'][0]
+        self.assertFalse(row['qualified_simulated_stage'])
+        self.assertIsNone(row['observed_crash_free_hours'])
+        self.assertIsNone(row['rtt_p95_ms'])
+        self.assertIsNone(row['added_rtt_p95_ms'])
+        self.assertAlmostEqual(row['tick_p99_ms_max'], 2.0938)
+        self.assertEqual(row['tick_samples'], 2)
+        self.assertEqual(row['sampled_tick_deadline_misses_increase'], 0)
+
 if __name__ == '__main__':
     unittest.main()

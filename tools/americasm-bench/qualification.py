@@ -21,6 +21,9 @@ import re
 from typing import Optional
 
 
+MAX_SAFE_INT = 2**53 - 1
+
+
 @dataclass(frozen=True)
 class Stage:
     name: str
@@ -39,23 +42,29 @@ def timestamp(value: str) -> float:
     return parsed.timestamp()
 
 
-def read_text(path: Path) -> Optional[str]:
+def read_text_checked(path: Path) -> tuple[Optional[str], bool]:
     try:
-        return path.read_text(encoding='utf-8-sig')
+        return path.read_text(encoding='utf-8-sig'), True
     except FileNotFoundError:
-        return None
+        return None, True
+    except (OSError, UnicodeError):
+        return None, False
+
+
+def read_text(path: Path) -> Optional[str]:
+    return read_text_checked(path)[0]
 
 
 def number(value: object) -> Optional[float]:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if type(value) not in (int, float):
         return None
-    if not math.isfinite(value) or value < 0:
+    if not math.isfinite(value) or value < 0 or value > MAX_SAFE_INT:
         return None
-    return float(value)
+    return 0.0 if value == 0 else float(value)
 
 
 def count(value: object) -> Optional[int]:
-    return value if type(value) is int and value >= 0 else None
+    return value if type(value) is int and 0 <= value <= MAX_SAFE_INT else None
 
 
 def mapping(value: object) -> dict[str, object]:
@@ -81,7 +90,10 @@ def read_stages(run: Path) -> tuple[list[Stage], bool]:
         except ValueError:
             valid = False
             continue
-        if kind == 'start' and key == 'players' and value > 0 and name not in known and not pending:
+        if (kind == 'start' and key == 'players' and 0 < value <= MAX_SAFE_INT
+                and name not in known and not pending):
+            if complete and at < complete[-1].end:
+                valid = False
             known.add(name)
             pending[name] = (at, value)
         elif kind == 'end' and key == 'rc' and name in pending:
@@ -100,24 +112,31 @@ def proc_samples(run: Path) -> list[tuple[float, int]]:
     if not path.exists():
         return []
     out: list[tuple[float, int]] = []
-    with path.open(encoding='utf-8-sig', newline='') as source:
-        for row in csv.DictReader(source):
-            try:
+    try:
+        with path.open(encoding='utf-8-sig', newline='') as source:
+            for row in csv.DictReader(source):
+                if None in row:
+                    return []
                 at, pid = timestamp(row['ts']), int(row['pid'])
-                if pid > 0:
-                    out.append((at, pid))
-            except (KeyError, TypeError, ValueError):
-                # Malformed records make continuity unverifiable.
-                return []
+                if pid <= 0:
+                    return []
+                out.append((at, pid))
+    except (OSError, UnicodeError, csv.Error, KeyError, TypeError, ValueError):
+        # Malformed or unreadable records make continuity unverifiable.
+        return []
     return sorted(out)
 
 
 def tick_samples(run: Path) -> list[tuple[float, dict[str, object]]]:
-    raw = read_text(run / 'monitor' / 'api' / 'resmon.jsonl')
+    raw, ok = read_text_checked(run / 'monitor' / 'api' / 'resmon.jsonl')
+    if not ok:
+        return []
     out: list[tuple[float, dict[str, object]]] = []
     for line in (raw or '').splitlines():
         try:
             row = json.loads(line)
+            if not isinstance(row, dict) or not isinstance(row.get('body'), str):
+                return []
             data = json.loads(row['body'])
             if not isinstance(data, dict):
                 return []
@@ -135,7 +154,9 @@ def covered(stage: Stage, times: list[float], max_gap_s: float) -> bool:
 
 
 def crash_events(run: Path) -> tuple[list[float], bool]:
-    raw = read_text(run / 'crashes.txt')
+    raw, ok = read_text_checked(run / 'crashes.txt')
+    if not ok:
+        return [], False
     events: list[float] = []
     for line in (raw or '').splitlines():
         match = re.fullmatch(r'start #\d+ exit=-?\d+ at (\S+) stage=[A-Za-z0-9_-]+(?: \(.*\))?', line)
@@ -153,7 +174,12 @@ def crash_events(run: Path) -> tuple[list[float], bool]:
 def ping(summary: dict[str, object], key: str) -> tuple[Optional[float], Optional[int]]:
     dist = mapping(summary.get(key))
     n = count(dist.get('n'))
-    return (number(dist.get('p95')) if n else None), n
+    if n is None:
+        return None, None
+    if n == 0:
+        return None, 0
+    p95 = number(dist.get('p95'))
+    return (p95, n) if p95 is not None else (None, None)
 
 
 def report_stage(run: Path, stage: Stage, processes: list[tuple[float, int]],
@@ -223,7 +249,7 @@ def report_run(run: Path) -> dict[str, object]:
         raise FileNotFoundError(f'No load-test directory: {run}')
     env = read_text(run / 'environment.txt') or ''
     cap = re.search(r'^caps: .*\bmax-players=(\d+)\s*$', env, re.MULTILINE)
-    configured_cap = int(cap.group(1)) if cap else None
+    configured_cap = count(int(cap.group(1))) if cap else None
     revision = re.search(r'^git: \S+ ([0-9a-f]{40})\s*$', env, re.MULTILINE)
     net = re.search(r'^run: .*?\bnet=(\S+)', env, re.MULTILINE)
     stages, marks_ok = read_stages(run)
