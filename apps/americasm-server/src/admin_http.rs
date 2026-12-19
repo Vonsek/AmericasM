@@ -123,6 +123,7 @@ pub struct UploadedPack {
     pub overwrite: bool,
     pub start: bool,
     pub files: Vec<UploadedFile>,
+    pub store: Option<crate::resource_store::StoreUpload>,
 }
 
 /// Partial update payload for `POST /v1/switches` (only supplied booleans are changed).
@@ -3806,6 +3807,11 @@ fn upload_pack_digest_hex(pack: &UploadedPack) -> String {
     h.update(&(pack.name.len() as u64).to_le_bytes());
     h.update(pack.name.as_bytes());
     h.update(&[u8::from(pack.overwrite), u8::from(pack.start)]);
+    if let Some(store) = &pack.store {
+        h.update(b"store\0");
+        h.update(store.revision.json().to_string().as_bytes());
+        h.update(store.previous.as_deref().unwrap_or("-").as_bytes());
+    }
     h.update(&(files.len() as u64).to_le_bytes());
     for (rel, digest) in files {
         h.update(&(rel.len() as u64).to_le_bytes());
@@ -4231,6 +4237,9 @@ pub fn validate_upload_path(raw: &str) -> Result<String, String> {
     }
     let norm = americasm_resources::validate_relative_path(raw)
         .map_err(|_| format!("unsafe path '{}'", raw.escape_debug()))?;
+    if norm.split('/').any(|part| part.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(crate::resource_store::RECEIPT)) {
+        return Err("server-owned store receipt".to_owned());
+    }
     if norm.len() > MAX_UPLOAD_PATH_LEN {
         return Err(format!("path too long: '{}'", raw.escape_debug()));
     }
@@ -4305,6 +4314,10 @@ pub fn parse_upload_pack(body: &[u8]) -> Result<UploadedPack, String> {
             }
             "overwrite" if pack.files.is_empty() => pack.overwrite = parse_flag(value)?,
             "start" if pack.files.is_empty() => pack.start = parse_flag(value)?,
+            "store" if pack.files.is_empty() && pack.store.is_none() => {
+                pack.store = Some(crate::resource_store::StoreUpload::parse(value)
+                    .ok_or("invalid store revision")?);
+            }
             "file" => {
                 let (len_str, path) = value.split_once(' ').ok_or_else(|| {
                     "malformed upload: file line needs a length and a path".to_owned()
@@ -4353,6 +4366,11 @@ pub fn parse_upload_pack(body: &[u8]) -> Result<UploadedPack, String> {
     }
     if !ended || pos != body.len() {
         return Err("malformed upload: missing end marker or trailing data".to_owned());
+    }
+    if let Some(store) = &pack.store
+        && store.previous.is_some() != pack.overwrite
+    {
+        return Err("store updates require the previously installed revision".to_owned());
     }
     if pack.name.is_empty() {
         return Err("missing resource name".to_owned());
@@ -7050,6 +7068,47 @@ mod tests {
         }
         b.extend_from_slice(b"end\n");
         b
+    }
+
+    #[test]
+    fn store_pack_binds_approval_to_repository_and_both_revisions() {
+        let header = "AMPACK1\nname radio\noverwrite 1\nstart 1\n";
+        let sha = "a".repeat(40);
+        let old = "b".repeat(40);
+        let parse = |entry: &str| {
+            parse_upload_pack(
+                format!("{header}{entry}\nfile 1 fxmanifest.lua\nxend\n").as_bytes(),
+            )
+        };
+        let line = format!("store 42 studio/radio {sha} {old}");
+        let pack = parse(&line).expect("catalog update");
+        for changed in [
+            line.replace("42", "41"),
+            line.replace("studio", "other"),
+            line.replace(&sha, &"c".repeat(40)),
+            line.replace(&old, &"d".repeat(40)),
+        ] {
+            assert_ne!(
+                upload_pack_digest_hex(&pack),
+                upload_pack_digest_hex(&parse(&changed).unwrap())
+            );
+        }
+        for invalid in [
+            line.replace("42", "0"),
+            line.replace("studio", ".."),
+            line.replace(&sha, "HEAD"),
+            line.replace(&old, "-"),
+            format!("{line}\n{line}"),
+        ] {
+            assert!(parse(&invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn store_receipt_is_not_an_uploadable_file() {
+        for path in [".americasm-store.json", ".AmericasM-STORE.json"] {
+            assert!(validate_upload_path(path).is_err());
+        }
     }
 
     #[test]

@@ -5893,6 +5893,17 @@ impl Server {
             .clone()
             .unwrap_or_else(|| default_target.clone());
         let exists = existing_root.is_some() || default_exists;
+        if let Some(store) = &pack.store {
+            if let Err(e) = store.check_target(&target, exists) {
+                return err(409, e);
+            }
+            if self.resource_mgr.catalog().discovered().iter().any(|(key, bundle)| {
+                key != &name && crate::resource_store::StoreRevision::read(&bundle.root_dir)
+                    .is_some_and(|r| r.id == store.revision.id)
+            }) {
+                return err(409, "this store entry already has an installed resource");
+            }
+        }
         if exists && !pack.overwrite {
             return err(
                 409,
@@ -5950,6 +5961,13 @@ impl Server {
             total_bytes += f.data.len();
         }
 
+        if let Some(store) = &pack.store
+            && let Err(e) = store.prepare(self.resource_mgr.catalog(), &name, &staged)
+        {
+            cleanup(&staging_root);
+            return err(409, &e);
+        }
+
         let was_running = self.resource_mgr.catalog().is_running(&name);
         if was_running && let Err(e) = self.stop_resource(&name) {
             cleanup(&staging_root);
@@ -6000,7 +6018,11 @@ impl Server {
         };
         match start_result {
             Ok(started) => {
-                cleanup(&staging_root);
+                // Store updates may replace locally edited scripts. Keep the previous
+                // directory outside discovery for manual recovery.
+                if pack.store.is_none() || !exists {
+                    cleanup(&staging_root);
+                }
                 self.audit_log.record(
                     "admin_http",
                     "upload_resource",
@@ -7124,7 +7146,13 @@ impl Server {
                     .catalog()
                     .discovered()
                     .iter()
-                    .map(|(name, bundle)| (name.clone(), admin_package_details(&bundle.manifest)))
+                    .map(|(name, bundle)| {
+                        let mut details = admin_package_details(&bundle.manifest);
+                        if let Some(store) = crate::resource_store::StoreRevision::read(&bundle.root_dir) {
+                            details["store"] = store.json();
+                        }
+                        (name.clone(), details)
+                    })
                     .collect();
                 let metrics: Vec<String> = running_names
                     .iter()
@@ -23600,6 +23628,60 @@ mod chat_name_tests {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn store_lifecycle_preserves_source_and_blocks_stale_or_incompatible_updates() {
+        use crate::admin_http::{AdminApiRequest, parse_upload_pack};
+        let root = std::env::temp_dir().join(format!("admin-store-{}", std::process::id()));
+        let resources_dir = root.join("resources");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&resources_dir).unwrap();
+        let mut server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            asset_http_bind: None,
+            web_panel_bind: None,
+            resources_dir: resources_dir.clone(),
+            ..ServerConfig::default()
+        }).unwrap();
+        let make = |name: &str, version: &str, dependencies: &str, current: &str, previous: &str| {
+            let manifest = format!("[resource]\nname='{name}'\nversion='{version}'\ndependencies=[{dependencies}]\n");
+            let overwrite = u8::from(previous != "-");
+            let id = if name == "radio" { 42 } else { 43 };
+            parse_upload_pack(format!(
+                "AMPACK1\nname {name}\noverwrite {overwrite}\nstart 1\nstore {id} owner/{name} {current} {previous}\nfile {} resource.toml\n{manifest}end\n", manifest.len()
+            ).as_bytes()).unwrap()
+        };
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let c = "c".repeat(40);
+        let first = make("radio", "1.0.0", "", &a, "-");
+        let (status, msg) = server.install_uploaded_resource(first);
+        assert_eq!(status, 200, "{msg}");
+        let snapshot = |s: &mut Server| {
+            let (_, body) = s.handle_admin_api_request(AdminApiRequest::Resources);
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()
+        };
+        assert_eq!(snapshot(&mut server)["packages"]["radio"]["store"]["sha"], a);
+        let stale = make("radio", "1.1.0", "", &b, &c);
+        assert_eq!(server.install_uploaded_resource(stale).0, 409);
+        let mut unrelated = make("radio", "1.1.0", "", &b, &a);
+        unrelated.store.as_mut().unwrap().revision.id = 99;
+        assert_eq!(server.install_uploaded_resource(unrelated).0, 409);
+        let update = make("radio", "1.1.0", "", &b, &a);
+        let (status, msg) = server.install_uploaded_resource(update);
+        assert_eq!(status, 200, "{msg}");
+        let dependent = make("music", "1.0.0", "'radio >=1.0.0, <2.0.0'", &a, "-");
+        let (status, msg) = server.install_uploaded_resource(dependent);
+        assert_eq!(status, 200, "{msg}");
+        let incompatible = make("radio", "2.0.0", "", &c, &b);
+        assert_eq!(server.install_uploaded_resource(incompatible).0, 409);
+        let after = snapshot(&mut server);
+        assert_eq!(after["packages"]["radio"]["version"], "1.1.0");
+        assert_eq!(after["packages"]["radio"]["store"]["sha"], b);
+        assert!(server.resource_mgr.catalog().is_running("radio"));
+        drop(server);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn admin_package_details_preserve_declared_dependency_constraints() {
         let manifest = americasm_resources::parse_resource_toml(
