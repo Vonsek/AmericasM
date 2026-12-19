@@ -3405,6 +3405,7 @@ pub struct Server {
     web_panel: Option<AdminHttpServer>,
     rcon: Option<RconServer>,
     heartbeat_tx: Option<SyncSender<MasterlistJob>>,
+    protected_problems: Vec<(String, &'static str, String)>,
     /// Outcomes of masterlist deliveries reported by the heartbeat worker.
     heartbeat_result_rx: Option<mpsc::Receiver<MasterlistOutcome>>,
     /// Heartbeat timestamps, never going backwards (the masterlist refuses older ones).
@@ -4090,6 +4091,8 @@ impl Server {
                 );
             }
         }
+        let protected_problems =
+            register_protected_resources(&config, &server_identity, resource_mgr.catalog());
         let (_discovered_count, discover_errs) = resource_mgr.refresh();
         for (dir, err) in discover_errs {
             tracing::warn!(resource_dir = %dir, %err, "skipped invalid resource manifest");
@@ -4555,6 +4558,7 @@ impl Server {
             rcon,
             heartbeat_tx,
             heartbeat_result_rx,
+            protected_problems,
             masterlist_last_accepted: None,
             masterlist_last_error,
             heartbeat_clock: Default::default(),
@@ -5516,6 +5520,12 @@ impl Server {
             sw.disable_native_radio_panel,
             sw.disable_native_phone,
         )
+    }
+
+    /// Protected resources that could not be opened (`AM-410` no licence or key service down,
+    /// `AM-411` damaged file or wrong key): name, code, message.
+    pub fn protected_problems(&self) -> &[(String, &'static str, String)] {
+        &self.protected_problems
     }
 
     pub fn resource_manager(&self) -> &ResourceManager {
@@ -23437,6 +23447,150 @@ fn post_signed_heartbeat_http(
             resp.body_for_log()
         )))
     }
+}
+
+/// Opens every `<name>.amprot` file in the resources folder (top level) with the key the key
+/// service gives this server, and registers the plain files in memory only (nothing is written to
+/// disk). The key is dropped as soon as the files are open. Returns what did not open.
+fn register_protected_resources(
+    config: &ServerConfig,
+    identity: &PlayerIdentity,
+    catalog: &americasm_resources::ResourceCatalog,
+) -> Vec<(String, &'static str, String)> {
+    use americasm_platform::protect;
+    let mut problems = Vec::new();
+    let resources_dir = &config.resources_dir;
+    let endpoint = config.public_endpoint.as_deref().unwrap_or(&config.bind);
+    let masterlist_url = config
+        .masterlist_url
+        .as_deref()
+        .filter(|url| !url.trim().is_empty());
+    let Ok(entries) = std::fs::read_dir(resources_dir) else {
+        return problems;
+    };
+    let mut files: Vec<std::path::PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("amprot"))
+        })
+        .collect();
+    files.sort();
+    for path in files {
+        let Some(name) = path.file_stem().and_then(|n| n.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        if config.disabled_resources.contains(&name)
+            || ((config.enabled_resources_explicit || !config.enabled_resources.is_empty())
+                && !config.enabled_resources.contains(&name)
+                && !config.ensured_resources.contains(&name))
+        {
+            continue;
+        }
+        let mut fail = |code: &'static str, msg: String| {
+            tracing::warn!(resource = %name, code, "protected resource not loaded: {msg}");
+            problems.push((name.clone(), code, msg));
+        };
+        let root = resources_dir.join(&name);
+        if americasm_resources::validate_resource_name(&name).is_err()
+            || !path.symlink_metadata().is_ok_and(|m| m.is_file())
+            || root.symlink_metadata().is_ok()
+        {
+            fail(
+                protect::DAMAGED_CODE,
+                "invalid or conflicting protected resource path".to_owned(),
+            );
+            continue;
+        }
+        // Limit the read even if the package grows while the server is starting.
+        let max_bytes = protect::MAX_BUNDLE_BYTES + 36;
+        let mut blob = Vec::new();
+        if std::fs::File::open(&path)
+            .and_then(|f| f.take(max_bytes as u64 + 1).read_to_end(&mut blob))
+            .is_err()
+        {
+            fail(protect::DAMAGED_CODE, "cannot read the file".to_owned());
+            continue;
+        };
+        if blob.len() > max_bytes || !protect::is_protected(&blob) {
+            fail(
+                protect::DAMAGED_CODE,
+                "not a protected resource file".to_owned(),
+            );
+            continue;
+        }
+        let Some(url) = masterlist_url else {
+            fail(
+                protect::NOT_LICENSED_CODE,
+                "this server has no server list address to ask for the key".to_owned(),
+            );
+            continue;
+        };
+        if !masterlist_http_target(url).is_ok_and(|target| {
+            target.https
+                || target
+                    .host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }) {
+            fail(
+                protect::NOT_LICENSED_CODE,
+                "the key service requires HTTPS outside loopback".to_owned(),
+            );
+            continue;
+        }
+        let body = protect::key_request_body(identity, &name, BanList::now_unix_secs());
+        let key = match post_masterlist_json(url, "/v1/protect/key", &body, endpoint) {
+            Ok(resp) if resp.status == 200 => protect::parse_key_response(&resp.body),
+            Ok(resp) if resp.status == 403 => {
+                fail(
+                    protect::NOT_LICENSED_CODE,
+                    format!("this server has no licence for '{name}'"),
+                );
+                continue;
+            }
+            Ok(resp) => {
+                fail(
+                    protect::NOT_LICENSED_CODE,
+                    format!("the key service answered {}", resp.status),
+                );
+                continue;
+            }
+            Err(_) => {
+                fail(
+                    protect::NOT_LICENSED_CODE,
+                    "the key service could not be reached".to_owned(),
+                );
+                continue;
+            }
+        };
+        let Some(key) = key else {
+            fail(
+                protect::NOT_LICENSED_CODE,
+                "the key service sent no key".to_owned(),
+            );
+            continue;
+        };
+        match protect::open(&name, &key, &blob) {
+            Ok(plain) => match catalog.overlays().register(&root, plain) {
+                Ok(()) => {
+                    if americasm_resources::ResourceBundle::load_from_dir(&root).is_err() {
+                        catalog.overlays().unregister(&root);
+                        fail(
+                            protect::DAMAGED_CODE,
+                            "invalid protected resource manifest or files".to_owned(),
+                        );
+                    } else {
+                        tracing::info!(resource = %name, "protected resource opened in memory");
+                    }
+                }
+                Err(e) => fail(protect::DAMAGED_CODE, e.to_string()),
+            },
+            Err(e) => fail(protect::DAMAGED_CODE, e.to_string()),
+        }
+    }
+    problems
 }
 
 /// Posts a signed JSON body. Never replay a signed request over a redirect or downgrade TLS.

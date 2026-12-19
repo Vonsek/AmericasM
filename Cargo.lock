@@ -291,6 +291,7 @@ name = "americasm-server"
 version = "3.7.0"
 dependencies = [
  "americasm-browser",
+ "americasm-platform",
  "americasm-proto",
  "americasm-resources",
  "americasm-script-cs",

@@ -648,6 +648,31 @@ fn validate_startup_resources(
         if cfg.disabled_resources.contains(res_name) || americasm_resources::is_category_dir_name(res_name) {
             continue;
         }
+        // A protected package has no folder until the server obtains its licence. Check the
+        // envelope only here. Server::bind authenticates the contents with its real identity.
+        if americasm_resources::validate_resource_name(res_name).is_ok() {
+            let path = cfg.resources_dir.join(format!("{res_name}.amprot"));
+            if let Ok(meta) = path.symlink_metadata() {
+                use americasm_platform::protect;
+                use std::io::Read;
+
+                if catalog.discovered().contains_key(res_name) || cfg.resources_dir.join(res_name).exists() {
+                    return Err(format!("Startup error: AM-411 protected resource '{res_name}' conflicts with a folder."));
+                }
+                let mut header = [0; 37];
+                if !meta.is_file()
+                    || meta.len() > (protect::MAX_BUNDLE_BYTES + 36) as u64
+                    || std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut header)).is_err()
+                    || !protect::is_protected(&header)
+                {
+                    return Err(format!("Startup error: AM-411 invalid protected resource '{res_name}'."));
+                }
+                if cfg.masterlist_url.as_deref().is_none_or(|url| url.trim().is_empty()) {
+                    return Err(format!("Startup error: AM-410 protected resource '{res_name}' requires a licence service."));
+                }
+                continue;
+            }
+        }
         if catalog.discovered().contains_key(res_name) {
             continue;
         }
@@ -1047,6 +1072,36 @@ fn install_ctrlc_handler() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protected_startup_preflight_checks_the_file_without_requesting_a_key() {
+        use americasm_platform::protect::{ResourceKey, seal};
+        let dir = std::env::temp_dir().join(format!("am-preflight-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let package = dir.join("paid-shop.amprot");
+        let mut cfg = ServerConfig {
+            resources_dir: dir.clone(),
+            ensured_resources: vec!["paid-shop".to_owned()],
+            enabled_resources: vec!["paid-shop".to_owned()],
+            enabled_resources_explicit: true,
+            masterlist_url: Some("https://example.invalid".to_owned()),
+            ..ServerConfig::default()
+        };
+        let check = |cfg: &ServerConfig| validate_startup_resources(cfg, "server.cfg", true);
+        assert!(check(&cfg).unwrap_err().contains("not found"));
+        let key = ResourceKey::generate().unwrap();
+        std::fs::write(&package, seal("paid-shop", &key, &[]).unwrap()).unwrap();
+        check(&cfg).unwrap();
+        validate_startup_resources(&cfg, "server.toml", false).unwrap();
+        cfg.masterlist_url = None;
+        assert!(check(&cfg).unwrap_err().contains("AM-410"));
+        std::fs::write(&package, b"broken").unwrap();
+        assert!(check(&cfg).unwrap_err().contains("AM-411"));
+        cfg.disabled_resources.push("paid-shop".to_owned());
+        check(&cfg).unwrap();
+        std::fs::remove_file(package).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn pacer_spins_long_only_on_a_coarse_timer() {
