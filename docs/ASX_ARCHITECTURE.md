@@ -174,7 +174,8 @@ Routing buckets: the platform creator uses `10000 + src`, ASX character selectio
 ## 6. Open questions and decisions
 
 - Appearance: the platform stores one appearance per identity. ASX keeps a skin per character in
-  `asx_characters.skin` and applies it with `SetPlayerAppearance` when the character is selected.
+  `asx_characters.skin` and applies it with `SetPlayerAppearance` when the character is selected,
+  only when the character saved one: without it the platform's stored look stays.
   Whether the platform should store appearance per character instead is open.
 - Base branch: ASX is developed on the 3.0 integration branch and must keep running on 2.x, which is
   why the schema uses only the shared subset of the MySQL translator.

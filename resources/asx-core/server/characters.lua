@@ -36,23 +36,6 @@ function ASXChars.cleanSkin(skin)
     return any and out or nil
 end
 
-local function defaultSkin(sex)
-    return {
-        model = sex == "f" and "0x7993ed5ca8978529" or "0x682f75490eda43fb",
-        hair = 1,
-        hairColor = 1,
-        beard = 0,
-        eyebrows = 1,
-        top = 1,
-        pants = 1,
-        shoes = 1,
-        accessories = 0,
-        hat = 0,
-        glasses = 0,
-        undershirt = 0,
-    }
-end
-
 local function decodeTable(text)
     local v = ASXJson.decode(text)
     return type(v) == "table" and v or nil
@@ -292,11 +275,11 @@ local function load(src, citizenid, spawn)
     if type(SetPlayerRoutingBucket) == "function" then
         pcall(SetPlayerRoutingBucket, src, 0)
     end
-    local skin = defaultSkin(row.sex)
-    for k, v in pairs(row.skin and ASXChars.cleanSkin(decodeTable(row.skin)) or {}) do
-        skin[k] = v
-    end
-    if type(SetPlayerAppearance) == "function" then
+    -- Only a skin this character saved is applied. Without one the player keeps the look the
+    -- platform stores for them (its creator's, reapplied on every join): a default skin here
+    -- overwrote and saved over that look on every selection (pink top after a reconnect).
+    local skin = row.skin and ASXChars.cleanSkin(decodeTable(row.skin))
+    if skin ~= nil and type(SetPlayerAppearance) == "function" then
         pcall(SetPlayerAppearance, src, skin)
     end
     placePlayer(src, row, spawn)
