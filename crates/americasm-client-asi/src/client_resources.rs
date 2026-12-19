@@ -1689,6 +1689,8 @@ impl ClientResourceManager {
         if let Some(batch) = self.ready_batch.take() {
             self.syncing = false;
             self.pending_sync.clear();
+            // Top-level Lua runs during bundle loading, before the first normal script tick.
+            self.sync_replicated_convars(state_bags);
             self.apply_sync_batch(batch);
         }
 
@@ -2471,6 +2473,25 @@ impl ClientResourceManager {
         }
     }
 
+    fn sync_replicated_convars(&self, state_bags: &StateBagStore) {
+        // Sync replicated ConVars from GlobalState (`__convar:<key>`, with V2 `convar:<key>` fallback)
+        // into the read-only client ConVar cache so client Lua `GetConvar` / `GetConvarInt` stays live.
+        for (key, value) in state_bags.target_entries(BagTarget::Global) {
+            let BagValue::Str(val) = value else {
+                continue;
+            };
+            if let Some(cv_key) = key.strip_prefix(CONVAR_STATE_BAG_PREFIX) {
+                let _ = self
+                    .host
+                    .set_convar_scoped_value(cv_key, val, ConVarScope::Replicated);
+            } else if let Some(cv_key) = key.strip_prefix("convar:") {
+                let _ = self
+                    .host
+                    .set_convar_scoped_value(cv_key, val, ConVarScope::Replicated);
+            }
+        }
+    }
+
     fn sync_host_snapshot(
         &self,
         players: BTreeMap<PlayerId, [f32; 3]>,
@@ -2488,22 +2509,7 @@ impl ClientResourceManager {
         self.host.set_shop_zones(shop_zones.to_vec());
         self.host.sync_state_bags_from(state_bags);
 
-        // Sync replicated ConVars from GlobalState (`__convar:<key>`, with V2 `convar:<key>` fallback)
-        // into the read-only client ConVar cache so client Lua `GetConvar` / `GetConvarInt` stays live.
-        for (key, value) in state_bags.target_entries(BagTarget::Global) {
-            let BagValue::Str(val) = value else {
-                continue;
-            };
-            if let Some(cv_key) = key.strip_prefix(CONVAR_STATE_BAG_PREFIX) {
-                let _ = self
-                    .host
-                    .set_convar_scoped_value(cv_key, val, ConVarScope::Replicated);
-            } else if let Some(cv_key) = key.strip_prefix("convar:") {
-                let _ = self
-                    .host
-                    .set_convar_scoped_value(cv_key, val, ConVarScope::Replicated);
-            }
-        }
+        self.sync_replicated_convars(state_bags);
 
         if let Some(lp) = local_native {
             let snap = LocalPlayerSnapshot {
@@ -4645,6 +4651,58 @@ end)
             .load_verified_bundle(ResourceBundle::load_from_dir(&dir).unwrap())
             .unwrap();
         dir
+    }
+
+    #[test]
+    fn replicated_config_is_visible_when_the_first_client_script_starts() {
+        let name = "import-locale";
+        let dir = std::env::temp_dir().join(format!("amtest-{name}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("resource.toml"),
+            format!(
+                "[resource]\napi_version = 2\nname = \"{name}\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"main.lua\"]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.lua"),
+            r#"print("locale=" .. GetConvar("import_locale", "unset"))"#,
+        )
+        .unwrap();
+        let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+        let entries = bundle
+            .files
+            .iter()
+            .map(|(path, index)| {
+                let hash = blake3::Hash::from_hex(&index.blake3_hex).unwrap();
+                (path.clone(), (*hash.as_bytes(), index.size_bytes))
+            })
+            .collect();
+        let mut manager = ClientResourceManager::new();
+        manager.last_auth_manifest.insert(name.to_owned(), entries);
+        manager.ready_batch = Some(SyncBatchResult {
+            generation: manager.generation,
+            verified_auth: manager.last_auth_manifest.clone(),
+            bundles: vec![bundle],
+            downloaded_files: 1,
+            cached_hits: 0,
+            errors: Vec::new(),
+        });
+        let mut bags = StateBagStore::new();
+        bags.apply_authoritative(
+            BagTarget::Global,
+            format!("{CONVAR_STATE_BAG_PREFIX}import_locale"),
+            BagValue::Str("sv".to_owned()),
+            true,
+        );
+        let flush = manager.poll_and_tick(Instant::now(), BTreeMap::new(), &bags, &[], None);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            flush.logs.iter().any(|(_, line)| line.contains("locale=sv")),
+            "startup log: {:?}",
+            flush.logs
+        );
     }
 
     #[test]
