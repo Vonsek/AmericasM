@@ -1597,7 +1597,7 @@ mod tests {
         let mut st = EngineStreamState::new();
         let staged = StagedFolder {
             resource: "My Interior".to_owned(),
-            folder: PathBuf::from(r"K:\Data\stream-cache\my_interior"),
+            folder: PathBuf::from("stream-cache/my_interior"),
             files: vec![
                 "a_place.zmap".to_owned(),
                 "b_def.ztyp".to_owned(),
