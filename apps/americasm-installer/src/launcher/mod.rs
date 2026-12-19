@@ -1863,9 +1863,45 @@ impl State {
 
     // ---------------------------------------------------------------- actions
 
+    fn refresh_hosts(&mut self) {
+        self.hosted = americasm_installer::server_host::managed_servers();
+        if self.resources.host.as_ref().is_some_and(|host| {
+            !self.hosted.as_ref().is_ok_and(|list| list.contains(host))
+        }) {
+            self.resources.disconnect();
+        }
+    }
+
+    fn add_existing_host(&mut self) {
+        let Some(folder) = super::pick_folder_titled(
+            self.hwnd,
+            None,
+            "Select your existing AmericasM server folder",
+        ) else {
+            return;
+        };
+        let result = americasm_installer::server_host::add_existing_server(&folder);
+        self.refresh_hosts();
+        match result {
+            Ok(true) if self.hosted.is_ok() => self.toast(
+                "Server added. Choose Manage when it is running.",
+                ToastKind::Success,
+            ),
+            Ok(false) if self.hosted.is_ok() => {
+                self.toast("That server is already registered.", ToastKind::Info);
+            }
+            Ok(_) => self.toast(
+                "Server saved, but the list could not be refreshed.",
+                ToastKind::Error,
+            ),
+            Err(message) => self.toast(message, ToastKind::Error),
+        }
+        self.invalidate();
+    }
+
     pub fn go(&mut self, page: Page) {
         if page == Page::Host {
-            self.hosted = americasm_installer::server_host::managed_servers();
+            self.refresh_hosts();
         }
         if page == self.page {
             if let Some(s) = self.scroll.get_mut(&page) {
@@ -3169,7 +3205,15 @@ impl State {
                     self.start_resource_job(americasm_installer::server_host::resources::Job::Refresh);
                 }
             }
-            Id::ManageHost(host) => self.select_host(host),
+            Id::AddExistingHost => self.add_existing_host(),
+            Id::ManageHost(host) => {
+                self.refresh_hosts();
+                if self.hosted.as_ref().is_ok_and(|list| list.contains(&host)) {
+                    self.select_host(host);
+                } else {
+                    self.toast("Server settings changed. Check the list again.", ToastKind::Error);
+                }
+            }
             Id::StoreToken => {}
             Id::StoreSignIn => {
                 if self.resources.accepts_input() {
@@ -3178,18 +3222,16 @@ impl State {
             }
             Id::StoreSignOut => self.resources.disconnect(),
             Id::StoreAction(revision, id, change) => self.change_resource(revision, id, change),
-            Id::HostScripts(index) => {
-                let current = americasm_installer::server_host::managed_servers();
+            Id::HostScripts(server) => {
+                self.refresh_hosts();
                 let link = self.hosted.as_ref().ok()
-                    .and_then(|list| list.get(index))
-                    .filter(|server| current.as_ref().is_ok_and(|list| list.contains(server)))
-                    .and_then(|server| server.scripts_link());
+                    .filter(|list| list.contains(&server))
+                    .and_then(|_| server.scripts_link());
                 if let Some(url) = link {
                     if !self.shell_open("open", &url) {
                         self.toast("Couldn't open the local server panel.", ToastKind::Error);
                     }
                 } else {
-                    self.hosted = current;
                     self.toast("Server settings changed. Check the list again.", ToastKind::Error);
                 }
             }

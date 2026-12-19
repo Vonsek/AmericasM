@@ -15,7 +15,7 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     y += 46.0;
     y += wrapped(
         g,
-        "Start your managed server, then choose Manage to sign in on the Resources page. You can also use its scripts panel in your browser.",
+        "Add an existing server folder, then start the server and choose Manage to sign in on the Resources page. You can also use its scripts panel in your browser.",
         x,
         y,
         w,
@@ -31,15 +31,22 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         Some(Icon::Folder),
         BtnKind::Primary,
     );
+    button(
+        st,
+        g,
+        Id::AddExistingHost,
+        R::new(x + 196.0, y, 208.0, 38.0),
+        "Add existing server",
+        Some(Icon::Folder),
+        BtnKind::Secondary,
+    );
     y = group(g, "Managed servers on this PC", x, y + 70.0, w);
     let servers = match &st.hosted {
         Ok(list) if !list.is_empty() => list.len(),
         result => {
-            let note = result
-                .as_ref()
-                .err()
-                .copied()
-                .unwrap_or("No managed servers found. Open Host again to refresh this list.");
+            let note = result.as_ref().err().copied().unwrap_or(
+                "No managed servers found. Choose Add existing server to register a server folder.",
+            );
             return y + wrapped(g, note, x, y, w, ts::BODY, TEXT_2) + 32.0 - y0;
         }
     };
@@ -74,7 +81,7 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
             let right = button_rtl(
                 st,
                 g,
-                Id::HostScripts(index),
+                Id::HostScripts(server.clone()),
                 x + w - 16.0,
                 y + 6.0,
                 34.0,
