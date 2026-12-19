@@ -74,6 +74,25 @@ test("built-in resource card reads local reports and clears invalid results", as
 
 const report = name => ({ version: 1, resources: [{name, status: "works", missing: [], notes: []}] });
 
+test("import report keeps common resource and native names readable next to long notes", async t => {
+  const { page, picker } = await builtinPanel(t);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const payload = { version: 1, resources: [
+    { name: "importprobe", status: "partly", missing: [], notes: ["Review MySQL compatibility before starting the server. ".repeat(5)] },
+    { name: "missingprobe", status: "missing", missing: ["MissingMigrationNative"], notes: [] },
+  ] };
+  await picker.setInputFiles({ name: "report.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(payload)) });
+  const row = page.locator("#compat-report-body tr").last();
+  await row.waitFor();
+  const lines = await row.locator("td:first-child, td:nth-child(3)").evaluateAll(cells => cells.map(cell => {
+    const range = document.createRange();
+    range.selectNodeContents(cell);
+    return range.getClientRects().length;
+  }));
+  assert.deepEqual(lines, [1, 1]);
+  assert.ok(await page.locator("#compat-report-results").evaluate(el => el.scrollWidth <= el.clientWidth));
+});
+
 test("authenticated built-in panel loads the imported server report once", async t => {
   let calls = 0;
   const {page, errors} = await builtinPanel(t, route => {

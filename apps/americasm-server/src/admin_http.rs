@@ -5627,6 +5627,11 @@ td.cell-actions { white-space: nowrap; }
 .update-banner a { color: #FDE68A; }
 .update-banner.quiet { border-color: #2A3442; background: transparent; color: #8B99AD; }
 .compat-report td { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (min-width: 960px) {
+  .compat-report th:first-child { width: 17%; }
+  .compat-report th:nth-child(2) { width: 19%; }
+  .compat-report th:nth-child(3) { width: 24%; }
+}
 .hidden { display: none; }
 "#;
 
