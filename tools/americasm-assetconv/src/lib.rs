@@ -1,8 +1,10 @@
+pub mod bounds;
 pub mod building;
 pub mod codec;
 pub mod inventory;
 mod meta;
 pub mod model;
+mod packs;
 pub mod rsc;
 pub mod rsc7;
 pub mod texture;
