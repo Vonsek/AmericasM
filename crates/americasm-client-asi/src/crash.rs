@@ -1139,7 +1139,7 @@ pub fn format_reg_classes_line_buf(
     let mut w = StackBufWriter::new(buf);
     let mut any = false;
     for &(name, val) in regs {
-        let is_stack = rsp >= 0x1_0000
+        let is_stack = (0x1_0000..0x0000_8000_0000_0000).contains(&rsp)
             && val >= rsp
             && val.saturating_sub(rsp) < 64 * 1024;
         enum RegClass {
@@ -2199,5 +2199,12 @@ mod report_format_tests {
         assert!(reg_line.contains("RDI=stack(+0x0048)"));
         assert!(!reg_line.contains("RBX="), "normal user-space heap pointer must be omitted");
         assert!(!reg_line.contains("aabbccdd"));
+
+        // Corrupted kernel RSP must not classify nearby registers as stack.
+        let kernel_rsp = 0xFFFF_F800_1000_0000u64;
+        let kregs: [(&[u8], u64); 1] = [(b"RAX", kernel_rsp + 0x20)];
+        let kn = format_reg_classes_line_buf(&mut reg_buf, &kregs, kernel_rsp, base, size);
+        let kline = std::str::from_utf8(&reg_buf[..kn]).unwrap();
+        assert!(kline.contains("RAX=kernel"), "kernel RSP must classify as kernel: {kline}");
     }
 }
