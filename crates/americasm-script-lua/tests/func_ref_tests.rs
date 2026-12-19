@@ -543,6 +543,89 @@ assert(GetResourceMetadata("mylib", "version", 1) == nil, "index past the end")
 }
 
 #[test]
+fn resource_metadata_resolves_provides_aliases_with_actual_name_precedence() {
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, config());
+
+    // 1. americasm-mysql itself reports compatible oxmysql version metadata through `provides`.
+    let mysql_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../resources/americasm-mysql");
+    let mysql_bundle = ResourceBundle::load_from_dir(&mysql_dir).unwrap();
+    rt.load_resource(&mysql_bundle, &host).unwrap();
+
+    let (d_ox_user, ox_user) = make(
+        "meta_alias",
+        "ox_user",
+        r#"
+assert(GetResourceState("oxmysql") == "started", "oxmysql alias is started")
+assert(GetResourceMetadata("oxmysql", "version", 0) == "2.7.3", "oxmysql metadata resolves via americasm-mysql")
+assert(GetNumResourceMetadata("oxmysql", "version") == 1, "oxmysql metadata count")
+assert(GetResourceMetadata("americasm-mysql", "version", 0) == "2.7.3", "actual americasm-mysql version")
+"#,
+        &[],
+    );
+    rt.load_resource(&ox_user, &host).unwrap();
+
+    // 2. Actual resource name takes precedence over a `provides` alias (even during top-level load).
+    let (d_real, _) = make(
+        "meta_alias",
+        "oxmysql",
+        r#"
+assert(GetResourceMetadata(GetCurrentResourceName(), "version", 0) == "9.9.9", "own version wins during load")
+assert(GetResourceMetadata("oxmysql", "version", 0) == "9.9.9", "actual name wins during load")
+"#,
+        &[],
+    );
+    let real_toml = fs::read_to_string(d_real.join("resource.toml")).unwrap();
+    fs::write(
+        d_real.join("resource.toml"),
+        real_toml.replace("version = \"1.0.0\"", "version = \"9.9.9\""),
+    )
+    .unwrap();
+    let real_bundle = ResourceBundle::load_from_dir(&d_real).unwrap();
+    rt.load_resource(&real_bundle, &host).unwrap();
+
+    let (d_check, check) = make(
+        "meta_alias",
+        "precedence_check",
+        r#"
+assert(GetResourceMetadata("oxmysql", "version", 0) == "9.9.9", "actual resource beats alias")
+assert(GetResourceMetadata("americasm-mysql", "version", 0) == "2.7.3", "provider keeps own metadata")
+"#,
+        &[],
+    );
+    rt.load_resource(&check, &host).unwrap();
+
+    // Unloading the actual resource falls back to the alias; unloading the provider clears it.
+    rt.unload_resource("oxmysql").unwrap();
+    let (d_fallback, fallback) = make(
+        "meta_alias",
+        "fallback_check",
+        r#"
+assert(GetResourceMetadata("oxmysql", "version", 0) == "2.7.3", "fallback to alias after unload")
+"#,
+        &[],
+    );
+    rt.load_resource(&fallback, &host).unwrap();
+
+    rt.unload_resource("americasm-mysql").unwrap();
+    let (d_gone, gone) = make(
+        "meta_alias",
+        "gone_check",
+        r#"
+assert(GetResourceMetadata("oxmysql", "version", 0) == nil, "cleared after provider unload")
+assert(GetNumResourceMetadata("oxmysql", "version") == 0, "count cleared after provider unload")
+"#,
+        &[],
+    );
+    rt.load_resource(&gone, &host).unwrap();
+
+    for dir in [d_ox_user, d_real, d_check, d_fallback, d_gone] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
 fn resources_can_be_listed_by_index() {
     let host = InMemoryHostApi::new();
     let mut rt = LuaScriptRuntime::new(ScriptSide::Server, config());

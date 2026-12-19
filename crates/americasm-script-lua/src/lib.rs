@@ -1728,6 +1728,24 @@ fn resolve_resource_name(
         .unwrap_or_else(|| name.to_owned())
 }
 
+/// Resolves a resource name for manifest metadata lookups, giving an actual loaded/loading
+/// resource name precedence over a `[resource].provides` alias without nesting mutex locks.
+fn resolve_metadata_resource_name(
+    vms: &SharedVmMap,
+    metadata: &SharedMetadata,
+    aliases: &SharedAliases,
+    name: &str,
+) -> String {
+    if vms.lock_recover().contains_key(name) || metadata.lock_recover().contains_key(name) {
+        return name.to_owned();
+    }
+    aliases
+        .lock_recover()
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| name.to_owned())
+}
+
 /// Sandboxed Lua 5.4 multi-resource runtime implementing [`ScriptRuntime`].
 /// Runs the compiled .NET assemblies (`.dll`) a server resource lists among its scripts, over
 /// the resource's own Lua state: what they call is its Lua API. Set with
@@ -5148,7 +5166,7 @@ impl LuaScriptRuntime {
                 "GetResourceMetadata",
                 lua.create_function(
                     move |_, (res, key, index): (String, String, Option<i64>)| {
-                        let name = resolve_resource_name(&vms.lock_recover(), &aliases, &res);
+                        let name = resolve_metadata_resource_name(&vms, &metadata, &aliases, &res);
                         let index = usize::try_from(index.unwrap_or(0)).ok();
                         Ok(metadata.lock_recover().get(&name).and_then(|m| {
                             m.get(&key).and_then(|v| index.and_then(|i| v.get(i).cloned()))
@@ -5162,7 +5180,7 @@ impl LuaScriptRuntime {
             globals.set(
                 "GetNumResourceMetadata",
                 lua.create_function(move |_, (res, key): (String, String)| {
-                    let name = resolve_resource_name(&vms.lock_recover(), &aliases, &res);
+                    let name = resolve_metadata_resource_name(&vms, &metadata, &aliases, &res);
                     Ok(metadata
                         .lock_recover()
                         .get(&name)
