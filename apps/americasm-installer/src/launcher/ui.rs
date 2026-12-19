@@ -53,6 +53,11 @@ pub enum Id {
     StoreCategory(americasm_installer::hub::community_store::Category),
     StorePage(u32),
     HostScripts(usize),
+    ManageHost(americasm_installer::server_host::HostedServer),
+    StoreToken,
+    StoreSignIn,
+    StoreSignOut,
+    StoreAction(u64, u64, super::resource_actions::Change),
     StoreRefresh,
     StoreOpen(u64),
     Filter(u8),
@@ -130,6 +135,7 @@ impl Id {
                 | Self::WhitelistDisplayName
                 | Self::WhitelistTextField(_)
                 | Self::BugNoteInput
+                | Self::StoreToken
         )
     }
 }

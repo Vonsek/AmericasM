@@ -3,6 +3,7 @@
 
 mod gfx;
 mod pages;
+mod resource_actions;
 mod ui;
 
 use std::collections::{HashMap, VecDeque};
@@ -485,6 +486,7 @@ pub struct State {
     pub news: NewsFeed,
     news_rx: Option<Receiver<Result<NewsFeed, String>>>,
     pub news_tab: usize,
+    resources: resource_actions::Session,
     pub store_category: Category,
     pub store_page: u32,
     pub hosted: Result<Vec<americasm_installer::server_host::HostedServer>, &'static str>,
@@ -715,6 +717,7 @@ impl State {
             news: load_initial_news(default_news_cache_path().as_deref()),
             news_rx: None,
             news_tab: 0,
+            resources: resource_actions::Session::default(),
             store_category: Category::All,
             store_page: 1,
             hosted: Ok(Vec::new()),
@@ -1260,6 +1263,7 @@ impl State {
         if self.store_rx.is_some() {
             return;
         }
+        self.resources.revision = self.resources.revision.wrapping_add(1);
         self.store_category = category;
         self.store_page = page.clamp(1, 500);
         self.store_catalog = None;
@@ -1283,6 +1287,7 @@ impl State {
     }
 
     fn apply_store(&mut self) {
+        self.apply_resource_job();
         let Some(rx) = &self.store_rx else { return };
         let result = match rx.try_recv() {
             Ok(result) => result,
@@ -1868,6 +1873,9 @@ impl State {
             }
             self.invalidate();
             return;
+        }
+        if self.page == Page::Store {
+            self.resources.disconnect();
         }
         self.page = page;
         if matches!(page, Page::Graphics | Page::Controls | Page::Performance) {
@@ -2517,6 +2525,7 @@ impl State {
 
     fn focused_box(&mut self) -> Option<&mut TextBox> {
         match self.focus {
+            Some(Id::StoreToken) if self.resources.accepts_input() => Some(&mut self.resources.token),
             Some(Id::Search) => Some(&mut self.search),
             Some(Id::DirectInput) => Some(&mut self.direct),
             Some(Id::WhitelistDisplayName) => {
@@ -2535,6 +2544,7 @@ impl State {
 
     fn focused_box_max_len(&self) -> usize {
         match self.focus {
+            Some(Id::StoreToken) => 1024,
             Some(Id::WhitelistDisplayName) => MAX_DISPLAY_NAME_LEN,
             Some(Id::WhitelistTextField(idx)) => self
                 .whitelist
@@ -3153,7 +3163,21 @@ impl State {
             Id::NewsTab(i) => self.news_tab = i,
             Id::StoreCategory(category) => self.load_store(category, 1),
             Id::StorePage(page) => self.load_store(self.store_category, page),
-            Id::StoreRefresh => self.load_store(self.store_category, self.store_page),
+            Id::StoreRefresh => {
+                self.load_store(self.store_category, self.store_page);
+                if self.resources.inventory.is_some() {
+                    self.start_resource_job(americasm_installer::server_host::resources::Job::Refresh);
+                }
+            }
+            Id::ManageHost(host) => self.select_host(host),
+            Id::StoreToken => {}
+            Id::StoreSignIn => {
+                if self.resources.accepts_input() {
+                    self.start_resource_job(americasm_installer::server_host::resources::Job::Refresh);
+                }
+            }
+            Id::StoreSignOut => self.resources.disconnect(),
+            Id::StoreAction(revision, id, change) => self.change_resource(revision, id, change),
             Id::HostScripts(index) => {
                 let current = americasm_installer::server_host::managed_servers();
                 let link = self.hosted.as_ref().ok()
@@ -3461,14 +3485,18 @@ impl State {
         };
         let mono = self.focus == Some(Id::DirectInput);
         let t = pages::input_style(mono);
-        let lead = pages::input_text_left(mono);
+        let masked = self.focus == Some(Id::StoreToken);
+        let lead = if masked { 14.0 } else { pages::input_text_left(mono) };
         let mx = self.mouse.0;
         let Some(mut g) = self.gfx.take() else { return };
         if let Some(tb) = self.focused_box() {
             let local = mx - field.x - lead + tb.scroll;
-            let text = tb.text.clone();
-            let u = g.hit_index(&text, t, local);
-            let ci = tb.char_at_utf16(u);
+            let ci = if masked {
+                let display = resource_actions::mask(tb);
+                display.char_at_utf16(g.hit_index(&display.text, t, local))
+            } else {
+                tb.char_at_utf16(g.hit_index(&tb.text, t, local))
+            };
             tb.caret = ci;
             if !extend {
                 tb.anchor = ci;
@@ -3484,6 +3512,7 @@ impl State {
         let is_search = self.focus == Some(Id::Search);
         let max_len = self.focused_box_max_len();
         let hwnd = self.hwnd;
+        let masked = self.focus == Some(Id::StoreToken);
         let mut copy_text = None;
         let mut changed = false;
         let Some(tb) = self.focused_box() else {
@@ -3498,7 +3527,7 @@ impl State {
             VK_DELETE => changed = tb.delete(ctrl),
             _ if ctrl && vk == u16::from(b'A') => tb.select_all(),
             _ if ctrl && (vk == u16::from(b'C') || vk == u16::from(b'X')) => {
-                if tb.has_selection() {
+                if !masked && tb.has_selection() {
                     copy_text = Some(tb.selected_text());
                     if vk == u16::from(b'X') {
                         changed = tb.backspace(false);
@@ -4070,6 +4099,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     VK_TAB => st.move_focus(GetKeyState(i32::from(VK_SHIFT)) < 0),
                     VK_ESCAPE => st.on_escape(),
                     VK_RETURN => match st.focus.clone() {
+                        Some(Id::StoreToken) => st.click(Id::StoreSignIn),
                         Some(Id::DirectInput) => st.click(Id::Connect),
                         Some(Id::BugNoteInput) => st.click(Id::BugNoteSend),
                         Some(Id::Search) => {}

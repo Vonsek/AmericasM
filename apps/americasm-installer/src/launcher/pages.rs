@@ -4451,6 +4451,8 @@ fn settings(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
 #[path = "host_page.rs"]
 mod host_page;
 use host_page::host_page;
+#[path = "store_controls.rs"]
+mod store_controls;
 
 fn store_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     use americasm_installer::hub::community_store::Category;
@@ -4466,7 +4468,7 @@ fn store_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     y += 46.0;
     y += wrapped(
         g,
-        "Browse scripts, maps and vehicles shared by their authors. Open a listing for source files, instructions and comments. Installation, updates, removal, dependencies, submitting ratings and purchases are unavailable in the launcher.",
+        "Browse scripts, maps and vehicles. Open a listing for the source, instructions and comments.",
         x,
         y,
         w,
@@ -4474,6 +4476,7 @@ fn store_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         TEXT_2,
     ) + 22.0;
 
+    y = store_controls::host_controls(st, g, x, y, w);
     let loading = st.store_rx.is_some();
     let mut bx = x;
     for (category, label) in Category::CHOICES {
@@ -4610,7 +4613,9 @@ fn store_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
                 let (_, summary_height) = g.measure(&item.summary, ts::BODY, inner);
                 let rating = item.rating_average.zip(item.rating_count);
                 let rating_height = if rating.is_some() { 24.0 } else { 0.0 };
-                let r = R::new(x, y, w, 104.0 + summary_height + rating_height);
+                let signed_in = st.resources.inventory.is_some();
+                let controls_height = if signed_in { 50.0 } else { 0.0 };
+                let r = R::new(x, y, w, 104.0 + summary_height + rating_height + controls_height);
                 g.round(r, 8.0, BG_SURFACE);
                 g.round_stroke(r, 8.0, BORDER, 1.0);
                 g.text(
@@ -4654,6 +4659,10 @@ fn store_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
                     ts::BODY,
                     TEXT,
                 );
+                if signed_in {
+                    let controls = R::new(x + 18.0, r.bottom() - 50.0, inner, 36.0);
+                    store_controls::listing_controls(st, g, &item, controls);
+                }
                 y += r.h + 12.0;
             }
         }

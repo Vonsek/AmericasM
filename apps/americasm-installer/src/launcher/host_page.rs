@@ -15,7 +15,7 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     y += 46.0;
     y += wrapped(
         g,
-        "Browse community resources here. To install a script, start your managed server and open its panel in your browser. Sign in there to review the files and confirm installation.",
+        "Start your managed server, then choose Manage to sign in on the Resources page. You can also use its scripts panel in your browser.",
         x,
         y,
         w,
@@ -45,18 +45,22 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     };
     for index in 0..servers {
         let Ok(list) = &st.hosted else { break };
-        let server = &list[index];
+        let server = list[index].clone();
         let path = server.folder.display().to_string();
         let enabled = server.scripts_link().is_some();
-        let label = if enabled {
-            "Local server"
-        } else {
-            "Local panel disabled or unsupported"
-        };
+        let label = server.panel_port().map_or_else(
+            || "Local panel disabled or unsupported".to_owned(),
+            |port| format!("127.0.0.1:{port}"),
+        );
         row_card(g, R::new(x, y, w, 84.0));
         g.text(
-            label,
-            R::new(x + 16.0, y + 10.0, w - 32.0, 24.0),
+            &label,
+            R::new(
+                x + 16.0,
+                y + 10.0,
+                if enabled { w - 344.0 } else { w - 32.0 },
+                24.0,
+            ),
             left(ts::H3),
             WHITE,
         );
@@ -67,7 +71,7 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
             TEXT_2,
         );
         if enabled {
-            button_rtl(
+            let right = button_rtl(
                 st,
                 g,
                 Id::HostScripts(index),
@@ -77,6 +81,17 @@ pub(super) fn host_page(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
                 "Open scripts panel",
                 Some(Icon::Link),
                 BtnKind::Secondary,
+            );
+            button_rtl(
+                st,
+                g,
+                Id::ManageHost(server),
+                right - 8.0,
+                y + 6.0,
+                34.0,
+                "Manage",
+                None,
+                BtnKind::Primary,
             );
         }
         y += 96.0;

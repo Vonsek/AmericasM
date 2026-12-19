@@ -34,7 +34,7 @@ pub struct Inventory {
 }
 
 impl Inventory {
-    fn parse(data: &Value) -> Result<Self, String> {
+    pub fn parse(data: &Value) -> Result<Self, String> {
         let packages = data["packages"].as_object().ok_or(INVALID)?;
         let mut installed = Vec::new();
         for (name, entry) in packages {
