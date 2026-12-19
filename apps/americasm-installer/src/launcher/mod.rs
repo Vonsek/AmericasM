@@ -2,6 +2,7 @@
 //! animated, and painted entirely on the GPU without GDI child controls.
 
 mod gfx;
+mod host;
 mod pages;
 mod resource_actions;
 mod ui;
@@ -106,10 +107,12 @@ const WM_APP_SERVER_INFO: u32 = WM_APP + 47;
 const WM_APP_BUG_REPORTS: u32 = WM_APP + 48;
 const WM_APP_DIRECT_INFO: u32 = WM_APP + 49;
 const WM_APP_STORE: u32 = WM_APP + 50;
+const WM_APP_HOST: u32 = WM_APP + 51;
 
 const TIMER_CARET: usize = 3102;
 const TIMER_TOAST: usize = 3103;
 const TIMER_POLL: usize = 3104;
+const TIMER_HOST: usize = 3105;
 
 /// Default client size in DIPs, and the smallest the window may get.
 const DEFAULT_W: f32 = 1280.0;
@@ -541,6 +544,8 @@ pub struct State {
     pub sort_asc: bool,
     pub search: TextBox,
     pub direct: TextBox,
+    /// The Host page (make and run a server on this PC).
+    pub host: host::HostState,
     pub focus: Option<Id>,
     pub focus_visible: bool,
     pub caret_on: bool,
@@ -777,6 +782,7 @@ impl State {
             sort_asc: false,
             search: TextBox::default(),
             direct: TextBox::new(&direct_initial),
+            host: host::HostState::default(),
             focus: None,
             focus_visible: false,
             caret_on: true,
@@ -1950,6 +1956,15 @@ impl State {
         if page == Page::Servers && !self.refreshing && self.refreshed_once {
             self.refresh_servers();
         }
+        if page == Page::Host {
+            self.host.reload_list();
+            self.host_poll();
+            if !self.hwnd.is_null() {
+                unsafe {
+                    SetTimer(self.hwnd, TIMER_HOST, 2000, None);
+                }
+            }
+        }
         self.invalidate();
     }
 
@@ -2575,6 +2590,11 @@ impl State {
     }
 
     fn focused_box(&mut self) -> Option<&mut TextBox> {
+        if let Some(id) = self.focus.clone()
+            && matches!(id, Id::HostName | Id::HostMaxInput | Id::HostFolderInput)
+        {
+            return self.host_box(&id);
+        }
         match self.focus {
             Some(Id::StoreToken) if self.resources.accepts_input() => Some(&mut self.resources.token),
             Some(Id::Search) => Some(&mut self.search),
@@ -2596,6 +2616,9 @@ impl State {
     fn focused_box_max_len(&self) -> usize {
         match self.focus {
             Some(Id::StoreToken) => 1024,
+            Some(Id::HostName) => 64,
+            Some(Id::HostMaxInput) => 4,
+            Some(Id::HostFolderInput) => 260,
             Some(Id::WhitelistDisplayName) => MAX_DISPLAY_NAME_LEN,
             Some(Id::WhitelistTextField(idx)) => self
                 .whitelist
@@ -3522,6 +3545,44 @@ impl State {
                 self.alert_tracker.cancel_join_confirmation(aid);
                 self.pending_alert_join = None;
             }
+            Id::HostMode(m) => {
+                self.host.mode = Some(if m == 0 {
+                    host::HostMode::Easy
+                } else {
+                    host::HostMode::Advanced
+                });
+                self.host.error = None;
+                if self.host.mode == Some(host::HostMode::Advanced)
+                    && self.host.folder_box.text.is_empty()
+                    && let Some(root) = americasm_installer::server_host::default_servers_root()
+                {
+                    self.host.folder_box =
+                        TextBox::new(&root.join("My Server").display().to_string());
+                }
+            }
+            Id::HostName | Id::HostMaxInput | Id::HostFolderInput => {
+                self.focus = Some(id.clone());
+                self.start_caret();
+            }
+            Id::HostKind(k) => {
+                if let Some(kind) = americasm_installer::server_host::ServerKind::ALL.get(usize::from(k)) {
+                    self.host.kind = *kind;
+                }
+            }
+            Id::HostPlayers(i) => {
+                if let Some(n) = host::PLAYER_CHOICES.get(usize::from(i)) {
+                    self.host.players = *n;
+                }
+            }
+            Id::HostCreate => self.host_create(),
+            Id::HostStart(i) => self.host_start(i),
+            Id::HostStop(i) => self.host_stop(i),
+            Id::HostJoin(i) => self.host_join(i),
+            Id::HostPanel(i) => self.host_panel(i),
+            Id::HostInvite(i) => self.host_invite(i),
+            Id::HostOpenFolder(i) => self.host_open_folder(i),
+            Id::HostEditConfig(i) => self.host_edit_config(i),
+            Id::HostFirewall(i) => self.host_firewall(i),
             Id::ToastClose => {
                 let now = Instant::now();
                 for t in &mut self.toasts {
@@ -3757,6 +3818,16 @@ impl State {
             return;
         }
         if self.anim.busy {
+            // Windows makes WM_TIMER only when no WM_PAINT is waiting, so a nonstop
+            // animation (a spinner) starves every timer. Do the timer work here too:
+            // otherwise a server stays "Starting..." forever (its status poll never
+            // runs) and toasts never close.
+            if !self.toasts.is_empty() {
+                self.tick_toasts();
+            }
+            if self.page == Page::Host {
+                self.host_poll();
+            }
             self.invalidate();
         } else {
             self.last_frame = None;
@@ -3986,6 +4057,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         st.apply_store();
                         st.refresh_servers();
                     }
+                    TIMER_HOST => {
+                        if st.page == Page::Host {
+                            st.host_poll();
+                        } else {
+                            KillTimer(hwnd, TIMER_HOST);
+                        }
+                    }
                     _ => {}
                 }
                 0
@@ -4032,6 +4110,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             WM_APP_CACHE_SCAN => {
                 st.apply_cache_scan();
+                0
+            }
+            WM_APP_HOST => {
+                st.apply_host();
                 0
             }
             WM_MOUSEMOVE => {
@@ -4171,6 +4253,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         Some(Id::StoreToken) => st.click(Id::StoreSignIn),
                         Some(Id::DirectInput) => st.click(Id::Connect),
                         Some(Id::BugNoteInput) => st.click(Id::BugNoteSend),
+                        Some(Id::HostName | Id::HostMaxInput | Id::HostFolderInput) => {
+                            st.click(Id::HostCreate);
+                        }
                         Some(Id::Search) => {}
                         Some(id) if st.focus_visible => st.click(id),
                         _ => {}
@@ -4207,7 +4292,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             WM_DESTROY => {
                 st.cancel_prefetch_workers();
-                for t in [TIMER_CARET, TIMER_TOAST, TIMER_POLL] {
+                for t in [TIMER_CARET, TIMER_TOAST, TIMER_POLL, TIMER_HOST] {
                     KillTimer(hwnd, t);
                 }
                 st.gfx = None;
@@ -4397,6 +4482,7 @@ mod render_tests {
                 (Page::Servers, "servers", (1280.0, 800.0)),
                 (Page::Detail, "detail", (1280.0, 800.0)),
                 (Page::Direct, "direct", (1280.0, 800.0)),
+                (Page::Host, "host", (1280.0, 800.0)),
                 (Page::Settings, "settings", (1280.0, 800.0)),
                 (Page::Graphics, "graphics", (1280.0, 1300.0)),
                 (Page::Controls, "controls", (1280.0, 1000.0)),
@@ -4477,6 +4563,7 @@ mod render_tests {
                 (Page::Servers, "servers"),
                 (Page::Detail, "detail"),
                 (Page::Direct, "direct"),
+                (Page::Host, "host"),
                 (Page::Settings, "settings"),
                 (Page::Graphics, "graphics"),
                 (Page::Controls, "controls"),

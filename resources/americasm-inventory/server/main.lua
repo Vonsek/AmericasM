@@ -955,7 +955,7 @@ local function dropItemToWorld(playerId, rawItemId, rawQty)
             InventoryEscapeJson(itemId),
             qty
         )
-        local okProp, netId = pcall(SpawnWorldProp, "prop_cs_box_clothes", px, py, pz - 0.5, 0.0, {
+        local okProp, netId = pcall(SpawnWorldProp, "prop_am_box_cardboard_01a", px, py, pz - 0.5, 0.0, {
             frozen = true,
             persist = false,
             routing_bucket = bucket,

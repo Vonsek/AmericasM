@@ -3,7 +3,9 @@
 
 use std::time::{Duration, Instant};
 
-use americasm::world_props::{ASK_EVERY, Ask, Asks, MAX_ASKS, dist, handle_good, heading_rows};
+use americasm::world_props::{
+    ASK_EVERY, Ask, Asks, MAX_ASKS, RETRY_AFTER, dist, handle_good, heading_rows,
+};
 
 #[test]
 fn heading_rows_turn_about_z() {
@@ -36,7 +38,7 @@ fn handles_are_good_only_for_their_generation_and_used_slots() {
 }
 
 #[test]
-fn models_are_asked_for_every_two_seconds_until_loaded_then_given_up() {
+fn models_are_asked_for_every_two_seconds_until_loaded_given_up_then_retried() {
     let t0 = Instant::now();
     let mut asks = Asks::default();
     assert_eq!(asks.due(7, t0), Ask::First);
@@ -50,6 +52,16 @@ fn models_are_asked_for_every_two_seconds_until_loaded_then_given_up() {
     assert_eq!(asks.due(7, t), Ask::GiveUp);
     t += ASK_EVERY;
     assert_eq!(asks.due(7, t), Ask::Wait);
+    assert!(asks.timed_out(7, t));
+    // Left alone for a while, then asked for again from the start.
+    let gave_up = t - ASK_EVERY;
+    assert_eq!(
+        asks.due(7, gave_up + RETRY_AFTER - Duration::from_millis(1)),
+        Ask::Wait
+    );
+    t = gave_up + RETRY_AFTER;
+    assert!(!asks.timed_out(7, t));
+    assert_eq!(asks.due(7, t), Ask::First);
     // Loaded: a later need starts over.
     asks.loaded(7);
     assert_eq!(asks.due(7, t), Ask::First);

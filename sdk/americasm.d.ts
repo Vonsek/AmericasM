@@ -364,6 +364,34 @@ interface AmericasmExports_americasm_freeroam_template {
   getWelcomeMessage(): string;
 }
 
+/** Round-based game modes on any server: races, deathmatch and team deathmatch in their own world, with a lobby, countdown, scoreboard, results and a vote for the next round. Players open it with Page Up or /modes. (v1.0.0) */
+interface AmericasmExports_americasm_gamemodes {
+  /** Adds points to a player in a running round (and to their team in a team mode). */
+  AddScore(lobbyId: number, playerId: number, points: number): boolean;
+  /** Ends a running round now and shows the results. */
+  EndRound(lobbyId: number): boolean;
+  /** A copy of a lobby: { id, mode, state, bucket, timeLeft, players = { ids }, scores = { { id, score, kills, deaths, team } }, teamScores = { red, blue } }. */
+  GetLobby(lobbyId: number): Record<string, any> | null;
+  /** The lobby a player is in, if any. */
+  GetPlayerLobby(playerId: number): number | null;
+  /** True while the local player is in a running round. */
+  IsInRound(): boolean;
+  /** Puts a player in the queue for a mode. */
+  JoinMode(playerId: number, modeId: string): [boolean, string | null];
+  /** Takes a player out of their lobby and back to where they were. */
+  LeaveLobby(playerId: number): boolean;
+  /** The registered modes: { id, label, description, minPlayers, maxPlayers }. */
+  ListModes(): Record<string, any>[];
+  /** Opens the game modes menu. */
+  OpenMenu(): boolean;
+  /** Adds a game mode: { id, label, description, minPlayers, maxPlayers, durationSecs, teams, spawns }. Lifecycle arrives as events (gamemodes:roundStarted, gamemodes:playerKilled, gamemodes:roundEnded ...) or as functions in the table (onStart, onKill, onTick, onEnd). */
+  RegisterMode(mode: Record<string, any>): [boolean, string | null];
+  /** Adds a race track as its own mode `race_<id>` in the menu and the vote: { radius?, grid = { {x, y, z, heading} }, checkpoints = { {x, y, z, label?} }, scene? } where `scene` is a published Studio scene whose objects stand in each round's world. Studio calls this on Publish. */
+  RegisterRaceTrack(id: string, label: string, track: Record<string, any>): [boolean, string | null];
+  /** Takes a mode out of the menu and the vote now and closes lobbies waiting for it. A round of it that is on finishes first; then it returns true, "queued". */
+  RemoveMode(modeId: string): [boolean, string | null];
+}
+
 /** Persistent SQLite personal vehicle garages with map blips, 3D markers, [E] lib.target NUI garage menu & SpawnServerVehicle (v2.0.0) */
 interface AmericasmExports_americasm_garage {
   /** Returns locally cached list of the player's garage vehicles. */
@@ -676,6 +704,22 @@ interface AmericasmExports_americasm_spawnmanager {
   setAutoSpawnCallback(cb: (...args: any[]) => any): void;
   /** FiveM spawnmanager compatibility. A dead player is respawned by the server at a configured spawn point (a spawn id string or a table with an id picks one; coordinates from the client are never used). A living player stays where the server placed them. `cb(spawn)` runs and `playerSpawned` fires once the server answers. */
   spawnPlayer(spawn?: number | string | Record<string, any>, cb?: (...args: any[]) => any): void;
+}
+
+/** Build the world in game: place props and vehicles, build race tracks, save scenes on the server and publish them for everyone. Players with the ACE studio.edit open it with /studio. (v1.0.0) */
+interface AmericasmExports_americasm_studio {
+  /** Removes the objects SpawnSceneInWorld put up. */
+  DespawnSceneInWorld(handle: number): boolean;
+  /** A saved scene: { id, name, kind, objects = { {t, m, x, y, z, h} }, grid, checkpoints, published }. */
+  GetScene(id: string): Record<string, any> | null;
+  /** Saved scenes: { id, name, kind, author, objects, published }. */
+  ListScenes(): Record<string, any>[];
+  /** Shows a scene to everyone (and a race in game modes). Survives restarts. */
+  PublishScene(id: string): [boolean, string | null];
+  /** Puts a published scene's objects up in another world (routing bucket > 0), e.g. a race round. Returns a handle and how many objects could not be shown (or nil and why). */
+  SpawnSceneInWorld(id: string, bucket: number): [number | null, number | string];
+  /** Takes a published scene away again. */
+  UnpublishScene(id: string): boolean;
 }
 
 /** Stand-in for ox_target and qb-target: zones (sphere, box, poly), entity, model and global ped/vehicle/object/player options with canInteract, onSelect, events, commands, groups and items, on the americasm-lib Alt-key target menu. Scripts reach it as exports.ox_target and exports['qb-target']. (v1.0.0) */
@@ -1129,6 +1173,7 @@ interface AmericasmExportsTable {
   "americasm-economy": AmericasmExports_americasm_economy;
   "americasm-emotes": AmericasmExports_americasm_emotes;
   "americasm-freeroam-template": AmericasmExports_americasm_freeroam_template;
+  "americasm-gamemodes": AmericasmExports_americasm_gamemodes;
   "americasm-garage": AmericasmExports_americasm_garage;
   "americasm-inventory": AmericasmExports_americasm_inventory;
   "americasm-jobs-starter": AmericasmExports_americasm_jobs_starter;
@@ -1143,6 +1188,7 @@ interface AmericasmExportsTable {
   "americasm-resmon": AmericasmExports_americasm_resmon;
   "americasm-shops": AmericasmExports_americasm_shops;
   "americasm-spawnmanager": AmericasmExports_americasm_spawnmanager;
+  "americasm-studio": AmericasmExports_americasm_studio;
   "americasm-target": AmericasmExports_americasm_target;
   "americasm-tuning": AmericasmExports_americasm_tuning;
   "americasm-vehicles": AmericasmExports_americasm_vehicles;
@@ -2080,6 +2126,12 @@ declare function WebSocketClose(id: number, code?: number, reason?: string): [bo
  * @param account Account name (`'cash'`, `'bank'`, or custom `^[a-z0-9_]{1,24}$`).
  */
 declare function GetPlayerMoney(src: number, account: string): [number | null, string | null];
+
+/**
+ * [server] The weapon hashes on a player's account (bought or given with `GivePlayerWeapon`), sorted; the server's own list, not the client's.
+ * @param src Connected player ID (`1..=65535`).
+ */
+declare function GetPlayerWeapons(src: number): [number[] | null, string | null];
 
 /**
  * [server] Sets a player's balance for `'cash'`, `'bank'`, or a custom account to a non-negative integer and persists off-tick in SQLite WAL.

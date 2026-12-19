@@ -210,6 +210,10 @@ public static class ServerNatives
     /// <param name="playerId">The player; the local player when left out.</param>
     public static List<object?> GetPlayerVehicle(long? playerId = null) => Natives.Invoke("GetPlayerVehicle", playerId);
 
+    /// <summary>The weapon hashes on a player's account (bought or given with `GivePlayerWeapon`), sorted; the server's own list, not the client's.</summary>
+    /// <param name="src">Connected player ID (`1..=65535`).</param>
+    public static List<object?> GetPlayerWeapons(long src) => Natives.Invoke("GetPlayerWeapons", src);
+
     /// <summary>Returns the connected player IDs as an ascending array of strings (use tonumber on each).</summary>
     public static object? GetPlayers() => Natives.Call<object>("GetPlayers");
 

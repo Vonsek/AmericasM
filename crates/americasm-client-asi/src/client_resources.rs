@@ -184,6 +184,7 @@ const RESOURCE_STOP_HOOKS: &[(&str, fn(&str))] = &[
     ("settings tabs", crate::settings_tabs::server_tabs::resource_stopped),
     ("script audio", crate::script_audio::resource_stopped),
     ("native prompts", crate::native_prompts::resource_stopped),
+    ("model requests", crate::model_refs::resource_stopped),
     ("custom radio", crate::custom_radio::resource_stopped),
     ("script cameras", crate::script_cameras::resource_stopped),
     ("palette entries", crate::overlay_d3d12::on_palette_resource_stopped),

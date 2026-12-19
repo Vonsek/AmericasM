@@ -27,7 +27,7 @@ use americasm_script_lua::sandbox::LuaSandboxConfig;
 use americasm_scripting::{
     DbBridge, DbRow, DbValue, EVENT_RPC_REQUEST, EVENT_RPC_RESPONSE, EconomyBridge,
     InMemoryHostApi, LocalPlayerSnapshot, OutboundEvent, ScriptEvent, ScriptHostApi, ScriptRuntime,
-    ScriptSide, ScriptValue, validate_economy_account_name, validate_resource_sql,
+    ScriptSide, ScriptValue, ServerWorldOp, validate_economy_account_name, validate_resource_sql,
 };
 use mlua::chunk::ChunkMode;
 use mlua::{Lua, MultiValue, Value};
@@ -246,9 +246,49 @@ fn sql_to_db_value(v: rusqlite::types::Value) -> DbValue {
 #[derive(Default)]
 struct MockEconomyBridge {
     accounts: Mutex<BTreeMap<(u16, String), i64>>,
+    /// Weapons on each player's account: `Test.setPlayerWeapons`, and the server's
+    /// `GivePlayerWeapon` / `RemovePlayerWeapon` once a tick applies them.
+    weapons: Mutex<BTreeMap<u16, BTreeSet<u32>>>,
+}
+
+impl MockEconomyBridge {
+    fn set_weapons(&self, player_id: PlayerId, hashes: impl IntoIterator<Item = u32>) {
+        self.weapons
+            .lock()
+            .expect("econ lock")
+            .insert(player_id.raw(), hashes.into_iter().collect());
+    }
+
+    fn apply_weapon_op(&self, op: &ServerWorldOp) {
+        let mut map = self.weapons.lock().expect("econ lock");
+        match op {
+            ServerWorldOp::GivePlayerWeapon {
+                target_id,
+                weapon_hash,
+                ..
+            } => {
+                map.entry(target_id.raw()).or_default().insert(*weapon_hash);
+            }
+            ServerWorldOp::RemovePlayerWeapon {
+                target_id,
+                weapon_hash,
+            } => {
+                map.entry(target_id.raw()).or_default().remove(weapon_hash);
+            }
+            _ => {}
+        }
+    }
 }
 
 impl EconomyBridge for MockEconomyBridge {
+    fn get_weapons(&self, player_id: PlayerId) -> Result<Vec<u32>, String> {
+        let map = self.weapons.lock().expect("econ lock");
+        Ok(map
+            .get(&player_id.raw())
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default())
+    }
+
     fn get_money(&self, player_id: PlayerId, account: &str) -> Result<i64, String> {
         let acct = validate_economy_account_name(account)?;
         let map = self.accounts.lock().expect("econ lock");
@@ -319,6 +359,7 @@ impl EconomyBridge for MockEconomyBridge {
 }
 
 struct DualVmState {
+    econ: Arc<MockEconomyBridge>,
     server_rt: LuaScriptRuntime,
     client_rt: LuaScriptRuntime,
     server_host: InMemoryHostApi,
@@ -356,7 +397,7 @@ impl DualVmState {
         };
         let server_rt = LuaScriptRuntime::new(ScriptSide::Server, server_cfg);
         server_rt.set_db_bridge(Some(db));
-        server_rt.set_economy_bridge(Some(econ));
+        server_rt.set_economy_bridge(Some(econ.clone()));
 
         let client_hard_us = if cfg!(debug_assertions) {
             50_000
@@ -384,6 +425,7 @@ impl DualVmState {
         client_rt.sync_local_player_snapshot(snap);
 
         Ok(Self {
+            econ,
             server_rt,
             client_rt,
             server_host,
@@ -443,10 +485,20 @@ impl DualVmState {
         if self.players.contains_key(&self.local_player_id) {
             self.players.insert(self.local_player_id, self.local_pos);
             self.server_host.set_player_snapshot(self.players.clone());
+            // Server GetPlayerCoords reads the roster cache, so a moved player must show there too.
+            self.server_rt.sync_host_cache(
+                self.players.iter().map(|(&pid, &pos)| (pid, pos)).collect(),
+                Vec::new(),
+            );
         }
     }
 
     fn pump_bridges(&mut self) -> Result<(), String> {
+        // 0. Weapon grants and removals land on the mock accounts, like the server's own store.
+        for op in self.server_host.drain_world_ops() {
+            self.econ.apply_weapon_op(&op);
+        }
+
         // 1. Replicate dirty server state bags to client host + fire client bag watchers.
         for (target, key, val, replicated) in self.server_host.drain_dirty_state_bags() {
             if replicated {
@@ -977,6 +1029,38 @@ fn run_lua_test_file(path: &Path, state: Arc<Mutex<DualVmState>>) -> Result<(), 
                         .add_principal(&child, &parent, None)
                         .map_err(mlua::Error::external)?;
                     Ok(true)
+                })
+                .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+    }
+
+    // Test.setPlayerWeapons(id, { hash, ... }) / Test.getPlayerWeapons(id): the account's weapons.
+    {
+        let st_arc = Arc::clone(&state);
+        test_tbl
+            .set(
+                "setPlayerWeapons",
+                lua.create_function(move |_, (id, hashes): (u16, Vec<u32>)| {
+                    st_arc
+                        .lock()
+                        .expect("state lock")
+                        .econ
+                        .set_weapons(PlayerId(id), hashes);
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    {
+        let st_arc = Arc::clone(&state);
+        test_tbl
+            .set(
+                "getPlayerWeapons",
+                lua.create_function(move |_, id: u16| {
+                    let st = st_arc.lock().expect("state lock");
+                    Ok(st.econ.get_weapons(PlayerId(id)).unwrap_or_default())
                 })
                 .map_err(|e| e.to_string())?,
             )

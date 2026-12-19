@@ -286,6 +286,76 @@ local function streamedReady()
     return true
 end
 
+-- Models: RequestModel / HasModelLoaded / SetModelAsNoLongerNeeded go to the game's own
+-- natives with the game's 64-bit model key. A 32-bit GetHashKey result with no known name, or a
+-- model that does not load within MODEL_WAIT_MS, reports loaded, so a script waiting in
+-- `while not HasModelLoaded(m) do Wait(0) end` never hangs (spawning it then fails as before).
+local REQUEST_MODEL, HAS_MODEL_LOADED, MODEL_NOT_NEEDED = 0x9DB903CF05D701C5, 0x622A2E49ED7C4747, 0xD742B065B5269106
+local MODEL_WAIT_MS = 10000
+-- When each model was first asked for. A model that never loads keeps its entry and reports
+-- loaded at once from then on; one entry per distinct missing model, so this stays small.
+local modelAskedAt = {}
+
+local function gameModelKey(model)
+    if model == nil or model == 0 or type(GetModelKey) ~= "function" or type(InvokeNative) ~= "function" then
+        return nil
+    end
+    local name = type(model) == "string" and model or Compat.NameForHash(model)
+    if name == nil then
+        local n = math.tointeger(tonumber(model))
+        -- A 32-bit hash whose name was never seen cannot be turned into a game key.
+        if n == nil or (n >= -0x80000000 and n <= 0xFFFFFFFF) then
+            return nil
+        end
+        return n
+    end
+    local key = math.tointeger(GetModelKey(name))
+    return key ~= 0 and key or nil
+end
+
+local function modelClock()
+    return type(GetGameTimer) == "function" and (tonumber(GetGameTimer()) or 0) or 0
+end
+
+function Compat.RequestModel(model)
+    local key = gameModelKey(model)
+    if key == nil then
+        return
+    end
+    modelAskedAt[key] = modelAskedAt[key] or modelClock()
+    pcall(InvokeNative, REQUEST_MODEL, key)
+end
+
+function Compat.HasModelLoaded(model)
+    local key = gameModelKey(model)
+    if key == nil then
+        return true
+    end
+    -- The boolean reader looks at the low byte only, as the game's boolean return does.
+    local read = type(InvokeNativeBool) == "function" and InvokeNativeBool or InvokeNative
+    local ok, loaded = pcall(read, HAS_MODEL_LOADED, key)
+    if ok and (loaded == true or (type(loaded) == "number" and loaded & 0xFF ~= 0)) then
+        modelAskedAt[key] = nil
+        return true
+    end
+    local asked = modelAskedAt[key]
+    if asked == nil then
+        -- Never asked for: ask now, as scripts that only poll expect it to stream in.
+        Compat.RequestModel(model)
+        return false
+    end
+    return modelClock() - asked >= MODEL_WAIT_MS
+end
+
+function Compat.SetModelAsNoLongerNeeded(model)
+    local key = gameModelKey(model)
+    if key == nil then
+        return
+    end
+    modelAskedAt[key] = nil
+    pcall(InvokeNative, MODEL_NOT_NEEDED, key)
+end
+
 --- Invokes a server RPC callback asynchronously via `lib.callback.trigger` or native `TriggerServerCallback`.
 function Compat.Callback.trigger(name, cb, ...)
     if type(name) ~= "string" or name == "" or type(cb) ~= "function" then
@@ -1378,9 +1448,9 @@ Compat._registerSideInstaller(function(installIfMissing)
         { "RemoveAnimDict", streamedNoop },
         { "HasAnimDictLoaded", streamedReady },
         { "DoesAnimDictExist", streamedReady },
-        { "RequestModel", streamedNoop },
-        { "SetModelAsNoLongerNeeded", streamedNoop },
-        { "HasModelLoaded", streamedReady },
+        { "RequestModel", Compat.RequestModel },
+        { "SetModelAsNoLongerNeeded", Compat.SetModelAsNoLongerNeeded },
+        { "HasModelLoaded", Compat.HasModelLoaded },
         { "IsModelInCdimage", streamedReady },
         { "IsModelValid", streamedReady },
         { "GetDisplayNameFromVehicleModel", Compat.GetDisplayNameFromVehicleModel },

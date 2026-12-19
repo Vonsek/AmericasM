@@ -596,6 +596,12 @@ declare function WebSocketClose(this: void, id: number, code?: number, reason?: 
 declare function GetPlayerMoney(this: void, src: number, account: string): LuaMultiReturn<[number | undefined, string | undefined]>;
 
 /**
+ * The weapon hashes on a player's account (bought or given with `GivePlayerWeapon`), sorted; the server's own list, not the client's.
+ * @param src - Connected player ID (`1..=65535`).
+ */
+declare function GetPlayerWeapons(this: void, src: number): LuaMultiReturn<[number[] | undefined, string | undefined]>;
+
+/**
  * Sets a player's balance for `'cash'`, `'bank'`, or a custom account to a non-negative integer and persists off-tick in SQLite WAL.
  * @param src - Connected player ID (`1..=65535`).
  * @param account - Account name (`'cash'`, `'bank'`, or custom `^[a-z0-9_]{1,24}$`).

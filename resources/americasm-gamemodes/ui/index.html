@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Game modes</title>
+  <link rel="stylesheet" href="https://americasm-nui.local/americasm-gamemodes/ui/style.css">
+</head>
+<body>
+  <!-- Page Up menu: pick a mode -->
+  <div id="menu" class="backdrop hidden" role="dialog" aria-modal="true" aria-label="Game modes">
+    <section class="panel menu">
+      <header>
+        <h1>Game modes</h1>
+        <p class="muted">Pick a mode. You play in your own world and come back here when you leave.</p>
+      </header>
+      <div id="mode-list" class="mode-list"></div>
+      <footer>
+        <button id="leave-btn" class="btn ghost hidden" type="button">Leave game</button>
+        <span class="spacer"></span>
+        <span class="hint"><span class="keycap">Esc</span> close</span>
+      </footer>
+    </section>
+  </div>
+
+  <!-- Round HUD: top of the screen while in a lobby -->
+  <div id="hud" class="hud hidden">
+    <div class="hud-top">
+      <span id="hud-mode" class="hud-mode"></span>
+      <span id="hud-state" class="hud-state"></span>
+      <span id="hud-timer" class="hud-timer"></span>
+    </div>
+    <div id="hud-goal" class="hud-goal"></div>
+    <div id="hud-teams" class="hud-teams hidden"></div>
+    <div id="hud-cp" class="hud-cp hidden"></div>
+    <ol id="hud-board" class="hud-board"></ol>
+  </div>
+
+  <!-- Results and the vote -->
+  <div id="results" class="backdrop soft hidden" role="dialog" aria-label="Results">
+    <section class="panel results">
+      <header>
+        <h1 id="results-title">Results</h1>
+        <p id="results-sub" class="muted"></p>
+      </header>
+      <table class="table">
+        <thead><tr><th>#</th><th>Player</th><th id="results-col">Score</th><th>K</th><th>D</th></tr></thead>
+        <tbody id="results-rows"></tbody>
+      </table>
+      <div id="vote" class="vote hidden">
+        <h2>Vote for the next round <span id="vote-timer" class="muted"></span></h2>
+        <div id="vote-options" class="vote-options"></div>
+      </div>
+    </section>
+  </div>
+
+  <script src="https://americasm-nui.local/americasm-lib/ui/theme.js"></script>
+  <script src="https://americasm-nui.local/americasm-gamemodes/ui/app.js"></script>
+</body>
+</html>

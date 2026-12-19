@@ -4987,9 +4987,8 @@ disabled_resources = ["americasm-economy"]
             "Disabled Asset HTTP card must not falsely advertise TCP port:\n{disabled_card}"
         );
         assert!(
-            crate::admin_http::BUILTIN_SETUP_HTML.contains(
-                "Public Hosting: Open UDP 30120 (gameplay) + TCP 30122 (resource assets)"
-            ),
+            crate::admin_http::BUILTIN_SETUP_HTML
+                .contains("open UDP 30120 and TCP 30122 on your router"),
             "/setup Web Setup Wizard must include port-forwarding hint"
         );
         assert!(

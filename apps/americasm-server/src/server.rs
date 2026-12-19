@@ -1115,6 +1115,21 @@ impl ServerEconomyBridge {
 }
 
 impl EconomyBridge for ServerEconomyBridge {
+    fn get_weapons(&self, player_id: PlayerId) -> Result<Vec<u32>, String> {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let cta = st
+            .player_to_cta
+            .get(&player_id)
+            .ok_or_else(|| format!("player #{player_id} is not connected"))?;
+        let mut weapons: Vec<u32> = st
+            .store
+            .get(cta)
+            .map(|acc| acc.weapons.iter().copied().collect())
+            .unwrap_or_default();
+        weapons.sort_unstable();
+        Ok(weapons)
+    }
+
     fn get_money(&self, player_id: PlayerId, account: &str) -> Result<i64, String> {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let cta = st
@@ -3584,6 +3599,8 @@ pub struct Server {
     clip_written_tx: mpsc::Sender<String>,
     clip_written_rx: mpsc::Receiver<String>,
     last_backup_path: Option<String>,
+    /// The last "can players reach me?" test (panel Health card).
+    reach_check: Arc<Mutex<ReachCheck>>,
 
     // AmericasM 2.0 integrated feature managers (F02, F06, F08, F09, F10, F11, F13, F16, F18, F20).
     whitelist_apps: Arc<Mutex<crate::whitelist_apps::WhitelistAppStore>>,
@@ -4682,6 +4699,7 @@ impl Server {
             clip_written_tx,
             clip_written_rx,
             last_backup_path: None,
+            reach_check: Arc::default(),
             whitelist_apps,
             server_rules,
             resource_configs,
@@ -4919,6 +4937,15 @@ impl Server {
     /// Returns the bound address of the built-in localhost Web Admin Panel + `/setup` wizard, if enabled.
     pub fn web_panel_addr(&self) -> Option<SocketAddr> {
         self.web_panel.as_ref().map(AdminHttpServer::local_addr)
+    }
+
+    /// A one-click panel link with a fresh one-time code (`http://127.0.0.1:PORT/?code=...`).
+    /// `None` when the panel is off or not on loopback.
+    pub fn issue_panel_login_link(&mut self) -> Option<String> {
+        let panel = self.web_panel.as_mut()?;
+        let addr = panel.local_addr();
+        let code = panel.issue_panel_login_code(Instant::now())?;
+        Some(format!("http://{addr}/?code={code}"))
     }
 
     pub fn economy(&self) -> &EconomyStore {
@@ -7290,14 +7317,46 @@ impl Server {
                         ))
                     })
                     .collect();
+                let start_list =
+                    crate::recipes::startup_list(self.config.config_path.as_deref());
+                let details: Vec<String> = self
+                    .resource_mgr
+                    .catalog()
+                    .discovered()
+                    .iter()
+                    .map(|(k, b)| {
+                        let meta = &b.manifest.resource;
+                        let fivem = b.root_dir.join("fxmanifest.lua").is_file()
+                            || b.root_dir.join("__resource.lua").is_file();
+                        let deps: Vec<String> = meta
+                            .dependencies
+                            .iter()
+                            .map(|d| format!(r#""{}""#, escape_json_str(&d.name)))
+                            .collect();
+                        let in_list = start_list
+                            .as_ref()
+                            .map_or("null", |l| if l.iter().any(|r| r == k) { "true" } else { "false" });
+                        format!(
+                            r#"{{"name":"{}","description":"{}","author":"{}","version":"{}","running":{},"start_list":{in_list},"dependencies":[{}],"group":"{}","from_fivem":{fivem}}}"#,
+                            escape_json_str(k),
+                            escape_json_str(&meta.description),
+                            escape_json_str(&meta.author),
+                            escape_json_str(&meta.version),
+                            running_names.contains(k),
+                            deps.join(","),
+                            crate::recipes::resource_group(k, fivem),
+                        )
+                    })
+                    .collect();
                 (
                     200,
                     format!(
-                        r#"{{"running":[{}],"discovered":[{}],"metrics":[{}],"packages":{}}}"#,
+                        r#"{{"running":[{}],"discovered":[{}],"metrics":[{}],"packages":{},"details":[{}]}}"#,
                         running.join(","),
                         discovered.join(","),
                         metrics.join(","),
                         serde_json::Value::Object(packages),
+                        details.join(","),
                     ),
                 )
             }
@@ -7364,6 +7423,80 @@ impl Server {
                 self.log_buffer
                     .to_json_page(since, before, limit, &level, &target),
             ),
+            AdminApiRequest::SetResourceStartup {
+                resource,
+                enabled,
+                force,
+            } => {
+                let deps_of: std::collections::BTreeMap<String, Vec<String>> = self
+                    .resource_mgr
+                    .catalog()
+                    .discovered()
+                    .iter()
+                    .map(|(k, b)| {
+                        (
+                            k.clone(),
+                            b.manifest
+                                .resource
+                                .dependencies
+                                .iter()
+                                .map(|d| d.name.clone())
+                                .collect(),
+                        )
+                    })
+                    .collect();
+                if enabled && !deps_of.contains_key(&resource) {
+                    return (
+                        404,
+                        r#"{"ok":false,"error":"That resource isn't in the resources folder"}"#
+                            .to_owned(),
+                    );
+                }
+                let out = crate::recipes::set_startup_enabled(
+                    self.config.config_path.as_deref(),
+                    &resource,
+                    enabled,
+                    force,
+                    &deps_of,
+                );
+                if out.0 == 200 {
+                    self.audit_log.record(
+                        "admin_http",
+                        "resource_startup",
+                        &resource,
+                        format!("enabled={enabled}"),
+                    );
+                }
+                out
+            }
+            AdminApiRequest::GetRawConfig => {
+                crate::recipes::raw_config_get(self.config.config_path.as_deref())
+            }
+            AdminApiRequest::SetRawConfig { text } => {
+                let out =
+                    crate::recipes::raw_config_set(self.config.config_path.as_deref(), &text);
+                self.audit_log.record(
+                    "admin_http",
+                    "config_raw_edit",
+                    "config",
+                    format!("status={} bytes={}", out.0, text.len()),
+                );
+                out
+            }
+            AdminApiRequest::Health => (200, self.health_json()),
+            AdminApiRequest::HealthReach => self.start_reach_test(),
+            AdminApiRequest::Problems => (
+                200,
+                crate::friendly_errors::problems_json(
+                    &self
+                        .log_buffer
+                        .tail_since(0, 2000)
+                        .1
+                        .iter()
+                        .map(|e| (e.level.as_str(), e.message.as_str(), e.unix_secs))
+                        .collect::<Vec<_>>(),
+                ),
+            ),
             AdminApiRequest::StageStarter(mode) => {
                 crate::config::stage_starter(self.config.config_path.as_deref(), mode)
             }
@@ -7385,8 +7518,9 @@ impl Server {
             AdminApiRequest::GetSetup => (
                 200,
                 format!(
-                    r#"{{"name":"{}","preset":"{}","max_players":{},"visibility":"{}","bind":"{}","onesync_population_mode":"{}","web_panel_bind":"{}","hot_reload":{}}}"#,
+                    r#"{{"name":"{}","description":"{}","preset":"{}","max_players":{},"visibility":"{}","bind":"{}","onesync_population_mode":"{}","web_panel_bind":"{}","hot_reload":{}}}"#,
                     escape_json_str(&self.config.name),
+                    escape_json_str(self.config.description.as_deref().unwrap_or("")),
                     self.config.preset,
                     self.config.max_players,
                     self.config.visibility,
@@ -7404,11 +7538,15 @@ impl Server {
                     || patch
                         .bind
                         .as_deref()
+                        .is_some_and(|v| !is_setup_toml_string_safe(v))
+                    || patch
+                        .description
+                        .as_deref()
                         .is_some_and(|v| !is_setup_toml_string_safe(v)) =>
             {
                 (
                     400,
-                    r#"{"ok":false,"error":"name and bind must not contain quotes, backslashes or control characters"}"#
+                    r#"{"ok":false,"error":"name, description and bind must not contain quotes, backslashes or control characters"}"#
                         .to_owned(),
                 )
             }
@@ -7424,6 +7562,15 @@ impl Server {
                 {
                     toml_updates.push(("server", &["name"][..], format!("\"{name}\"")));
                     self.config.name = name;
+                }
+                if let Some(desc) = patch.description {
+                    let clean = americasm_proto::browser::sanitize_server_description(&desc);
+                    toml_updates.push((
+                        "server",
+                        &["description", "sv_description"][..],
+                        format!("\"{}\"", clean.as_deref().unwrap_or("")),
+                    ));
+                    self.config.description = clean;
                 }
                 if let Some(preset_str) = patch.preset
                     && let Ok(p) = preset_str.parse::<WorldPreset>()
@@ -9361,6 +9508,131 @@ impl Server {
         };
         self.last_heartbeat_v2 = Some(hb.clone());
         Ok(hb)
+    }
+
+    /// The panel's Health card (see `health.rs`).
+    fn health_json(&self) -> String {
+        use crate::health::{HealthInputs, Listing, Reach};
+        let s = self.stats();
+        let catalog = self.resource_mgr.catalog();
+        let wanted = if crate::server_cfg::is_cfg_path(
+            self.config.config_path.as_deref().unwrap_or(std::path::Path::new("server.cfg")),
+        ) {
+            &self.config.ensured_resources
+        } else {
+            &self.config.enabled_resources
+        };
+        let not_running: Vec<(String, bool)> = wanted
+            .iter()
+            .filter(|r| !catalog.running().contains_key(r.as_str()))
+            .map(|r| (r.clone(), catalog.discovered().contains_key(r.as_str())))
+            .collect();
+        let port_of = |bind: &str| bind.rsplit(':').next().and_then(|p| p.parse::<u16>().ok());
+        let listing = if self.config.masterlist_url.is_none() {
+            Listing::Private
+        } else if let Some(at) = self.masterlist_last_accepted {
+            Listing::Accepted {
+                secs_ago: at.elapsed().as_secs(),
+            }
+        } else if let Some(err) = &self.masterlist_last_error {
+            Listing::Refused(err.clone())
+        } else {
+            Listing::Waiting
+        };
+        let reach = match self.reach_check.lock() {
+            Ok(r) if r.testing => Reach::Testing,
+            Ok(r) => match (&r.result, r.at) {
+                (Some(Ok((ip, game, assets))), Some(at)) => Reach::Done {
+                    ip: ip.clone(),
+                    game: *game,
+                    assets: *assets,
+                    secs_ago: at.elapsed().as_secs(),
+                },
+                (Some(Err(e)), _) => Reach::Failed(e.clone()),
+                _ => Reach::NotTested,
+            },
+            Err(_) => Reach::NotTested,
+        };
+        let newest_backup = std::fs::read_dir(&self.config.backup_dir).ok().and_then(|dir| {
+            dir.filter_map(Result::ok)
+                .filter_map(|e| {
+                    let age = e.metadata().ok()?.modified().ok()?.elapsed().ok()?.as_secs();
+                    Some((e.file_name().to_string_lossy().into_owned(), age))
+                })
+                .min_by_key(|(_, age)| *age)
+        });
+        let inputs = HealthInputs {
+            uptime_secs: s.uptime_secs,
+            players: u32::try_from(s.real_players).unwrap_or(u32::MAX),
+            max_players: u32::from(s.max_players),
+            not_running,
+            running: catalog.running().len(),
+            game_port: port_of(&self.config.bind).unwrap_or(30120),
+            assets_port: self.config.asset_http_bind.as_deref().and_then(port_of),
+            listing,
+            reach,
+            database: self.db.is_some(),
+            newest_backup,
+        };
+        crate::health::to_json(&crate::health::lines(&inputs))
+    }
+
+    /// Asks the server list to test this server's own public address (on a worker thread).
+    fn start_reach_test(&mut self) -> (u16, String) {
+        let url = self
+            .config
+            .masterlist_url
+            .clone()
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| crate::config::DEFAULT_PUBLIC_MASTERLIST_URL.to_owned());
+        let port_of = |bind: &str| bind.rsplit(':').next().and_then(|p| p.parse::<u16>().ok());
+        let game = port_of(&self.config.bind).unwrap_or(30120);
+        let assets = self.config.asset_http_bind.as_deref().and_then(port_of);
+        {
+            let Ok(mut r) = self.reach_check.lock() else {
+                return (500, r#"{"ok":false,"error":"busy"}"#.to_owned());
+            };
+            if r.testing {
+                return (202, r#"{"ok":true,"testing":true}"#.to_owned());
+            }
+            r.testing = true;
+        }
+        let check = Arc::clone(&self.reach_check);
+        let path = match assets {
+            Some(a) => format!("/v1/reach?game={game}&assets={a}"),
+            None => format!("/v1/reach?game={game}"),
+        };
+        let endpoint = self.config.bind.clone();
+        let spawned = thread::Builder::new()
+            .name("americasm-reach-test".to_owned())
+            .spawn(move || {
+                let result = match post_masterlist_json(&url, &path, "", &endpoint) {
+                    Ok(resp) if resp.status == 200 => crate::health::parse_reach_answer(&resp.body)
+                        .ok_or_else(|| "unexpected answer".to_owned()),
+                    Ok(resp) if resp.status == 429 => {
+                        Err("tested a moment ago; wait 15 seconds".to_owned())
+                    }
+                    Ok(resp) if resp.status == 404 => {
+                        Err("this server list can't test yet".to_owned())
+                    }
+                    Ok(resp) => Err(resp
+                        .error_code()
+                        .unwrap_or_else(|| format!("HTTP {}", resp.status))),
+                    Err(e) => Err(e.to_string()),
+                };
+                if let Ok(mut r) = check.lock() {
+                    r.testing = false;
+                    r.at = Some(Instant::now());
+                    r.result = Some(result);
+                }
+            });
+        if spawned.is_err() {
+            if let Ok(mut r) = self.reach_check.lock() {
+                r.testing = false;
+            }
+            return (500, r#"{"ok":false,"error":"could not start the test"}"#.to_owned());
+        }
+        (202, r#"{"ok":true,"testing":true}"#.to_owned())
     }
 
     /// When the masterlist last accepted a heartbeat (2xx answer), if ever.
@@ -23493,6 +23765,15 @@ enum MasterlistOutcome {
 /// Spawns a single bounded background worker that delivers signed heartbeats and server-info
 /// reports to `masterlist_url` without ever blocking the UDP server tick loop. Exits
 /// automatically when `Server` drops.
+/// The last "can players reach me?" test: running now, when it finished and what it found
+/// (public address, game port reachable, downloads port reachable).
+#[derive(Default)]
+struct ReachCheck {
+    testing: bool,
+    at: Option<Instant>,
+    result: Option<Result<(String, bool, Option<bool>), String>>,
+}
+
 fn spawn_heartbeat_worker(
     base_url: String,
 ) -> (SyncSender<MasterlistJob>, mpsc::Receiver<MasterlistOutcome>) {

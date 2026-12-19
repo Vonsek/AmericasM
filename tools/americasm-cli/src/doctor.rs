@@ -227,10 +227,30 @@ impl std::fmt::Display for DoctorCheck {
         let detail = one_line(&self.detail);
         match &self.fix {
             Some(fix) if !fix.trim().is_empty() => {
-                write!(f, "{tag} {}: {detail} -- Fix: {}", self.name, one_line(fix))
+                write!(f, "{tag} {}: {detail} -- Fix: {}", self.name, one_line(fix))?;
             }
-            _ => write!(f, "{tag} {}: {detail}", self.name),
+            _ => write!(f, "{tag} {}: {detail}", self.name)?,
         }
+        if let Some(code) = self.code() {
+            write!(
+                f,
+                " [{}: {}]",
+                code.code,
+                crate::friendly_errors::doc_url(code.code)
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl DoctorCheck {
+    /// The server error code (`AM-101` ...) for a failed or warning check, when it is a known
+    /// problem. The same codes appear in the server window and the control panel.
+    pub fn code(&self) -> Option<&'static crate::friendly_errors::FriendlyError> {
+        if self.status == CheckStatus::Ok {
+            return None;
+        }
+        crate::friendly_errors::classify(&self.detail)
     }
 }
 
@@ -254,8 +274,11 @@ pub fn checks_to_json(checks: &[DoctorCheck]) -> String {
                 .fix
                 .as_ref()
                 .map_or("null".to_owned(), |f| format!("\"{}\"", esc(f)));
+            let code = c
+                .code()
+                .map_or("null".to_owned(), |e| format!("\"{}\"", e.code));
             format!(
-                "{{\"status\":\"{status}\",\"name\":\"{}\",\"detail\":\"{}\",\"fix\":{fix}}}",
+                "{{\"status\":\"{status}\",\"name\":\"{}\",\"detail\":\"{}\",\"fix\":{fix},\"code\":{code}}}",
                 esc(&c.name),
                 esc(&c.detail)
             )
@@ -353,13 +376,17 @@ fn parse_server_toml_lite(text: &str) -> Result<ParsedServerConfig, String> {
         }
         if let Some(rest) = cleaned.strip_prefix('[') {
             let Some(header) = rest.strip_suffix(']') else {
-                return Err(format!("line {line_no}: malformed section header '{cleaned}'"));
+                return Err(format!(
+                    "line {line_no}: malformed section header '{cleaned}'"
+                ));
             };
             section = header.trim().to_ascii_lowercase();
             continue;
         }
         let Some((k, v)) = cleaned.split_once('=') else {
-            return Err(format!("line {line_no}: expected 'key = value' near '{cleaned}'"));
+            return Err(format!(
+                "line {line_no}: expected 'key = value' near '{cleaned}'"
+            ));
         };
         let key = k.trim().to_ascii_lowercase();
         let val = v.trim();
@@ -672,7 +699,10 @@ pub fn run_server_doctor(server_dir: &Path) -> Vec<DoctorCheck> {
                         status: CheckStatus::Fail,
                         name: "config".to_owned(),
                         detail: format!("invalid server.toml ({err})"),
-                        fix: Some(format!("Fix the syntax error in '{}'.", toml_path.display())),
+                        fix: Some(format!(
+                            "Fix the syntax error in '{}'.",
+                            toml_path.display()
+                        )),
                     });
                 }
             },
@@ -704,6 +734,10 @@ pub fn run_server_doctor(server_dir: &Path) -> Vec<DoctorCheck> {
         });
     }
 
+    // A server already running in this folder answers on its control panel port: its own
+    // checks (players, server list, port test, backups) join the report.
+    let live = live_health(server_dir);
+
     // 1. UDP port free check
     let bind_addr = parsed
         .bind
@@ -717,6 +751,14 @@ pub fn run_server_doctor(server_dir: &Path) -> Vec<DoctorCheck> {
                 status: CheckStatus::Ok,
                 name: "udp-port".to_owned(),
                 detail: format!("UDP port {udp_port} ({bind_addr}) is free"),
+                fix: None,
+            });
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && live.is_some() => {
+            checks.push(DoctorCheck {
+                status: CheckStatus::Ok,
+                name: "udp-port".to_owned(),
+                detail: format!("UDP port {udp_port} is used by your running server ({err})"),
                 fix: None,
             });
         }
@@ -741,10 +783,7 @@ pub fn run_server_doctor(server_dir: &Path) -> Vec<DoctorCheck> {
     }
 
     // 2. Resources folder present check
-    let explicit_empty_resources = parsed
-        .enabled_resources
-        .as_ref()
-        .is_some_and(Vec::is_empty);
+    let explicit_empty_resources = parsed.enabled_resources.as_ref().is_some_and(Vec::is_empty);
     let res_root = match parsed.resources_dir.as_deref() {
         Some(rel) => {
             let p = Path::new(rel);
@@ -792,7 +831,9 @@ pub fn run_server_doctor(server_dir: &Path) -> Vec<DoctorCheck> {
                 status: CheckStatus::Fail,
                 name: "resources".to_owned(),
                 detail: "cannot validate resources because resources folder is missing".to_owned(),
-                fix: Some("Add the 'resources/' folder and re-run 'americasm-cli doctor'.".to_owned()),
+                fix: Some(
+                    "Add the 'resources/' folder and re-run 'americasm-cli doctor'.".to_owned(),
+                ),
             });
         }
     } else {
@@ -926,5 +967,201 @@ pub fn run_server_doctor(server_dir: &Path) -> Vec<DoctorCheck> {
     };
     checks.push(firewall_check(udp_port, asset_port, cfg!(windows)));
 
+    // 6. What the running server says about itself
+    match live {
+        Some(body) => checks.extend(health_checks(&body)),
+        None => checks.push(DoctorCheck {
+            status: CheckStatus::Ok,
+            name: "running-server".to_owned(),
+            detail: "no server is running in this folder; start it for the live checks (server list, can players reach you, backups)".to_owned(),
+            fix: None,
+        }),
+    }
+
     checks
+}
+
+/// The control panel address of the server in `server_dir` (`web_panel_bind`, default
+/// `127.0.0.1:40120`), only when it is on this PC.
+fn panel_addr(server_dir: &Path) -> Option<std::net::SocketAddr> {
+    let (text, toml) = match fs::read_to_string(server_dir.join("server.toml")) {
+        Ok(t) => (t, true),
+        Err(_) => (
+            fs::read_to_string(server_dir.join("server.cfg")).ok()?,
+            false,
+        ),
+    };
+    let mut port = 40120u16;
+    for line in text.lines() {
+        let line = line.trim();
+        let (key, value) = if toml {
+            match line.split_once('=') {
+                Some((k, v)) => (k.trim(), v),
+                None => continue,
+            }
+        } else {
+            let line = line.strip_prefix("set ").unwrap_or(line);
+            match line.split_once(char::is_whitespace) {
+                Some((k, v)) => (k.trim(), v),
+                None => continue,
+            }
+        };
+        if key != "web_panel_bind" {
+            continue;
+        }
+        let value = value
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"');
+        if value.is_empty() || value.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        port = value.rsplit(':').next()?.parse().ok()?;
+    }
+    Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+}
+
+/// `GET /v1/health` from the server running in `server_dir`, as the holder of its
+/// `admin_token.txt`. `None` when no server answers.
+fn live_health(server_dir: &Path) -> Option<String> {
+    use std::io::{Read as _, Write as _};
+    let addr = panel_addr(server_dir)?;
+    let token = fs::read_to_string(server_dir.join("admin_token.txt")).ok()?;
+    let mut stream =
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(400)).ok()?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_millis(2000)))
+        .ok()?;
+    write!(
+        stream,
+        "GET /v1/health HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        token.trim()
+    )
+    .ok()?;
+    let mut buf = Vec::new();
+    stream.take(256 * 1024).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let code: u16 = text.split_whitespace().nth(1)?.parse().ok()?;
+    let body = text.split_once("\r\n\r\n")?.1;
+    (code == 200 && body.contains("\"lines\"")).then(|| body.to_owned())
+}
+
+/// The JSON string that starts at `s[0] == '"'`: its text and the bytes it took.
+fn json_string(s: &str) -> Option<(String, usize)> {
+    let mut out = String::new();
+    let mut chars = s.char_indices();
+    if chars.next()?.1 != '"' {
+        return None;
+    }
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => return Some((out, i + 1)),
+            '\\' => match chars.next()?.1 {
+                'n' | 'r' | 't' => out.push(' '),
+                'u' => {
+                    let hex: String = (0..4)
+                        .filter_map(|_| chars.next().map(|(_, h)| h))
+                        .collect();
+                    out.push(
+                        u32::from_str_radix(&hex, 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .unwrap_or('?'),
+                    );
+                }
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+/// The value of `"key":` in one flat JSON object: a string, or `None` for null/missing.
+fn json_field(obj: &str, key: &str) -> Option<String> {
+    let at = obj.find(&format!("\"{key}\":"))? + key.len() + 3;
+    json_string(obj[at..].trim_start()).map(|(v, _)| v)
+}
+
+/// Turns the server's health answer into doctor lines (`live:<key>`).
+fn health_checks(body: &str) -> Vec<DoctorCheck> {
+    let mut out = Vec::new();
+    let Some(start) = body.find("\"lines\":[") else {
+        return out;
+    };
+    let mut rest = &body[start + 9..];
+    while let Some(open) = rest.find('{') {
+        // Walk to the matching '}' skipping strings (titles can hold braces).
+        let obj_start = open;
+        let mut i = open + 1;
+        let bytes = rest.as_bytes();
+        while i < bytes.len() && bytes[i] != b'}' {
+            if bytes[i] == b'"' {
+                match json_string(&rest[i..]) {
+                    Some((_, used)) => i += used,
+                    None => return out,
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let obj = &rest[obj_start..=i];
+        let status = match json_field(obj, "level").as_deref() {
+            Some("ok") => CheckStatus::Ok,
+            Some("bad") => CheckStatus::Fail,
+            _ => CheckStatus::Warn,
+        };
+        out.push(DoctorCheck {
+            status,
+            name: format!("live:{}", json_field(obj, "key").unwrap_or_default()),
+            detail: json_field(obj, "title").unwrap_or_default(),
+            fix: json_field(obj, "fix"),
+        });
+        rest = &rest[i + 1..];
+    }
+    out
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    #[test]
+    fn health_answer_becomes_doctor_lines() {
+        let body = r#"{"overall":"bad","lines":[{"key":"players","level":"ok","title":"3 of 64 players {busy}","fix":null},{"key":"listing","level":"bad","title":"The server list said \"rejected\"","fix":"Check the key \u00e9"},{"key":"reach","level":"unknown","title":"Not tested yet","fix":"Press Test"}]}"#;
+        let lines = health_checks(body);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].status, CheckStatus::Ok);
+        assert_eq!(lines[0].name, "live:players");
+        assert_eq!(lines[0].detail, "3 of 64 players {busy}");
+        assert_eq!(lines[0].fix, None);
+        assert_eq!(lines[1].status, CheckStatus::Fail);
+        assert_eq!(lines[1].detail, "The server list said \"rejected\"");
+        assert_eq!(lines[1].fix.as_deref(), Some("Check the key \u{e9}"));
+        assert_eq!(lines[2].status, CheckStatus::Warn);
+    }
+
+    #[test]
+    fn panel_address_comes_from_the_config() {
+        let dir = std::env::temp_dir().join(format!("am-doctor-panel-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("server.cfg"),
+            "sv_hostname \"x\"\nset web_panel_bind \"127.0.0.1:40200\"\n",
+        )
+        .unwrap();
+        assert_eq!(panel_addr(&dir).unwrap().port(), 40200);
+        fs::write(dir.join("server.cfg"), "web_panel_bind off\n").unwrap();
+        assert!(panel_addr(&dir).is_none());
+        fs::write(dir.join("server.cfg"), "sv_hostname \"x\"\n").unwrap();
+        assert_eq!(panel_addr(&dir).unwrap().port(), 40120);
+        // No server answers there: the doctor says so instead of failing.
+        assert!(live_health(&dir).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
