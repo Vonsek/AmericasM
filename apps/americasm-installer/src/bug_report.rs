@@ -454,7 +454,115 @@ const IDENTITY_KEYS: [&str; 23] = [
     "target",
 ];
 
-/// Word-level pass: `key=value` identity values, long hex ids, long digit ids, e-mails.
+/// Non-PII hash/build keys whose 32+ hex digests must survive redaction.
+const SAFE_HASH_KEYS: [&str; 9] = [
+    "script_prog_hash",
+    "prog_hash",
+    "vm_prog_hash",
+    "script_hash",
+    "program_hash",
+    "bytecode_hash",
+    "code_hash",
+    "sha",
+    "title_build",
+];
+
+/// Non-PII VM/crash attribution keys whose offsets/codes/classifications must survive redaction.
+const SAFE_DIAG_KEYS: [&str; 19] = [
+    "rva",
+    "ip_rva",
+    "pc_rva",
+    "ret_rva",
+    "offset",
+    "vm_case",
+    "vm_op",
+    "vm_opcode",
+    "case",
+    "exception",
+    "exception_code",
+    "fault_class",
+    "fault_offset_class",
+    "fault_offset",
+    "last_native",
+    "native",
+    "native_hash",
+    "asi",
+    "version",
+];
+
+/// Register/pointer keys whose `0x...` values above 64 KiB are raw ASLR/heap/stack pointers.
+const POINTER_KEYS: [&str; 24] = [
+    "rax",
+    "rbx",
+    "rcx",
+    "rdx",
+    "rsi",
+    "rdi",
+    "rbp",
+    "rsp",
+    "rip",
+    "r8",
+    "r9",
+    "r10",
+    "r11",
+    "r12",
+    "r13",
+    "r14",
+    "r15",
+    "fault_addr",
+    "title_base",
+    "base",
+    "ptr",
+    "heap_ptr",
+    "stack_ptr",
+    "ret_addr",
+];
+
+fn is_key_in(key: &str, list: &[&str]) -> bool {
+    list.iter().any(|k| key.eq_ignore_ascii_case(k))
+}
+
+fn parse_hex_literal(s: &str) -> Option<(u64, usize)> {
+    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
+    let len = hex
+        .bytes()
+        .take_while(|b| b.is_ascii_hexdigit())
+        .count();
+    if len == 0 {
+        return None;
+    }
+    let val = u64::from_str_radix(&hex[..len], 16).ok()?;
+    Some((val, 2 + len))
+}
+
+/// Redacts a raw 64-bit register/pointer hex literal (`> 0xFFFF`) to `[PTR]` while keeping
+/// null-page / low-offset (`<= 0xFFFF`) diagnostics intact.
+fn redact_pointer_value(val: &str, force_check: bool) -> Option<String> {
+    let (n, end) = parse_hex_literal(val)?;
+    let hex_len = end.saturating_sub(2);
+    let looks_like_x64_va = val[2..].starts_with("0000") && (12..=16).contains(&hex_len);
+    if n > 0xFFFF && (force_check || looks_like_x64_va) {
+        Some(format!("[PTR]{}", &val[end..]))
+    } else {
+        None
+    }
+}
+
+fn redact_structured_diag(val: &str) -> String {
+    let mut out = String::with_capacity(val.len());
+    let mut start = 0usize;
+    for (idx, ch) in val.char_indices() {
+        if ch == ',' || ch == ';' {
+            out.push_str(&redact_word(&val[start..idx]));
+            out.push(ch);
+            start = idx + 1;
+        }
+    }
+    out.push_str(&redact_word(&val[start..]));
+    out
+}
+
+/// Word-level pass: `key=value` identity values, raw heap pointers, long hex ids, long digit ids, e-mails.
 fn redact_words(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for (i, word) in s.split(' ').enumerate() {
@@ -469,10 +577,30 @@ fn redact_words(s: &str) -> String {
 fn redact_word(word: &str) -> String {
     if let Some((k, v)) = word.split_once('=') {
         let key = k.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-        if !v.is_empty() && IDENTITY_KEYS.iter().any(|ik| key.eq_ignore_ascii_case(ik)) {
+        if key.eq_ignore_ascii_case("vm_ctx") || key.eq_ignore_ascii_case("vm_context") {
+            return format!("{k}={}", redact_structured_diag(v));
+        }
+        if is_key_in(key, &SAFE_HASH_KEYS) || is_key_in(key, &SAFE_DIAG_KEYS) {
+            return word.to_owned();
+        }
+        if is_key_in(key, &POINTER_KEYS) || k.is_empty() {
+            if let Some(redacted) = redact_pointer_value(v, true) {
+                return format!("{k}={redacted}");
+            }
+            if parse_hex_literal(v).is_some() {
+                return word.to_owned();
+            }
+        }
+        if !v.is_empty() && is_key_in(key, &IDENTITY_KEYS) {
             return format!("{k}=[REDACTED]");
         }
         return format!("{k}={}", redact_word(v));
+    }
+    if let Some((k, _)) = word.split_once(':') {
+        let key = k.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        if is_key_in(key, &SAFE_HASH_KEYS) || is_key_in(key, &SAFE_DIAG_KEYS) {
+            return word.to_owned();
+        }
     }
     let core = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '@' && c != '.');
     let is_email = core.split_once('@').is_some_and(|(user, dom)| {
@@ -485,6 +613,12 @@ fn redact_word(word: &str) -> String {
     });
     if is_email {
         return word.replace(core, "[EMAIL]");
+    }
+    if let Some(redacted) = redact_pointer_value(word, false) {
+        return redacted;
+    }
+    if parse_hex_literal(word).is_some() {
+        return word.to_owned();
     }
     let hex_run = longest_run(word, |c| c.is_ascii_hexdigit());
     if hex_run >= 32 {
@@ -584,6 +718,365 @@ fn mtime_secs(path: &Path) -> Option<u64> {
         .map(|d| d.as_secs())
 }
 
+/// Notice deduplication ledger in `app_dir` preventing repeated prior-boot or crash notices.
+const NOTICE_LEDGER_FILENAME: &str = "bug-reports-ledger.txt";
+const MAX_LEDGER_KEYS: usize = 64;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct NoticeLedger {
+    boot_notice_keys: Vec<String>,
+    crash_notice_keys: Vec<String>,
+}
+
+impl NoticeLedger {
+    fn load(app_dir: &Path) -> Self {
+        let path = app_dir.join(NOTICE_LEDGER_FILENAME);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            return Self::default();
+        };
+        if !meta.is_file() || meta.len() > 16 * 1024 {
+            return Self::default();
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        let mut out = Self::default();
+        let parse_keys = |v: &str| -> Vec<String> {
+            v.split(',')
+                .map(str::trim)
+                .filter(|k| !k.is_empty() && k.len() <= 32 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(str::to_owned)
+                .collect()
+        };
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                match k.trim() {
+                    "boot_notice_keys" => out.boot_notice_keys = parse_keys(v),
+                    "crash_notice_keys" => out.crash_notice_keys = parse_keys(v),
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    fn save(&self, app_dir: &Path) {
+        let _ = fs::create_dir_all(app_dir);
+        let path = app_dir.join(NOTICE_LEDGER_FILENAME);
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return;
+        }
+        let text = format!(
+            "boot_notice_keys={}\ncrash_notice_keys={}\n",
+            self.boot_notice_keys.join(","),
+            self.crash_notice_keys.join(",")
+        );
+        let tmp = app_dir.join(format!("{NOTICE_LEDGER_FILENAME}.tmp"));
+        if fs::write(&tmp, text).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
+
+    fn push_bounded(list: &mut Vec<String>, key: String) {
+        if key.is_empty() {
+            return;
+        }
+        list.retain(|x| x != &key);
+        list.push(key);
+        if list.len() > MAX_LEDGER_KEYS {
+            list.drain(..list.len() - MAX_LEDGER_KEYS);
+        }
+    }
+}
+
+fn boot_notice_ledger_key(text: &str, active_crash_key: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"boot_notice:");
+    h.update(shape(text).as_bytes());
+    h.update(b":");
+    h.update(active_crash_key.as_bytes());
+    h.finalize().to_hex()[..16].to_owned()
+}
+
+#[derive(Clone, Debug)]
+struct ParsedLogLine {
+    ts: String,
+    ts_ms: Option<i64>,
+    ver: String,
+    cat: String,
+    detail: String,
+    raw: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct LogSession {
+    start_ms: Option<i64>,
+    end_ts: String,
+    has_explicit_start: bool,
+    lines: Vec<ParsedLogLine>,
+}
+
+impl LogSession {
+    fn has_boot_notice(&self) -> bool {
+        self.lines.iter().any(|l| l.cat == "boot_notice")
+    }
+
+    fn has_clean_exit(&self) -> bool {
+        self.lines
+            .iter()
+            .any(|l| l.cat == "clean_exit" || (l.cat == "disconnect" && l.detail.contains("game window closed")))
+    }
+
+    fn has_post_boot_activity(&self) -> bool {
+        self.lines.iter().any(|l| {
+            l.cat != "session_start"
+                && l.cat != "boot_notice"
+                && (matches!(
+                    l.cat.as_str(),
+                    "connect_started"
+                        | "connect_error"
+                        | "connected"
+                        | "join_step"
+                        | "join_resources_failed"
+                        | "world_ready"
+                        | "disconnect"
+                        | "disconnected"
+                        | "quit"
+                        | "shutdown"
+                        | "exit"
+                        | "clean_exit"
+                        | "last_error"
+                        | "health_30s"
+                        | "resource_loaded"
+                        | "stream_consent_asked"
+                ) || classify(&l.cat, &l.detail).is_some())
+        })
+    }
+
+    fn has_terminating_evidence(&self) -> bool {
+        self.lines.iter().any(|l| {
+            matches!(
+                l.cat.as_str(),
+                "disconnect" | "disconnected" | "connect_error" | "join_resources_failed" | "last_error"
+            ) || classify(&l.cat, &l.detail)
+                .is_some_and(|k| k == ProblemKind::Crash)
+        })
+    }
+
+    fn terminating_summary(&self) -> Option<String> {
+        self.lines
+            .iter()
+            .rev()
+            .find(|l| {
+                matches!(
+                    l.cat.as_str(),
+                    "disconnect" | "disconnected" | "connect_error" | "join_resources_failed" | "last_error"
+                )
+            })
+            .map(|l| format!("[{}] {}", l.cat, l.detail))
+            .or_else(|| {
+                self.has_post_boot_activity()
+                    .then(|| "Session ended before clean exit.".to_owned())
+            })
+    }
+}
+
+fn companion_log_groups(path: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return (Vec::new(), vec![path.to_path_buf()]);
+    };
+    if name.ends_with(".prev.log") || name.ends_with(".tail.log") {
+        return (Vec::new(), vec![path.to_path_buf()]);
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("americasm");
+    let prev = vec![
+        path.with_file_name(format!("{stem}.prev.log")),
+        path.with_file_name(format!("{stem}.prev.tail.log")),
+    ];
+    let curr = vec![
+        path.to_path_buf(),
+        path.with_file_name(format!("{stem}.tail.prev.log")),
+        path.with_file_name(format!("{stem}.tail.log")),
+    ];
+    (prev, curr)
+}
+
+fn append_parsed_group(files: &[PathBuf], sessions: &mut Vec<LogSession>, force_new_session: bool) {
+    let mut started_group = force_new_session;
+    let mut seen_tail: Vec<String> = Vec::new();
+    for p in files {
+        let Some(text) = read_tail(p, MAX_LOG_READ) else {
+            continue;
+        };
+        for line in text.lines() {
+            let Some((ts, ver, cat, detail)) = split_log_line(line) else {
+                continue;
+            };
+            if seen_tail.last().is_some_and(|last| last == line)
+                || seen_tail.iter().rev().take(32).any(|prev| prev == line)
+            {
+                continue;
+            }
+            if seen_tail.len() >= 64 {
+                seen_tail.remove(0);
+            }
+            seen_tail.push(line.to_owned());
+
+            let parsed = ParsedLogLine {
+                ts: ts.to_owned(),
+                ts_ms: ts_ms(ts),
+                ver: ver.to_owned(),
+                cat: cat.to_owned(),
+                detail: detail.to_owned(),
+                raw: line.to_owned(),
+            };
+            if cat == "session_start" || started_group || sessions.is_empty() {
+                sessions.push(LogSession {
+                    start_ms: parsed.ts_ms,
+                    end_ts: parsed.ts.clone(),
+                    has_explicit_start: cat == "session_start",
+                    lines: Vec::new(),
+                });
+                started_group = false;
+            }
+            if let Some(cur) = sessions.last_mut() {
+                if parsed.ts > cur.end_ts {
+                    cur.end_ts = parsed.ts.clone();
+                }
+                cur.lines.push(parsed);
+            }
+        }
+    }
+}
+
+fn read_best_log_sessions(log_files: &[PathBuf]) -> Vec<LogSession> {
+    let mut best_sessions: Vec<LogSession> = Vec::new();
+    let mut best_ts = String::new();
+    let mut best_lines = 0usize;
+    for p in log_files {
+        let (prev_files, curr_files) = companion_log_groups(p);
+        let mut sessions = Vec::new();
+        append_parsed_group(&prev_files, &mut sessions, false);
+        let had_prev = !sessions.is_empty();
+        append_parsed_group(&curr_files, &mut sessions, had_prev);
+        if sessions.is_empty() {
+            continue;
+        }
+        let last_ts = sessions
+            .iter()
+            .map(|s| s.end_ts.as_str())
+            .max()
+            .unwrap_or("")
+            .to_owned();
+        let line_count: usize = sessions.iter().map(|s| s.lines.len()).sum();
+        if best_sessions.is_empty()
+            || last_ts > best_ts
+            || (last_ts == best_ts && line_count > best_lines)
+        {
+            best_ts = last_ts;
+            best_lines = line_count;
+            best_sessions = sessions;
+        }
+    }
+    best_sessions
+}
+
+fn is_milestone_line(cat: &str, detail: &str, is_problem: bool) -> bool {
+    is_problem
+        || matches!(
+            cat,
+            "session_start"
+                | "boot_notice"
+                | "overlay_hooks"
+                | "connect_started"
+                | "connect_error"
+                | "connected"
+                | "join_step"
+                | "join_resources_failed"
+                | "world_ready"
+                | "disconnect"
+                | "disconnected"
+                | "quit"
+                | "shutdown"
+                | "exit"
+                | "clean_exit"
+                | "last_error"
+                | "health_30s"
+        )
+        || contains_ci(detail, "loadingworld")
+        || contains_ci(detail, "world_ready")
+        || contains_ci(detail, "key rejected")
+        || contains_ci(detail, "key_reject")
+        || contains_ci(detail, "pinned")
+        || contains_ci(detail, "retry")
+        || contains_ci(detail, "fade")
+}
+
+/// Preserves session header/key milestones AND the bounded terminating tail within
+/// `MAX_CONTEXT_LINES` and `MAX_CONTEXT_BYTES`.
+fn select_session_context(entries: &[(Option<i64>, String, bool)]) -> Vec<String> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let total_bytes: usize = entries.iter().map(|(_, l, _)| l.len() + 1).sum();
+    if entries.len() <= MAX_CONTEXT_LINES && total_bytes <= MAX_CONTEXT_BYTES {
+        return entries.iter().map(|(_, l, _)| l.clone()).collect();
+    }
+
+    let tail_line_cap = (MAX_CONTEXT_LINES * 3) / 4;
+    let tail_byte_cap = (MAX_CONTEXT_BYTES * 3) / 4;
+    let mut tail_start = entries.len();
+    let mut tail_bytes = 0usize;
+    while tail_start > 0 && entries.len() - tail_start < tail_line_cap {
+        let next_len = entries[tail_start - 1].1.len() + 1;
+        if tail_start < entries.len() && tail_bytes + next_len > tail_byte_cap {
+            break;
+        }
+        tail_start -= 1;
+        tail_bytes += next_len;
+    }
+
+    let milestone_line_cap = MAX_CONTEXT_LINES.saturating_sub(entries.len() - tail_start);
+    let milestone_byte_cap = MAX_CONTEXT_BYTES.saturating_sub(tail_bytes);
+    let mut kept_head: Vec<String> = Vec::new();
+    let mut head_bytes = 0usize;
+    for (_, line, milestone) in &entries[..tail_start] {
+        if !*milestone {
+            continue;
+        }
+        if kept_head.len() >= milestone_line_cap {
+            break;
+        }
+        let line_bytes = line.len() + 1;
+        if head_bytes + line_bytes > milestone_byte_cap {
+            continue;
+        }
+        head_bytes += line_bytes;
+        kept_head.push(line.clone());
+    }
+
+    let mut out = kept_head;
+    let mut total = head_bytes;
+    let mut tail: Vec<String> = entries[tail_start..]
+        .iter()
+        .map(|(_, l, _)| l.clone())
+        .collect();
+    total += tail_bytes;
+    while (out.len() + tail.len() > MAX_CONTEXT_LINES || total > MAX_CONTEXT_BYTES)
+        && tail.len() > 1
+    {
+        total -= tail.remove(0).len() + 1;
+    }
+    while total > MAX_CONTEXT_BYTES && out.len() > 1 {
+        total -= out.remove(1).len() + 1;
+    }
+    out.extend(tail);
+    out
+}
+
 /// Looks at the game's logs for problems newer than `settings`.
 ///
 /// `log_files` are `americasm.log` copies to read (missing ones are skipped); `crash_logs` are
@@ -597,12 +1090,12 @@ pub fn scan(
     scan_with(settings, log_files, crash_logs, own, true)
 }
 
-/// [`scan`]; `around_problems` false keeps the newest log lines instead of only those around
-/// the problems found (a player's report is about what happened just now).
-fn scan_with(
-    settings: &BugReportSettings,
-    log_files: &[PathBuf],
+fn scan_session(
+    session: Option<&LogSession>,
+    min_ts: &str,
+    include_start_ts: bool,
     crash_logs: &[PathBuf],
+    settings: &BugReportSettings,
     own: &[String],
     around_problems: bool,
 ) -> Scan {
@@ -612,50 +1105,47 @@ fn scan_with(
         newest_crash_key: settings.last_crash_key.clone(),
         ..Scan::default()
     };
-    // Read the one log with the newest line (the AppData copy and the install copy are the same
-    // lines when both exist).
-    let mut best: Option<String> = None;
-    let mut best_ts = String::new();
-    for p in log_files {
-        if let Some(text) = read_tail(p, MAX_LOG_READ) {
-            let last = text
-                .lines()
-                .rev()
-                .find_map(|l| split_log_line(l).map(|(ts, ..)| ts.to_owned()))
-                .unwrap_or_default();
-            if best.is_none() || last > best_ts {
-                best_ts = last;
-                best = Some(text);
-            }
-        }
-    }
-    let mut context: Vec<(Option<i64>, String)> = Vec::new();
+    let mut entries: Vec<(Option<i64>, String, bool)> = Vec::new();
     let mut problem_times: Vec<i64> = Vec::new();
-    if let Some(text) = best {
-        for line in text.lines() {
-            let Some((ts, ver, cat, detail)) = split_log_line(line) else {
-                continue;
+    let mut boot_notice_times: Vec<i64> = Vec::new();
+    let mut has_post_boot_activity = false;
+
+    if let Some(sess) = session {
+        for entry in &sess.lines {
+            let keep_line = if include_start_ts && entry.cat == "session_start" {
+                true
+            } else if include_start_ts {
+                entry.ts.as_str() >= min_ts
+            } else {
+                entry.ts.as_str() > min_ts
             };
-            if ts <= settings.last_log_ts.as_str() {
+            if !keep_line {
                 continue;
             }
-            if ts > out.newest_ts.as_str() {
-                out.newest_ts = ts.to_owned();
+            if entry.ts > out.newest_ts {
+                out.newest_ts = entry.ts.clone();
             }
-            if let Some(v) = ver.strip_prefix('v').and_then(|v| v.split(' ').next()) {
+            if let Some(v) = entry
+                .ver
+                .strip_prefix('v')
+                .and_then(|v| v.split(' ').next())
+            {
                 out.client_version = Some(v.to_owned());
             }
-            match cat {
+            match entry.cat.as_str() {
                 "connect_started" => {
-                    if let Some(ep) = value_of(detail, "endpoint") {
+                    has_post_boot_activity = true;
+                    if let Some(ep) = value_of(&entry.detail, "endpoint") {
                         out.server_hash = Some(server_hash(ep));
                         out.resources.clear();
                     }
                 }
                 "resource_loaded" => {
-                    if let (Some(r), Some(v)) =
-                        (value_of(detail, "resource"), value_of(detail, "version"))
-                    {
+                    has_post_boot_activity = true;
+                    if let (Some(r), Some(v)) = (
+                        value_of(&entry.detail, "resource"),
+                        value_of(&entry.detail, "version"),
+                    ) {
                         let item = anonymise(&format!("{r}@{v}"), own);
                         out.resources.retain(|x| x != &item);
                         if out.resources.len() < 300 {
@@ -663,27 +1153,51 @@ fn scan_with(
                         }
                     }
                 }
+                "connect_error"
+                | "connected"
+                | "join_step"
+                | "join_resources_failed"
+                | "world_ready"
+                | "disconnect"
+                | "disconnected"
+                | "quit"
+                | "shutdown"
+                | "exit"
+                | "clean_exit"
+                | "last_error"
+                | "health_30s" => {
+                    has_post_boot_activity = true;
+                }
                 _ => {}
             }
-            let clean = anonymise(line, own);
-            context.push((ts_ms(ts), clean));
-            if let Some(kind) = classify(cat, detail) {
-                if let Some(t) = ts_ms(ts) {
-                    problem_times.push(t);
+            let prob_kind = classify(&entry.cat, &entry.detail);
+            if prob_kind.is_some() && entry.cat != "boot_notice" {
+                has_post_boot_activity = true;
+            }
+            let clean = anonymise(&entry.raw, own);
+            let milestone = is_milestone_line(&entry.cat, &entry.detail, prob_kind.is_some());
+            entries.push((entry.ts_ms, clean, milestone));
+            if let Some(kind) = prob_kind {
+                if let Some(t) = entry.ts_ms {
+                    if entry.cat == "boot_notice" {
+                        boot_notice_times.push(t);
+                    } else {
+                        problem_times.push(t);
+                    }
                 }
-                let text = clip_chars(&anonymise(detail, own), MAX_PROBLEM_CHARS);
+                let text = clip_chars(&anonymise(&entry.detail, own), MAX_PROBLEM_CHARS);
                 let key = shape(&text);
                 if let Some(p) = out
                     .problems
                     .iter_mut()
-                    .find(|p| p.kind == kind && p.category == cat && shape(&p.text) == key)
+                    .find(|p| p.kind == kind && p.category == entry.cat && shape(&p.text) == key)
                 {
                     p.count = p.count.saturating_add(1);
                 } else if out.problems.len() < MAX_PROBLEMS {
                     out.problems.push(Problem {
                         kind,
-                        ts: ts.to_owned(),
-                        category: cat.to_owned(),
+                        ts: entry.ts.clone(),
+                        category: entry.cat.clone(),
                         text,
                         count: 1,
                     });
@@ -691,6 +1205,7 @@ fn scan_with(
             }
         }
     }
+
     for p in crash_logs {
         let Some(mt) = mtime_secs(p) else { continue };
         if mt <= settings.last_crash_mtime {
@@ -737,35 +1252,141 @@ fn scan_with(
     }
 
     // A boot notice describes the previous run. Keep it reportable on its own, but a
-    // fresh crash or a player report needs the latest lines from this run.
-    let keep_tail = !around_problems || out.crash_log.is_some();
-    if keep_tail {
+    // fresh crash, a player report, or a session with later world/connection activity needs
+    // the full milestone + terminating tail rather than only startup lines.
+    let keep_tail = !around_problems
+        || out.crash_log.is_some()
+        || (has_post_boot_activity && problem_times.is_empty());
+    if !around_problems || out.crash_log.is_some() {
         out.problems.retain(|p| p.category != "boot_notice");
+    } else if !has_post_boot_activity {
+        problem_times.extend(boot_notice_times);
     }
-    // Keep the lines from two minutes before each problem until shortly after it.
-    let mut context: Vec<String> = if problem_times.is_empty() || keep_tail {
-        context.into_iter().map(|(_, l)| l).collect()
+
+    let filtered: Vec<(Option<i64>, String, bool)> = if problem_times.is_empty() || keep_tail {
+        entries
     } else {
-        context
+        entries
             .into_iter()
-            .filter(|(t, _)| {
-                t.is_none_or(|t| {
-                    problem_times
-                        .iter()
-                        .any(|p| t >= p - CONTEXT_BEFORE_MS && t <= p + CONTEXT_AFTER_MS)
-                })
+            .filter(|(t, _, milestone)| {
+                *milestone
+                    || t.is_none_or(|t| {
+                        problem_times
+                            .iter()
+                            .any(|p| t >= p - CONTEXT_BEFORE_MS && t <= p + CONTEXT_AFTER_MS)
+                    })
             })
-            .map(|(_, l)| l)
             .collect()
     };
-    if context.len() > MAX_CONTEXT_LINES {
-        context.drain(..context.len() - MAX_CONTEXT_LINES);
+    out.context = select_session_context(&filtered);
+    out
+}
+
+fn filter_active_sessions(sessions: Vec<LogSession>, min_ts: &str) -> Vec<LogSession> {
+    sessions
+        .into_iter()
+        .filter(|s| s.lines.iter().any(|l| l.ts.as_str() > min_ts))
+        .collect()
+}
+
+fn prune_superseded_boot_notices(sessions: &mut Vec<LogSession>) {
+    if sessions.len() < 2 {
+        return;
     }
-    let mut bytes: usize = context.iter().map(|l| l.len() + 1).sum();
-    while bytes > MAX_CONTEXT_BYTES && !context.is_empty() {
-        bytes -= context.remove(0).len() + 1;
+    let mut keep = vec![true; sessions.len()];
+    for i in 1..sessions.len() {
+        let cur = &sessions[i];
+        let prev = &sessions[i - 1];
+        if cur.has_boot_notice()
+            && !cur.has_post_boot_activity()
+            && !prev.has_clean_exit()
+            && (prev.has_post_boot_activity() || prev.has_terminating_evidence())
+        {
+            keep[i] = false;
+        }
     }
-    out.context = context;
+    let mut idx = 0usize;
+    sessions.retain(|_| {
+        let k = keep[idx];
+        idx += 1;
+        k
+    });
+}
+
+/// [`scan`]; `around_problems` false keeps the newest log lines instead of only those around
+/// the problems found (a player's report is about what happened just now).
+fn scan_with(
+    settings: &BugReportSettings,
+    log_files: &[PathBuf],
+    crash_logs: &[PathBuf],
+    own: &[String],
+    around_problems: bool,
+) -> Scan {
+    let all_sessions = read_best_log_sessions(log_files);
+    let newest_seen_ts = all_sessions
+        .iter()
+        .map(|s| s.end_ts.as_str())
+        .max()
+        .unwrap_or("")
+        .to_owned();
+    let mut active = filter_active_sessions(all_sessions, &settings.last_log_ts);
+    prune_superseded_boot_notices(&mut active);
+
+    if active.is_empty() {
+        let mut out = scan_session(
+            None,
+            &settings.last_log_ts,
+            false,
+            crash_logs,
+            settings,
+            own,
+            around_problems,
+        );
+        if newest_seen_ts > out.newest_ts {
+            out.newest_ts = newest_seen_ts;
+        }
+        return out;
+    }
+
+    if active.len() == 1 {
+        let mut out = scan_session(
+            Some(&active[0]),
+            &settings.last_log_ts,
+            false,
+            crash_logs,
+            settings,
+            own,
+            around_problems,
+        );
+        if newest_seen_ts > out.newest_ts {
+            out.newest_ts = newest_seen_ts;
+        }
+        return out;
+    }
+
+    // Multiple isolated sessions: never mix lines from two sessions into one Scan.context.
+    // Pick the newest session with problems (or the newest session if crash_logs has a fresh crash).
+    let mut chosen: Option<Scan> = None;
+    let last_idx = active.len() - 1;
+    for (i, sess) in active.iter().enumerate() {
+        let c_logs = if i == last_idx { crash_logs } else { &[] };
+        let s = scan_session(
+            Some(sess),
+            &settings.last_log_ts,
+            false,
+            c_logs,
+            settings,
+            own,
+            around_problems,
+        );
+        if !s.problems.is_empty() || chosen.is_none() {
+            chosen = Some(s);
+        }
+    }
+    let mut out = chosen.unwrap_or_default();
+    if newest_seen_ts > out.newest_ts {
+        out.newest_ts = newest_seen_ts;
+    }
     out
 }
 
@@ -1156,32 +1777,165 @@ pub fn run_once(
     if settings.consent != Consent::Yes {
         return out;
     }
-    let mut s = scan(&settings, log_files, crash_logs, &own_names());
-    // A crash notice waiting in the launcher goes out with this report: its Send button then
-    // says it was already sent.
-    // An earlier run's notice must not claim the pending session or disable its Send button.
-    if !s.problems.iter().any(|p| p.category == "boot_notice")
-        && let Some(n) = crate::session_health::load_notice(app_dir).filter(|n| !n.sent)
-    {
-        s.session = Some(SessionNote {
-            outcome: "abnormal".to_owned(),
-            stage: n.stage.clone(),
-            crash_id: n.crash_id.clone(),
-        });
-        if !s.problems.is_empty() {
-            crate::session_health::mark_notice_sent(app_dir);
+    let own = own_names();
+    let mut ledger = NoticeLedger::load(app_dir);
+    let all_sessions = read_best_log_sessions(log_files);
+    let newest_seen_ts = all_sessions
+        .iter()
+        .map(|s| s.end_ts.as_str())
+        .max()
+        .unwrap_or("")
+        .to_owned();
+    let active_raw = filter_active_sessions(all_sessions, &settings.last_log_ts);
+
+    // Track which sessions are followed by a boot_notice in the next session so we recover
+    // actual terminating sessions instead of sending bare boot_notice duplicates.
+    let mut followed_by_boot_notice = vec![false; active_raw.len()];
+    for i in 1..active_raw.len() {
+        if active_raw[i].has_boot_notice() {
+            followed_by_boot_notice[i - 1] = true;
         }
     }
-    out.found = s.problems.len();
-    let id = new_report_id();
-    if let Some(json) = build_report(
-        &s,
-        &id,
-        env!("CARGO_PKG_VERSION"),
-        &utc_ts(SystemTime::now()),
-    ) && let Err(e) = enqueue(app_dir, &id, &json)
-    {
-        out.error = Some(format!("couldn't save the report: {e}"));
+
+    let mut sessions_to_scan: Vec<(Option<&LogSession>, bool)> = Vec::new();
+    for (i, sess) in active_raw.iter().enumerate() {
+        let superseded_boot = i > 0
+            && sess.has_boot_notice()
+            && !sess.has_post_boot_activity()
+            && !active_raw[i - 1].has_clean_exit()
+            && (active_raw[i - 1].has_post_boot_activity()
+                || active_raw[i - 1].has_terminating_evidence());
+        if !superseded_boot {
+            sessions_to_scan.push((Some(sess), followed_by_boot_notice[i]));
+        }
+    }
+    if sessions_to_scan.is_empty() {
+        sessions_to_scan.push((None, false));
+    }
+
+    let last_scan_idx = sessions_to_scan.len() - 1;
+    let mut newest_ts = settings.last_log_ts.clone();
+    let mut newest_crash_mtime = settings.last_crash_mtime;
+    let mut newest_crash_key = settings.last_crash_key.clone();
+    let pending_notice = crate::session_health::load_notice(app_dir).filter(|n| !n.sent);
+    let pending_notice_ms = pending_notice
+        .as_ref()
+        .and_then(|n| ts_ms(&n.when_utc));
+    let notice_target_idx = pending_notice_ms.and_then(|target_ms| {
+        sessions_to_scan
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (s, _))| {
+                let sess = (*s)?;
+                sess.has_explicit_start
+                    .then_some((sess.start_ms?.abs_diff(target_ms), i))
+            })
+            .min_by_key(|(d, _)| *d)
+            .filter(|(d, _)| *d <= 120_000)
+            .map(|(_, i)| i)
+    });
+    let mut consumed_notice = false;
+
+    for (idx, (sess_opt, recover_terminating)) in sessions_to_scan.into_iter().enumerate() {
+        let c_logs = if idx == last_scan_idx {
+            crash_logs
+        } else {
+            &[]
+        };
+        let mut s = scan_session(
+            sess_opt,
+            &settings.last_log_ts,
+            false,
+            c_logs,
+            &settings,
+            &own,
+            true,
+        );
+        if s.newest_ts > newest_ts {
+            newest_ts = s.newest_ts.clone();
+        }
+        newest_crash_mtime = newest_crash_mtime.max(s.newest_crash_mtime);
+        if !s.newest_crash_key.is_empty() {
+            newest_crash_key = s.newest_crash_key.clone();
+        }
+        if sess_opt.is_some_and(LogSession::has_post_boot_activity) || s.crash_log.is_some() {
+            ledger.boot_notice_keys.clear();
+        }
+
+        if recover_terminating
+            && let Some(sess) = sess_opt
+            && !sess.has_clean_exit()
+        {
+            s.problems.retain(|p| p.category != "boot_notice");
+            if s.problems.is_empty()
+                && let Some(summary) = sess.terminating_summary()
+            {
+                s.problems.push(Problem {
+                    kind: ProblemKind::Crash,
+                    ts: sess.end_ts.clone(),
+                    category: "session".to_owned(),
+                    text: clip_chars(&anonymise(&summary, &own), MAX_PROBLEM_CHARS),
+                    count: 1,
+                });
+            }
+        }
+
+        // Deduplicate repeated standalone boot_notice lines against the persisted notice ledger.
+        let only_boot_notice = !s.problems.is_empty()
+            && s.problems.iter().all(|p| p.category == "boot_notice")
+            && s.crash_log.is_none();
+        if only_boot_notice {
+            let active_key = if newest_crash_key.is_empty() {
+                settings.last_crash_key.as_str()
+            } else {
+                newest_crash_key.as_str()
+            };
+            let bn_key = boot_notice_ledger_key(&s.problems[0].text, active_key);
+            if ledger.boot_notice_keys.contains(&bn_key) {
+                continue;
+            }
+            NoticeLedger::push_bounded(&mut ledger.boot_notice_keys, bn_key);
+        }
+
+        // A crash notice waiting in the launcher goes out with the matching report: its Send
+        // button then says it was already sent.
+        // An earlier run's notice must not claim a standalone boot_notice or disable its Send button.
+        let matches_notice = notice_target_idx.map_or(idx == last_scan_idx, |target| idx == target);
+        if !consumed_notice
+            && matches_notice
+            && !s.problems.iter().any(|p| p.category == "boot_notice")
+            && let Some(n) = &pending_notice
+        {
+            let fp = n.fingerprint();
+            if !ledger.crash_notice_keys.contains(&fp) {
+                s.session = Some(SessionNote {
+                    outcome: "abnormal".to_owned(),
+                    stage: n.stage.clone(),
+                    crash_id: n.crash_id.clone(),
+                });
+                if !s.problems.is_empty() {
+                    consumed_notice = true;
+                    NoticeLedger::push_bounded(&mut ledger.crash_notice_keys, fp);
+                    crate::session_health::mark_notice_sent(app_dir);
+                }
+            }
+        }
+
+        out.found += s.problems.len();
+        let id = new_report_id();
+        if let Some(json) = build_report(
+            &s,
+            &id,
+            env!("CARGO_PKG_VERSION"),
+            &utc_ts(SystemTime::now()),
+        ) && let Err(e) = enqueue(app_dir, &id, &json)
+        {
+            out.error = Some(format!("couldn't save the report: {e}"));
+        }
+    }
+
+    if newest_seen_ts > newest_ts {
+        newest_ts = newest_seen_ts;
     }
     // Session counts (crash-free rate per build) go out as their own small report.
     let stats = crate::session_health::pending_stats(app_dir);
@@ -1197,12 +1951,13 @@ pub fn run_once(
             crate::session_health::clear_stats(app_dir);
         }
     }
-    settings.last_log_ts = s.newest_ts;
-    settings.last_crash_mtime = s.newest_crash_mtime;
-    settings.last_crash_key = s.newest_crash_key;
+    settings.last_log_ts = newest_ts;
+    settings.last_crash_mtime = newest_crash_mtime;
+    settings.last_crash_key = newest_crash_key;
     // Another window may have changed the answer meanwhile: keep that answer.
     settings.consent = BugReportSettings::load(app_dir).consent;
     let _ = settings.save(app_dir);
+    ledger.save(app_dir);
     if settings.consent != Consent::Yes {
         clear_queue(app_dir);
         return out;
@@ -1242,7 +1997,40 @@ pub fn send_crash_now(
         ..BugReportSettings::default()
     };
     let own = own_names();
-    let mut s = scan_with(&settings, log_files, &[], &own, false);
+    let sessions = read_best_log_sessions(log_files);
+    let mut s = if let Some(target_ms) = ts_ms(&notice.when_utc) {
+        // Isolate ONLY the single session matching `notice.when_utc` (never pulling an earlier
+        // or later `[session_start]` session).
+        let explicit: Vec<&LogSession> = sessions.iter().filter(|x| x.has_explicit_start).collect();
+        let matched = if !explicit.is_empty() {
+            explicit
+                .into_iter()
+                .filter_map(|x| Some((x.start_ms?.abs_diff(target_ms), x)))
+                .min_by_key(|(d, _)| *d)
+                .filter(|(d, _)| *d <= 120_000)
+                .map(|(_, x)| x)
+        } else {
+            sessions
+                .iter()
+                .rfind(|x| x.end_ts >= notice.when_utc)
+                .or_else(|| sessions.last())
+        };
+        if let Some(sess) = matched {
+            scan_session(
+                Some(sess),
+                &notice.when_utc,
+                sess.has_explicit_start,
+                &[],
+                &settings,
+                &own,
+                false,
+            )
+        } else {
+            Scan::default()
+        }
+    } else {
+        scan_with(&settings, log_files, &[], &own, false)
+    };
     if !notice.crash_log.is_empty() {
         s.crash = crate::crash_id::parse_crash_log(&notice.crash_log, &notice.client_version);
         let clean: Vec<String> = notice
@@ -2286,5 +3074,262 @@ mod tests {
         let s = utc_ts(t);
         assert!(is_log_ts(&s), "{s}");
         assert_eq!(&s[..4], "2026");
+    }
+
+    #[test]
+    fn redactor_preserves_safe_vm_rva_and_hash_fields_while_redacting_pii_and_raw_pointers() {
+        let own = vec!["LucasPC".to_owned(), "lucas".to_owned()];
+        let line = concat!(
+            r"[americasm-veh] UNHANDLED process terminating exception=0xc0000005 (ACCESS_VIOLATION) ",
+            r"sha=abc12345 rip=0x00007ff603de5770 (title+0x03de5770) rsp=0x000000fe3c1ff840 ",
+            r"fault_addr=0x0000000000000018 fault_class=low_offset fault_offset_class=null_page ",
+            r"title_base=0x00007ff600000000 title_build=675b2000-9a3000 ",
+            r"RAX=0x0000024a8f103c40 RBX=0x000000000000003e R8 =0x000000fe3c1ff840 ",
+            r"ret [rsp+0x0040] 0x00007ff6006fa435 (title+0x006fa435) ",
+            r"vm_ctx=case=62,script_prog_hash=a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90,rva=0x03de5770 ",
+            r"script_prog_hash=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef ",
+            r"last_native=0x61e3f9c208a4f29d ",
+            r"C:\Users\Lucas\AppData token=secret_tok endpoint=203.0.113.42:30120 name=Bob ",
+            r"key=7f3a9c2e7f3a9c2e7f3a9c2e7f3a9c2e7f3a",
+        );
+        let out = anonymise(line, &own);
+        for safe in [
+            "exception=0xc0000005",
+            "(title+0x03de5770)",
+            "(title+0x006fa435)",
+            "fault_addr=0x0000000000000018",
+            "fault_class=low_offset",
+            "fault_offset_class=null_page",
+            "title_build=675b2000-9a3000",
+            "RBX=0x000000000000003e",
+            "case=62",
+            "rva=0x03de5770",
+            "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+            "script_prog_hash=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "last_native=0x61e3f9c208a4f29d",
+        ] {
+            assert!(out.contains(safe), "missing safe field `{safe}` in: {out}");
+        }
+        for sensitive in [
+            "Lucas",
+            "secret_tok",
+            "203.0.113.42",
+            "Bob",
+            "7f3a9c2e7f3a9c2e7f3a",
+            "0x0000024a8f103c40",
+            "0x000000fe3c1ff840",
+            "0x00007ff603de5770",
+            "0x00007ff600000000",
+            "0x00007ff6006fa435",
+        ] {
+            assert!(
+                !out.contains(sensitive),
+                "leaked sensitive/raw-ptr `{sensitive}` in: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn world_ready_session_preserves_header_milestones_and_terminating_tail() {
+        let d = tmp("s311-tail");
+        let log = d.join("americasm.log");
+        let tail = d.join("americasm.tail.log");
+
+        let mut head_text = String::new();
+        head_text.push_str("[2026-12-18T10:00:00.000Z] [v4.0.0 proto=3] [session_start] version=v4.0.0 sha=abc profile=release protocol=3\n");
+        head_text.push_str("[2026-12-18T10:00:01.000Z] [v4.0.0 proto=3] [boot_notice] Last session ended unexpectedly while loading the world. Report: asi-crash.log\n");
+        for i in 0..450 {
+            head_text.push_str(&format!(
+                "[2026-12-18T10:00:05.{:03}Z] [v4.0.0 proto=3] [boot] startup noise {i}\n",
+                i % 1000
+            ));
+        }
+        fs::write(&log, head_text).unwrap();
+
+        let mut tail_text = String::new();
+        tail_text.push_str("[2026-12-18T10:01:00.000Z] [v4.0.0 proto=3] [connect_started] endpoint=127.0.0.1:30210 nick=Tester\n");
+        tail_text.push_str("[2026-12-18T10:01:10.000Z] [v4.0.0 proto=3] [join_step] LoadingWorld total=5 syncing=0 downloaded=5\n");
+        tail_text.push_str("[2026-12-18T10:01:20.000Z] [v4.0.0 proto=3] [world_ready] local_ped_active=true\n");
+        for i in 0..900 {
+            let mins = 2 + (i / 60);
+            let secs = i % 60;
+            tail_text.push_str(&format!(
+                "[2026-12-18T10:{mins:02}:{secs:02}.000Z] [v4.0.0 proto=3] [sync] gameplay tick {i}\n"
+            ));
+        }
+        tail_text.push_str("[2026-12-18T10:20:00.000Z] [v4.0.0 proto=3] [health_30s] final world sample\n");
+        tail_text.push_str("[2026-12-18T10:20:05.000Z] [v4.0.0 proto=3] [disconnect] reason=unexpected_process_exit\n");
+        fs::write(&tail, tail_text).unwrap();
+
+        let s = scan(&BugReportSettings::default(), std::slice::from_ref(&log), &[], &[]);
+        assert!(s.context.len() <= MAX_CONTEXT_LINES);
+        let joined = s.context.join("\n");
+        assert!(joined.contains("[session_start]"), "missing session_start");
+        assert!(joined.contains("LoadingWorld"), "missing LoadingWorld");
+        assert!(joined.contains("world_ready"), "missing world_ready");
+        assert!(joined.contains("final world sample"), "missing final world sample");
+        assert!(
+            joined.contains("unexpected_process_exit"),
+            "missing terminating tail"
+        );
+
+        let notice = crate::session_health::CrashNotice {
+            when_utc: "2026-12-18T10:00:00.000Z".into(),
+            stage: "in_world".into(),
+            ..Default::default()
+        };
+        send_crash_now(&notice, &[log], &|j| {
+            assert!(j.contains("[session_start]"), "manual missing session_start");
+            assert!(j.contains("LoadingWorld"), "manual missing LoadingWorld");
+            assert!(j.contains("world_ready"), "manual missing world_ready");
+            assert!(
+                j.contains("unexpected_process_exit"),
+                "manual missing terminating tail"
+            );
+            Ok(())
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn key_rejection_retry_and_exit_reason_preserved_across_long_session() {
+        let d = tmp("s297-299");
+        let log = d.join("americasm.log");
+        let tail = d.join("americasm.tail.log");
+
+        let mut head = String::new();
+        head.push_str("[2026-12-18T11:00:00.000Z] [v4.0.0 proto=3] [session_start] version=v4.0.0 sha=abc profile=release protocol=3\n");
+        head.push_str("[2026-12-18T11:00:02.000Z] [v4.0.0 proto=3] [connect_started] endpoint=127.0.0.1:30210 nick=Tester\n");
+        head.push_str("[2026-12-18T11:00:03.000Z] [v4.0.0 proto=3] [connect_error] endpoint=127.0.0.1:30210 err=pinned server key rejected\n");
+        head.push_str("[2026-12-18T11:00:05.000Z] [v4.0.0 proto=3] [connect_started] endpoint=127.0.0.1:30210 nick=Tester retry=1\n");
+        head.push_str("[2026-12-18T11:00:08.000Z] [v4.0.0 proto=3] [join_step] LoadingWorld total=3 syncing=0 downloaded=3\n");
+        fs::write(&log, head).unwrap();
+
+        let mut tail_text = String::new();
+        for i in 0..900 {
+            let mins = 1 + (i / 60);
+            let secs = i % 60;
+            tail_text.push_str(&format!(
+                "[2026-12-18T11:{mins:02}:{secs:02}.000Z] [v4.0.0 proto=3] [stream] loading chunk {i}\n"
+            ));
+        }
+        tail_text.push_str("[2026-12-18T11:18:00.000Z] [v4.0.0 proto=3] [disconnect] reason=world_load_abort\n");
+        fs::write(&tail, tail_text).unwrap();
+
+        let notice = crate::session_health::CrashNotice {
+            when_utc: "2026-12-18T11:00:00.000Z".into(),
+            stage: "resources_done".into(),
+            ..Default::default()
+        };
+        send_crash_now(&notice, &[log], &|j| {
+            assert!(j.contains("[session_start]"), "missing session_start");
+            assert!(j.contains("pinned server key rejected"), "missing key rejection");
+            assert!(j.contains("retry=1"), "missing retry connect");
+            assert!(j.contains("LoadingWorld"), "missing LoadingWorld");
+            assert!(j.contains("world_load_abort"), "missing exit reason");
+            Ok(())
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn nine_prior_notices_do_not_resubmit_or_cross_contaminate_sessions() {
+        let d = tmp("s295-dedup");
+        let app = d.join("app");
+        let logs = d.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let log = logs.join("americasm.log");
+        let prev = logs.join("americasm.prev.log");
+        let prev_tail = logs.join("americasm.prev.tail.log");
+
+        // 1. Multi-session isolation: #299 session and #311 session in rotated + current logs
+        //    plus a new session starting with a boot_notice.
+        fs::write(
+            &prev,
+            concat!(
+                "[2026-12-18T12:00:00.000Z] [v4.0.0 proto=3] [session_start] version=v4.0.0 sha=s299\n",
+                "[2026-12-18T12:00:02.000Z] [v4.0.0 proto=3] [connect_error] endpoint=127.0.0.1:30210 err=key rejected 299\n",
+                "[2026-12-18T12:00:05.000Z] [v4.0.0 proto=3] [join_step] LoadingWorld total=1\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &prev_tail,
+            "[2026-12-18T12:01:00.000Z] [v4.0.0 proto=3] [disconnect] reason=exit_299\n",
+        )
+        .unwrap();
+        fs::write(
+            &log,
+            concat!(
+                "[2026-12-18T12:05:00.000Z] [v4.0.0 proto=3] [session_start] version=v4.0.0 sha=s311\n",
+                "[2026-12-18T12:05:01.000Z] [v4.0.0 proto=3] [boot_notice] Last session ended unexpectedly while loading the world. Report: asi-crash.log\n",
+                "[2026-12-18T12:05:20.000Z] [v4.0.0 proto=3] [world_ready] ok_311\n",
+                "[2026-12-18T12:10:00.000Z] [v4.0.0 proto=3] [disconnect] reason=exit_311\n",
+                "[2026-12-18T12:12:00.000Z] [v4.0.0 proto=3] [session_start] version=v4.0.0 sha=s_next\n",
+                "[2026-12-18T12:12:01.000Z] [v4.0.0 proto=3] [boot_notice] Last session ended unexpectedly while playing. Report: asi-crash.log\n",
+            ),
+        )
+        .unwrap();
+
+        // Manual send for #299 must isolate #299 and NEVER pull lines from #311 or s_next.
+        let n299 = crate::session_health::CrashNotice {
+            when_utc: "2026-12-18T12:00:00.000Z".into(),
+            stage: "resources_done".into(),
+            ..Default::default()
+        };
+        send_crash_now(&n299, std::slice::from_ref(&log), &|j| {
+            assert!(j.contains("exit_299"), "missing #299 tail: {j}");
+            assert!(!j.contains("ok_311"), "leaked #311 into #299: {j}");
+            assert!(!j.contains("exit_311"), "leaked #311 exit into #299: {j}");
+            Ok(())
+        })
+        .unwrap();
+
+        // 2. Repeated 9 previous-session notices with no new session activity must NOT submit 9 times.
+        let mut settings = BugReportSettings::default();
+        settings.set_consent(true, "2026-12-18T11:59:00.000Z", 0);
+        settings.save(&app).unwrap();
+
+        let reports = std::cell::RefCell::new(Vec::<String>::new());
+        // First run recovers actual terminating sessions (#299 and #311) without cross-contamination.
+        let r1 = run_once(&app, std::slice::from_ref(&log), &[], &|j| {
+            reports.borrow_mut().push(j.to_owned());
+            Ok(())
+        });
+        assert!(r1.sent >= 1);
+        for j in reports.borrow().iter() {
+            if j.contains("exit_299") {
+                assert!(!j.contains("exit_311"), "cross-contaminated 299 and 311: {j}");
+            }
+            if j.contains("exit_311") {
+                assert!(!j.contains("exit_299"), "cross-contaminated 311 and 299: {j}");
+            }
+        }
+
+        // Now simulate 9 subsequent restarts that only emit the exact same boot_notice.
+        reports.borrow_mut().clear();
+        for i in 1..=9 {
+            let sec = 10 + i;
+            fs::write(
+                &log,
+                format!(
+                    "[2026-12-18T13:00:{sec:02}.000Z] [v4.0.0 proto=3] [session_start] version=v4.0.0 sha=s_retry_{i}\n\
+                     [2026-12-18T13:00:{sec:02}.500Z] [v4.0.0 proto=3] [boot_notice] Last session ended unexpectedly while playing. Report: asi-crash.log\n"
+                ),
+            )
+            .unwrap();
+            let _ = run_once(&app, std::slice::from_ref(&log), &[], &|j| {
+                reports.borrow_mut().push(j.to_owned());
+                Ok(())
+            });
+        }
+        assert!(
+            reports.borrow().len() <= 1,
+            "identical prior boot_notice was re-submitted {} times!",
+            reports.borrow().len()
+        );
+        let _ = fs::remove_dir_all(d);
     }
 }
