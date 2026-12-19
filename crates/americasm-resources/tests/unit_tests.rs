@@ -876,3 +876,115 @@ fn resource_names_that_are_windows_device_names_are_rejected() {
         assert!(validate_resource_name(good).is_ok(), "{good:?}");
     }
 }
+
+#[test]
+fn resource_file_imports_preserve_side_and_blake3_checks() {
+    let root = unique_temp_dir("res_file_imports");
+    let lib_dir = root.join("my_lib");
+    let app_dir = root.join("my_app");
+    fs::create_dir_all(lib_dir.join("imports/mod")).unwrap();
+    fs::create_dir_all(lib_dir.join("locales")).unwrap();
+    fs::create_dir_all(lib_dir.join("html")).unwrap();
+    fs::create_dir_all(&app_dir).unwrap();
+
+    fs::write(lib_dir.join("imports.lua"), "XLIB = 1\n").unwrap();
+    fs::write(lib_dir.join("imports/mod/client.lua"), "C = 1\n").unwrap();
+    fs::write(lib_dir.join("imports/mod/server.lua"), "S = 1\n").unwrap();
+    fs::write(lib_dir.join("imports/mod/shared.lua"), "SH = 1\n").unwrap();
+    fs::write(lib_dir.join("locales/en.json"), "{\"ok\":true}\n").unwrap();
+    fs::write(lib_dir.join("html/app.js"), "console.log(1)\n").unwrap();
+    fs::write(
+        lib_dir.join("resource.toml"),
+        r#"
+[resource]
+name = "my_lib"
+version = "1.0.0"
+
+[files]
+paths = [
+    "imports.lua",
+    "imports/mod/client.lua",
+    "imports/mod/server.lua",
+    "imports/mod/shared.lua",
+    "locales/en.json",
+]
+
+[nui]
+files = ["html/app.js"]
+"#,
+    )
+    .unwrap();
+
+    let lib_bundle = ResourceBundle::load_from_dir(&lib_dir).unwrap();
+    assert_eq!(lib_bundle.files["imports.lua"].kind, FileKind::ResourceFile);
+    assert_eq!(
+        lib_bundle.files["imports/mod/client.lua"].kind,
+        FileKind::ResourceFile
+    );
+    assert_eq!(
+        lib_bundle.files["imports/mod/server.lua"].kind,
+        FileKind::ServerResourceFile
+    );
+    assert!(!lib_bundle.files["imports/mod/server.lua"].kind.is_client_downloadable());
+    assert!(lib_bundle.files["imports.lua"].kind.is_client_downloadable());
+    assert_eq!(lib_bundle.files["html/app.js"].kind, FileKind::NuiFile);
+
+    let mut available = std::collections::BTreeMap::new();
+    available.insert("my_lib".to_owned(), lib_bundle);
+
+    // 1. Valid imports: root/shared .lua -> shared, client.lua -> client, server.lua -> server.
+    fs::write(
+        app_dir.join("resource.toml"),
+        r#"
+[resource]
+name = "my_app"
+version = "1.0.0"
+dependencies = ["my_lib"]
+
+[imports]
+shared = ["@my_lib/imports.lua", "@my_lib/imports/mod/shared.lua"]
+client = ["@my_lib/imports/mod/client.lua"]
+server = ["@my_lib/imports/mod/server.lua"]
+"#,
+    )
+    .unwrap();
+    let mut app_bundle = ResourceBundle::load_from_dir(&app_dir).unwrap();
+    app_bundle.resolve_imports_from(&available).unwrap();
+
+    // 2. Side checks: server.lua CANNOT enter client or shared; client.lua CANNOT enter server or shared.
+    for (section, spec) in [
+        ("shared", "@my_lib/imports/mod/server.lua"),
+        ("client", "@my_lib/imports/mod/server.lua"),
+        ("shared", "@my_lib/imports/mod/client.lua"),
+        ("server", "@my_lib/imports/mod/client.lua"),
+        ("shared", "@my_lib/locales/en.json"),
+        ("client", "@my_lib/html/app.js"),
+        ("shared", "@my_lib/html/app.js"),
+    ] {
+        fs::write(
+            app_dir.join("resource.toml"),
+            format!(
+                "[resource]\nname = \"my_app\"\nversion = \"1.0.0\"\ndependencies = [\"my_lib\"]\n[imports]\n{section} = [\"{spec}\"]\n"
+            ),
+        )
+        .unwrap();
+        let mut bad = ResourceBundle::load_from_dir(&app_dir).unwrap();
+        assert!(
+            bad.resolve_imports_from(&available).is_err(),
+            "import '{spec}' into {section} must be rejected"
+        );
+    }
+
+    // 3. Tamper check: changing imports.lua on disk after indexing fails BLAKE3 check.
+    fs::write(
+        app_dir.join("resource.toml"),
+        "[resource]\nname = \"my_app\"\nversion = \"1.0.0\"\ndependencies = [\"my_lib\"]\n[imports]\nshared = [\"@my_lib/imports.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(lib_dir.join("imports.lua"), "TAMPERED = 1\n").unwrap();
+    let mut tampered = ResourceBundle::load_from_dir(&app_dir).unwrap();
+    let err = tampered.resolve_imports_from(&available).unwrap_err();
+    assert!(err.to_string().contains("BLAKE3"), "{err}");
+
+    let _ = fs::remove_dir_all(&root);
+}

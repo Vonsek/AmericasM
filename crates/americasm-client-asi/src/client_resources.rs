@@ -399,6 +399,7 @@ pub(crate) fn declared_files(decl: &ResourceManifest, paths: &[String]) -> Decla
             nui.push(norm);
         }
     }
+    let res_files = expand_against(&decl.files.paths, &[], paths);
     let stream = expand_against(&decl.stream.assets, &[], paths);
     let mut kinds = HashMap::new();
     // Later lists win, like the server's explicit lists win over `[stream].dirs`.
@@ -417,11 +418,19 @@ pub(crate) fn declared_files(decl: &ResourceManifest, paths: &[String]) -> Decla
     for (list, kind) in [
         (&stream, FileKind::StreamAsset),
         (&nui, FileKind::NuiFile),
+        (&res_files, FileKind::ResourceFile),
         (&client, FileKind::ClientScript),
         (&shared, FileKind::SharedScript),
     ] {
         for p in list {
-            kinds.insert(p.clone(), kind);
+            let effective = if kind == FileKind::ResourceFile
+                && americasm_resources::index::is_server_resource_path(p)
+            {
+                FileKind::ServerResourceFile
+            } else {
+                kind
+            };
+            kinds.insert(p.clone(), effective);
         }
     }
     DeclaredFiles {
@@ -3375,6 +3384,7 @@ fn run_sync_job(
         let mut shared = Vec::new();
         let mut client = Vec::new();
         let mut nui_files = Vec::new();
+        let mut resource_files = Vec::new();
         let mut stream_assets = Vec::new();
         let mut parsed_toml: Option<ResourceManifest> = None;
         let mut declared: Option<DeclaredFiles> = None;
@@ -3565,8 +3575,11 @@ fn run_sync_job(
                 FileKind::SharedScript => shared.push(norm_path.clone()),
                 FileKind::ClientScript => client.push(norm_path.clone()),
                 FileKind::NuiFile => nui_files.push(norm_path.clone()),
+                FileKind::ResourceFile => resource_files.push(norm_path.clone()),
                 FileKind::StreamAsset => stream_assets.push(norm_path.clone()),
-                FileKind::ServerScript | FileKind::Manifest => continue,
+                FileKind::ServerScript | FileKind::ServerResourceFile | FileKind::Manifest => {
+                    continue
+                }
             }
             files.insert(
                 norm_path.clone(),
@@ -3646,6 +3659,9 @@ fn run_sync_job(
                         callback_strict_mode: decl.nui.callback_strict_mode,
                     },
                     hud: decl.hud,
+                    files: americasm_resources::FilesManifest {
+                        paths: resource_files,
+                    },
                     stream: StreamManifest {
                         assets: stream_assets,
                         dirs: Vec::new(),
@@ -3689,6 +3705,7 @@ fn run_sync_job(
                         ..NuiManifest::default()
                     },
                     hud: americasm_resources::manifest::HudManifest::default(),
+                    files: americasm_resources::FilesManifest::default(),
                     stream: StreamManifest {
                         assets: stream_assets,
                         dirs: Vec::new(),

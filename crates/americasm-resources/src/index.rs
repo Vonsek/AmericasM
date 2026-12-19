@@ -25,7 +25,7 @@ fn check_client_limits(
 ) -> Result<(), ResourceError> {
     let client_files: Vec<&IndexedFile> = files
         .values()
-        .filter(|f| f.kind != FileKind::ServerScript)
+        .filter(|f| !matches!(f.kind, FileKind::ServerScript | FileKind::ServerResourceFile))
         .collect();
     if client_files.len() > CLIENT_MAX_FILES_PER_RESOURCE {
         return Err(ResourceError::InvalidManifest(format!(
@@ -54,6 +54,10 @@ pub enum FileKind {
     ServerScript,
     ClientScript,
     NuiFile,
+    /// Non-NUI client/shared data or importable module file declared under `[files]`.
+    ResourceFile,
+    /// Non-NUI server-only data or importable module file declared under `[files]`.
+    ServerResourceFile,
     StreamAsset,
     /// The resource's own `resource.toml`: clients need its `[nui]` page/layer, script order,
     /// API version and capabilities to load the resource the same way the server does.
@@ -63,13 +67,14 @@ pub enum FileKind {
 impl FileKind {
     /// Returns true if clients are allowed to download this file over the BLAKE3 asset endpoint.
     ///
-    /// Server-only scripts (`ServerScript`) are **NEVER** exposed to clients!
+    /// Server-only scripts (`ServerScript`, `ServerResourceFile`) are **NEVER** exposed to clients!
     pub const fn is_client_downloadable(self) -> bool {
         matches!(
             self,
             Self::SharedScript
                 | Self::ClientScript
                 | Self::NuiFile
+                | Self::ResourceFile
                 | Self::StreamAsset
                 | Self::Manifest
         )
@@ -81,10 +86,32 @@ impl FileKind {
             Self::ServerScript => "server_script",
             Self::ClientScript => "client_script",
             Self::NuiFile => "nui_file",
+            Self::ResourceFile => "resource_file",
+            Self::ServerResourceFile => "server_resource_file",
             Self::StreamAsset => "stream_asset",
             Self::Manifest => "manifest",
         }
     }
+}
+
+/// Returns `true` when a `[files]` entry is server-scoped by FiveM path convention.
+pub fn is_server_resource_path(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    lower.starts_with("server/")
+        || lower.contains("/server/")
+        || lower == "server.lua"
+        || lower.ends_with("/server.lua")
+        || lower.ends_with(".server.lua")
+}
+
+/// Returns `true` when a `[files]` entry is client-scoped by FiveM path convention.
+pub fn is_client_resource_path(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    lower.starts_with("client/")
+        || lower.contains("/client/")
+        || lower == "client.lua"
+        || lower.ends_with("/client.lua")
+        || lower.ends_with(".client.lua")
 }
 
 /// Indexed file entry with verified BLAKE3 hash and confined disk path.
@@ -209,6 +236,14 @@ impl ResourceBundle {
         index_group(&manifest.scripts.server, FileKind::ServerScript)?;
         index_group(&manifest.scripts.client, FileKind::ClientScript)?;
         index_group(&manifest.nui.files, FileKind::NuiFile)?;
+        for rel in &manifest.files.paths {
+            let kind = if is_server_resource_path(rel) {
+                FileKind::ServerResourceFile
+            } else {
+                FileKind::ResourceFile
+            };
+            index_group(std::slice::from_ref(rel), kind)?;
+        }
         index_group(&manifest.stream.assets, FileKind::StreamAsset)?;
         index_group(&["resource.toml".to_owned()], FileKind::Manifest)?;
         check_client_limits(&manifest.resource.name, &files)?;
@@ -281,6 +316,14 @@ impl ResourceBundle {
         index_group(&manifest.scripts.server, FileKind::ServerScript)?;
         index_group(&manifest.scripts.client, FileKind::ClientScript)?;
         index_group(&manifest.nui.files, FileKind::NuiFile)?;
+        for rel in &manifest.files.paths {
+            let kind = if is_server_resource_path(rel) {
+                FileKind::ServerResourceFile
+            } else {
+                FileKind::ResourceFile
+            };
+            index_group(std::slice::from_ref(rel), kind)?;
+        }
         if !manifest.stream.assets.is_empty() || !manifest.stream.dirs.is_empty() {
             return Err(ResourceError::InvalidManifest(
                 "a protected resource cannot have stream assets (the engine opens them by path)"
@@ -429,19 +472,32 @@ impl ResourceBundle {
                     });
                 };
 
+                let is_lua = rel_path.to_ascii_lowercase().ends_with(".lua");
                 let kind_allowed = match target_kind {
-                    FileKind::SharedScript => dep_file.kind == FileKind::SharedScript,
+                    FileKind::SharedScript => {
+                        dep_file.kind == FileKind::SharedScript
+                            || (dep_file.kind == FileKind::ResourceFile
+                                && is_lua
+                                && !is_client_resource_path(&rel_path)
+                                && !is_server_resource_path(&rel_path))
+                    }
                     FileKind::ClientScript => {
                         matches!(
                             dep_file.kind,
                             FileKind::SharedScript | FileKind::ClientScript
-                        )
+                        ) || (dep_file.kind == FileKind::ResourceFile
+                            && is_lua
+                            && !is_server_resource_path(&rel_path))
                     }
                     FileKind::ServerScript => {
                         matches!(
                             dep_file.kind,
                             FileKind::SharedScript | FileKind::ServerScript
-                        )
+                        ) || (matches!(
+                            dep_file.kind,
+                            FileKind::ResourceFile | FileKind::ServerResourceFile
+                        ) && is_lua
+                            && !is_client_resource_path(&rel_path))
                     }
                     _ => false,
                 };
@@ -820,6 +876,7 @@ fn expand_script_globs(
         .chain(&manifest.scripts.server)
         .chain(&manifest.scripts.client)
         .chain(&manifest.nui.files)
+        .chain(&manifest.files.paths)
         .chain(&manifest.stream.assets)
         .any(|e| crate::glob::is_glob(e));
     if !has_glob {
@@ -836,6 +893,7 @@ fn expand_script_globs(
     expand(&mut manifest.scripts.server, &ignore)?;
     expand(&mut manifest.scripts.client, &ignore)?;
     expand(&mut manifest.nui.files, &[])?;
+    expand(&mut manifest.files.paths, &[])?;
     let plain_stream: Vec<String> = manifest
         .stream
         .assets
@@ -875,6 +933,7 @@ fn expand_stream_dirs(
         .chain(&manifest.scripts.server)
         .chain(&manifest.scripts.client)
         .chain(&manifest.nui.files)
+        .chain(&manifest.files.paths)
         .map(|p| p.to_ascii_lowercase())
         .collect();
     let mut found: Vec<String> = Vec::new();

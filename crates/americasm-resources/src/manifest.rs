@@ -743,6 +743,13 @@ impl NuiManifest {
     }
 }
 
+/// `[files]` non-NUI data and importable module files (e.g. `imports.lua`, `locales/*.json`).
+/// Never executed automatically in the owning resource's VM and never served over NUI HTTP.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FilesManifest {
+    pub paths: Vec<String>,
+}
+
 /// `[stream]` custom asset files delivered to clients.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct StreamManifest {
@@ -760,6 +767,7 @@ pub struct ResourceManifest {
     pub imports: ImportsManifest,
     pub scripts: ScriptsManifest,
     pub nui: NuiManifest,
+    pub files: FilesManifest,
     pub hud: HudManifest,
     pub stream: StreamManifest,
     pub exports: ExportsManifest,
@@ -820,6 +828,7 @@ impl ResourceManifest {
             *pattern = crate::glob::check_glob_pattern(pattern)?;
         }
         normalize_list(&mut self.nui.files)?;
+        normalize_list(&mut self.files.paths)?;
         normalize_list(&mut self.stream.assets)?;
         normalize_list(&mut self.stream.dirs)?;
 
@@ -896,11 +905,12 @@ impl ResourceManifest {
         // (prevents e.g. a server-only script from being overwritten/leaked as a client script).
         let mut seen: std::collections::HashMap<String, &'static str> =
             std::collections::HashMap::new();
-        let groups: [(&'static str, &[String]); 5] = [
+        let groups: [(&'static str, &[String]); 6] = [
             ("scripts.shared", &self.scripts.shared),
             ("scripts.server", &self.scripts.server),
             ("scripts.client", &self.scripts.client),
             ("nui.files", &self.nui.files),
+            ("files.paths", &self.files.paths),
             ("stream.assets", &self.stream.assets),
         ];
         for (group_name, list) in groups {
@@ -1230,6 +1240,7 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
                 manifest.nui.privacy = NuiPrivacyClass::parse(&s)?;
             }
             ("nui", "files") => manifest.nui.files = parse_toml_string_array(val)?,
+            ("files", "paths") => manifest.files.paths = parse_toml_string_array(val)?,
             ("nui", "lazy") => manifest.nui.lazy = parse_toml_bool(val)?,
             ("nui" | "resource" | "", "callback_strict_mode" | "nui_callback_strict_mode") => {
                 manifest.nui.callback_strict_mode = Some(parse_toml_bool(val)?);
