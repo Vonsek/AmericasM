@@ -480,3 +480,234 @@ fn validate_json_reports_errors_and_exit_code() {
     assert!(s.contains("NUI CSP violation"), "{s}");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn qb_client_get_player_data_works_with_compat_fivem_shared_imports() {
+    let tmp = unique_tmp_dir("qb_client_compat_fivem");
+    let res_dir = tmp.join("qb-client-probe");
+    fs::create_dir_all(res_dir.join("tests")).expect("mkdir tests");
+
+    fs::write(
+        res_dir.join("resource.toml"),
+        r#"[resource]
+api_version = 2
+name = "qb-client-probe"
+version = "1.0.0"
+dependencies = ["americasm-compat-fivem", "americasm-compat-framework"]
+
+[imports]
+shared = [
+    "@americasm-compat-fivem/shared/compat.lua",
+    "@americasm-compat-framework/shared/framework.lua",
+    "@americasm-compat-fivem/shared/cfxlua.lua",
+]
+server = [
+    "@americasm-compat-fivem/server/compat.lua",
+    "@americasm-compat-fivem/server/install.lua",
+]
+client = [
+    "@americasm-compat-fivem/client/compat.lua",
+    "@americasm-compat-fivem/client/natives_named.lua",
+    "@americasm-compat-fivem/client/install.lua",
+]
+
+[scripts]
+server = ["server.lua"]
+client = ["client.lua"]
+"#,
+    )
+    .expect("write resource.toml");
+
+    fs::write(
+        res_dir.join("server.lua"),
+        r#"local QBCore = exports['qb-core']:GetCoreObject()
+exports('probeServer', function()
+    return {
+        isServer = AmFramework.IS_SERVER,
+        compatIsServer = Compat.IS_SERVER,
+        hasGetPlayer = type(QBCore.Functions.GetPlayer) == 'function',
+        hasCreateCallback = type(QBCore.Functions.CreateCallback) == 'function',
+        hasClientGetPlayerData = QBCore.Functions.GetPlayerData ~= nil,
+    }
+end)
+"#,
+    )
+    .expect("write server.lua");
+
+    fs::write(
+        res_dir.join("client.lua"),
+        r#"local QBCore = exports['qb-core']:GetCoreObject()
+local initial = QBCore.Functions.GetPlayerData()
+local loadedName = nil
+
+RegisterNetEvent('QBCore:Client:OnPlayerLoaded', function()
+    local pd = QBCore.Functions.GetPlayerData()
+    loadedName = pd and pd.name or nil
+end)
+
+exports('probeClient', function()
+    local cbName = nil
+    local ret = QBCore.Functions.GetPlayerData(function(d)
+        cbName = d and d.name or nil
+    end)
+    return {
+        isServer = AmFramework.IS_SERVER,
+        compatIsServer = Compat.IS_SERVER,
+        hasGetPlayerData = type(QBCore.Functions.GetPlayerData) == 'function',
+        hasServerGetPlayer = QBCore.Functions.GetPlayer ~= nil,
+        hasEsxGetPlayerData = type(ESX.GetPlayerData) == 'function',
+        initialIsTable = type(initial) == 'table',
+        initialEmpty = type(initial) == 'table' and next(initial) == nil,
+        loadedName = loadedName,
+        cbName = cbName,
+        currentName = ret and ret.name or nil,
+    }
+end)
+"#,
+    )
+    .expect("write client.lua");
+
+    fs::write(
+        res_dir.join("tests/probe.test.lua"),
+        r#"local srv = Test.callServerExport("qb-client-probe", "probeServer")
+Test.assertEq(srv.isServer, true, "server AmFramework.IS_SERVER must be true")
+Test.assertEq(srv.compatIsServer, true, "server Compat.IS_SERVER must be true")
+Test.assertEq(srv.hasGetPlayer, true, "server QBCore.Functions.GetPlayer exists")
+Test.assertEq(srv.hasCreateCallback, true, "server QBCore.Functions.CreateCallback exists")
+Test.assertEq(srv.hasClientGetPlayerData, false, "server must not define client GetPlayerData")
+
+local before = Test.callClientExport("qb-client-probe", "probeClient")
+Test.assertEq(before.isServer, false, "client AmFramework.IS_SERVER must be false")
+Test.assertEq(before.compatIsServer, false, "client Compat.IS_SERVER must be false")
+Test.assertEq(before.hasGetPlayerData, true, "client QBCore.Functions.GetPlayerData exists")
+Test.assertEq(before.hasServerGetPlayer, false, "client must not define server GetPlayer")
+Test.assertEq(before.hasEsxGetPlayerData, true, "client ESX.GetPlayerData exists")
+Test.assertEq(before.initialIsTable, true, "initial GetPlayerData returns table")
+Test.assertEq(before.initialEmpty, true, "initial GetPlayerData is empty before player connects")
+
+Test.connectPlayer(1, "Player 1")
+Test.advanceTicks(2)
+
+local after = Test.callClientExport("qb-client-probe", "probeClient")
+Test.assertEq(after.currentName, "Player 1", "client GetPlayerData returns connected player")
+Test.assertEq(after.cbName, "Player 1", "client GetPlayerData(cb) passes connected player")
+Test.assertEq(after.loadedName, "Player 1", "QBCore:Client:OnPlayerLoaded sees populated player data")
+"#,
+    )
+    .expect("write probe.test.lua");
+
+    let bundled_resources = workspace_resources_dir();
+    let rep = run_resource_tests(&res_dir, Some(&bundled_resources))
+        .expect("qb client compat test should pass");
+    assert_eq!(rep.server_leaked_handles, 0);
+    assert_eq!(rep.client_leaked_handles, 0);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn import_fivem_and_boot_esx_lib_wrapper_and_ui_menu_resource() {
+    let tmp = unique_tmp_dir("esx_p1_e2e");
+    let res_dir = tmp.join("esx_p1_demo");
+    fs::create_dir_all(res_dir.join("client")).expect("mkdir client");
+    fs::create_dir_all(res_dir.join("server")).expect("mkdir server");
+    fs::create_dir_all(res_dir.join("locales")).expect("mkdir locales");
+    fs::create_dir_all(res_dir.join("tests")).expect("mkdir tests");
+    fs::create_dir_all(res_dir.join("html")).expect("mkdir html");
+
+    fs::write(
+        res_dir.join("fxmanifest.lua"),
+        r#"
+fx_version 'cerulean'
+game 'gta5'
+lua54 'yes'
+shared_script '@esx_lib/imports.lua'
+server_scripts {
+    '@esx_lib/imports/catalog/bootstrap.lua',
+    'server/main.lua',
+}
+client_scripts {
+    '@es_extended/imports.lua',
+    '@es_extended/client/modules/wrapper.lua',
+    'client/main.lua',
+}
+ui_page 'html/ui.html'
+files {
+    'locales/en.json',
+    'html/ui.html',
+}
+dependency 'es_extended'
+"#,
+    )
+    .expect("write fxmanifest");
+    fs::write(res_dir.join("html/ui.html"), "<!doctype html><html></html>").expect("write html");
+    fs::write(res_dir.join("locales/en.json"), "{\"menu_title\":\"Demo\"}").expect("write json");
+    fs::write(
+        res_dir.join("server/main.lua"),
+        r#"
+assert(ESXCatalog.awaitReady() == true)
+assert(ESXCatalog.isReady() == true)
+local limiter = xLib.rateLimiter({ capacity = 2, refill = 1, interval = 1000 })
+xLib.callback.registerCompat("esx_p1_demo:echo", function(src, cb, v)
+    cb(true, tostring(v))
+end)
+exports("testServer", function()
+    local ok1 = limiter:consume("p1")
+    local ok2 = limiter:consume("p1")
+    local ok3 = limiter:consume("p1")
+    local raw = LoadResourceFile(GetCurrentResourceName(), "locales/en.json")
+    return ok1 == true and ok2 == true and ok3 == false and xLib.isEnhanced() == false and type(raw) == "string" and raw:find("Demo") ~= nil
+end)
+"#,
+    )
+    .expect("write server");
+    fs::write(
+        res_dir.join("client/main.lua"),
+        r#"
+local openedCalls, closedCalls = 0, 0
+ESX.UI.Menu.RegisterType("dialog", function() openedCalls = openedCalls + 1 end, function() closedCalls = closedCalls + 1 end)
+xLib.nui.register("ready", function() return xLib.nui.ok({ ready = true }) end)
+exports("testClient", function()
+    local theme = xLib.colors.getESXTheme()
+    local m = ESX.UI.Menu.Open("dialog", GetCurrentResourceName(), "amount", { title = "Qty" })
+    local got = ESX.UI.Menu.GetOpened("dialog", GetCurrentResourceName(), "amount")
+    ESX.UI.Menu.CloseAll()
+    local raw = LoadResourceFile(GetCurrentResourceName(), "locales/en.json")
+    return m ~= nil
+        and got == m
+        and openedCalls == 1
+        and closedCalls == 1
+        and ESX.UI.Menu.GetOpened("dialog", GetCurrentResourceName(), "amount") == nil
+        and ESX.Math.Round(1.6) == 2
+        and ESX.Math.Trim(" ok ") == "ok"
+        and type(theme.primaryColor) == "string"
+        and type(raw) == "string" and raw:find("Demo") ~= nil
+end)
+"#,
+    )
+    .expect("write client");
+    fs::write(
+        res_dir.join("tests/esx_p1.test.lua"),
+        r#"
+Test.assertEq(Test.callServerExport("esx_p1_demo", "testServer"), true, "server xLib/ESXCatalog/LoadResourceFile")
+Test.assertEq(Test.callClientExport("esx_p1_demo", "testClient"), true, "client ESX.UI.Menu/xLib/wrapper/LoadResourceFile")
+"#,
+    )
+    .expect("write test");
+
+    let report = americasm_cli::import_fivem(&res_dir, false, false).expect("import-fivem");
+    assert_eq!(report.converted(), 1, "{report:?}");
+    assert_eq!(report.failed(), 0, "{report:?}");
+
+    let bundled_resources = workspace_resources_dir();
+    let val = validate_path(&res_dir, Some(&bundled_resources)).expect("validate");
+    assert!(val.is_ok(), "validation errors: {:?}", val.errors);
+
+    let test_rep = run_resource_tests(&res_dir, Some(&bundled_resources)).expect("run_resource_tests");
+    assert_eq!(test_rep.test_files_executed, 1);
+    assert_eq!(test_rep.server_leaked_handles, 0);
+    assert_eq!(test_rep.client_leaked_handles, 0);
+    assert!(test_rep.quarantined_resources.is_empty());
+
+    let _ = fs::remove_dir_all(&tmp);
+}

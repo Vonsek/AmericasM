@@ -77,6 +77,9 @@ pub const MAX_STRING_REP_BYTES: usize = 1_048_576;
 /// Maximum replacement string byte length permitted by `string.gsub`.
 pub const MAX_STRING_GSUB_REPL_BYTES: usize = 4_096;
 
+/// Maximum array or hash slot count pre-allocated by a single `table.create(narr, nrec)` call.
+pub const MAX_TABLE_PREALLOC: usize = 65_536;
+
 /// Per-resource Lua sandbox configuration.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct LuaSandboxConfig {
@@ -501,6 +504,7 @@ pub fn create_sandboxed_vm(
     install_uncatchable_coroutine_and_pcall_guards(&lua, &watchdog)?;
     install_metatable_and_finalizer_guards(&lua, &watchdog)?;
     install_bounded_string_pattern_guards(&lua, &watchdog)?;
+    install_cfx_table_helpers(&lua, &watchdog)?;
 
     Ok((lua, watchdog))
 }
@@ -1579,6 +1583,100 @@ fn install_bounded_string_pattern_guards(
     Ok(())
 }
 
+fn parse_table_capacity(val: Option<Value>, arg_index: usize) -> mlua::Result<usize> {
+    match val {
+        None | Some(Value::Nil) => Ok(0),
+        Some(Value::Integer(i)) => {
+            if i <= 0 {
+                Ok(0)
+            } else {
+                Ok((i as u64).min(MAX_TABLE_PREALLOC as u64) as usize)
+            }
+        }
+        Some(Value::Number(f)) => {
+            if !f.is_finite() {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "bad argument #{arg_index} to 'table.create' (finite number expected)"
+                )));
+            }
+            if f <= 0.0 {
+                Ok(0)
+            } else if f >= MAX_TABLE_PREALLOC as f64 {
+                Ok(MAX_TABLE_PREALLOC)
+            } else {
+                Ok(f as usize)
+            }
+        }
+        Some(other) => Err(mlua::Error::RuntimeError(format!(
+            "bad argument #{arg_index} to 'table.create' (number expected, got {})",
+            other.type_name()
+        ))),
+    }
+}
+
+/// Installs CfxLua `table.create(narr, nrec)`, `table.clone(t)`, and `table.wipe(t)` with strict
+/// allocation and iteration bounds so scripts cannot bypass VM memory or CPU budgets.
+fn install_cfx_table_helpers(lua: &Lua, watchdog: &Arc<WatchdogState>) -> mlua::Result<()> {
+    let table_tbl: Table = lua.globals().get("table")?;
+    let wd = watchdog.clone();
+    table_tbl.set(
+        "create",
+        lua.create_function(move |lua, (narr, nrec): (Option<Value>, Option<Value>)| {
+            check_watchdog_not_tripped(&wd)?;
+            let narr = parse_table_capacity(narr, 1)?;
+            let nrec = parse_table_capacity(nrec, 2)?;
+            lua.create_table_with_capacity(narr, nrec)
+        })?,
+    )?;
+
+    let wd = watchdog.clone();
+    table_tbl.set(
+        "clone",
+        lua.create_function(move |lua, src: Value| {
+            check_watchdog_not_tripped(&wd)?;
+            let Value::Table(tbl) = src else {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "bad argument #1 to 'table.clone' (table expected, got {})",
+                    src.type_name()
+                )));
+            };
+            let copy = lua.create_table()?;
+            let mut count = 0usize;
+            for pair in tbl.pairs::<Value, Value>() {
+                let (k, v) = pair?;
+                count += 1;
+                if count > MAX_TABLE_PREALLOC {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "table.clone exceeded maximum entry limit ({MAX_TABLE_PREALLOC})"
+                    )));
+                }
+                if count.is_multiple_of(1024) {
+                    check_watchdog_not_tripped(&wd)?;
+                }
+                copy.raw_set(k, v)?;
+            }
+            Ok(copy)
+        })?,
+    )?;
+
+    let wd = watchdog.clone();
+    table_tbl.set(
+        "wipe",
+        lua.create_function(move |_, target: Value| {
+            check_watchdog_not_tripped(&wd)?;
+            let Value::Table(tbl) = target else {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "bad argument #1 to 'table.wipe' (table expected, got {})",
+                    target.type_name()
+                )));
+            };
+            tbl.clear()?;
+            Ok(tbl)
+        })?,
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod io_credit_tests {
     use super::*;
@@ -1829,5 +1927,87 @@ mod io_credit_tests {
 
         // After >60s quiet window from the latest strike, active_count drops to 0.
         assert_eq!(win.active_count(t0 + Duration::from_secs(131)), 0);
+    }
+
+    #[test]
+    fn table_create_preallocates_and_clamps_bounds() {
+        let (lua, _wd) = create_sandboxed_vm(LuaSandboxConfig::default()).expect("create sandboxed vm");
+        let ok: bool = lua
+            .load(
+                r#"
+                local t1 = table.create(4, 2)
+                assert(type(t1) == "table" and next(t1) == nil and #t1 == 0)
+                t1[1] = "a"
+                t1.foo = "bar"
+                assert(t1[1] == "a" and t1.foo == "bar")
+
+                local t2 = table.create(10)
+                assert(type(t2) == "table" and next(t2) == nil)
+
+                local t3 = table.create()
+                assert(type(t3) == "table" and next(t3) == nil)
+
+                local t_neg = table.create(-1, -100)
+                assert(type(t_neg) == "table" and next(t_neg) == nil)
+
+                local t_huge = table.create(10^9, 10^20)
+                assert(type(t_huge) == "table" and next(t_huge) == nil)
+
+                assert(not pcall(table.create, 0/0, 1))
+                assert(not pcall(table.create, 1, math.huge))
+                assert(not pcall(table.create, "bad", 1))
+                assert(not pcall(table.create, 1, {}))
+
+                local ok_close = pcall(setmetatable, t1, { __close = function() end })
+                assert(not ok_close)
+                return true
+                "#,
+            )
+            .eval()
+            .expect("table.create tests must succeed");
+        assert!(ok);
+
+        // Hard VM memory cap must still reject a bounded max-size allocation cleanly without panic.
+        let small_cfg = LuaSandboxConfig {
+            memory_limit_bytes: 512 * 1024,
+            ..LuaSandboxConfig::default()
+        };
+        let (small_lua, _wd2) = create_sandboxed_vm(small_cfg).expect("create small vm");
+        let oom_res = small_lua
+            .load("return table.create(65536, 65536)")
+            .eval::<mlua::Value>();
+        assert!(
+            oom_res.is_err(),
+            "small VM memory limit must reject giant prealloc cleanly"
+        );
+    }
+
+    #[test]
+    fn table_clone_and_wipe_work_with_bounds() {
+        let (lua, _wd) = create_sandboxed_vm(LuaSandboxConfig::default()).expect("create sandboxed vm");
+        let ok: bool = lua
+            .load(
+                r#"
+                local inner = { nested = 7 }
+                local src = { "a", "b", key = "val", ref = inner }
+                local copy = table.clone(src)
+                assert(copy ~= src)
+                assert(copy[1] == "a" and copy[2] == "b" and copy.key == "val")
+                assert(copy.ref == inner, "shallow copy shares nested table reference")
+                copy[1] = "changed"
+                assert(src[1] == "a", "mutating clone does not mutate source")
+
+                assert(not pcall(table.clone, "not_a_table"))
+                assert(not pcall(table.clone, 42))
+
+                local wiped = table.wipe(copy)
+                assert(wiped == copy and next(copy) == nil)
+                assert(not pcall(table.wipe, "not_a_table"))
+                return true
+                "#,
+            )
+            .eval()
+            .expect("table.clone and table.wipe checks");
+        assert!(ok);
     }
 }

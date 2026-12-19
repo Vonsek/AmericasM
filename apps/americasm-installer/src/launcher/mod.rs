@@ -3,6 +3,7 @@
 
 mod gfx;
 mod pages;
+mod resource_actions;
 mod ui;
 
 use std::collections::{HashMap, VecDeque};
@@ -27,6 +28,7 @@ use americasm_installer::hub::alerts::{
     availability_alerts_path_for_target, load_alert_config, save_alert_config,
 };
 use americasm_installer::hub::catalog::canonical_endpoint_key;
+use americasm_installer::hub::community_store::{self, CatalogPage, Category};
 use americasm_installer::hub::language::{LANGUAGE_FILTERS, LanguageFilter};
 use americasm_installer::hub::media::{
     MEDIA_FETCH_TIMEOUT, fetch_server_media_bytes,
@@ -103,6 +105,7 @@ const WM_APP_CACHE_SCAN: u32 = WM_APP + 46;
 const WM_APP_SERVER_INFO: u32 = WM_APP + 47;
 const WM_APP_BUG_REPORTS: u32 = WM_APP + 48;
 const WM_APP_DIRECT_INFO: u32 = WM_APP + 49;
+const WM_APP_STORE: u32 = WM_APP + 50;
 
 const TIMER_CARET: usize = 3102;
 const TIMER_TOAST: usize = 3103;
@@ -127,6 +130,8 @@ pub enum Page {
     Servers,
     Detail,
     Direct,
+    Host,
+    Store,
     Settings,
     Graphics,
     Controls,
@@ -481,6 +486,12 @@ pub struct State {
     pub news: NewsFeed,
     news_rx: Option<Receiver<Result<NewsFeed, String>>>,
     pub news_tab: usize,
+    resources: resource_actions::Session,
+    pub store_category: Category,
+    pub store_page: u32,
+    pub hosted: Result<Vec<americasm_installer::server_host::HostedServer>, &'static str>,
+    pub store_catalog: Option<Result<CatalogPage, String>>,
+    pub store_rx: Option<Receiver<Result<CatalogPage, String>>>,
     pub preflight: PreflightReport,
     preflight_rx: Option<Receiver<PreflightReport>>,
     pub media: HashMap<String, Media>,
@@ -673,7 +684,7 @@ impl State {
             cache_scan_gen: 0,
             series_s,
             launch: americasm_installer::launch_settings::LaunchSettings::default(),
-            keybinds: americasm_installer::keybind_file::Keybinds::load(std::path::Path::new("")),
+            keybinds: americasm_installer::keybind_file::Keybinds::defaults(),
             bind_capture: None,
             bind_note: None,
             prefs_loaded: false,
@@ -719,6 +730,12 @@ impl State {
             },
             news_rx: None,
             news_tab: 0,
+            resources: resource_actions::Session::default(),
+            store_category: Category::All,
+            store_page: 1,
+            hosted: Ok(Vec::new()),
+            store_catalog: None,
+            store_rx: None,
             preflight: PreflightReport::checking(),
             preflight_rx: None,
             media: HashMap::new(),
@@ -1255,6 +1272,48 @@ impl State {
         if changed {
             self.invalidate();
         }
+    }
+
+    fn load_store(&mut self, category: Category, page: u32) {
+        if self.store_rx.is_some() {
+            return;
+        }
+        self.resources.revision = self.resources.revision.wrapping_add(1);
+        self.store_category = category;
+        self.store_page = page.clamp(1, 500);
+        self.store_catalog = None;
+        self.scroll.insert(Page::Store, (0.0, 0.0));
+        let (tx, rx) = mpsc::channel();
+        let hwnd = self.hwnd as usize;
+        let page = self.store_page;
+        match std::thread::Builder::new()
+            .name("community-store".into())
+            .spawn(move || {
+                let result =
+                    community_store::fetch_catalog(category, page).map_err(|e| e.to_string());
+                if tx.send(result).is_ok() {
+                    unsafe { PostMessageW(hwnd as HWND, WM_APP_STORE, 0, 0) };
+                }
+            }) {
+            Ok(_) => self.store_rx = Some(rx),
+            Err(e) => self.store_catalog = Some(Err(e.to_string())),
+        }
+        self.invalidate();
+    }
+
+    fn apply_store(&mut self) {
+        self.apply_resource_job();
+        let Some(rx) = &self.store_rx else { return };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("The catalog request ended unexpectedly.".to_owned())
+            }
+        };
+        self.store_catalog = Some(result);
+        self.store_rx = None;
+        self.invalidate();
     }
 
     fn apply_news(&mut self) {
@@ -1819,13 +1878,55 @@ impl State {
 
     // ---------------------------------------------------------------- actions
 
+    fn refresh_hosts(&mut self) {
+        self.hosted = americasm_installer::server_host::managed_servers();
+        if self.resources.host.as_ref().is_some_and(|host| {
+            !self.hosted.as_ref().is_ok_and(|list| list.contains(host))
+        }) {
+            self.resources.disconnect();
+        }
+    }
+
+    fn add_existing_host(&mut self) {
+        let Some(folder) = super::pick_folder_titled(
+            self.hwnd,
+            None,
+            "Select your existing AmericasM server folder",
+        ) else {
+            return;
+        };
+        let result = americasm_installer::server_host::add_existing_server(&folder);
+        self.refresh_hosts();
+        match result {
+            Ok(true) if self.hosted.is_ok() => self.toast(
+                "Server added. Choose Manage when it is running.",
+                ToastKind::Success,
+            ),
+            Ok(false) if self.hosted.is_ok() => {
+                self.toast("That server is already registered.", ToastKind::Info);
+            }
+            Ok(_) => self.toast(
+                "Server saved, but the list could not be refreshed.",
+                ToastKind::Error,
+            ),
+            Err(message) => self.toast(message, ToastKind::Error),
+        }
+        self.invalidate();
+    }
+
     pub fn go(&mut self, page: Page) {
+        if page == Page::Host {
+            self.refresh_hosts();
+        }
         if page == self.page {
             if let Some(s) = self.scroll.get_mut(&page) {
                 s.1 = 0.0;
             }
             self.invalidate();
             return;
+        }
+        if self.page == Page::Store {
+            self.resources.disconnect();
         }
         self.page = page;
         if matches!(page, Page::Graphics | Page::Controls | Page::Performance) {
@@ -1837,6 +1938,9 @@ impl State {
         self.anim.forget_rows();
         if self.focus.as_ref().is_some_and(Id::is_input) {
             self.focus = None;
+        }
+        if page == Page::Store && self.store_catalog.is_none() {
+            self.load_store(self.store_category, self.store_page);
         }
         if page == Page::Direct {
             self.focus = Some(Id::DirectInput);
@@ -2472,6 +2576,7 @@ impl State {
 
     fn focused_box(&mut self) -> Option<&mut TextBox> {
         match self.focus {
+            Some(Id::StoreToken) if self.resources.accepts_input() => Some(&mut self.resources.token),
             Some(Id::Search) => Some(&mut self.search),
             Some(Id::DirectInput) => Some(&mut self.direct),
             Some(Id::WhitelistDisplayName) => {
@@ -2490,6 +2595,7 @@ impl State {
 
     fn focused_box_max_len(&self) -> usize {
         match self.focus {
+            Some(Id::StoreToken) => 1024,
             Some(Id::WhitelistDisplayName) => MAX_DISPLAY_NAME_LEN,
             Some(Id::WhitelistTextField(idx)) => self
                 .whitelist
@@ -2700,6 +2806,9 @@ impl State {
         if let Some(dir) = self.data_mp_dir() {
             self.launch = americasm_installer::launch_settings::LaunchSettings::load(&dir.join("config"));
             self.keybinds = americasm_installer::keybind_file::Keybinds::load(&dir);
+        } else {
+            self.launch = americasm_installer::launch_settings::LaunchSettings::default();
+            self.keybinds = americasm_installer::keybind_file::Keybinds::defaults();
         }
     }
 
@@ -2714,6 +2823,10 @@ impl State {
     }
 
     fn save_keybinds(&mut self) {
+        if self.data_mp_dir().is_none() {
+            self.toast("Set up AmericasM first, then these choices can be saved.", ToastKind::Error);
+            return;
+        }
         if self.keybinds.save().is_err() {
             self.toast("Couldn't save the keys.", ToastKind::Error);
         }
@@ -2952,6 +3065,11 @@ impl State {
         self.game_dir = Self::detect_display_game_dir(&picked);
         let active_appdata =
             resolve_active_appdata_for_target(&picked, true).or_else(|| appdata.cloned());
+        self.series_s = resolve_effective_launch_settings_with(&picked, active_appdata.clone())
+            .series_s_mode;
+        self.prefs_loaded = false;
+        self.bind_capture = None;
+        self.bind_note = None;
         self.known_servers_path = if let Some(ref layout) = active_appdata {
             let p = layout.known_servers_path();
             guard_installer_mp_write_path(&p).ok().map(|()| p)
@@ -3106,6 +3224,49 @@ impl State {
                 }
             }
             Id::NewsTab(i) => self.news_tab = i,
+            Id::StoreCategory(category) => self.load_store(category, 1),
+            Id::StorePage(page) => self.load_store(self.store_category, page),
+            Id::StoreRefresh => {
+                self.load_store(self.store_category, self.store_page);
+                if self.resources.inventory.is_some() {
+                    self.start_resource_job(americasm_installer::server_host::resources::Job::Refresh);
+                }
+            }
+            Id::AddExistingHost => self.add_existing_host(),
+            Id::ManageHost(host) => {
+                self.refresh_hosts();
+                if self.hosted.as_ref().is_ok_and(|list| list.contains(&host)) {
+                    self.select_host(host);
+                } else {
+                    self.toast("Server settings changed. Check the list again.", ToastKind::Error);
+                }
+            }
+            Id::StoreToken => {}
+            Id::StoreSignIn => {
+                if self.resources.accepts_input() {
+                    self.start_resource_job(americasm_installer::server_host::resources::Job::Refresh);
+                }
+            }
+            Id::StoreSignOut => self.resources.disconnect(),
+            Id::StoreAction(revision, id, change) => self.change_resource(revision, id, change),
+            Id::HostScripts(server) => {
+                self.refresh_hosts();
+                let link = self.hosted.as_ref().ok()
+                    .filter(|list| list.contains(&server))
+                    .and_then(|_| server.scripts_link());
+                if let Some(url) = link {
+                    if !self.shell_open("open", &url) {
+                        self.toast("Couldn't open the local server panel.", ToastKind::Error);
+                    }
+                } else {
+                    self.toast("Server settings changed. Check the list again.", ToastKind::Error);
+                }
+            }
+            Id::StoreOpen(id) => {
+                if !self.shell_open("open", &community_store::detail_url(id)) {
+                    self.toast("Couldn't open the community resource.", ToastKind::Error);
+                }
+            }
             Id::Filter(i) => {
                 self.filter = usize::from(i).min(FILTERS.len() - 1);
                 self.scroll.insert(Page::Servers, (0.0, 0.0));
@@ -3393,14 +3554,18 @@ impl State {
         };
         let mono = self.focus == Some(Id::DirectInput);
         let t = pages::input_style(mono);
-        let lead = pages::input_text_left(mono);
+        let masked = self.focus == Some(Id::StoreToken);
+        let lead = if masked { 14.0 } else { pages::input_text_left(mono) };
         let mx = self.mouse.0;
         let Some(mut g) = self.gfx.take() else { return };
         if let Some(tb) = self.focused_box() {
             let local = mx - field.x - lead + tb.scroll;
-            let text = tb.text.clone();
-            let u = g.hit_index(&text, t, local);
-            let ci = tb.char_at_utf16(u);
+            let ci = if masked {
+                let display = resource_actions::mask(tb);
+                display.char_at_utf16(g.hit_index(&display.text, t, local))
+            } else {
+                tb.char_at_utf16(g.hit_index(&tb.text, t, local))
+            };
             tb.caret = ci;
             if !extend {
                 tb.anchor = ci;
@@ -3416,6 +3581,7 @@ impl State {
         let is_search = self.focus == Some(Id::Search);
         let max_len = self.focused_box_max_len();
         let hwnd = self.hwnd;
+        let masked = self.focus == Some(Id::StoreToken);
         let mut copy_text = None;
         let mut changed = false;
         let Some(tb) = self.focused_box() else {
@@ -3430,7 +3596,7 @@ impl State {
             VK_DELETE => changed = tb.delete(ctrl),
             _ if ctrl && vk == u16::from(b'A') => tb.select_all(),
             _ if ctrl && (vk == u16::from(b'C') || vk == u16::from(b'X')) => {
-                if tb.has_selection() {
+                if !masked && tb.has_selection() {
                     copy_text = Some(tb.selected_text());
                     if vk == u16::from(b'X') {
                         changed = tb.backspace(false);
@@ -3816,13 +3982,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         }
                     }
                     TIMER_TOAST => st.tick_toasts(),
-                    TIMER_POLL => st.refresh_servers(),
+                    TIMER_POLL => {
+                        st.apply_store();
+                        st.refresh_servers();
+                    }
                     _ => {}
                 }
                 0
             }
             WM_APP_REFRESH => {
                 st.apply_updates();
+                0
+            }
+            WM_APP_STORE => {
+                st.apply_store();
                 0
             }
             WM_APP_NEWS => {
@@ -3995,6 +4168,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     VK_TAB => st.move_focus(GetKeyState(i32::from(VK_SHIFT)) < 0),
                     VK_ESCAPE => st.on_escape(),
                     VK_RETURN => match st.focus.clone() {
+                        Some(Id::StoreToken) => st.click(Id::StoreSignIn),
                         Some(Id::DirectInput) => st.click(Id::Connect),
                         Some(Id::BugNoteInput) => st.click(Id::BugNoteSend),
                         Some(Id::Search) => {}
@@ -5430,5 +5604,47 @@ mod render_tests {
             st.click(Id::Back);
             assert_eq!(st.page, Page::Servers, "Back returns to the list");
         }
+    }
+
+    #[test]
+    fn save_keybinds_when_uninstalled_refuses_and_folder_switch_resets_prefs() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm-prefs-guard-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let folder_a = root.join("folder-a");
+        let folder_b = root.join("folder-b");
+        std::fs::create_dir_all(&folder_a).unwrap();
+        std::fs::create_dir_all(&folder_b).unwrap();
+        americasm_installer::write_launcher_config(
+            &folder_b,
+            &americasm_installer::LauncherConfig {
+                auto_update_on_launch: true,
+                series_s_mode: true,
+            },
+        )
+        .unwrap();
+
+        let mut st = State::new(None);
+        st.target_dir = None;
+        st.toasts.clear();
+        st.click(Id::BindResetAll);
+        let toast = st
+            .toasts
+            .last()
+            .expect("uninstalled keybind save must surface an error toast");
+        assert_eq!(toast.kind, ToastKind::Error);
+
+        st.prefs_loaded = true;
+        st.bind_capture = Some("chat".to_owned());
+        st.bind_note = Some("note".to_owned());
+        st.apply_selected_folder_with(folder_b.clone(), None, None);
+        assert_eq!(st.target_dir(), Some(folder_b.as_path()));
+        assert!(!st.prefs_loaded, "switching folder must invalidate cached launch prefs");
+        assert_eq!(st.bind_capture, None);
+        assert_eq!(st.bind_note, None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

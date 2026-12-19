@@ -550,6 +550,11 @@ pub fn validate_resource_sql(
         }
         Some(AlterKind::DropColumn | AlterKind::RenameColumn) | None => {}
     }
+    let foreign_key_depth = match alter {
+        Some(AlterKind::AddColumn) => Some(0),
+        None if upper[0] == "CREATE" && upper[1] == "TABLE" => Some(1),
+        _ => None,
+    };
     let alter = alter.is_some();
     // `CREATE [UNIQUE] INDEX [IF NOT EXISTS] <name> ON <table> (...)` and
     // `DROP INDEX [IF EXISTS] <name>`: index names share the table namespace.
@@ -660,6 +665,7 @@ pub fn validate_resource_sql(
     // 3. Validate EVERY table identifier following FROM, JOIN (including comma-joins at ANY
     //    nesting depth via an explicit depth stack!), INTO, UPDATE, TABLE, and REFERENCES.
     let mut found_table = false;
+    let mut fk_update = None;
     let mut paren_depth = 0usize;
     let mut table_list_depths: Vec<usize> = Vec::new();
     let mut i = 0usize;
@@ -703,6 +709,10 @@ pub fn validate_resource_sql(
             "FROM" | "JOIN" | "INTO" | "REFERENCES" => Some(i + 1),
             // `INSERT ... ON CONFLICT DO UPDATE SET`: the upsert updates the INSERT's own table.
             "UPDATE" if i > 0 && upper.get(i - 1).map(String::as_str) == Some("DO") => None,
+            "UPDATE" if fk_update == Some(i) => None,
+            "UPDATE" if i > 0 && upper[i - 1] == "ON" => {
+                return Err("invalid ON UPDATE foreign key action".to_owned());
+            }
             "UPDATE" => {
                 // Skip optional `OR REPLACE` / `OR IGNORE` / `OR ABORT` / `OR FAIL` / `OR ROLLBACK`
                 if upper.get(i + 1).map(String::as_str) == Some("OR") {
@@ -731,6 +741,9 @@ pub fn validate_resource_sql(
         };
         if let Some(tidx) = next_idx {
             validate_table_token(tokens.get(tidx), kw, &prefix)?;
+            if kw == "REFERENCES" && foreign_key_depth == Some(paren_depth) {
+                fk_update = foreign_key_update_index(&upper, tidx + 1);
+            }
             found_table = true;
             if kw == "FROM" || kw == "JOIN" {
                 if table_list_depths.last() != Some(&paren_depth) {
@@ -755,6 +768,37 @@ pub fn validate_resource_sql(
         return Err("SQL statement must target a resource-namespaced table".to_owned());
     }
     Ok(())
+}
+
+/// Locate the UPDATE keyword only in a foreign key clause after its parent table was
+/// validated. The main scan still visits the column list and every following token.
+fn foreign_key_update_index(upper: &[String], mut i: usize) -> Option<usize> {
+    let at = |idx: usize| upper.get(idx).map(String::as_str);
+    if at(i) == Some("(") {
+        i += 1;
+        loop {
+            if !is_simple_identifier(at(i)?) {
+                return None;
+            }
+            i += 1;
+            match at(i)? {
+                ")" => break,
+                "," => i += 1,
+                _ => return None,
+            }
+        }
+        i += 1;
+    }
+    let action_end = |idx: usize| match (at(idx), at(idx + 1)) {
+        (Some("CASCADE" | "RESTRICT"), _) => Some(idx + 1),
+        (Some("SET"), Some("NULL" | "DEFAULT")) | (Some("NO"), Some("ACTION")) => Some(idx + 2),
+        _ => None,
+    };
+    if at(i) == Some("ON") && at(i + 1) == Some("DELETE") {
+        i = action_end(i + 2)?;
+    }
+    (at(i) == Some("ON") && at(i + 1) == Some("UPDATE") && action_end(i + 2).is_some())
+        .then_some(i + 1)
 }
 
 /// The `ALTER TABLE <table> ...` forms resources may use (token 2 is the table, checked like
@@ -997,4 +1041,65 @@ fn validate_table_token(raw_opt: Option<&String>, kw: &str, prefix: &str) -> Res
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_resource_sql;
+
+    #[test]
+    fn foreign_key_update_actions_are_not_table_names() {
+        for sql in [
+            "CREATE TABLE res_mysql__c(id INT, FOREIGN KEY(id) REFERENCES res_mysql__p(id) ON UPDATE CASCADE)",
+            "CREATE TABLE res_mysql__c(id INT REFERENCES res_mysql__p on update set null ON DELETE CASCADE)",
+            "CREATE TABLE res_mysql__c(i INT, j INT, FOREIGN KEY(i,j) REFERENCES res_mysql__p(i,j) ON DELETE NO ACTION ON UPDATE RESTRICT)",
+            "CREATE TABLE res_mysql__c(i INT REFERENCES res_mysql__p(i) ON UPDATE NO ACTION, j INT REFERENCES res_mysql__q ON UPDATE SET DEFAULT)",
+            "ALTER TABLE res_mysql__c ADD COLUMN i INT REFERENCES res_mysql__p(i) ON UPDATE CASCADE",
+        ] {
+            assert_eq!(
+                validate_resource_sql("mysql", sql, 0, false),
+                Ok(()),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_key_actions_require_local_tables_and_valid_update_syntax() {
+        for sql in [
+            "CREATE TABLE res_mysql__c(id INT REFERENCES p(id) ON UPDATE CASCADE)",
+            "CREATE TABLE res_mysql__c(id INT REFERENCES res_other__p(id) ON UPDATE CASCADE)",
+            "CREATE TABLE res_mysql__c(id INT REFERENCES characters(id) ON UPDATE CASCADE)",
+            "CREATE TABLE res_mysql__c(id INT REFERENCES res_mysql__p(id) ON UPDATE CASCADE, j INT REFERENCES q)",
+            "CREATE TABLE res_mysql__c(id INT ON UPDATE CASCADE)",
+            "CREATE TABLE res_mysql__c(id INT CHECK(REFERENCES res_mysql__p ON UPDATE CASCADE))",
+            "CREATE TABLE res_mysql__c(id INT REFERENCES res_mysql__p(id,) ON UPDATE CASCADE)",
+            "CREATE TABLE res_mysql__c(id INT REFERENCES res_mysql__p ON DELETE SET ON UPDATE CASCADE)",
+            "CREATE TABLE res_mysql__c(id INT REFERENCES res_mysql__p ON UPDATE SET NULL ON UPDATE CASCADE)",
+            "CREATE TABLE res_mysql__c(id INT REFERENCES res_mysql__p, j INT ON UPDATE CASCADE)",
+            "CREATE TABLE res_mysql__c(id INT REFERENCES res_mysql__p(id) ON UPDATE SET)",
+            "CREATE TABLE res_mysql__c(id INT REFERENCES res_mysql__p(id) ON UPDATE NO)",
+            "CREATE TABLE res_mysql__c(id INT REFERENCES res_mysql__p(id) ON UPDATE res_mysql__p)",
+        ] {
+            assert!(
+                validate_resource_sql("mysql", sql, 0, false).is_err(),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn standalone_update_still_checks_the_target_table() {
+        for sql in [
+            "UPDATE CASCADE SET id = 1",
+            "UPDATE other SET id = 1",
+            "UPDATE OR IGNORE res_other__c SET id = 1",
+        ] {
+            assert!(
+                validate_resource_sql("mysql", sql, 0, false).is_err(),
+                "{sql}"
+            );
+        }
+        assert!(validate_resource_sql("mysql", "UPDATE res_mysql__c SET id = ?", 1, false).is_ok());
+    }
 }

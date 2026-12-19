@@ -123,6 +123,7 @@ pub struct UploadedPack {
     pub overwrite: bool,
     pub start: bool,
     pub files: Vec<UploadedFile>,
+    pub store: Option<crate::resource_store::StoreUpload>,
 }
 
 /// Partial update payload for `POST /v1/switches` (only supplied booleans are changed).
@@ -358,17 +359,20 @@ pub enum AdminApiRequest {
         patch: WhitelistPatch,
     },
     Warn {
+        expected_identity_id: Option<String>,
         player_id: PlayerId,
         actor: String,
         reason: String,
     },
     Kick {
+        expected_identity_id: Option<String>,
         actor: String,
         player_id: PlayerId,
         reason: String,
     },
     /// `minutes` set: the ban ends by itself after that time.
     Ban {
+        expected_identity_id: Option<String>,
         actor: String,
         player_id: PlayerId,
         reason: String,
@@ -395,6 +399,10 @@ pub enum AdminApiRequest {
     },
     UploadResource {
         pack: UploadedPack,
+    },
+    ArchiveResource {
+        resource: String,
+        expected: crate::resource_store::StoreRevision,
     },
 }
 
@@ -537,12 +545,49 @@ pub struct AdminHttpServer {
     token_hash: [u8; 32],
     webpanel_delegation_hash: Option<[u8; 32]>,
     serve_web_ui: bool,
+    import_report: Option<String>,
     allowed_origins: Vec<ParsedOrigin>,
     trusted_proxies: Vec<IpAddr>,
     ip_buckets: HashMap<IpAddr, TrackedAdminBucket>,
     auth_failures: HashMap<IpAddr, AdminAuthFailureWindow>,
     pending: Vec<PendingAdminConn>,
     features: AdminFeatureHost,
+}
+
+// Read the local import artifact once, outside the tick loop. Never serve an
+// arbitrary file or extra fields added by a different report generator.
+fn read_import_report(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    const LIMIT: u64 = 5 * 1024 * 1024;
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LIMIT {
+        return None;
+    }
+    let report: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    if report["version"] != 1 {
+        return None;
+    }
+    let mut rows = Vec::new();
+    for row in report.get("resources")?.as_array()? {
+        let name = row.get("name")?.as_str()?;
+        let status = row.get("status")?.as_str()?;
+        let missing = row.get("missing")?.as_array()?;
+        let notes = row.get("notes")?.as_array()?;
+        if !matches!(status, "works" | "partly" | "missing")
+            || !missing.iter().chain(notes).all(serde_json::Value::is_string)
+        {
+            return None;
+        }
+        rows.push(serde_json::json!({
+            "name": name, "status": status, "missing": missing, "notes": notes
+        }));
+    }
+    Some(serde_json::json!({"version": 1, "resources": rows}).to_string())
 }
 
 impl AdminHttpServer {
@@ -603,6 +648,11 @@ impl AdminHttpServer {
             token_hash,
             webpanel_delegation_hash,
             serve_web_ui,
+            import_report: if serve_web_ui {
+                read_import_report(std::path::Path::new("compat-report.json"))
+            } else {
+                None
+            },
             allowed_origins,
             trusted_proxies,
             ip_buckets: HashMap::new(),
@@ -1312,6 +1362,13 @@ impl AdminHttpServer {
                         BUILTIN_PANEL_CSS,
                     );
                 }
+                ("GET", "/compat_report.js") => {
+                    return build_static_response(
+                        200,
+                        "application/javascript; charset=utf-8",
+                        include_str!("../../americasm-webpanel/web/compat_report.js"),
+                    );
+                }
                 ("GET", "/panel.js") => {
                     return build_static_response(
                         200,
@@ -1348,6 +1405,13 @@ impl AdminHttpServer {
             return err_resp;
         }
 
+        if self.serve_web_ui && method == "GET" && path == "/v1/import-report" {
+            return build_json_response(
+                200,
+                self.import_report.as_deref().unwrap_or(r#"{"available":false}"#),
+            );
+        }
+
         // Live hosted feature routes (F02 admin, F08 server rules, F16 resource config, F19 webhooks,
         // and authoritative F18 approvals / F20 temp-permissions).
         if let Some((status, resp_body)) = self.try_handle_feature_admin_route(
@@ -1356,6 +1420,19 @@ impl AdminHttpServer {
             return build_json_response(status, &resp_body);
         }
 
+        let expected_identity_id = if method == "POST"
+            && matches!(path, "/v1/warn" | "/v1/kick" | "/v1/ban")
+        {
+            let Ok(body) = serde_json::from_str::<serde_json::Value>(body_str) else {
+                return build_json_response(400, r#"{"error":"invalid moderation request"}"#);
+            };
+            match moderation_identity(&body) {
+                Ok(id) => id,
+                Err(msg) => return build_json_response(400, &encode_error_json(msg)),
+            }
+        } else {
+            None
+        };
         let req = match (method, path) {
             ("GET", "/metrics") => AdminApiRequest::Metrics,
             ("GET", "/v1/status") => AdminApiRequest::Status,
@@ -1540,7 +1617,7 @@ impl AdminHttpServer {
                     return build_json_response(400, &format!(r#"{{"error":"{msg}"}}"#));
                 }
             },
-            ("POST", "/v1/warn") => match parse_warning(body_str) {
+            ("POST", "/v1/warn") => match parse_warning(body_str, expected_identity_id) {
                 Ok(warning) => warning,
                 Err(msg) => return build_json_response(400, &format!(r#"{{"error":"{msg}"}}"#)),
             },
@@ -1556,6 +1633,7 @@ impl AdminHttpServer {
                         Err(_) => return build_json_response(400, r#"{"error":"invalid actor"}"#),
                     },
                     player_id: PlayerId(pid),
+                    expected_identity_id,
                     reason,
                 }
             }
@@ -1585,6 +1663,7 @@ impl AdminHttpServer {
                         Err(_) => return build_json_response(400, r#"{"error":"invalid actor"}"#),
                     },
                     player_id: PlayerId(pid),
+                    expected_identity_id,
                     reason,
                     minutes,
                 }
@@ -1666,6 +1745,22 @@ impl AdminHttpServer {
                     return build_json_response(400, r#"{"error":"missing resource name"}"#);
                 };
                 AdminApiRequest::RestartResource { resource }
+            }
+            ("POST", "/v1/resources/remove") => {
+                let Some((resource, expected)) = serde_json::from_str::<serde_json::Value>(body_str)
+                    .ok()
+                    .and_then(|v| {
+                        let name = v["resource"].as_str()?;
+                        americasm_resources::validate_resource_name(name).ok()?;
+                        if name.trim() != name {
+                            return None;
+                        }
+                        Some((name.to_owned(), crate::resource_store::StoreRevision::from_json(&v)?))
+                    })
+                else {
+                    return build_json_response(400, r#"{"error":"missing or invalid installed revision"}"#);
+                };
+                AdminApiRequest::ArchiveResource { resource, expected }
             }
             ("POST", UPLOAD_ROUTE) => match parse_upload_pack(body_bytes) {
                 Ok(pack) => AdminApiRequest::UploadResource { pack },
@@ -2602,7 +2697,10 @@ impl AdminHttpServer {
                     return Some((400, encode_error_json("missing valid target")));
                 };
                 let reason = parse_json_str(body_str, "reason").unwrap_or_default();
-                let params = parse_flat_json_params(body_str);
+                let params = match checked_approval_params(&action, body_str) {
+                    Ok(params) => params,
+                    Err(message) => return Some((400, encode_error_json(message))),
+                };
                 if action == SensitiveAction::ModifyAdminAccount
                     && params.keys().any(|k| is_sensitive_param_key(k))
                 {
@@ -2759,7 +2857,10 @@ impl AdminHttpServer {
                 let next_reason = parse_json_str(body_str, "reason")
                     .unwrap_or_else(|| existing.spec.reason.clone());
                 let next_params = if extract_top_level_json_object(body_str, "params").is_some() {
-                    parse_flat_json_params(body_str)
+                    match checked_approval_params(&existing.spec.action, body_str) {
+                        Ok(params) => params,
+                        Err(message) => return Some((400, encode_error_json(message))),
+                    }
                 } else {
                     existing.spec.params.clone()
                 };
@@ -3232,6 +3333,7 @@ where
             run_req(
                 AdminApiRequest::Ban {
                     actor: actor.canonical_id.clone(),
+                    expected_identity_id: spec.params.get("expected_identity_id").cloned(),
                     player_id,
                     reason,
                     minutes: None,
@@ -3267,6 +3369,7 @@ where
             run_req(
                 AdminApiRequest::Kick {
                     actor: actor.canonical_id.clone(),
+                    expected_identity_id: spec.params.get("expected_identity_id").cloned(),
                     player_id,
                     reason,
                 },
@@ -3525,6 +3628,23 @@ fn temp_perm_err_status(err: &TempPermError) -> u16 {
     }
 }
 
+// The flat parameter decoder also accepts numbers and limits the number
+// of keys. Never stringify or drop a supplied moderation target.
+fn checked_approval_params(
+    action: &SensitiveAction,
+    body: &str,
+) -> Result<BTreeMap<String, String>, &'static str> {
+    let params = parse_flat_json_params(body);
+    if matches!(action, SensitiveAction::PermanentBan | SensitiveAction::MassKick) {
+        let json = serde_json::from_str::<serde_json::Value>(body)
+            .map_err(|_| "invalid moderation proposal")?;
+        if moderation_identity(&json["params"])?.as_ref() != params.get("expected_identity_id") {
+            return Err("invalid expected_identity_id");
+        }
+    }
+    Ok(params)
+}
+
 fn parse_flat_json_params(body_str: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let Some(obj) = extract_top_level_json_object(body_str, "params") else {
@@ -3707,6 +3827,11 @@ fn upload_pack_digest_hex(pack: &UploadedPack) -> String {
     h.update(&(pack.name.len() as u64).to_le_bytes());
     h.update(pack.name.as_bytes());
     h.update(&[u8::from(pack.overwrite), u8::from(pack.start)]);
+    if let Some(store) = &pack.store {
+        h.update(b"store\0");
+        h.update(store.revision.json().to_string().as_bytes());
+        h.update(store.previous.as_deref().unwrap_or("-").as_bytes());
+    }
     h.update(&(files.len() as u64).to_le_bytes());
     for (rel, digest) in files {
         h.update(&(rel.len() as u64).to_le_bytes());
@@ -3820,12 +3945,16 @@ fn sensitive_action_for_request(
     match req {
         AdminApiRequest::Ban {
             player_id,
+            expected_identity_id,
             minutes,
             ..
         } if minutes.is_none()
             || minutes.is_some_and(|m| u64::from(m) >= LONG_BAN_APPROVAL_THRESHOLD_MINUTES) =>
         {
             params.insert("player_id".to_owned(), player_id.raw().to_string());
+            if let Some(expected) = expected_identity_id {
+                params.insert("expected_identity_id".to_owned(), expected.clone());
+            }
             if let Some(m) = minutes {
                 params.insert("minutes".to_owned(), m.to_string());
             }
@@ -3842,6 +3971,14 @@ fn sensitive_action_for_request(
         AdminApiRequest::StopResource { resource } => {
             params.insert("resource".to_owned(), resource.clone());
             Some((SensitiveAction::StopResource, resource.clone(), params))
+        }
+        AdminApiRequest::ArchiveResource { resource, expected } => {
+            params.insert("resource".to_owned(), resource.clone());
+            params.insert("operation".to_owned(), "remove".to_owned());
+            params.insert("id".to_owned(), expected.id.to_string());
+            params.insert("repo".to_owned(), expected.repo.clone());
+            params.insert("sha".to_owned(), expected.sha.clone());
+            Some((SensitiveAction::UploadResource, resource.clone(), params))
         }
         AdminApiRequest::UploadResource { pack } => {
             params.insert("resource".to_owned(), pack.name.clone());
@@ -4128,6 +4265,9 @@ pub fn validate_upload_path(raw: &str) -> Result<String, String> {
     }
     let norm = americasm_resources::validate_relative_path(raw)
         .map_err(|_| format!("unsafe path '{}'", raw.escape_debug()))?;
+    if norm.split('/').any(|part| part.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(crate::resource_store::RECEIPT)) {
+        return Err("server-owned store receipt".to_owned());
+    }
     if norm.len() > MAX_UPLOAD_PATH_LEN {
         return Err(format!("path too long: '{}'", raw.escape_debug()));
     }
@@ -4217,6 +4357,10 @@ pub fn parse_upload_pack(body: &[u8]) -> Result<UploadedPack, String> {
             }
             "overwrite" if pack.files.is_empty() => pack.overwrite = parse_flag(value)?,
             "start" if pack.files.is_empty() => pack.start = parse_flag(value)?,
+            "store" if pack.files.is_empty() && pack.store.is_none() => {
+                pack.store = Some(crate::resource_store::StoreUpload::parse(value)
+                    .ok_or("invalid store revision")?);
+            }
             "file" => {
                 let (len_str, path) = value.split_once(' ').ok_or_else(|| {
                     "malformed upload: file line needs a length and a path".to_owned()
@@ -4265,6 +4409,11 @@ pub fn parse_upload_pack(body: &[u8]) -> Result<UploadedPack, String> {
     }
     if !ended || pos != body.len() {
         return Err("malformed upload: missing end marker or trailing data".to_owned());
+    }
+    if let Some(store) = &pack.store
+        && store.previous.is_some() != pack.overwrite
+    {
+        return Err("store updates require the previously installed revision".to_owned());
     }
     if pack.name.is_empty() {
         return Err("missing resource name".to_owned());
@@ -4822,7 +4971,21 @@ fn staff_actor(body: &str) -> Result<String, &'static str> {
     Ok(actor)
 }
 
-fn parse_warning(body: &str) -> Result<AdminApiRequest, &'static str> {
+fn moderation_identity(body: &serde_json::Value) -> Result<Option<String>, &'static str> {
+    let Some(value) = body.get("expected_identity_id") else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 256 && s.trim() == *s && !s.chars().any(char::is_control))
+        .map(|s| Some(s.to_owned()))
+        .ok_or("invalid expected_identity_id")
+}
+
+fn parse_warning(
+    body: &str,
+    expected_identity_id: Option<String>,
+) -> Result<AdminApiRequest, &'static str> {
     let target = find_json_field_value(body, "player_id").ok_or("missing player_id")?;
     let digits = target.bytes().take_while(u8::is_ascii_digit).count();
     if !target[digits..].trim_start().starts_with([',', '}']) {
@@ -4841,6 +5004,7 @@ fn parse_warning(body: &str) -> Result<AdminApiRequest, &'static str> {
     let actor = staff_actor(body)?;
     Ok(AdminApiRequest::Warn {
         player_id: PlayerId(player_id),
+        expected_identity_id,
         actor,
         reason: reason.to_owned(),
     })
@@ -5176,6 +5340,7 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
     <main id="panel-main" class="hidden">
       <nav class="tabbar" role="tablist" aria-label="Panel sections">
         <button type="button" class="tab-btn active" role="tab" aria-selected="true" aria-controls="tab-overview" data-tab="overview">Overview &amp; Resmon</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-players" data-tab="players">Players &amp; History</button>
         <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-onesync" data-tab="onesync">OneSync Infinity</button>
         <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-anticheat" data-tab="anticheat">Anti-Cheat v2 &amp; Backups</button>
       </nav>
@@ -5189,11 +5354,74 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
         </div>
 
         <section class="card">
+          <div class="card-h"><h2>Tick duration</h2><span id="tick-plot-label" class="muted" role="status">Waiting for samples</span></div>
+          <canvas id="tick-plot" class="telemetry-plot" width="960" height="160" role="img" aria-label="Tick duration in microseconds, average and p99 over the last five minutes"></canvas>
+          <p class="muted">Average (green), p99 (blue). Samples collected while this page is open, up to 5 minutes.</p>
+        </section>
+        <section class="card">
+          <div class="card-h"><h2>Archived benchmark qualification</h2></div>
+          <p class="muted">Open a local JSON report generated by <code>tools/americasm-bench/qualification.py</code>. The report stays in this browser.</p>
+          <p class="muted">Simulated clients only. This evidence does not establish real-player capacity or gameplay performance.</p>
+          <label class="field"><span>Benchmark report (.json)</span><input id="benchmark-report-file" type="file" class="input" accept=".json,application/json"></label>
+          <p id="benchmark-report-status" class="muted" role="status">No report loaded.</p>
+          <div id="benchmark-report-results" class="stack hidden">
+            <div class="kpis">
+              <div class="kpi"><div class="kpi-l">Recorded player cap</div><div id="benchmark-report-cap" class="kpi-v"></div></div>
+              <div class="kpi"><div class="kpi-l">Largest qualified simulated stage</div><div id="benchmark-report-qualified" class="kpi-v"></div></div>
+              <div class="kpi"><div class="kpi-l">Longest observed crash-free interval</div><div id="benchmark-report-hours" class="kpi-v"></div></div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Stage</th><th>Requested clients</th><th>Qualification</th><th>Observed crash-free hours</th><th>Max sampled tick p99</th><th>RTT ping p95</th><th>Added RTT p95</th></tr></thead>
+                <tbody id="benchmark-report-rows"></tbody>
+              </table>
+            </div>
+            <p class="muted">Crash-free time is a sampled single-stage interval excluding gaps and chaos. Tick p99 is the maximum sampled rolling p99, not a pooled percentile. Missing measurements and absent qualified stages are shown as Not measured.</p>
+          </div>
+        </section>
+        <section class="card">
+          <div class="card-h"><h2>Restart schedule</h2><button id="local-schedule-refresh" type="button" class="btn btn-sm">Refresh schedule</button></div>
+          <p id="local-schedule-current" class="muted" role="status">Waiting for schedule status.</p>
+          <p id="local-schedule-detail" class="muted"></p>
+          <form id="local-schedule-form" autocomplete="off" class="stack">
+            <div class="grid2">
+              <label class="field"><span>Mode</span><select id="local-schedule-mode" class="input"><option value="once">One-time restart</option><option value="repeat">Recurring restart</option></select></label>
+              <label class="field"><span id="local-schedule-delay-label">Delay (seconds)</span><input id="local-schedule-delay" type="number" class="input" min="3" max="604800" step="1" value="300" required></label>
+            </div>
+            <label class="field"><span>Player warning times (seconds before restart, comma separated)</span><input id="local-schedule-countdown" class="input" value="300,60,30,10" maxlength="128" required></label>
+            <label class="field"><span>Reason</span><input id="local-schedule-reason" class="input" maxlength="200" value="Scheduled maintenance" required></label>
+            <p class="muted">A one-time restart applies to this process. A saved recurring policy resumes on boot. Cancel disables the saved schedule as well.</p>
+            <div class="actions">
+              <button id="local-schedule-submit" type="submit" class="btn btn-danger" disabled>Review restart schedule</button>
+              <button id="local-schedule-cancel" type="button" class="btn" disabled>Cancel schedule</button>
+            </div>
+          </form>
+          <p id="local-schedule-result" class="msg" role="status"></p>
+        </section>
+        <section class="card">
           <div class="card-h"><h2>Performance (resmon) &amp; Hot-Reload</h2><label class="check" title="Restart a resource by itself when one of its files is saved"><input id="hr-toggle" type="checkbox" disabled> Reload on save</label></div>
           <div class="table-wrap">
             <table>
               <thead><tr><th>Resource</th><th>Avg (us)</th><th>Peak (us)</th><th>RAM (KiB)</th><th>Handles</th><th>Status</th><th>Actions</th></tr></thead>
               <tbody id="resmon-rows"><tr><td colspan="7" class="muted">Loading...</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="compat-report" class="card compat-report">
+          <div class="card-h"><h2>FiveM compatibility report</h2></div>
+          <p class="muted">The imported server report loads after sign-in when available. Choose a version 1 JSON report from your computer to inspect another report. The chosen file stays in this browser.</p>
+          <p class="muted">Static mappings only. A "works" status indicates a static mapping, without gameplay certification.</p>
+          <label class="field" for="compat-report-file">
+            <span>Compatibility report (.json)</span>
+            <input id="compat-report-file" class="input" type="file" accept=".json,application/json">
+          </label>
+          <p id="compat-report-status" class="muted" role="status">No report loaded.</p>
+          <p id="compat-report-error" class="err hidden" role="alert"></p>
+          <div id="compat-report-results" class="table-wrap hidden">
+            <table>
+              <thead><tr><th>Resource</th><th>Static status</th><th>Missing natives</th><th>Notes</th></tr></thead>
+              <tbody id="compat-report-body"></tbody>
             </table>
           </div>
         </section>
@@ -5213,16 +5441,25 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
 
         <section class="card">
           <div class="card-h"><h2>Install from the Scripts page</h2><a class="btn btn-sm" href="https://americasm.tech/scripts" target="_blank" rel="noopener">Open the Scripts page</a></div>
-          <p class="muted">Scripts shared on americasm.tech. You see the GitHub repository and every file before anything is installed.</p>
+          <p class="muted">Install and Update start community code on your server. Only use repositories you trust. Choose Review to inspect the file list first.</p>
           <form id="sc-form" class="row" autocomplete="off">
+            <select id="sc-category" class="input" aria-label="Resource category">
+              <option value="">All categories</option><option value="scripts">Scripts</option>
+              <option value="maps">Maps</option><option value="vehicles">Cars</option>
+            </select>
             <input id="sc-q" type="search" class="input" placeholder="Search scripts" aria-label="Search scripts" maxlength="80">
             <button type="submit" class="btn">Search</button>
           </form>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Script</th><th>Author</th><th>Repository</th><th>Actions</th></tr></thead>
-              <tbody id="sc-rows"><tr><td colspan="4" class="muted">Search to see scripts.</td></tr></tbody>
+              <thead><tr><th>Resource</th><th>Author</th><th>Repository</th><th>User rating</th><th>Actions</th></tr></thead>
+              <tbody id="sc-rows"><tr><td colspan="5" class="muted">Search to see resources.</td></tr></tbody>
             </table>
+          </div>
+          <div class="row">
+            <button type="button" class="btn btn-sm" id="sc-prev" disabled>Previous</button>
+            <span id="sc-page" class="muted" role="status"></span>
+            <button type="button" class="btn btn-sm" id="sc-next" disabled>Next</button>
           </div>
           <div id="sc-confirm" class="stack" hidden>
             <p id="sc-confirm-title"></p>
@@ -5230,8 +5467,6 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
             <label class="field"><span>Resource name</span><input id="sc-name" type="text" class="input mono" maxlength="64"></label>
             <div id="sc-files" class="console-box file-list" role="list"></div>
             <div class="row">
-              <label class="check"><input id="sc-overwrite" type="checkbox"> Replace existing</label>
-              <label class="check"><input id="sc-start" type="checkbox" checked> Start it</label>
               <button id="sc-install" type="button" class="btn btn-primary">Install</button>
               <button id="sc-cancel" type="button" class="btn">Cancel</button>
             </div>
@@ -5241,11 +5476,57 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
 
         <section class="card">
           <div class="card-h"><h2>Live Console &amp; Log Stream</h2></div>
+          <label class="field"><span>Search displayed console entries (up to 250)</span><input id="log-search" type="search" class="input" placeholder="Level, target or message"></label>
+          <p id="log-search-count" class="muted" role="status"></p>
           <div id="log-box" class="console-box" role="log" aria-live="polite"></div>
           <form id="cmd-form" class="row" autocomplete="off">
             <input id="cmd-input" type="text" class="input mono" placeholder="status | players | resources | pcap start | backup..." aria-label="Console command" required>
             <button type="submit" class="btn btn-primary">Run</button>
           </form>
+        </section>
+      </div>
+
+      <div id="tab-players" class="tab-pane stack hidden" role="tabpanel">
+        <section class="card">
+          <div class="card-h"><h2>Live player positions</h2><span id="player-status" class="msg" role="status">Waiting for players...</span></div>
+          <canvas id="player-plot" class="telemetry-plot" width="960" height="320" role="img" aria-label="Current player positions in the world XY coordinate plane"></canvas>
+          <p class="muted">World coordinates with up to 30 seconds of recent movement. Numbers show current player IDs. All instances share the same view.</p>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Player ID</th><th>Nickname</th><th>RTT (ms)</th><th>X</th><th>Y</th><th>Z</th></tr></thead>
+            <tbody id="player-rows"><tr><td colspan="6" class="muted">Loading...</td></tr></tbody>
+          </table></div>
+        </section>
+        <section class="card">
+          <div class="card-h"><h2>Player moderation</h2></div>
+          <p class="muted">Select a connected player with a known identity. The selection is checked again after confirmation.</p>
+          <form id="moderation-form" autocomplete="off">
+            <fieldset id="moderation-fields" class="moderation-fields stack">
+              <div class="grid2">
+                <label class="field"><span>Player</span><select id="moderation-player" class="input" required><option value="">Choose player</option></select></label>
+                <label class="field"><span>Action</span><select id="moderation-action" class="input"><option value="warn">Warn</option><option value="kick">Kick</option><option value="ban">Ban</option></select></label>
+              </div>
+              <label class="field"><span>Reason (required)</span><input id="moderation-reason" class="input" required maxlength="256" placeholder="Reason for the player and staff history"></label>
+              <div id="moderation-ban-options" class="row" hidden>
+                <label class="field"><span>Ban duration (minutes)</span><input id="moderation-minutes" type="number" class="input" min="1" max="525600" step="1" value="60" required disabled></label>
+                <label class="check"><input id="moderation-permanent" type="checkbox"> Permanent ban</label>
+              </div>
+              <div class="actions"><button id="moderation-submit" type="submit" class="btn btn-danger" disabled>Review action</button></div>
+            </fieldset>
+          </form>
+          <div id="moderation-status" class="msg" role="status" aria-live="polite"></div>
+        </section>
+        <section class="card">
+          <div class="card-h"><h2>Player history</h2><span class="muted">Latest 100 matching records</span></div>
+          <form id="player-history-form" class="row" autocomplete="off">
+            <input id="player-history-q" type="search" class="input" placeholder="Nickname, identity or reason" aria-label="Search player history" maxlength="64">
+            <select id="player-history-event" class="input" aria-label="Event type"><option value="all">All events</option><option value="join">Join</option><option value="warn">Warning</option><option value="kick">Kick</option><option value="ban">Ban</option><option value="unban">Unban</option></select>
+            <button type="submit" class="btn">Search</button>
+          </form>
+          <div id="player-history-status" class="msg" role="status"></div>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Time</th><th>Player</th><th>Event</th><th>Actor</th><th>Reason</th></tr></thead>
+            <tbody id="player-history-rows"><tr><td colspan="5" class="muted">Search for history.</td></tr></tbody>
+          </table></div>
         </section>
       </div>
 
@@ -5295,6 +5576,7 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
       </div>
     </main>
   </div>
+  <script src="/compat_report.js"></script>
   <script src="/panel.js"></script>
 </body>
 </html>
@@ -5447,6 +5729,8 @@ th { background-color: #161C24; color: #8B99AD; font-size: 11px; text-transform:
 td.cell-actions { white-space: nowrap; }
 .console-box { background-color: #11161E; border: 1px solid #2E3A4B; height: 240px; overflow-y: auto; padding: 10px; font-family: Consolas, ui-monospace, monospace; font-size: 12px; }
 .log-row { white-space: pre-wrap; margin-bottom: 3px; }
+.telemetry-plot { display: block; width: 100%; height: auto; border: 1px solid #2E3A4B; background: #11161E; }
+.moderation-fields { border: 0; min-width: 0; margin-top: 12px; }
 [hidden] { display: none !important; }
 .console-box.file-list { height: auto; min-height: 0; max-height: 240px; }
 .tabbar { display: flex; gap: 6px; border-bottom: 1px solid #2E3A4B; padding-bottom: 8px; overflow-x: auto; }
@@ -5463,6 +5747,12 @@ td.cell-actions { white-space: nowrap; }
 .update-banner { border: 1px solid #B45309; background: #2A1F0E; color: #FCD34D; padding: 10px 14px; border-radius: 6px; font-size: 13px; }
 .update-banner a { color: #FDE68A; }
 .update-banner.quiet { border-color: #2A3442; background: transparent; color: #8B99AD; }
+.compat-report td { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (min-width: 960px) {
+  .compat-report th:first-child { width: 17%; }
+  .compat-report th:nth-child(2) { width: 19%; }
+  .compat-report th:nth-child(3) { width: 24%; }
+}
 .hidden { display: none; }
 "#;
 
@@ -5608,14 +5898,540 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     return;
   }
 
+  function benchmarkReport(data) {
+    if (!data || typeof data !== "object" || Array.isArray(data) || data.schema !== "americasm.loadtest.qualification/1" || !Array.isArray(data.stages)) {
+      throw new Error("Expected a version 1 benchmark qualification report.");
+    }
+    function count(value) {
+      return Number.isSafeInteger(value) && value >= 0 ? String(value) : "Not measured";
+    }
+    function sampled(metric, samples) {
+      if (!Number.isSafeInteger(samples) || samples <= 0) { return "Not measured"; }
+      const value = benchmarkMetric(metric, " ms");
+      return value === "Not measured" ? value : value + " (" + samples + (samples === 1 ? " sample)" : " samples)");
+    }
+    const rows = data.stages.map(function (stage) {
+      if (!stage || typeof stage !== "object" || Array.isArray(stage) || typeof stage.stage !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(stage.stage)) {
+        throw new Error("Invalid stage in benchmark report.");
+      }
+      return [stage.stage, count(stage.requested_players),
+        stage.qualified_simulated_stage === true ? "Qualified" : stage.qualified_simulated_stage === false ? "Not qualified" : "Not measured",
+        benchmarkMetric(stage.observed_crash_free_hours, " h"),
+        sampled(stage.tick_p99_ms_max, stage.tick_samples),
+        sampled(stage.rtt_p95_ms, stage.rtt_samples),
+        sampled(stage.added_rtt_p95_ms, stage.added_rtt_samples)];
+    });
+    return {
+      summary: [count(data.configured_player_cap), count(data.largest_qualified_simulated_stage), benchmarkMetric(data.longest_observed_crash_free_hours, " h")],
+      revision: typeof data.recorded_git_sha === "string" && /^[a-f0-9]{40}$/.test(data.recorded_git_sha) ? data.recorded_git_sha : "Not recorded",
+      rows: rows
+    };
+  }
+  function benchmarkMetric(value, unit) {
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > Number.MAX_SAFE_INTEGER) {
+      return "Not measured";
+    }
+    const normalized = value === 0 ? 0 : Number(value.toPrecision(6));
+    return String(normalized) + unit;
+  }
+  function wireBenchmarkReport() {
+    const input = el("benchmark-report-file");
+    const status = el("benchmark-report-status");
+    const results = el("benchmark-report-results");
+    const body = el("benchmark-report-rows");
+    let version = 0;
+    input.addEventListener("change", async function () {
+      const current = ++version;
+      results.classList.add("hidden");
+      body.replaceChildren();
+      status.textContent = "No report loaded.";
+      const file = input.files && input.files[0];
+      if (!file) { return; }
+      if (file.size > 2 * 1024 * 1024) {
+        status.textContent = "Benchmark report exceeds 2 MiB.";
+        return;
+      }
+      status.textContent = "Reading report…";
+      try {
+        const report = benchmarkReport(JSON.parse(await file.text()));
+        if (version !== current) { return; }
+        ["benchmark-report-cap", "benchmark-report-qualified", "benchmark-report-hours"].forEach(function (id, index) {
+          el(id).textContent = report.summary[index];
+        });
+        for (const row of report.rows) {
+          const tr = document.createElement("tr");
+          for (const value of row) {
+            const td = document.createElement("td");
+            td.textContent = value;
+            tr.appendChild(td);
+          }
+          body.appendChild(tr);
+        }
+        status.textContent = "Loaded " + report.rows.length + " stages. Recorded revision: " + report.revision;
+        results.classList.remove("hidden");
+      } catch (_) {
+        if (version === current) { status.textContent = "Could not read a version 1 benchmark report."; }
+      }
+    });
+  }
+  // End local benchmark viewer.
+  wireBenchmarkReport();
+
+  function localScheduleBody(mode, delay, rawWarnings, reason) {
+    if (mode === "cancel") { return {cancel: true}; }
+    if (mode !== "once" && mode !== "repeat") { throw new Error("Choose a restart mode."); }
+    const oneTime = mode === "once";
+    if (!Number.isInteger(delay) || delay < (oneTime ? 3 : 1) || delay > (oneTime ? 604800 : 10080)) {
+      throw new Error(oneTime ? "Enter 3–604800 seconds." : "Enter 1–10080 minutes.");
+    }
+    const raw = rawWarnings.split(",").map(value => value.trim());
+    if (raw.length > 16 || raw.some(value => !/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 604800)) {
+      throw new Error("Enter up to 16 comma-separated warning times, each 1–604800 seconds.");
+    }
+    const delaySeconds = oneTime ? delay : delay * 60;
+    const warnings = Array.from(new Set(raw.map(Number).filter(value => value <= delaySeconds))).sort((a, b) => b - a);
+    if (!warnings.length) { warnings.push(Math.min(delaySeconds, 30)); }
+    const text = reason.trim();
+    if (!text || /[\u0000-\u001f\u007f-\u009f]/.test(text) || new TextEncoder().encode(text).length > 200) {
+      throw new Error("Enter a single-line reason of 1–200 UTF-8 bytes.");
+    }
+    const body = {enabled: true};
+    body[oneTime ? "in_secs" : "interval_mins"] = delay;
+    body.countdown_secs = warnings;
+    body.reason = text;
+    return body;
+  }
+  function localScheduleState(data) {
+    if (!data || typeof data.enabled !== "boolean" || typeof data.reason !== "string" ||
+      !Array.isArray(data.countdown_secs) || data.countdown_secs.some(n => !Number.isInteger(n) || n < 1)) { return null; }
+    const once = data.in_secs !== undefined;
+    const repeat = data.interval_mins !== undefined;
+    if (once === repeat || (once && (!Number.isInteger(data.in_secs) || data.in_secs < 3 || data.in_secs > 604800)) ||
+      (repeat && (!Number.isInteger(data.interval_mins) || data.interval_mins < 1 || data.interval_mins > 10080))) { return null; }
+    const noTimer = data.remaining_secs === null && data.next_restart_unix_secs === null;
+    if (!noTimer && (!Number.isInteger(data.remaining_secs) || data.remaining_secs < 0 ||
+      !Number.isSafeInteger(data.next_restart_unix_secs) || data.next_restart_unix_secs < 0)) { return null; }
+    if (!data.enabled && (!noTimer || once)) { return null; }
+    return {mode: !data.enabled ? "off" : noTimer ? "unarmed" : once ? "once" : "repeat",
+      delay: once ? data.in_secs : data.interval_mins, reason: data.reason,
+      warnings: data.countdown_secs, remaining: data.remaining_secs, next: data.next_restart_unix_secs};
+  }
+  function sameLocalSchedule(a, b) {
+    const previous = localScheduleState(a), current = localScheduleState(b);
+    if (!previous || !current || previous.mode !== current.mode || previous.delay !== current.delay ||
+      previous.reason !== current.reason || previous.warnings.join(",") !== current.warnings.join(",")) { return false; }
+    return previous.next === null ? current.next === null : current.next !== null && Math.abs(previous.next - current.next) <= 2;
+  }
+  async function executeLocalSchedule(payload, previous, confirm, request, isCurrent) {
+    let message;
+    if (payload.cancel) {
+      message = "Cancel the current restart and disable the saved schedule?";
+    } else {
+      const timing = payload.in_secs !== undefined ? "in " + payload.in_secs + " seconds" : "every " + payload.interval_mins + " minutes";
+      message = "Schedule a server restart " + timing + "? This replaces the current restart.\nReason: " + payload.reason +
+        "\nPlayer warnings (seconds before): " + payload.countdown_secs.join(", ");
+    }
+    if (!confirm(message)) { return {kind: "cancelled"}; }
+    const latest = await request("GET", "/v1/schedule");
+    if (!isCurrent()) { return {kind: "stale"}; }
+    if (!latest.ok) { return {kind: "result", stage: "check", result: latest}; }
+    if (!sameLocalSchedule(previous, latest.data)) { return {kind: "stale"}; }
+    return {kind: "result", stage: "write", result: await request("POST", "/v1/schedule", payload)};
+  }
+  function wireLocalSchedule() {
+    let schedule = null;
+    let session = "";
+    let loading = false;
+    let writing = false;
+    const current = el("local-schedule-current");
+    const detail = el("local-schedule-detail");
+    const result = el("local-schedule-result");
+    const submit = el("local-schedule-submit");
+    const cancel = el("local-schedule-cancel");
+    const mode = el("local-schedule-mode");
+    const delay = el("local-schedule-delay");
+    const refreshButton = el("local-schedule-refresh");
+    function controls() {
+      const available = !!schedule && !!token && session === token && !loading && !writing;
+      submit.disabled = !available;
+      cancel.disabled = !available || !schedule.enabled;
+      refreshButton.disabled = loading || writing;
+    }
+    function updateMode() {
+      const once = mode.value === "once";
+      el("local-schedule-delay-label").textContent = once ? "Delay (seconds)" : "Interval (minutes)";
+      delay.min = once ? "3" : "1";
+      delay.max = once ? "604800" : "10080";
+      delay.value = once ? "300" : "360";
+    }
+    mode.addEventListener("change", updateMode);
+    function render(data) {
+      const state = localScheduleState(data);
+      schedule = state ? data : null;
+      if (!state) {
+        current.textContent = "Schedule status unavailable.";
+        detail.textContent = "";
+      } else if (state.mode === "off") {
+        current.textContent = "No restart scheduled.";
+        detail.textContent = "";
+      } else if (state.mode === "unarmed") {
+        current.textContent = "Schedule enabled, but server reports no active timer.";
+        detail.textContent = state.reason;
+      } else {
+        current.textContent = (state.mode === "once" ? "One-time restart" : "Recurring every " + state.delay + " min") +
+          " · " + new Date(state.next * 1000).toLocaleString() + " (" + state.remaining + " s remaining at last poll)";
+        detail.textContent = state.reason + " · warnings: " + state.warnings.join(", ") + " s";
+      }
+      controls();
+    }
+    async function load() {
+      if (!token || el("panel-main").classList.contains("hidden")) {
+        schedule = null; session = ""; controls(); return;
+      }
+      if (loading || writing) { return; }
+      const activeToken = token;
+      if (session !== activeToken) { schedule = null; result.textContent = ""; }
+      session = activeToken;
+      loading = true; controls();
+      try {
+        const response = await api("GET", "/v1/schedule");
+        if (token !== activeToken) { return; }
+        if (response.ok) { render(response.data); }
+        else { render(null); current.textContent = describe(response); }
+      } finally { loading = false; controls(); }
+    }
+    async function save(cancelRequested) {
+      if (!schedule || token !== session || loading || writing) { return; }
+      let payload;
+      try {
+        payload = localScheduleBody(cancelRequested ? "cancel" : mode.value, delay.valueAsNumber,
+          el("local-schedule-countdown").value, el("local-schedule-reason").value);
+      } catch (error) { setMsg(result, error.message, "err"); return; }
+      const activeToken = token;
+      writing = true; controls();
+      try {
+        const outcome = await executeLocalSchedule(payload, schedule, message => window.confirm(message), api,
+          () => token === activeToken && !el("panel-main").classList.contains("hidden"));
+        if (token !== activeToken) { schedule = null; return; }
+        if (outcome.kind === "cancelled") { setMsg(result, "Action cancelled.", ""); }
+        else if (outcome.kind === "stale") { setMsg(result, "Schedule or session changed. Check the latest status and review again.", "err"); }
+        else {
+          const response = outcome.result;
+          const state = localScheduleState(response.data);
+          if (outcome.stage === "write" && response.ok && state && (payload.cancel ? state.mode === "off" :
+            state.mode === (payload.in_secs !== undefined ? "once" : "repeat"))) {
+            render(response.data);
+            setMsg(result, payload.cancel ? "Server confirmed schedule cancellation." : "Server confirmed the restart schedule.", "ok");
+          } else if (response.data && response.data.requires_approval === true) {
+            setMsg(result, "Dual approval is required by server policy. Action was blocked.", "err");
+          } else if (outcome.stage === "write" && (response.status === 0 || response.ok)) {
+            setMsg(result, "Schedule result is unknown. Check the current schedule before retrying.", "err");
+          } else {
+            setMsg(result, (outcome.stage === "check" ? "Could not recheck schedule: " : "Schedule change rejected: ") + describe(response), "err");
+          }
+        }
+      } finally { writing = false; controls(); load(); }
+    }
+    el("local-schedule-form").addEventListener("submit", function (event) { event.preventDefault(); save(false); });
+    cancel.addEventListener("click", function () { save(true); });
+    refreshButton.addEventListener("click", load);
+    setInterval(load, 5000);
+  }
+  wireLocalSchedule();
+
+  function playerPlotPoints(players, width, height, previous = [], now = 0) {
+    const prior = new Map(previous.map(p => [p.id, p]));
+    const tracks = [];
+    let left = Infinity, bottom = Infinity, right = -Infinity, top = -Infinity;
+    for (const p of players) {
+      if (!Array.isArray(p.pos) || p.pos.length !== 3 || !p.pos.every(Number.isFinite)) continue;
+      const last = prior.get(p.id);
+      const keep = last && p.identity_id && last.account === p.identity_id &&
+        now >= last.time && now - last.time <= 10000;
+      const samples = keep ? last.samples.filter(s => now - s.time <= 30000).slice(-12) : [];
+      samples.push({x:p.pos[0], y:p.pos[1], time:now});
+      for (const sample of samples) {
+        left = Math.min(left, sample.x); right = Math.max(right, sample.x);
+        bottom = Math.min(bottom, sample.y); top = Math.max(top, sample.y);
+      }
+      tracks.push({id:p.id, account:p.identity_id, samples, time:now});
+    }
+    if (!tracks.length) return [];
+    const scale = Math.min((width - 80) / Math.max(20, right - left),
+                           (height - 80) / Math.max(20, top - bottom));
+    return tracks.map(track => {
+      const trail = track.samples.map(s => ({
+        x: width / 2 + (s.x - (left + right) / 2) * scale,
+        y: height / 2 - (s.y - (bottom + top) / 2) * scale
+      }));
+      return {...track, trail, ...trail[trail.length - 1]};
+    });
+  }
+  function tickSample(data, time) {
+    const ema = data.tick_ema_us;
+    const p99 = data.tick_p99_us;
+    if (![ema, p99, time].every(Number.isFinite) || ema < 0 || p99 < 0) { return null; }
+    return { time, ema, p99 };
+  }
+  function logMatches(text, search) {
+    return text.toLowerCase().includes(search.trim().toLowerCase());
+  }
+  let playerTracks = [];
+  function drawPlayerPlot(players) {
+    const canvas = el("player-plot");
+    const ctx = canvas.getContext("2d");
+    const width = canvas.width, height = canvas.height;
+    ctx.clearRect(0, 0, width, height);
+    ctx.font = "12px Consolas";
+    ctx.fillStyle = '#8B99AD';
+    ctx.fillText("X →", width - 34, height - 12);
+    ctx.fillText("Y ↑", 12, 18);
+    ctx.strokeStyle = '#2E3A4B';
+    ctx.strokeRect(40, 40, width - 80, height - 80);
+    const points = playerPlotPoints(players, width, height, playerTracks, Date.now());
+    playerTracks = points;
+    ctx.strokeStyle = '#527A98';
+    ctx.lineWidth = 2;
+    for (const p of points) {
+      if (p.trail.length < 2) continue;
+      ctx.beginPath();
+      ctx.moveTo(p.trail[0].x, p.trail[0].y);
+      for (const sample of p.trail.slice(1)) ctx.lineTo(sample.x, sample.y);
+      ctx.stroke();
+    }
+    ctx.lineWidth = 1;
+    if (!points.length) { ctx.fillText("No valid positions", 52, 60); }
+    for (const p of points) {
+      ctx.fillStyle = '#4CA3E8';
+      ctx.beginPath(); ctx.arc(p.x, p.y, 5, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#E6ECF5'; ctx.fillText(String(p.id), p.x + 8, p.y - 7);
+    }
+  }
+  function tableRows(id, columns, empty, rows) {
+    const output = rows.map(values => {
+      const tr = document.createElement("tr");
+      for (const value of values) {
+        const td = document.createElement("td"); td.textContent = String(value); tr.appendChild(td);
+      }
+      return tr;
+    });
+    if (!output.length) {
+      const tr = document.createElement("tr"); const td = document.createElement("td");
+      td.colSpan = columns; td.className = "muted"; td.textContent = empty; tr.appendChild(td); output.push(tr);
+    }
+    el(id).replaceChildren(...output);
+  }
+  function moderationTargetValid(player) {
+    return !!player && Number.isInteger(player.id) && player.id > 0 && player.id <= 65535 &&
+      typeof player.identity_id === "string" && !!player.identity_id.trim() && typeof player.nickname === "string";
+  }
+  function sameModerationTarget(a, b) {
+    return moderationTargetValid(a) && moderationTargetValid(b) && a.id === b.id &&
+      a.identity_id === b.identity_id && a.nickname === b.nickname;
+  }
+  function moderationBody(target, action, reason, minutes, permanent) {
+    if (!moderationTargetValid(target)) { throw new Error("Choose a player with a known identity."); }
+    if (!["warn", "kick", "ban"].includes(action)) { throw new Error("Choose a valid action."); }
+    const text = reason.trim();
+    if (!text || /[\u0000-\u001f\u007f-\u009f]/.test(text) || new TextEncoder().encode(text).length > 256) {
+      throw new Error("Enter a single-line reason of 1–256 UTF-8 bytes.");
+    }
+    const body = {player_id: target.id, expected_identity_id: target.identity_id, reason: text};
+    if (action === "ban" && !permanent) {
+      if (!Number.isInteger(minutes) || minutes < 1 || minutes > 525600) {
+        throw new Error("Ban duration must be from 1 to 525600 minutes.");
+      }
+      body.minutes = minutes;
+    }
+    return body;
+  }
+  async function executeModeration(target, action, body, confirm, request, isCurrent) {
+    const duration = action === "ban" ? (body.minutes === undefined ? " permanently" : " for " + body.minutes + " minutes") : "";
+    const message = action.toUpperCase() + " " + target.nickname + " (player " + target.id + ")" + duration + "?\nReason: " + body.reason;
+    if (!confirm(message)) { return {kind: "cancelled"}; }
+    const fresh = await request("GET", "/v1/players");
+    if (!isCurrent()) { return {kind: "stale"}; }
+    if (!fresh.ok) { return {kind: "result", stage: "check", result: fresh}; }
+    const latest = Array.isArray(fresh.data) ? fresh.data.filter(p => p.id === target.id) : [];
+    if (latest.length !== 1 || !sameModerationTarget(latest[0], target)) { return {kind: "stale"}; }
+    return {kind: "result", stage: "action", result: await request("POST", "/v1/" + action, body)};
+  }
+  let moderationPlayers = [];
+  let moderationBusy = false;
+  function updateModerationPlayers(players) {
+    const select = el("moderation-player");
+    const previous = moderationPlayers.find(p => String(p.id) === select.value);
+    const valid = players.filter(moderationTargetValid);
+    const matching = valid.filter(p => sameModerationTarget(p, previous));
+    const unchanged = valid.length === moderationPlayers.length && valid.every((p, i) => sameModerationTarget(p, moderationPlayers[i]));
+    moderationPlayers = valid;
+    if (!unchanged) {
+      const placeholder = document.createElement("option");
+      placeholder.value = ""; placeholder.textContent = "Choose player";
+      const options = valid.map(p => {
+        const option = document.createElement("option");
+        option.value = String(p.id); option.textContent = p.nickname + " (player " + p.id + ")";
+        return option;
+      });
+      select.replaceChildren(placeholder, ...options);
+      select.value = matching.length === 1 ? String(matching[0].id) : "";
+      if (previous && !matching.length) {
+        setMsg(el("moderation-status"), "Selected player changed or disconnected. Choose the player again.", "err");
+      }
+    }
+    updateModerationControls();
+  }
+  function updateModerationControls() {
+    const ban = el("moderation-action").value === "ban";
+    el("moderation-ban-options").hidden = !ban;
+    el("moderation-minutes").disabled = !ban || el("moderation-permanent").checked;
+    el("moderation-submit").disabled = moderationBusy || !el("moderation-player").value;
+  }
+  el("moderation-player").addEventListener("change", updateModerationControls);
+  el("moderation-action").addEventListener("change", updateModerationControls);
+  el("moderation-permanent").addEventListener("change", updateModerationControls);
+  el("moderation-form").addEventListener("submit", async function (ev) {
+    ev.preventDefault();
+    if (!token || moderationBusy) { return; }
+    const selection = el("moderation-player").value;
+    const targets = moderationPlayers.filter(p => String(p.id) === selection);
+    const target = targets.length === 1 ? targets[0] : null;
+    const action = el("moderation-action").value;
+    const notice = el("moderation-status");
+    let body;
+    try {
+      body = moderationBody(target, action, el("moderation-reason").value,
+        el("moderation-minutes").valueAsNumber, el("moderation-permanent").checked);
+    } catch (error) {
+      setMsg(notice, error.message, "err");
+      return;
+    }
+    const currentToken = token;
+    moderationBusy = true;
+    el("moderation-fields").disabled = true;
+    updateModerationControls();
+    try {
+      const outcome = await executeModeration(target, action, body, message => window.confirm(message), api,
+        () => token === currentToken && el("moderation-player").value === selection &&
+          moderationPlayers.some(p => sameModerationTarget(p, target)));
+      if (outcome.kind === "cancelled") {
+        setMsg(notice, "Action cancelled.", "");
+      } else if (outcome.kind === "stale") {
+        el("moderation-player").value = "";
+        setMsg(notice, "Player or session changed. Refresh and choose the player again.", "err");
+      } else {
+        const r = outcome.result;
+        const receipt = {warn: "queued", kick: "kicked", ban: "banned"}[action];
+        if (outcome.stage === "action" && r.ok && r.data.ok === true && r.data[receipt] === target.id) {
+          setMsg(notice, (action === "warn" ? "Warning queued for " : action === "kick" ? "Kicked " : "Banned ") + target.nickname + ".", "ok");
+          el("moderation-reason").value = "";
+          el("moderation-player").value = "";
+          el("moderation-permanent").checked = false;
+          el("moderation-minutes").value = "60";
+        } else if (r.data && r.data.requires_approval === true) {
+          setMsg(notice, "Dual approval is required by server policy. Action was blocked.", "err");
+        } else if (outcome.stage === "check") {
+          setMsg(notice, "Could not recheck selected player: " + describe(r), "err");
+        } else if (r.status === 0 || r.ok) {
+          setMsg(notice, "The action outcome is unknown. Check player history before retrying.", "err");
+        } else {
+          setMsg(notice, "Action rejected: " + describe(r), "err");
+        }
+      }
+    } finally {
+      moderationBusy = false;
+      el("moderation-fields").disabled = false;
+      updateModerationControls();
+      refresh();
+    }
+  });
+  function renderPlayers(result) {
+    if (!result.ok || !Array.isArray(result.data)) {
+      setMsg(el("player-status"), describe(result), "err");
+      drawPlayerPlot([]);
+      updateModerationPlayers([]);
+      tableRows("player-rows", 6, "Player list unavailable.", []);
+      return;
+    }
+    const players = result.data;
+    updateModerationPlayers(players);
+    setMsg(el("player-status"), players.length + " player records · updated " + new Date().toLocaleTimeString(), "");
+    drawPlayerPlot(players);
+    tableRows("player-rows", 6, "No connected players.", players.map(p => [p.id, p.nickname, p.rtt_ms,
+      ...[0, 1, 2].map(i => Number.isFinite(p.pos?.[i]) ? p.pos[i].toFixed(2) : "—")]));
+  }
+  let tickSamples = [];
+  let tickUptime = null;
+  function drawTickPlot(data) {
+    const time = Date.now();
+    const canvas = el("tick-plot"), ctx = canvas.getContext("2d");
+    const width = canvas.width, height = canvas.height;
+    ctx.clearRect(0, 0, width, height);
+    const sample = tickSample(data, time);
+    if (Number.isFinite(data.uptime_secs) && tickUptime !== null && data.uptime_secs < tickUptime) { tickSamples = []; playerTracks = []; }
+    if (Number.isFinite(data.uptime_secs)) { tickUptime = data.uptime_secs; }
+    if (sample) { tickSamples.push(sample); }
+    tickSamples = tickSamples.filter(s => s.time >= time - 300000).slice(-180);
+    el("tick-plot-label").textContent = sample ? sample.ema.toFixed(1) + " / " + sample.p99.toFixed(1) + " µs · " + tickSamples.length + " samples" : "Latest sample unavailable";
+    if (!tickSamples.length) { return; }
+    const top = Math.max(1, ...tickSamples.map(s => Math.max(s.ema, s.p99)));
+    const start = time - 300000;
+    ctx.font = "12px Consolas"; ctx.fillStyle = '#8B99AD';
+    ctx.fillText(top.toFixed(0) + " µs", 8, 12); ctx.fillText("0", 8, height - 12);
+    ctx.fillText("−5 min", 50, height - 3); ctx.fillText("now", width - 32, height - 3);
+    for (const [field, color] of [["ema", '#38B261'], ["p99", '#4CA3E8']]) {
+      ctx.strokeStyle = color; ctx.fillStyle = color; ctx.beginPath();
+      tickSamples.forEach((s, i) => {
+        const x = 50 + (s.time - start) / 300000 * (width - 65);
+        const y = height - 20 - s[field] / top * (height - 40);
+        if (i === 0 || s.time - tickSamples[i - 1].time > 10000) { ctx.moveTo(x, y); } else { ctx.lineTo(x, y); }
+        ctx.fillRect(x - 1, y - 1, 3, 3);
+      });
+      ctx.stroke();
+    }
+  }
+  let historyVersion = 0;
+  async function searchHistory() {
+    if (!token) { return; }
+    const version = ++historyVersion;
+    const currentToken = token;
+    const query = encodeURIComponent(el("player-history-q").value.trim());
+    const event = el("player-history-event").value;
+    setMsg(el("player-history-status"), "Loading history...", "");
+    const r = await api("GET", "/v1/players/history?q=" + query + "&type=" + encodeURIComponent(event) + "&limit=100");
+    if (version !== historyVersion || token !== currentToken) { return; }
+    if (!r.ok || !Array.isArray(r.data)) {
+      setMsg(el("player-history-status"), describe(r), "err");
+      tableRows("player-history-rows", 5, "History unavailable.", []);
+      return;
+    }
+    setMsg(el("player-history-status"), r.data.length + " matching records", "");
+    tableRows("player-history-rows", 5, "No matching history.", r.data.map(row => [
+      new Date(row.created_unix_secs * 1000).toLocaleString(), row.nickname || row.identity_id,
+      row.event_type, row.actor, row.reason]));
+  }
+  el("player-history-form").addEventListener("submit", function (ev) { ev.preventDefault(); searchHistory(); });
+  function filterLogs() {
+    const box = el("log-box");
+    const search = el("log-search").value;
+    let matching = 0;
+    for (const row of box.children) {
+      row.hidden = !logMatches(row.textContent, search);
+      if (!row.hidden) { matching += 1; }
+    }
+    el("log-search-count").textContent = matching + " of " + box.children.length + " displayed entries";
+  }
+  el("log-search").addEventListener("input", filterLogs);
   function appendLog(text) {
     const box = el("log-box");
     const div = document.createElement("div");
     div.className = "log-row";
     div.textContent = String(text);
+    const atBottom = box.scrollHeight - box.clientHeight - box.scrollTop < 24;
     box.appendChild(div);
     while (box.childNodes.length > 250) { box.removeChild(box.firstChild); }
-    box.scrollTop = box.scrollHeight;
+    filterLogs();
+    if (atBottom) { box.scrollTop = box.scrollHeight; }
   }
 
   let armedStop = "";
@@ -5628,11 +6444,26 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     b.dataset.key = key;
     return b;
   }
+  function stoppedResources(catalog, metrics) {
+    if (!catalog || !Array.isArray(catalog.running) || !Array.isArray(catalog.discovered)) return [];
+    // The catalog and monitor were sampled independently. Avoid duplicate controls on transitions.
+    const active = new Set([...catalog.running, ...metrics.map(r => r.name)]);
+    return [...new Set(catalog.discovered)].filter(
+      name => typeof name === "string" && name.length > 0 && !active.has(name)
+    ).sort();
+  }
+  function packageLabel(name, packages) {
+    if (!packages || !Object.hasOwn(packages, name)) return name;
+    const info = packages[name];
+    if (!info || typeof info.version !== "string") return name;
+    const deps = Array.isArray(info.dependencies) ? info.dependencies : [];
+    return name + " · " + info.version + (info.protected === true ? " · Protected" : "") + (deps.length ? " · Requires " + deps.join(", ") : "");
+  }
   async function resourceAction(action, name, btn) {
     btn.disabled = true;
     const r = await api("POST", "/v1/resource/" + action, { resource: name });
     btn.disabled = false;
-    appendLog(r.ok ? ((action === "restart" ? "Restarted " : "Stopped ") + name) : ("Couldn't " + action + " " + name + ": " + describe(r)));
+    appendLog(r.ok ? ((action === "start" ? "Started " : action === "restart" ? "Restarted " : "Stopped ") + name) : ("Couldn't " + action + " " + name + ": " + describe(r)));
     refresh();
   }
 
@@ -5663,20 +6494,50 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     }
   }
 
+  let reportSignIn = 0;
+  let reportRequested = false;
+  function resetImportReport() {
+    reportSignIn++;
+    reportRequested = false;
+    window.dispatchEvent(new CustomEvent("americasm:import-report", { detail: { reset: true } }));
+  }
+  async function loadImportReport() {
+    if (reportRequested) return;
+    reportRequested = true;
+    const signIn = reportSignIn;
+    const requestToken = token;
+    const result = await api("GET", "/v1/import-report");
+    if (signIn !== reportSignIn || requestToken !== token) return;
+    window.dispatchEvent(new CustomEvent("americasm:import-report", { detail: result }));
+  }
+
+  let refreshing = false;
   async function refresh() {
-    if (!token) { return; }
+    if (!token || refreshing) { return; }
+    refreshing = true;
+    try { await refreshStatus(); } finally { refreshing = false; }
+  }
+  async function refreshStatus() {
     // One request first: a wrong token must cost one failed attempt, not three (the server
     // locks the address out after five), and must not stay saved for the next poll.
+    const signIn = reportSignIn;
     const st = await api("GET", "/v1/status");
+    if (signIn !== reportSignIn) return;
     if (st.status === 401) {
       token = "";
+      resetImportReport();
       sessionStorage.removeItem(KEY);
     }
-    const [rm, lg] = st.ok ? await Promise.all([
+    const [rm, lg, players, catalog] = st.ok ? await Promise.all([
       api("GET", "/v1/resmon"),
-      api("GET", "/v1/logs?since=" + logSeq + "&limit=80")
-    ]) : [{ ok: false }, { ok: false }];
+      api("GET", "/v1/logs?since=" + logSeq + "&limit=80"),
+      api("GET", "/v1/players"),
+      api("GET", "/v1/resources")
+    ]) : [{ ok: false }, { ok: false }, { ok: false }, { ok: false }];
+    if (signIn !== reportSignIn && st.ok) return;
     if (!st.ok) {
+      drawPlayerPlot([]);
+      updateModerationPlayers([]);
       el("auth-card").classList.remove("hidden");
       el("panel-main").classList.add("hidden");
       el("auth-err").textContent = describe(st);
@@ -5685,19 +6546,23 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     }
     el("auth-card").classList.add("hidden");
     el("panel-main").classList.remove("hidden");
+    loadImportReport();
     el("srv-sub").textContent = String(st.data.name || "AmericasM Server") + " · " + String(st.data.profile || "high") + (st.data.version ? " · v" + String(st.data.version) : "");
     renderUpdate(st.data.update);
+    drawTickPlot(rm.ok ? rm.data : {});
+    renderPlayers(players);
     el("k-players").textContent = String(st.data.players || 0) + " / " + String(st.data.max_players || 64);
     el("k-res").textContent = String(st.data.running_resources || 0);
     if (rm.ok && rm.data) {
       el("k-tick").textContent = String(rm.data.tick_rate_hz || 25) + " Hz · " + Number(rm.data.tick_ema_us || 0).toFixed(1) + " us";
       const ent = Number(rm.data.active_vehicles || 0) + Number(rm.data.active_world_props || 0) + Number(rm.data.active_server_peds || 0);
       el("k-ent").textContent = String(ent);
+      const packages = catalog.ok && catalog.data ? catalog.data.packages : null;
       const tbody = el("resmon-rows");
       const rows = [];
       for (const r of (rm.data.resources || [])) {
         const tr = document.createElement("tr");
-        const cols = [r.name, Number(r.avg_us || 0).toFixed(1), String(r.peak_us || 0), Number(r.memory_kb || 0).toFixed(1), String(r.handles || 0), r.status || "running"];
+        const cols = [packageLabel(r.name, packages), Number(r.avg_us || 0).toFixed(1), String(r.peak_us || 0), Number(r.memory_kb || 0).toFixed(1), String(r.handles || 0), r.status || "running"];
         for (const c of cols) { const td = document.createElement("td"); td.textContent = String(c); tr.appendChild(td); }
         const tdA = document.createElement("td");
         tdA.className = "cell-actions";
@@ -5723,6 +6588,19 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
         });
         tdA.appendChild(bR); tdA.appendChild(document.createTextNode(" ")); tdA.appendChild(bS);
         tr.appendChild(tdA);
+        rows.push(tr);
+      }
+      for (const name of stoppedResources(catalog.ok && catalog.data, rm.data.resources || [])) {
+        const tr = document.createElement("tr");
+        for (const value of [packageLabel(name, packages), "—", "—", "—", "—", "stopped"]) {
+          tr.insertCell().textContent = value;
+        }
+        const cell = tr.insertCell();
+        cell.className = "cell-actions";
+        const start = rowButton("Start", "btn btn-sm", "start:" + name);
+        start.setAttribute("aria-label", "Start " + name);
+        start.addEventListener("click", () => resourceAction("start", name, start));
+        cell.appendChild(start);
         rows.push(tr);
       }
       if (rows.length === 0) {
@@ -5814,7 +6692,9 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
 
   el("auth-form").addEventListener("submit", function (ev) {
     ev.preventDefault();
+    drawPlayerPlot([]);
     token = el("token-input").value.trim();
+    resetImportReport();
     if (!token) {
       el("auth-err").textContent = "Paste the admin token first.";
       el("auth-err").classList.remove("hidden");
@@ -5884,8 +6764,10 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     }
     refresh();
   });
-  async function sendPack(name, overwrite, start, entries) {
-    const parts = ["AMPACK1\nname " + name + "\noverwrite " + (overwrite ? "1" : "0") + "\nstart " + (start ? "1" : "0") + "\n"];
+  async function sendPack(name, plan, entries) {
+    const overwrite = !!plan.installed;
+    const parts = ["AMPACK1\nname " + name + "\noverwrite " + (overwrite ? "1" : "0") + "\nstart 1\n"];
+    parts.push("store " + plan.id + " " + plan.repo + " " + plan.sha + " " + (overwrite ? plan.installed.sha : "-") + "\n");
     for (const e of entries) {
       parts.push("file " + e.blob.size + " " + e.rel + "\n");
       parts.push(e.blob);
@@ -5937,25 +6819,69 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   let scPlan = null;
   function scCell(row, text) { const td = document.createElement("td"); td.textContent = text; row.appendChild(td); return td; }
   function safeName(s) { return String(s || "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64); }
-  async function scSearch() {
+  let scPage = 1;
+  let scRequest = 0;
+  let scWriting = false;
+  function scReset() {
+    el("sc-confirm").hidden = true;
+    scPlan = null;
+    return ++scRequest;
+  }
+  function scButton(cell, label, action) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "btn btn-sm" + (label === "Install" || label === "Update" ? " btn-primary" : "");
+    b.textContent = label;
+    b.addEventListener("click", action);
+    cell.appendChild(b);
+  }
+  function scRating(item) {
+    const score = item.rating_average;
+    const count = item.rating_count;
+    if (!Number.isSafeInteger(count) || count < 1 || !Number.isFinite(score) || score < 1 || score > 5) return "—";
+    return score.toFixed(1) + " / 5 (" + count + ")";
+  }
+  async function scSearch(page = 1, notice = "") {
+    if (scWriting) return;
+    const request = scReset();
+    el("sc-rows").textContent = "";
+    const url = new URL(SCRIPTS_API + "/scripts");
+    url.searchParams.set("q", el("sc-q").value.trim());
+    url.searchParams.set("page", String(page));
+    const category = el("sc-category").value;
+    if (category) url.searchParams.set("category", category);
+    el("sc-prev").disabled = true;
+    el("sc-next").disabled = true;
     const body = el("sc-rows");
     const msg = el("sc-msg");
     setMsg(msg, "Loading scripts...", "");
-    let data;
+    let data, packages;
     try {
-      const res = await fetch(SCRIPTS_API + "/scripts?q=" + encodeURIComponent(el("sc-q").value.trim()), { cache: "no-store" });
+      const [res, local] = await Promise.all([fetch(url.href, { cache: "no-store" }), api("GET", "/v1/resources")]);
+      if (local.status !== 200) throw new Error(describe(local));
+      if (res.status === 206) throw new Error("Incomplete scripts list.");
+      packages = local.data.packages;
+      if (!packages || typeof packages !== "object" || Array.isArray(packages)) throw new Error("Missing installed package list.");
       data = await res.json();
       if (!res.ok) { throw new Error(data && data.error ? data.error : "HTTP " + res.status); }
+      if (!Array.isArray(data?.scripts)) throw new Error("Missing scripts list.");
     } catch (e) {
-      setMsg(msg, "Couldn't reach the Scripts page: " + e.message, "err");
+      if (request !== scRequest) return;
+      setMsg(msg, notice + " Couldn't load scripts: " + e.message, "err");
       return;
     }
+    if (request !== scRequest) return;
     body.textContent = "";
-    const list = (data.scripts || []).filter(function (s) { return s.repo; });
+    const pages = Number.isSafeInteger(data.pages) ? Math.min(500, Math.max(1, data.pages)) : 1;
+    scPage = Number.isSafeInteger(data.page) ? Math.min(pages, Math.max(1, data.page)) : 1;
+    el("sc-page").textContent = "Page " + scPage + " of " + pages;
+    el("sc-prev").disabled = scPage <= 1;
+    el("sc-next").disabled = scPage >= pages;
+    const list = data.scripts.filter(s => s && s.repo);
     if (!list.length) {
       const tr = document.createElement("tr");
-      const td = scCell(tr, "No scripts found.");
-      td.colSpan = 4; td.className = "muted";
+      const td = scCell(tr, "No installable resources on this page.");
+      td.colSpan = 5; td.className = "muted";
       body.appendChild(tr);
     }
     for (const s of list) {
@@ -5963,37 +6889,70 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       scCell(tr, s.title + (s.version ? " " + s.version : ""));
       scCell(tr, s.author && s.author.name ? s.author.name : "");
       scCell(tr, s.repo).className = "mono";
+      scCell(tr, scRating(s));
       const act = scCell(tr, "");
-      const b = document.createElement("button");
-      b.type = "button"; b.className = "btn btn-sm btn-primary"; b.textContent = "Install";
-      b.addEventListener("click", function () { scPrepare(s, b); });
-      act.appendChild(b);
+      if (!Number.isSafeInteger(s.id) || s.id <= 0 || typeof s.repo !== "string" ||
+          !/^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/.test(s.repo) || s.repo.includes("..") || s.repo.endsWith("/.")) {
+        act.textContent = "Invalid listing";
+      } else {
+        const matches = Object.keys(packages).filter(name => {
+          const store = packages[name]?.store;
+          return store && store.id === s.id && store.repo === s.repo;
+        });
+        if (!matches.length) {
+          scButton(act, "Install", () => scPrepare(s, packages, null, false));
+          scButton(act, "Review", () => scPrepare(s, packages, null, true));
+        }
+        for (const name of matches) {
+          const installed = { ...packages[name].store, resource: name };
+          const label = document.createElement("div");
+          label.textContent = "Installed " + packageLabel(name, packages);
+          act.appendChild(label);
+          if (!/^[0-9a-f]{40}$/.test(installed.sha)) continue;
+          scButton(act, "Update", () => scPrepare(s, packages, installed, false));
+          scButton(act, "Review", () => scPrepare(s, packages, installed, true));
+          scButton(act, "Remove", () => scRemove(installed));
+        }
+      }
       body.appendChild(tr);
     }
-    setMsg(msg, list.length ? "" : "", "");
+    setMsg(msg, notice, notice ? "ok" : "");
   }
   async function gh(path) {
     const res = await fetch("https://api.github.com" + path, { headers: { Accept: "application/vnd.github+json" }, cache: "no-store" });
     const data = await res.json().catch(function () { return {}; });
-    if (!res.ok) { throw new Error(res.status === 403 ? "GitHub is limiting requests. Try again in a while." : (data.message || "HTTP " + res.status)); }
+    if (res.status !== 200) { throw new Error(res.status === 403 ? "GitHub is limiting requests. Try again in a while." : (data.message || "HTTP " + res.status)); }
     return data;
   }
   function scShowRoot() {
+    if (!scPlan || scWriting) return;
     const root = el("sc-root").value;
     const prefix = root ? root + "/" : "";
     const files = [];
-    let skipped = 0;
     let bytes = 0;
+    el("sc-install").disabled = true;
+    scPlan.files = [];
+    el("sc-files").textContent = "";
+    el("sc-name").value = "";
     for (const t of scPlan.tree) {
-      if (t.type !== "blob" || !t.path.startsWith(prefix)) { continue; }
+      if (!t.path.startsWith(prefix) || t.type === "tree") continue;
       const rel = t.path.slice(prefix.length);
-      if (rel.split("/").some(function (p) { return p.charAt(0) === "."; })) { continue; }
-      if (BLOCKED.test(rel)) { skipped++; continue; }
-      files.push({ path: t.path, rel: rel, size: t.size || 0 });
-      bytes += t.size || 0;
+      if (rel.split("/").some(p => p.startsWith("."))) continue;
+      if (t.type !== "blob" || t.mode === "120000" || BLOCKED.test(rel) ||
+          !Number.isSafeInteger(t.size) || t.size < 0 || /[\x00-\x1f\\]/.test(rel)) {
+        setMsg(el("sc-msg"), "Unsupported or incomplete file: " + rel, "err");
+        return;
+      }
+      files.push({ path: t.path, rel, size: t.size });
+      bytes += t.size;
+      if (bytes > 63 * 1024 * 1024 || files.length > 4096) {
+        setMsg(el("sc-msg"), "This resource exceeds the size or file limit.", "err");
+        return;
+      }
     }
     scPlan.files = files;
-    el("sc-name").value = safeName(root ? root.split("/").pop() : scPlan.repo.split("/")[1]);
+    el("sc-name").readOnly = !!scPlan.installed;
+    el("sc-name").value = scPlan.installed?.resource || safeName(root ? root.split("/").pop() : scPlan.repo.split("/")[1]);
     const box = el("sc-files");
     box.textContent = "";
     for (const f of files) {
@@ -6002,25 +6961,31 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       div.textContent = f.rel + "  (" + Math.max(1, Math.round(f.size / 1024)) + " KiB)";
       box.appendChild(div);
     }
-    el("sc-confirm-title").textContent = "Install from github.com/" + scPlan.repo + " (" + scPlan.branch + " at " + scPlan.sha.slice(0, 7) + "): " + files.length + " files, " + Math.max(1, Math.round(bytes / 1024)) + " KiB." + (skipped ? " Left out " + skipped + (skipped === 1 ? " program or shell file." : " program or shell files.") : "");
-    el("sc-install").disabled = !files.length || bytes > 63 * 1024 * 1024 || files.length > 4096;
+    el("sc-confirm-title").textContent = "github.com/" + scPlan.repo + " (" + scPlan.branch + " at " + scPlan.sha.slice(0, 7) + "): " + files.length + " files, " + Math.max(1, Math.round(bytes / 1024)) + " KiB.";
+    el("sc-install").disabled = !files.length;
+    setMsg(el("sc-msg"), "", "");
   }
-  async function scPrepare(s, btn) {
+  async function scPrepare(s, packages, installed, review) {
+    if (scWriting) return;
+    const request = scReset();
     const msg = el("sc-msg");
-    btn.disabled = true;
     setMsg(msg, "Reading github.com/" + s.repo + "...", "");
     try {
-      if (!/^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/.test(s.repo) || s.repo.indexOf("..") >= 0) { throw new Error("That isn't a GitHub repository name."); }
       const info = await gh("/repos/" + s.repo);
-      const branch = info.default_branch || "main";
+      if (request !== scRequest) return;
+      const branch = info.default_branch;
+      if (!branch) throw new Error("Missing default branch.");
       // Pin one commit: the files shown for review are exactly the files that get downloaded,
       // even if the repository changes in between.
       const head = await gh("/repos/" + s.repo + "/commits/" + encodeURIComponent(branch));
+      if (request !== scRequest) return;
       const sha = String(head.sha || "");
       if (!/^[0-9a-f]{40}$/.test(sha)) { throw new Error("GitHub didn't name a commit for " + branch + "."); }
       const tree = await gh("/repos/" + s.repo + "/git/trees/" + sha + "?recursive=1");
+      if (request !== scRequest) return;
+      if (tree.truncated !== false || !Array.isArray(tree.tree)) throw new Error("Truncated or incomplete repository tree.");
       const roots = [];
-      for (const t of tree.tree || []) {
+      for (const t of tree.tree) {
         const base = t.path.split("/").pop();
         if (t.type === "blob" && MANIFESTS.indexOf(base) >= 0) {
           const dir = t.path.slice(0, Math.max(0, t.path.length - base.length - 1));
@@ -6029,62 +6994,105 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       }
       if (!roots.length) { throw new Error("That repository has no resource.toml or fxmanifest.lua, so it isn't a resource."); }
       roots.sort(function (a, b) { return a.length - b.length || a.localeCompare(b); });
-      scPlan = { repo: s.repo, branch: branch, sha: sha, tree: tree.tree || [], files: [] };
+      scPlan = { id: s.id, repo: s.repo, branch, sha, installed, packages, tree: tree.tree, files: [] };
       const sel = el("sc-root");
       sel.textContent = "";
+      el("sc-install").textContent = installed ? "Update" : "Install";
+      if (roots.length > 1) {
+        const prompt = document.createElement("option");
+        prompt.disabled = true;
+        prompt.selected = true;
+        prompt.textContent = "Choose a resource folder";
+        sel.appendChild(prompt);
+        el("sc-install").disabled = true;
+        el("sc-confirm-title").textContent = prompt.textContent;
+        el("sc-name").value = "";
+        el("sc-files").textContent = "";
+      }
       for (const r of roots) {
         const o = document.createElement("option");
         o.value = r; o.textContent = r || "(top of the repository)";
         sel.appendChild(o);
       }
       el("sc-root-wrap").hidden = roots.length < 2;
-      scShowRoot();
       el("sc-confirm").hidden = false;
-      setMsg(msg, tree.truncated ? "This repository is very large; only part of it is listed." : "", tree.truncated ? "err" : "");
-    } catch (e) {
-      setMsg(msg, "Couldn't read the repository: " + e.message, "err");
-    }
-    btn.disabled = false;
-  }
-  el("sc-root").addEventListener("change", scShowRoot);
-  el("sc-cancel").addEventListener("click", function () { el("sc-confirm").hidden = true; scPlan = null; setMsg(el("sc-msg"), "", ""); });
-  el("sc-form").addEventListener("submit", function (ev) { ev.preventDefault(); scSearch(); });
-  el("sc-install").addEventListener("click", async function () {
-    const msg = el("sc-msg");
-    const btn = el("sc-install");
-    const name = el("sc-name").value.trim();
-    if (!scPlan || !scPlan.files.length) { return; }
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) { setMsg(msg, "Use letters, numbers, - and _ for the name.", "err"); return; }
-    btn.disabled = true;
-    const entries = [];
-    try {
-      let done = 0;
-      for (const f of scPlan.files) {
-        setMsg(msg, "Downloading " + (++done) + " of " + scPlan.files.length + "...", "");
-        const url = "https://raw.githubusercontent.com/" + scPlan.repo + "/" + scPlan.sha + "/" + f.path.split("/").map(encodeURIComponent).join("/");
-        const res = await fetch(url, { cache: "no-store" });
-        if (!res.ok) { throw new Error(f.rel + ": HTTP " + res.status); }
-        entries.push({ rel: f.rel, blob: await res.blob() });
+      setMsg(msg, "", "");
+      if (roots.length === 1) {
+        sel.value = roots[0];
+        scShowRoot();
+        if (!review && !el("sc-install").disabled) await scInstall();
       }
     } catch (e) {
-      btn.disabled = false;
+      if (scRequest === request) setMsg(msg, "Couldn't read the repository: " + e.message, "err");
+    }
+  }
+  el("sc-root").addEventListener("change", function () {
+    if (scPlan && !scWriting) { ++scRequest; scShowRoot(); }
+  });
+  el("sc-cancel").addEventListener("click", function () {
+    if (!scWriting) { scReset(); setMsg(el("sc-msg"), "", ""); }
+  });
+  el("sc-prev").addEventListener("click", () => scSearch(Math.max(1, scPage - 1)));
+  el("sc-next").addEventListener("click", () => scSearch(Math.min(500, scPage + 1)));
+  el("sc-category").addEventListener("change", () => scSearch());
+  el("sc-form").addEventListener("submit", function (ev) { ev.preventDefault(); scSearch(); });
+  el("sc-install").addEventListener("click", scInstall);
+  async function scInstall() {
+    const plan = scPlan;
+    if (scWriting || !plan?.files.length || el("sc-install").disabled) return;
+    const msg = el("sc-msg");
+    const name = plan.installed?.resource || el("sc-name").value.trim();
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) { setMsg(msg, "Use letters, numbers, - and _ for the name.", "err"); return; }
+    if (!plan.installed && Object.keys(plan.packages).some(key => key.toLowerCase() === name.toLowerCase())) {
+      setMsg(msg, "That resource already exists. Choose a different name.", "err");
+      return;
+    }
+    const request = ++scRequest;
+    const files = plan.files;
+    el("sc-install").disabled = true;
+    el("sc-name").readOnly = true;
+    const entries = [];
+    try {
+      for (const f of files) {
+        setMsg(msg, "Downloading " + (entries.length + 1) + " of " + files.length + "...", "");
+        const url = "https://raw.githubusercontent.com/" + plan.repo + "/" + plan.sha + "/" + f.path.split("/").map(encodeURIComponent).join("/");
+        const res = await fetch(url, { cache: "no-store" });
+        if (res.status !== 200) throw new Error(f.rel + ": HTTP " + res.status);
+        const blob = await res.blob();
+        if (request !== scRequest) return;
+        if (blob.size !== f.size) throw new Error("Incomplete download: " + f.rel);
+        entries.push({ rel: f.rel, blob });
+      }
+    } catch (e) {
+      if (request !== scRequest) return;
+      el("sc-install").disabled = false;
+      el("sc-name").readOnly = !!plan.installed;
       setMsg(msg, "Download failed, nothing was installed: " + e.message, "err");
       return;
     }
-    setMsg(msg, "Installing...", "");
-    const r = await sendPack(name, el("sc-overwrite").checked, el("sc-start").checked, entries);
-    btn.disabled = false;
-    if (r.ok) {
-      const d = r.data;
-      setMsg(msg, (d.replaced ? "Replaced " : "Installed ") + d.resource + " from " + scPlan.repo + (d.started ? " and started it." : "."), "ok");
-      appendLog("Installed resource " + d.resource + " from github.com/" + scPlan.repo);
-      el("sc-confirm").hidden = true;
-      scPlan = null;
-    } else {
-      setMsg(msg, "Install refused: " + describe(r), "err");
-    }
+    await scWrite(name, plan.installed ? "Updated" : "Installed", () => sendPack(name, plan, entries));
+  }
+  async function scRemove(installed) {
+    if (scWriting || !confirm("Move " + installed.resource + " to the recovery archive?")) return;
+    const { resource, id, repo, sha } = installed;
+    await scWrite(resource, "Archived", () => api("POST", "/v1/resources/remove", { resource, id, repo, sha }));
+  }
+  async function scWrite(name, action, submit) {
+    scWriting = true;
+    scReset();
+    const msg = el("sc-msg");
+    setMsg(msg, "Applying changes to " + name + "...", "");
+    const r = await submit();
+    scWriting = false;
     refresh();
-  });
+    if (!r.ok) {
+      setMsg(msg, "Couldn't change " + name + ": " + describe(r), "err");
+      return;
+    }
+    const notice = action + " " + name + (action === "Archived" ? "." : r.data.started ? " and started it." : ". The resource did not start.");
+    appendLog(notice);
+    await scSearch(scPage, notice);
+  }
 
   el("cmd-form").addEventListener("submit", async function (ev) {
     ev.preventDefault();
@@ -6103,6 +7111,46 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn imported_panel_report_exposes_only_compatibility_fields() {
+        let path = std::env::temp_dir().join(format!("am-panel-{}.json", std::process::id()));
+        let valid = r#"{"version":1,"private":"hide","resources":[{"name":"bank","status":"partly","missing":[],"notes":[],"cfg":"hide"}]}"#;
+        std::fs::write(&path, valid).unwrap();
+        let data = super::read_import_report(&path).unwrap();
+        assert!(data.contains("bank"));
+        assert!(!data.contains("hide"));
+        std::fs::write(&path, valid.replace("partly", "unknown")).unwrap();
+        assert!(super::read_import_report(&path).is_none());
+        std::fs::File::create(&path).unwrap().set_len(5 * 1024 * 1024 + 1).unwrap();
+        assert!(super::read_import_report(&path).is_none());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn imported_panel_report_requires_login_and_handles_non_imported_servers() {
+        let mut http = super::AdminHttpServer::bind_web_panel("127.0.0.1:0", "test-admin").unwrap();
+        http.import_report = None;
+        let mut get = |token: &str| {
+            let req = format!(
+                "GET /v1/import-report HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\n\r\n",
+                http.local_addr()
+            );
+            let bytes = http.process_request(
+                req.as_bytes(),
+                "127.0.0.1".parse().unwrap(),
+                std::time::Instant::now(),
+                false,
+                false,
+                &mut |_| panic!("reports do not mutate the server"),
+            );
+            String::from_utf8(bytes).unwrap()
+        };
+        assert!(get("wrong").starts_with("HTTP/1.1 401"));
+        let response = get("test-admin");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with(r#"{"available":false}"#));
+    }
+
     #[test]
     fn warning_route_dispatches_one_named_target_and_rejects_bad_requests() {
         use super::AdminHttpServer;
@@ -6138,6 +7186,9 @@ mod tests {
             r#"{"player_id":7,"reason":"  "}"#,
             r#"{"player_id":7,"reason":"line\nbreak"}"#,
             r#"{"player_id":7,"actor":"bad name","reason":"Hello"}"#,
+            r#"{"player_id":7,"reason":"Hello","expected_identity_id":""}"#,
+            r#"{"player_id":7,"reason":"Hello","expected_identity_id":null}"#,
+            r#"{"player_id":7,"reason":"Hello","expected_identity_id":4}"#,
         ] {
             let response = dispatch("test-admin", invalid);
             assert!(response.starts_with("HTTP/1.1 400"), "{response}");
@@ -6147,6 +7198,7 @@ mod tests {
             actions[0],
             super::AdminApiRequest::Warn {
                 player_id: super::PlayerId(7),
+                expected_identity_id: None,
                 actor: "moderator_1".to_owned(),
                 reason: "Mind the queue".to_owned(),
             }
@@ -6161,6 +7213,86 @@ mod tests {
         }
         b.extend_from_slice(b"end\n");
         b
+    }
+
+    #[test]
+    fn store_pack_binds_approval_to_repository_and_both_revisions() {
+        let header = "AMPACK1\nname radio\noverwrite 1\nstart 1\n";
+        let sha = "a".repeat(40);
+        let old = "b".repeat(40);
+        let parse = |entry: &str| {
+            parse_upload_pack(
+                format!("{header}{entry}\nfile 1 fxmanifest.lua\nxend\n").as_bytes(),
+            )
+        };
+        let line = format!("store 42 studio/radio {sha} {old}");
+        let pack = parse(&line).expect("catalog update");
+        for changed in [
+            line.replace("42", "41"),
+            line.replace("studio", "other"),
+            line.replace(&sha, &"c".repeat(40)),
+            line.replace(&old, &"d".repeat(40)),
+        ] {
+            assert_ne!(
+                upload_pack_digest_hex(&pack),
+                upload_pack_digest_hex(&parse(&changed).unwrap())
+            );
+        }
+        for invalid in [
+            line.replace("42", "0"),
+            line.replace("studio", ".."),
+            line.replace(&sha, "HEAD"),
+            line.replace(&old, "-"),
+            format!("{line}\n{line}"),
+        ] {
+            assert!(parse(&invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn store_receipt_is_not_an_uploadable_file() {
+        for path in [".americasm-store.json", ".AmericasM-STORE.json"] {
+            assert!(validate_upload_path(path).is_err());
+        }
+    }
+
+    #[test]
+    fn store_removal_requires_auth_and_a_complete_source_identity() {
+        let mut http = AdminHttpServer::bind("127.0.0.1:0", "test-admin").unwrap();
+        let mut actions = Vec::new();
+        let mut dispatch = |token: &str, body: &str| {
+            let req = format!(
+                "POST /v1/resources/remove HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
+                http.local_addr(), body.len()
+            );
+            let response = http.process_request(
+                req.as_bytes(), "127.0.0.1".parse().unwrap(),
+                std::time::Instant::now(), false, false,
+                &mut |request| {
+                    actions.push(request);
+                    (200, "{}".to_owned())
+                },
+            );
+            String::from_utf8(response).unwrap()
+        };
+        let valid = r#"{"resource":"radio","repo":"studio/radio","id":42,"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+        assert!(dispatch("wrong", valid).starts_with("HTTP/1.1 401"));
+        let response = dispatch("test-admin", valid);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        for invalid in [
+            valid.replace("42", "0"),
+            valid.replace("studio/", "../"),
+            valid.replace("aaaaaaaa", "a"),
+            valid.replace("radio\",", "../radio\","),
+        ] {
+            assert!(dispatch("test-admin", &invalid).starts_with("HTTP/1.1 400"));
+        }
+        assert_eq!(actions.len(), 1);
+        let (action, name, params) = sensitive_action_for_request(&actions[0]).unwrap();
+        assert_eq!(action, SensitiveAction::UploadResource);
+        assert_eq!(name, "radio");
+        assert_eq!(params["operation"], "remove");
+        assert_eq!(params["sha"], "a".repeat(40));
     }
 
     #[test]
@@ -6839,6 +7971,8 @@ mod tests {
         // Preserve strict CSP & Flat Design #2 invariants.
         assert!(!BUILTIN_PANEL_JS.contains("innerHTML"));
         assert!(!BUILTIN_PANEL_JS.to_ascii_lowercase().contains("gradient("));
+        assert!(!BUILTIN_PANEL_CSS.to_ascii_lowercase().contains("gradient("));
+        assert!(!BUILTIN_PANEL_CSS.to_ascii_lowercase().contains("box-shadow"));
     }
 
     #[test]

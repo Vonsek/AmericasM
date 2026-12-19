@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 /// Filename inside `<data-mp>` that holds the last start's progress.
 pub const BOOT_STATE_FILENAME: &str = "boot-state.txt";
@@ -94,19 +94,66 @@ pub struct State {
     pub fail_streak: u32,
     /// Client build that wrote the file.
     pub sha: String,
+    /// Unique monotonic session ID stamped into both `boot-state.txt` and `americasm.log`.
+    pub session_id: String,
+    /// Final or latest non-empty disconnect/failure/exit reason for this session.
+    pub exit_reason: Option<String>,
+}
+
+const MAX_EXIT_REASON_CHARS: usize = 160;
+
+/// Sanitizes and bounds an exit reason for single-line `boot-state.txt` persistence.
+pub fn sanitize_exit_reason(raw: &str) -> Option<String> {
+    let cleaned = crate::diag_log::redact_diagnostics_text(&crate::diag_log::sanitize_log_text(raw));
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bounded: String = trimmed.chars().take(MAX_EXIT_REASON_CHARS).collect();
+    Some(bounded)
 }
 
 impl State {
+    /// Resets `exit_reason` and, if a prior connection in this process already reached
+    /// `Connected` or further, rewinds `stage` back to `OverlayFirstPresent` / `HooksInstalled`
+    /// so a subsequent retry failure accurately reports the retry's stage.
+    pub fn reset_for_connect_attempt(&mut self) -> (bool, Option<Stage>) {
+        let mut changed = self.exit_reason.take().is_some();
+        let mut rewound = None;
+        if self.stage >= Stage::Connected && self.stage != Stage::CleanExit {
+            let base_stage = if self.overlay_active {
+                Stage::OverlayFirstPresent
+            } else {
+                Stage::HooksInstalled
+            };
+            if self.stage != base_stage {
+                self.stage = base_stage;
+                changed = true;
+                rewound = Some(base_stage);
+            }
+        }
+        (changed, rewound)
+    }
+
     /// Serialises to the `key=value` file format.
     pub fn to_text(&self) -> String {
-        format!(
+        let mut out = format!(
             "stage={}\noverlay_active={}\nauto_join={}\nfail_streak={}\nsha={}\n",
             self.stage.as_str(),
             u8::from(self.overlay_active),
             u8::from(self.auto_join),
             self.fail_streak,
             self.sha
-        )
+        );
+        if !self.session_id.is_empty() {
+            out.push_str(&format!("session_id={}\n", self.session_id));
+        }
+        if let Some(ref reason) = self.exit_reason
+            && !reason.is_empty()
+        {
+            out.push_str(&format!("exit_reason={reason}\n"));
+        }
+        out
     }
 }
 
@@ -118,6 +165,8 @@ pub fn parse(text: &str) -> Option<State> {
     let mut auto_join = false;
     let mut fail_streak = 0u32;
     let mut sha = String::new();
+    let mut session_id = String::new();
+    let mut exit_reason = None;
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -135,6 +184,14 @@ pub fn parse(text: &str) -> Option<State> {
                     .take(40)
                     .collect()
             }
+            "session_id" => {
+                session_id = value
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .take(40)
+                    .collect()
+            }
+            "exit_reason" => exit_reason = sanitize_exit_reason(value),
             _ => {}
         }
     }
@@ -144,6 +201,8 @@ pub fn parse(text: &str) -> Option<State> {
         auto_join,
         fail_streak,
         sha,
+        session_id,
+        exit_reason,
     })
 }
 
@@ -202,6 +261,8 @@ pub fn next_state(prev: Option<&State>, sha: &str, auto_join: bool) -> (State, P
         auto_join,
         fail_streak: previous.fail_streak,
         sha: sha.to_owned(),
+        session_id: String::new(),
+        exit_reason: None,
     };
     (state, previous)
 }
@@ -310,6 +371,208 @@ struct Tracker {
 
 static TRACKER: Mutex<Option<Tracker>> = Mutex::new(None);
 
+static MIRROR_STAGE: AtomicU8 = AtomicU8::new(0);
+static MIRROR_OVERLAY: AtomicBool = AtomicBool::new(false);
+static MIRROR_AUTO_JOIN: AtomicBool = AtomicBool::new(false);
+static MIRROR_FAIL_STREAK: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(windows)]
+const MAX_BOOT_PATH_U16: usize = 520;
+#[cfg(windows)]
+static BOOT_STATE_UTF16: [std::sync::atomic::AtomicU16; MAX_BOOT_PATH_U16] =
+    [const { std::sync::atomic::AtomicU16::new(0) }; MAX_BOOT_PATH_U16];
+#[cfg(windows)]
+static BOOT_STATE_UTF16_READY: AtomicBool = AtomicBool::new(false);
+
+fn sync_mirror(state: &State) {
+    let idx = Stage::ALL
+        .iter()
+        .position(|s| *s == state.stage)
+        .unwrap_or(0) as u8;
+    MIRROR_STAGE.store(idx, Ordering::Release);
+    MIRROR_OVERLAY.store(state.overlay_active, Ordering::Release);
+    MIRROR_AUTO_JOIN.store(state.auto_join, Ordering::Release);
+    MIRROR_FAIL_STREAK.store(state.fail_streak, Ordering::Release);
+}
+
+#[cfg(windows)]
+fn store_boot_path_utf16(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    let Ok(safe) = crate::sp_isolation::guard_mp_write_path(path) else {
+        return;
+    };
+    BOOT_STATE_UTF16_READY.store(false, Ordering::Release);
+    let mut i = 0usize;
+    for unit in safe.as_os_str().encode_wide() {
+        if i + 1 >= MAX_BOOT_PATH_U16 {
+            return;
+        }
+        BOOT_STATE_UTF16[i].store(unit, Ordering::Relaxed);
+        i += 1;
+    }
+    BOOT_STATE_UTF16[i].store(0, Ordering::Relaxed);
+    BOOT_STATE_UTF16_READY.store(i > 0, Ordering::Release);
+}
+
+/// Formats `boot-state.txt` for an unhandled fatal exception into `dst` with zero heap
+/// allocations and zero locks.
+pub fn format_crash_boot_state_buf(
+    dst: &mut [u8],
+    stage: Stage,
+    overlay_active: bool,
+    auto_join: bool,
+    fail_streak: u32,
+    exception_code: u32,
+    title_rva: Option<usize>,
+) -> usize {
+    let mut pos = 0usize;
+    let push = |dst: &mut [u8], pos: &mut usize, src: &[u8]| {
+        let avail = dst.len().saturating_sub(*pos);
+        let n = src.len().min(avail);
+        if n > 0 {
+            dst[*pos..*pos + n].copy_from_slice(&src[..n]);
+            *pos += n;
+        }
+    };
+    let push_dec = |dst: &mut [u8], pos: &mut usize, mut v: u64| {
+        let mut tmp = [0u8; 20];
+        let mut i = tmp.len();
+        loop {
+            i -= 1;
+            tmp[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        push(dst, pos, &tmp[i..]);
+    };
+    let push_hex = |dst: &mut [u8], pos: &mut usize, v: u64, digits: usize| {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut tmp = [b'0'; 16];
+        let d = digits.min(16);
+        for i in 0..d {
+            let shift = (d - 1 - i) * 4;
+            tmp[i] = HEX[((v >> shift) & 0x0f) as usize];
+        }
+        push(dst, pos, &tmp[..d]);
+    };
+
+    push(dst, &mut pos, b"stage=");
+    push(dst, &mut pos, stage.as_str().as_bytes());
+    push(dst, &mut pos, b"\noverlay_active=");
+    push(dst, &mut pos, if overlay_active { b"1" } else { b"0" });
+    push(dst, &mut pos, b"\nauto_join=");
+    push(dst, &mut pos, if auto_join { b"1" } else { b"0" });
+    push(dst, &mut pos, b"\nfail_streak=");
+    push_dec(dst, &mut pos, u64::from(fail_streak));
+    push(dst, &mut pos, b"\nsha=");
+    push(dst, &mut pos, crate::diag_log::BUILD_GIT_SHA.as_bytes());
+    let mut sid = [0u8; 32];
+    let sid_n = crate::diag_log::copy_session_id_lockfree(&mut sid);
+    if sid_n > 0 {
+        push(dst, &mut pos, b"\nsession_id=");
+        push(dst, &mut pos, &sid[..sid_n]);
+    }
+    push(dst, &mut pos, b"\nexit_reason=crash:0x");
+    push_hex(dst, &mut pos, u64::from(exception_code), 8);
+    if let Some(rva) = title_rva {
+        push(dst, &mut pos, b":title+0x");
+        push_hex(dst, &mut pos, rva as u64, 8);
+    }
+    push(dst, &mut pos, b"\n");
+    pos
+}
+
+/// Flushes the final crash exit reason into `boot-state.txt` using zero heap allocations and zero
+/// Rust locks, safe for calling inside the Windows unhandled-exception filter before termination.
+pub fn record_crash_exit_lockfree(exception_code: u32, title_rva: Option<usize>) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const CREATE_ALWAYS: u32 = 2;
+        const FILE_ATTRIBUTE_NORMAL: u32 = 0x0080;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileW(
+                lp_file_name: *const u16,
+                dw_desired_access: u32,
+                dw_share_mode: u32,
+                lp_security_attributes: *const core::ffi::c_void,
+                dw_creation_disposition: u32,
+                dw_flags_and_attributes: u32,
+                h_template_file: *mut core::ffi::c_void,
+            ) -> *mut core::ffi::c_void;
+            fn WriteFile(
+                h_file: *mut core::ffi::c_void,
+                lp_buffer: *const u8,
+                n_number_of_bytes_to_write: u32,
+                lp_number_of_bytes_written: *mut u32,
+                lp_overlapped: *mut core::ffi::c_void,
+            ) -> i32;
+        }
+
+        if !BOOT_STATE_UTF16_READY.load(Ordering::Acquire) {
+            return;
+        }
+        let stage_idx = usize::from(MIRROR_STAGE.load(Ordering::Acquire));
+        let stage = Stage::ALL.get(stage_idx).copied().unwrap_or(Stage::Attached);
+        let mut buf = [0u8; 512];
+        let n = format_crash_boot_state_buf(
+            &mut buf,
+            stage,
+            MIRROR_OVERLAY.load(Ordering::Acquire),
+            MIRROR_AUTO_JOIN.load(Ordering::Acquire),
+            MIRROR_FAIL_STREAK.load(Ordering::Acquire),
+            exception_code,
+            title_rva,
+        );
+        if n == 0 {
+            return;
+        }
+        let mut path = [0u16; MAX_BOOT_PATH_U16];
+        for (dst, src) in path.iter_mut().zip(BOOT_STATE_UTF16.iter()) {
+            let v = src.load(Ordering::Relaxed);
+            *dst = v;
+            if v == 0 {
+                break;
+            }
+        }
+        path[MAX_BOOT_PATH_U16 - 1] = 0;
+        // SAFETY: `BOOT_STATE_UTF16_READY` was set only after `guard_mp_write_path`.
+        let h = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                core::ptr::null(),
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                core::ptr::null_mut(),
+            )
+        };
+        if !h.is_null() && h != INVALID_HANDLE_VALUE {
+            let mut written = 0u32;
+            unsafe {
+                let _ = WriteFile(
+                    h,
+                    buf.as_ptr(),
+                    n as u32,
+                    &mut written,
+                    core::ptr::null_mut(),
+                );
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (exception_code, title_rva);
+    }
+}
+
 /// Starts tracking this start in `<mp_dir>/boot-state.txt` and returns how the previous start
 /// ended. Called once per attach; a second call in the same process returns the first answer
 /// (and restarts tracking after a clean in-process detach).
@@ -322,13 +585,21 @@ pub fn begin(mp_dir: &Path, auto_join: bool) -> PreviousRun {
             t.state.stage = Stage::Attached;
             t.state.overlay_active = false;
             t.state.auto_join = auto_join;
+            t.state.session_id = crate::diag_log::rotate_session_id();
+            t.state.exit_reason = None;
+            sync_mirror(&t.state);
             let _ = write_state(&t.path, &t.state);
         }
         return t.previous.clone();
     }
     let path = mp_dir.join(BOOT_STATE_FILENAME);
+    #[cfg(windows)]
+    store_boot_path_utf16(&path);
     let prev = read_state(&path);
-    let (state, previous) = next_state(prev.as_ref(), crate::diag_log::BUILD_GIT_SHA, auto_join);
+    let (mut state, previous) =
+        next_state(prev.as_ref(), crate::diag_log::BUILD_GIT_SHA, auto_join);
+    state.session_id = crate::diag_log::ensure_session_id();
+    sync_mirror(&state);
     let _ = write_state(&path, &state);
     *guard = Some(Tracker {
         path,
@@ -341,18 +612,67 @@ pub fn begin(mp_dir: &Path, auto_join: bool) -> PreviousRun {
 /// Records progress. Only moves forward; [`Stage::OverlayFirstPresent`] also marks the overlay
 /// active. A no-op before [`begin`] (singleplayer) and when nothing changes.
 pub fn mark(stage: Stage) {
+    let mut transition_log: Option<(String, &'static str)> = None;
     update(|state| {
         let mut changed = false;
         if stage > state.stage {
             state.stage = stage;
             changed = true;
+            transition_log = Some((state.session_id.clone(), stage.as_str()));
         }
         if stage == Stage::OverlayFirstPresent && !state.overlay_active {
             state.overlay_active = true;
             changed = true;
         }
+        if stage == Stage::CleanExit && state.exit_reason.is_none() {
+            state.exit_reason = Some("clean_exit".to_owned());
+            changed = true;
+        }
         changed
     });
+    if let Some((sid, st)) = transition_log {
+        crate::diag_log::log("boot_stage", &format!("session_id={sid} stage={st}"));
+    }
+}
+
+/// Prepares `boot-state.txt` for a new connection attempt or retry in the same process:
+/// clears any prior `exit_reason`, and if a previous connection already reached `Connected` or
+/// further (and is not `CleanExit`), resets `stage` back to `OverlayFirstPresent` / `HooksInstalled`
+/// so a subsequent retry failure in `LoadingWorld` is not misattributed to an older `InWorld`.
+pub fn begin_connect_attempt() {
+    let mut reset_log: Option<(String, &'static str)> = None;
+    update(|state| {
+        let (changed, rewound) = state.reset_for_connect_attempt();
+        if let Some(base_stage) = rewound {
+            reset_log = Some((state.session_id.clone(), base_stage.as_str()));
+        }
+        changed
+    });
+    if let Some((sid, st)) = reset_log {
+        crate::diag_log::log("boot_stage_reset", &format!("session_id={sid} stage={st}"));
+    }
+}
+
+/// Records the latest disconnect/failure/exit reason into `boot-state.txt` and `americasm.log`.
+pub fn note_exit_reason(reason: &str) {
+    let Some(clean) = sanitize_exit_reason(reason) else {
+        return;
+    };
+    let mut sid_out = String::new();
+    update(|state| {
+        if state.exit_reason.as_deref() == Some(clean.as_str()) {
+            return false;
+        }
+        state.exit_reason = Some(clean.clone());
+        sid_out = state.session_id.clone();
+        true
+    });
+    if !sid_out.is_empty() {
+        crate::diag_log::log(
+            "boot_exit_reason",
+            &format!("session_id={sid_out} reason={clean}"),
+        );
+    }
 }
 
 /// Marks the in-game drawing layer as installed for this start (a hang before its first frame
@@ -421,6 +741,7 @@ fn update(apply: impl FnOnce(&mut State) -> bool) {
         return;
     };
     if apply(&mut t.state) {
+        sync_mirror(&t.state);
         let _ = write_state(&t.path, &t.state);
     }
 }
@@ -436,6 +757,8 @@ mod tests {
             auto_join,
             fail_streak: streak,
             sha: sha.to_owned(),
+            session_id: String::new(),
+            exit_reason: None,
         }
     }
 
@@ -616,5 +939,79 @@ mod tests {
         tmp.push(".tmp");
         assert!(!Path::new(&tmp).exists());
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn session_id_and_exit_reason_round_trip_and_sanitize() {
+        let s = State {
+            stage: Stage::ResourcesDone,
+            overlay_active: true,
+            auto_join: false,
+            fail_streak: 0,
+            sha: "abc1234".to_owned(),
+            session_id: "s123-abc-1".to_owned(),
+            exit_reason: sanitize_exit_reason(
+                "disconnected: Server key changed\ntoken=secret123 203.0.113.42:30120",
+            ),
+        };
+        let text = s.to_text();
+        assert!(text.contains("session_id=s123-abc-1\n"));
+        assert!(text.contains("exit_reason=disconnected: Server key changed"));
+        assert!(!text.contains("secret123"));
+        assert!(!text.contains("203.0.113.42"));
+        assert_eq!(parse(&text), Some(s));
+
+        // Backward-compatible with legacy files lacking session_id and exit_reason.
+        let legacy = "stage=connected\noverlay_active=1\nauto_join=0\nfail_streak=1\nsha=abc\n";
+        let parsed = parse(legacy).unwrap();
+        assert_eq!(parsed.stage, Stage::Connected);
+        assert_eq!(parsed.session_id, "");
+        assert_eq!(parsed.exit_reason, None);
+    }
+
+    #[test]
+    fn crash_boot_state_formatter_stamps_session_id_and_crash_rva() {
+        let sid = crate::diag_log::ensure_session_id();
+        let mut buf = [0u8; 512];
+        let n = format_crash_boot_state_buf(
+            &mut buf,
+            Stage::ResourcesDone,
+            true,
+            false,
+            2,
+            0xC000_0005,
+            Some(0x03DE_5770),
+        );
+        let text = std::str::from_utf8(&buf[..n]).unwrap();
+        let parsed = parse(text).expect("crash boot-state must parse cleanly");
+        assert_eq!(parsed.stage, Stage::ResourcesDone);
+        assert!(parsed.overlay_active);
+        assert_eq!(parsed.fail_streak, 2);
+        assert_eq!(parsed.session_id, sid);
+        assert_eq!(
+            parsed.exit_reason.as_deref(),
+            Some("crash:0xc0000005:title+0x03de5770")
+        );
+    }
+
+    #[test]
+    fn retry_resets_prior_in_world_stage_and_clears_exit_reason() {
+        let mut s = state(Stage::InWorld, true, false, 0, "abc");
+        s.session_id = "s1-1-1".to_owned();
+        s.exit_reason = Some("disconnected: kicked".to_owned());
+        let (changed, rewound) = s.reset_for_connect_attempt();
+        assert!(changed);
+        assert_eq!(rewound, Some(Stage::OverlayFirstPresent));
+        assert_eq!(s.stage, Stage::OverlayFirstPresent);
+        assert_eq!(s.exit_reason, None);
+
+        // Without overlay active, rewinds to HooksInstalled.
+        let mut headless = state(Stage::ResourcesDone, false, true, 1, "abc");
+        headless.exit_reason = Some("disconnected: timeout".to_owned());
+        let (changed2, rewound2) = headless.reset_for_connect_attempt();
+        assert!(changed2);
+        assert_eq!(rewound2, Some(Stage::HooksInstalled));
+        assert_eq!(headless.stage, Stage::HooksInstalled);
+        assert_eq!(headless.exit_reason, None);
     }
 }

@@ -378,8 +378,20 @@ fn probe_side(bundle: &ResourceBundle, side: ScriptSide) -> Result<BTreeSet<Stri
 /// The global functions client and server Lua VMs offer, probed from real runtimes, with the
 /// compat layer loaded when `compat_dir` is given.
 pub fn probe_known_globals(compat_dir: Option<&Path>) -> Result<KnownGlobals, String> {
-    let dir = std::env::temp_dir().join(format!("{PROBE_RESOURCE}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // Concurrent report jobs can share a process. Only remove a directory we created.
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let dir = loop {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("{PROBE_RESOURCE}-{}-{id}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create probe directory: {e}")),
+        }
+    };
     let result = write_probe(&dir, compat_dir).and_then(|()| {
         let bundle = ResourceBundle::load_from_dir(&dir).map_err(|e| format!("probe: {e}"))?;
         Ok(KnownGlobals {
@@ -394,8 +406,10 @@ pub fn probe_known_globals(compat_dir: Option<&Path>) -> Result<KnownGlobals, St
             raw_client: compat_dir.map(load_named_natives).unwrap_or_default(),
         })
     });
-    let _ = fs::remove_dir_all(&dir);
-    result
+    let cleanup = fs::remove_dir_all(&dir);
+    let known = result?;
+    cleanup.map_err(|e| format!("remove probe directory: {e}"))?;
+    Ok(known)
 }
 
 /// Finds the compat layer folder: `explicit`, else the compat layer folder next to or above
@@ -707,6 +721,22 @@ end)
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../resources")
             .join(COMPAT_RESOURCE)
+    }
+
+    #[test]
+    fn parallel_compat_probes_have_independent_resources() {
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let compat = compat_dir();
+                    start.wait();
+                    let known = probe_known_globals(Some(&compat)).expect("concurrent probe");
+                    assert!(known.client.contains("PlayerPedId"));
+                    assert!(known.server.contains("TriggerEvent"));
+                });
+            }
+        });
     }
 
     #[test]

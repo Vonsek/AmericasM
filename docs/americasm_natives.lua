@@ -148,13 +148,18 @@ lib = {}
 ---@class AmericasmExports_americasm_compat_framework
 ---@field AddItem fun(src: integer, item: string, count?: integer): boolean Gives items (through americasm-inventory when it runs).
 ---@field AddMoney fun(src: integer, account: string, amount: integer): boolean Credits an account (through americasm-economy when it runs).
+---@field ChangeText fun(text: string, position?: string): nil Updates the active QBCore-style interaction text prompt.
+---@field DrawText fun(text: string, position?: string): nil Shows a QBCore-style interaction text prompt on the client.
+---@field GetDrawTextState fun(): table Returns the current QBCore DrawText state { visible, text, position, keyPressed }.
 ---@field GetItemCount fun(src: integer, item: string): integer How many of an item the player has.
 ---@field GetMetadata fun(src: integer, key: string): any Reads a metadata value.
 ---@field GetMoney fun(src: integer, account?: string): integer Balance of cash (alias money), bank, black_money or a custom account.
 ---@field GetPlayerByIdentifier fun(identifier: string): integer? Online player id for a persistent identifier.
 ---@field GetPlayerData fun(src: integer): table? Plain player data: source, identifier, name, money {cash, bank, black_money}, job, items, metadata.
 ---@field GetPlayers fun(): integer[] Sorted ids of players the bridge has loaded.
+---@field HideText fun(): nil Hides the active QBCore-style interaction text prompt.
 ---@field IsPlayerLoaded fun(src: integer): boolean True once the bridge holds data for the player.
+---@field KeyPressed fun(key?: integer): nil Marks the active QBCore-style prompt key as pressed and clears it shortly after.
 ---@field Notify fun(src: integer, message: string, kind?: string): boolean Shows a notification to the player.
 ---@field RemoveItem fun(src: integer, item: string, count?: integer): boolean Takes items; refuses when the player has too few.
 ---@field RemoveMoney fun(src: integer, account: string, amount: integer): boolean Debits an account; refuses overdrafts.
@@ -1837,6 +1842,21 @@ function GetVehicleCheatPowerIncrease(vehicle) end
 ---@param vehicle integer|table Network ID, or the handle from GetVehicleNativeHandle.
 ---@return boolean
 function IsVehicleAlarmSet(vehicle) end
+
+--- [client] A handling value as the game keeps it, by GTA V field name: a number, three numbers for a vector, or nil when the game has no such field. Shared by every car using that handling block. FiveM's GetVehicleHandlingFloat (compat layer) builds on it.
+---@param vehicle integer|table Network ID, or the handle from GetVehicleNativeHandle.
+---@param class string GTA V handling class name, e.g. "CHandlingData".
+---@param field string GTA V handling field name, e.g. "fBrakeForce".
+---@return number|number[]|nil
+function GetVehicleHandlingGameValue(vehicle, class, field) end
+
+--- [client] Writes a handling value the game keeps (checked range, finite only); false when the game has no such writable field. Changes every car using that handling block on this client, until it leaves the server.
+---@param vehicle integer|table Network ID, or the handle from GetVehicleNativeHandle.
+---@param class string GTA V handling class name, e.g. "CHandlingData".
+---@param field string GTA V handling field name, e.g. "fBrakeForce".
+---@param value number|number[] The value, or { x, y, z } for a vector field.
+---@return boolean
+function SetVehicleHandlingGameValue(vehicle, class, field, value) end
 
 --- [server] Sets a world door's authoritative lock state and open ratio (0..=1) and broadcasts it to all clients.
 ---@param doorHash integer|string World door hash.

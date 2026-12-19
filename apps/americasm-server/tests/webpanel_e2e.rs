@@ -97,13 +97,29 @@ fn webpanel_to_server_e2e_bans_console_and_story_purge_switches() {
 
     let griefer_cta_worker = griefer_cta.clone();
     let worker = thread::spawn(move || {
+        // An old roster can refer to an ID now occupied by a different account.
+        for action in ["warn", "kick", "ban"] {
+            let (status, response) = admin_http_request(
+                api_addr,
+                "POST",
+                &format!("/v1/{action}"),
+                Some(api_token),
+                Some(&format!(
+                    r#"{{"player_id":{griefer_pid},"expected_identity_id":"previous-account","reason":"stale target"}}"#
+                )),
+            )
+            .unwrap();
+            assert_eq!(status, 409, "{action}: {response}");
+            assert!(response.contains("stale_target"));
+        }
+
         let (warn, _) = admin_http_request(
             api_addr,
             "POST",
             "/v1/warn",
             Some(api_token),
             Some(&format!(
-                r#"{{"player_id":{griefer_pid},"actor":"moderator","reason":"Private warning"}}"#
+                r#"{{"player_id":{griefer_pid},"expected_identity_id":"{griefer_cta_worker}","actor":"moderator","reason":"Private warning"}}"#
             )),
         )
         .unwrap();

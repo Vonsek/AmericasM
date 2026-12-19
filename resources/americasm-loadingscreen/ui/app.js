@@ -68,10 +68,13 @@
     }
     const root = byId("ls-root");
     if (cfg.enabled === false) {
-      shutdownScreen();
+      // A server can enable the screen again until loading:shutdown.
+      root.classList.add("hidden");
+      stopElapsedTimer();
       return;
     }
     root.classList.remove("hidden");
+    startElapsedTimer();
 
     const accent = sanitizeHex(cfg.accent_hex, "#5B8E1C");
     const bg = sanitizeHex(cfg.bg_hex, "#171A21");
@@ -189,7 +192,13 @@
   window.addEventListener("beforeunload", stopElapsedTimer);
   window.addEventListener("unload", stopElapsedTimer);
 
-  elapsedTimer = window.setInterval(function () {
+  function startElapsedTimer() {
+    if (!closed && elapsedTimer === null && Date.now() - startedAt < MAX_ELAPSED_SECS * 1000) {
+      elapsedTimer = window.setInterval(updateElapsed, 1000);
+    }
+  }
+
+  function updateElapsed() {
     const root = byId("ls-root");
     if (closed || !root || root.classList.contains("hidden")) {
       stopElapsedTimer();
@@ -216,5 +225,7 @@
         }
       }
     }
-  }, 1000);
+  }
+
+  startElapsedTimer();
 })();

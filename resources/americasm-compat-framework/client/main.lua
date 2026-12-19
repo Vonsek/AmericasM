@@ -69,12 +69,57 @@ RegisterNetEvent("QBCore:Notify", function(text, kind, length)
     onNotify(text, kind, length, title)
 end)
 
+RegisterNetEvent("qb-core:client:DrawText", function(text, position)
+    exports["qb-core"]:DrawText(text, position)
+end)
+
+RegisterNetEvent("qb-core:client:ChangeText", function(text, position)
+    exports["qb-core"].ChangeText(text, position)
+end)
+
+RegisterNetEvent("qb-core:client:HideText", function()
+    exports["qb-core"]:HideText()
+end)
+
+RegisterNetEvent("qb-core:client:KeyPressed", function(key)
+    exports["qb-core"]:KeyPressed(key)
+end)
+
 exports("GetPlayerData", function()
     return AmFramework.raw
 end)
 
 exports("IsPlayerLoaded", function()
     return loaded
+end)
+
+exports("DrawText", function(text, position)
+    exports["qb-core"]:DrawText(text, position)
+end)
+
+exports("ChangeText", function(text, position)
+    exports["qb-core"].ChangeText(text, position)
+end)
+
+exports("HideText", function()
+    exports["qb-core"]:HideText()
+end)
+
+exports("KeyPressed", function(key)
+    exports["qb-core"]:KeyPressed(key)
+end)
+
+exports("GetDrawTextState", function()
+    local st = AmFramework.drawText
+    if type(st) ~= "table" then
+        return { visible = false, text = "", position = "left", keyPressed = false }
+    end
+    return {
+        visible = st.visible == true,
+        text = st.text or "",
+        position = st.position or "left",
+        keyPressed = st.keyPressed == true,
+    }
 end)
 
 -- A resource restart mid-session asks the server for the current data.

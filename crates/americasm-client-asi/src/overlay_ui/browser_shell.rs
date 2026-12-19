@@ -2501,10 +2501,7 @@ impl StandaloneOverlayUi {
             [0x0B, 0x0F, 0x15, 0xC4],
         );
 
-        let lower = card.reason.to_ascii_lowercase();
-        let is_key_mismatch = lower.contains("key mismatch")
-            || lower.contains("key changed")
-            || lower.contains("mitm");
+        let is_key_mismatch = super::is_key_mismatch_reason(&card.reason);
         let cw = 560.min(w - 40).max(340);
         // A server name that wraps onto a second line makes the dialog one line taller.
         let card_name =

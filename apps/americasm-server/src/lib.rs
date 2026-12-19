@@ -38,6 +38,7 @@ pub mod remote_db;
 pub mod resource_config_store;
 pub mod resource_mgr;
 pub mod security;
+pub mod resource_store;
 pub mod server;
 pub mod server_cfg;
 pub mod server_rules;

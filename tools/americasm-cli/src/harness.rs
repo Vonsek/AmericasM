@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex};
 
 use americasm_proto::{EventTarget, PlayerId};
 use americasm_resources::{
-    ConflictDetectorConfig, ConflictReport, ResourceBundle, ResourceManifest,
-    detect_conflicts_in_dirs, resolve_start_order,
+    ConflictDetectorConfig, ConflictReport, ResourceBundle, ResourceError, ResourceManifest,
+    detect_startup_conflicts_in_dirs, resolve_start_order,
 };
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::LuaSandboxConfig;
@@ -508,7 +508,7 @@ impl DualVmState {
                     } else {
                         let ev = ScriptEvent {
                             name,
-                            source: None,
+                            source: Some(PlayerId::SERVER),
                             args,
                         };
                         self.client_rt
@@ -655,7 +655,6 @@ pub fn run_resource_tests_profiled(
     }
     pool.insert(target_name.clone(), target_bundle);
 
-    // Compute transitive dependency closure for target_name.
     // A test file may ask for more resources with a `-- test-resources: a, b` line, for a
     // resource that optionally talks to another one (and so does not depend on it).
     let mut roots = vec![target_name.clone()];
@@ -679,28 +678,22 @@ pub fn run_resource_tests_profiled(
             }
         }
     }
-    let mut closure: BTreeSet<String> = BTreeSet::new();
-    let mut stack = roots.clone();
-    while let Some(cur) = stack.pop() {
-        if !closure.insert(cur.clone()) {
-            continue;
-        }
-        let Some(bundle) = pool.get(&cur) else {
-            return Err(format!(
-                "missing dependency '{cur}' required by '{target_name}' (pass --resources-dir)"
-            ));
-        };
-        for dep in &bundle.manifest.resource.dependencies {
-            stack.push(dep.name.clone());
-        }
-    }
 
-    let manifests: BTreeMap<String, ResourceManifest> = closure
+    // Resolve transitive dependency closure and start order (including `provides` aliases).
+    let manifests: BTreeMap<String, ResourceManifest> = pool
         .iter()
-        .filter_map(|n| pool.get(n).map(|b| (n.clone(), b.manifest.clone())))
+        .map(|(n, b)| (n.clone(), b.manifest.clone()))
         .collect();
     let load_order = resolve_start_order(&manifests, &roots)
-        .map_err(|e| format!("dependency resolution failed: {e}"))?;
+        .map_err(|e| match e {
+            ResourceError::MissingDependency {
+                resource,
+                dependency,
+            } => format!(
+                "missing dependency '{dependency}' required by '{resource}' (pass --resources-dir)"
+            ),
+            other => format!("dependency resolution failed: {other}"),
+        })?;
 
     // Static & manifest conflict preflight across the target resource and its dependency closure,
     // using the full discovered pool for optional cross-resource export resolution.
@@ -709,7 +702,7 @@ pub fn run_resource_tests_profiled(
         .filter_map(|name| pool.get(name).map(|b| b.root_dir.clone()))
         .collect();
     let pool_dirs: Vec<PathBuf> = pool.values().map(|b| b.root_dir.clone()).collect();
-    let conflict_report = detect_conflicts_in_dirs(
+    let conflict_report = detect_startup_conflicts_in_dirs(
         &closure_dirs,
         &ConflictDetectorConfig {
             extra_pool_dirs: pool_dirs,
@@ -1485,7 +1478,7 @@ mod r08_client_tests {
 
         // 4. Full dual-VM Lua test suite inside resources/americasm-lib/tests/ passes cleanly.
         let rep = run_resource_tests(&lib_dir, lib_dir.parent()).expect("americasm-lib tests");
-        assert_eq!(rep.test_files_executed, 6); // + target_idle_keys, callback_busy_retry, oxlib_parity, a_nil_args_notify
+        assert_eq!(rep.test_files_executed, 7); // + target_idle_keys, callback_busy_retry, oxlib_parity, a_nil_args_notify, oxlib_locale
         assert_eq!(rep.server_leaked_handles, 0);
         assert_eq!(rep.client_leaked_handles, 0);
     }

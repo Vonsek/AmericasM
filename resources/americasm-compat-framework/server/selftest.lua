@@ -14,6 +14,16 @@ exports("SelfTest", function(src)
     check(exports["es_extended"]:getSharedObject() == ESX, "exports['es_extended']:getSharedObject() is ESX")
     check(exports.es_extended.getSharedObject() == ESX, "exports.es_extended.getSharedObject() is ESX")
     check(exports["qb-core"]:GetCoreObject() == QBCore, "exports['qb-core']:GetCoreObject() is QBCore")
+    local core = exports["qb-core"]
+    local probe = {}
+    local old = QBCore.Shared.Items[probe]
+    QBCore.Shared.Items[probe] = "local-item"
+    check(core:GetShared("Items") == QBCore.Shared.Items, "GetShared returns the live namespace")
+    check(core:GetShared("Items", probe) == "local-item", "GetShared reads one item")
+    check(core.GetShared("Items", probe) == "local-item", "GetShared accepts dot notation")
+    check(core:GetShared("Items", {}) == QBCore.Shared.Items, "missing item falls back to the namespace")
+    check(core:GetShared("__unknown_namespace") == nil, "missing shared namespace returns nil")
+    QBCore.Shared.Items[probe] = old
     local legacy
     TriggerEvent("esx:getSharedObject", function(obj)
         legacy = obj
@@ -48,6 +58,11 @@ exports("SelfTest", function(src)
 
     local p = QBCore.Functions.GetPlayer(src)
     check(p ~= nil, "QBCore.Functions.GetPlayer returns a Player")
+    local pColon = core:GetPlayer(src)
+    check(pColon ~= nil and pColon.PlayerData.source == src, "exports['qb-core']:GetPlayer returns a Player")
+    local pDot = core.GetPlayer(src)
+    check(pDot ~= nil and pDot.PlayerData.source == src, "exports['qb-core'].GetPlayer accepts dot notation")
+    check(core:GetPlayer(999999) == nil, "exports['qb-core']:GetPlayer returns nil for offline player")
     if p ~= nil then
         check(p.PlayerData.job.name == "police" and p.PlayerData.job.grade.level == 2, "PlayerData.job")
         local qcash = p.Functions.GetMoney("cash")
@@ -56,6 +71,8 @@ exports("SelfTest", function(src)
         check(p.Functions.AddItem("water", 2) and p.Functions.GetItemByName("water").amount == 2, "Player.Functions.AddItem")
         check(p.Functions.SetJob("mechanic", 1) and p.PlayerData.job.name == "mechanic", "Player.Functions.SetJob")
         check(p.Functions.SetMetaData("hunger", 80) and p.Functions.GetMetaData("hunger") == 80, "Player.Functions.SetMetaData")
+        check(p.SetMetaData("ishandcuffed", true) and p.GetMetaData("ishandcuffed") == true, "Player.SetMetaData dot call")
+        check(p:SetMetaData("ishandcuffed", false) and p:GetMetaData("ishandcuffed") == false, "Player:SetMetaData colon call")
     end
 
     local qbx_ = exports.qbx_core

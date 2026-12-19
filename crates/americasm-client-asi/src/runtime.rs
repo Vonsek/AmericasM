@@ -3711,6 +3711,9 @@ impl AsiRuntime {
         self.connected_at = None;
         self.entered_world_notified = false;
         self.join_ready = false;
+        self.join_last_step = None;
+        self.join_failures_shown.clear();
+        crate::story_guard::forget_old_refs();
         self.pending_despawn_all = true;
         self.pending_local_session_reset = true;
         self.clear_session_intents();
@@ -4970,11 +4973,13 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
     if let Some((attempt, key_path, server, nick, model)) = auto_connect_params
         && CONNECT_REQUEST.load(Ordering::SeqCst) == attempt
     {
+        crate::boot_guard::begin_connect_attempt();
         let detail = format!("endpoint={server} nick={nick}");
         append_diag_log(&diag_log, "connect_started", &detail);
         crate::diag_log::log("connect_started", &detail);
         crate::overlay_d3d12::notify_begin_loading(&server, &server);
         let res = connect_transport_unlocked(&key_path, &server, &nick, model);
+        let mut auto_connect_err: Option<String> = None;
         if let Ok(mut rt) = runtime_lock().lock()
             && CONNECT_REQUEST.load(Ordering::SeqCst) == attempt
         {
@@ -4987,9 +4992,20 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
                 Err(err) => {
                     append_diag_log(&diag_log, "connect_error", &err);
                     crate::diag_log::log("connect_error", &format!("endpoint={server} err={err}"));
-                    rt.last_error = Some(err);
+                    crate::boot_guard::note_exit_reason(&format!("connect_error: {err}"));
+                    let _ = crate::diag_log::flush(Duration::from_millis(150));
+                    rt.last_error = Some(err.clone());
+                    auto_connect_err = Some(err);
                 }
             }
+        }
+        if let Some(err) = auto_connect_err {
+            crate::overlay_d3d12::notify_unexpected_disconnect_with_audio(
+                server.clone(),
+                server,
+                err,
+                false,
+            );
         }
     }
     true
@@ -5045,6 +5061,7 @@ fn connect_request(attempt: u64, server_addr: &str, nickname: &str, ped_model: u
         return false;
     }
     crate::diag_log::init_session(dll_dir.as_deref(), is_host_ui_active(), &masterlist_url);
+    crate::boot_guard::begin_connect_attempt();
     crate::diag_log::log(
         "connect_started",
         &format!(
@@ -5100,6 +5117,8 @@ fn finish_connect(
         }
         Err(err) => {
             crate::diag_log::log("connect_error", &format!("endpoint={normalized} err={err}"));
+            crate::boot_guard::note_exit_reason(&format!("connect_error: {err}"));
+            let _ = crate::diag_log::flush(Duration::from_millis(150));
             rt.last_error = Some(err);
             false
         }
@@ -5520,8 +5539,11 @@ pub fn leave_on_window_close() {
     for _ in 0..200 {
         if let Ok(mut rt) = runtime_lock().try_lock() {
             crate::diag_log::log("disconnect", "reason=game window closed");
+            crate::boot_guard::note_exit_reason("game window closed");
             next_connect_request();
             rt.transport.disconnect("game closed");
+            drop(rt);
+            let _ = crate::diag_log::flush(Duration::from_millis(250));
             return;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -5530,6 +5552,8 @@ pub fn leave_on_window_close() {
         "disconnect",
         "reason=game window closed, runtime busy, not sent",
     );
+    crate::boot_guard::note_exit_reason("game window closed (runtime busy)");
+    let _ = crate::diag_log::flush(Duration::from_millis(250));
 }
 
 /// Disconnects the active LMP2 session cleanly (full `despawn_all`, `mp_blip_allowlist_clear`,
@@ -5537,8 +5561,10 @@ pub fn leave_on_window_close() {
 pub fn disconnect(reason: &str) -> bool {
     next_connect_request();
     crate::diag_log::log("disconnect", &format!("reason={reason}"));
+    crate::boot_guard::note_exit_reason(&format!("disconnected: {reason}"));
     crate::overlay_d3d12::set_nui_focus_state(false, false, false);
     let Ok(mut rt) = runtime_lock().lock() else {
+        let _ = crate::diag_log::flush(Duration::from_millis(150));
         return false;
     };
     rt.transport.disconnect(reason);
@@ -5546,7 +5572,9 @@ pub fn disconnect(reason: &str) -> bool {
     // `end_session_state` makes no engine calls; the world goes on the next script tick.
     rt.end_session_state();
     rt.character_locked = false;
+    drop(rt);
     crate::overlay_d3d12::notify_character_ready();
+    let _ = crate::diag_log::flush(Duration::from_millis(150));
     true
 }
 
@@ -5778,6 +5806,7 @@ pub fn detach() {
     }
     // Reset all hook circuit-breaker slots & counts so a subsequent hot re-attach starts clean.
     americasm_hook::global_registry().clear();
+    let _ = crate::diag_log::flush(Duration::from_millis(250));
 }
 
 pub fn is_detaching() -> bool {
@@ -5891,6 +5920,7 @@ extern "C" fn on_script_tick_after(_regs: *mut HookRegs, _user: usize) {
     // The game's scripts have all run: from here until they run again, nothing that happens on
     // this thread is a game script's doing.
     crate::story_guard::note_running_script(0);
+    crate::crash_context::leave_script_vm();
     ffi_guard("asi::on_script_tick_after", (), || {
         let entered = Instant::now();
         record_script_tick_heartbeat();
@@ -7453,6 +7483,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                     );
                 }
                 crate::diag_log::set_active_protocol_version(americasm_proto::PROTOCOL_VERSION);
+                crate::boot_guard::begin_connect_attempt();
                 crate::boot_guard::mark(crate::boot_guard::Stage::Connected);
                 rt.connected_at = Some(Instant::now());
                 rt.last_connected_server_name = server_info.name.clone();
@@ -7847,6 +7878,8 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 let log_path = rt.diag_log_path();
                 append_diag_log(&log_path, "disconnected", &reason);
                 crate::diag_log::log("disconnected", &format!("reason={reason}"));
+                crate::boot_guard::note_exit_reason(&format!("disconnected: {reason}"));
+                let _ = crate::diag_log::flush(Duration::from_millis(150));
                 let was_in_world = rt.entered_world_notified;
                 // Possibly on the network poll thread: `end_session_state` makes no engine calls.
                 rt.end_session_state();
@@ -8291,6 +8324,8 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
             FirstTickWaitOutcome::GiveUp(reason_str) => {
                 let reason = reason_str.to_owned();
                 crate::diag_log::log("no_game_tick", &reason);
+                crate::boot_guard::note_exit_reason(&format!("no_game_tick: {reason}"));
+                let _ = crate::diag_log::flush(Duration::from_millis(150));
                 rt.transport.disconnect("client has no game tick");
                 rt.end_session_state();
                 rt.last_error = Some(reason.clone());
@@ -17858,6 +17893,18 @@ mod f06_production_wiring_tests {
             "detach() must clear americasm_hook::global_registry() so tripped slots reset"
         );
         DETACHING.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn end_session_state_clears_join_step_and_failures_for_retry() {
+        let mut rt = AsiRuntime::new();
+        rt.join_last_step = Some(crate::join_gate::JoinStep::LoadingWorld);
+        rt.join_failures_shown = vec![("res-a".to_owned(), "stalled".to_owned())];
+
+        rt.end_session_state();
+
+        assert_eq!(rt.join_last_step, None);
+        assert!(rt.join_failures_shown.is_empty());
     }
 
     #[test]

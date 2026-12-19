@@ -108,6 +108,39 @@ impl CfxHost for GameCfx {
                 m.u32(comp + cv::ALARM_BITS)
                     .map(|b| ScriptValue::Bool(b & 1 != 0))
             }),
+            "GetVehicleHandlingGameValue" => {
+                let c = arg(1);
+                let _class = c.str()?;
+                let a = arg(2);
+                let field = a.str()?;
+                let v = crate::vehicle_handling::game_read(arg(0).entity()?, field)?;
+                Some(vec![match v.as_slice() {
+                    [x] => ScriptValue::Float(*x),
+                    parts => {
+                        ScriptValue::Array(parts.iter().map(|x| ScriptValue::Float(*x)).collect())
+                    }
+                }])
+            }
+            "SetVehicleHandlingGameValue" => {
+                let c = arg(1);
+                let _class = c.str()?;
+                let a = arg(2);
+                let field = a.str()?;
+                let value: Vec<f64> = match arg(3) {
+                    CfxArg::Value(ScriptValue::Array(parts)) => parts
+                        .iter()
+                        .map(|p| match p {
+                            ScriptValue::Float(f) => Some(*f),
+                            ScriptValue::Int(i) => Some(*i as f64),
+                            _ => None,
+                        })
+                        .collect::<Option<_>>()?,
+                    other => vec![other.num()?],
+                };
+                Some(vec![ScriptValue::Bool(
+                    crate::vehicle_handling::game_write(arg(0).entity()?, field, &value),
+                )])
+            }
             _ => None,
         }
     }

@@ -1453,3 +1453,9 @@ td .btn { white-space: nowrap; }
     overflow-wrap: anywhere;
   }
 }
+
+/* Local compatibility report */
+.compat-report { margin-top: 18px; }
+.compat-file { max-width: 100%; margin-bottom: 12px; }
+.compat-report #compat-report-status { margin-bottom: 12px; }
+.compat-report td { white-space: pre-wrap; overflow-wrap: anywhere; }

@@ -762,5 +762,16 @@ if type(AddEventHandler) == "function" then
     end
 end
 
+local prevLocale = lib.locale
+setmetatable(Locale, {
+    __call = function(_, lang)
+        if type(prevLocale) == "function"
+            or (type(prevLocale) == "table" and getmetatable(prevLocale) and getmetatable(prevLocale).__call)
+        then
+            return prevLocale(lang)
+        end
+        return _G.locale
+    end,
+})
 lib.locale = Locale
 return Locale

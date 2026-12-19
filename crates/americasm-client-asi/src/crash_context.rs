@@ -8,7 +8,7 @@
 //! Writers store plain bytes into fixed atomic slots. A reader that races a writer may see a mix
 //! of two values; that is fine for a diagnostic line and never unsafe.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// Bytes kept for the title build (`<pe timestamp>-<image size>`, hex).
 pub const TITLE_BUILD_LEN: usize = 24;
@@ -18,6 +18,61 @@ pub const RESOURCE_LEN: usize = 64;
 static TITLE_BUILD: [AtomicU8; TITLE_BUILD_LEN] = [const { AtomicU8::new(0) }; TITLE_BUILD_LEN];
 static LAST_RESOURCE: [AtomicU8; RESOURCE_LEN] = [const { AtomicU8::new(0) }; RESOURCE_LEN];
 static LAST_NATIVE: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_SCRIPT_PROG: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_SCRIPT_TID: AtomicU32 = AtomicU32::new(0);
+static SCRIPT_VM_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_SCRIPT_PROG: AtomicU32 = AtomicU32::new(0);
+static LAST_SCRIPT_TID: AtomicU32 = AtomicU32::new(0);
+
+/// Lock-free snapshot of the RAGE9 script VM execution state for VEH crash diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScriptVmSnapshot {
+    pub active_prog_hash: u32,
+    pub active_thread_id: u32,
+    pub vm_active: bool,
+    pub last_prog_hash: u32,
+    pub last_thread_id: u32,
+}
+
+/// Records entry into `scrThread::Run` for a RAGE9 script program and thread ID (lock-free).
+#[inline]
+pub fn enter_script_vm(prog_hash: u32, thread_id: u32) {
+    ACTIVE_SCRIPT_PROG.store(prog_hash, Ordering::Relaxed);
+    ACTIVE_SCRIPT_TID.store(thread_id, Ordering::Relaxed);
+    if prog_hash != 0 {
+        LAST_SCRIPT_PROG.store(prog_hash, Ordering::Relaxed);
+        LAST_SCRIPT_TID.store(thread_id, Ordering::Relaxed);
+    }
+    SCRIPT_VM_ACTIVE.store(true, Ordering::Release);
+}
+
+/// Marks exit from `scrThread::Run` at the end of the game script tick (lock-free).
+#[inline]
+pub fn leave_script_vm() {
+    SCRIPT_VM_ACTIVE.store(false, Ordering::Release);
+    ACTIVE_SCRIPT_PROG.store(0, Ordering::Relaxed);
+    ACTIVE_SCRIPT_TID.store(0, Ordering::Relaxed);
+}
+
+/// Returns the current RAGE9 script VM snapshot with zero heap allocations and zero locks.
+pub fn script_vm_snapshot() -> ScriptVmSnapshot {
+    let vm_active = SCRIPT_VM_ACTIVE.load(Ordering::Acquire);
+    ScriptVmSnapshot {
+        active_prog_hash: if vm_active {
+            ACTIVE_SCRIPT_PROG.load(Ordering::Relaxed)
+        } else {
+            0
+        },
+        active_thread_id: if vm_active {
+            ACTIVE_SCRIPT_TID.load(Ordering::Relaxed)
+        } else {
+            0
+        },
+        vm_active,
+        last_prog_hash: LAST_SCRIPT_PROG.load(Ordering::Relaxed),
+        last_thread_id: LAST_SCRIPT_TID.load(Ordering::Relaxed),
+    }
+}
 
 /// The title build as the crash report names it: PE time stamp and image size, both in hex.
 pub fn title_build_id(time_date_stamp: u32, size_of_image: u32) -> String {
@@ -240,5 +295,25 @@ mod tests {
             last_error_text("signatures_missing", "line one\nline two"),
             "code=signatures_missing\ntext=line one line two\n"
         );
+    }
+
+    #[test]
+    fn script_vm_snapshot_tracks_active_and_last_script() {
+        leave_script_vm();
+        enter_script_vm(0x5b5e_effe, 42);
+        let active = script_vm_snapshot();
+        assert!(active.vm_active);
+        assert_eq!(active.active_prog_hash, 0x5b5e_effe);
+        assert_eq!(active.active_thread_id, 42);
+        assert_eq!(active.last_prog_hash, 0x5b5e_effe);
+        assert_eq!(active.last_thread_id, 42);
+
+        leave_script_vm();
+        let after = script_vm_snapshot();
+        assert!(!after.vm_active);
+        assert_eq!(after.active_prog_hash, 0);
+        assert_eq!(after.active_thread_id, 0);
+        assert_eq!(after.last_prog_hash, 0x5b5e_effe);
+        assert_eq!(after.last_thread_id, 42);
     }
 }

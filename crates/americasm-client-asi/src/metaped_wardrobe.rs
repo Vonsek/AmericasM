@@ -3402,6 +3402,13 @@ impl MetaPedWardrobeManager {
                                     };
                                 } else {
                                     // Engine rejected asset request — do not stall.
+                                    crate::diag_log::log(
+                                        "metaped_item_reject",
+                                        &format!(
+                                            "stage=request hash=0x{:08x} gender={gender_bit}",
+                                            item.item_hash
+                                        ),
+                                    );
                                     item.state = ItemState::Done;
                                     stats.expired += 1;
                                 }
@@ -3419,6 +3426,13 @@ impl MetaPedWardrobeManager {
                             } else {
                                 *ticks_waited = ticks_waited.saturating_add(1);
                                 if *ticks_waited >= MAX_STREAM_WAIT_TICKS {
+                                    crate::diag_log::log(
+                                        "metaped_item_reject",
+                                        &format!(
+                                            "stage=stream_timeout hash=0x{:08x} ticks={}",
+                                            item.item_hash, *ticks_waited
+                                        ),
+                                    );
                                     item.state = ItemState::Done;
                                     stats.expired += 1;
                                 }
@@ -3449,6 +3463,13 @@ impl MetaPedWardrobeManager {
                             } else {
                                 *retries = retries.saturating_add(1);
                                 if *retries >= MAX_EQUIP_RETRIES {
+                                    crate::diag_log::log(
+                                        "metaped_item_reject",
+                                        &format!(
+                                            "stage=equip_retries hash=0x{:08x} retries={}",
+                                            item.item_hash, *retries
+                                        ),
+                                    );
                                     item.state = ItemState::Done;
                                     stats.expired += 1;
                                 }
@@ -4532,5 +4553,103 @@ mod tests {
             "bags category must not be stripped when overlay gear is equipped"
         );
         assert!(strip_preserving.contains(&joaat("hats")));
+    }
+
+    #[test]
+    fn missing_custom_clothing_expires_cleanly_at_request_stream_timeout_and_equip_stages() {
+        unsafe extern "C" fn build_echo(out: *mut u8, hash: u32, _: u32, _: u32) -> *mut u8 {
+            if hash != 0xBAD0_0001 {
+                // SAFETY: caller passes 16-byte aligned buffer.
+                unsafe { std::ptr::copy_nonoverlapping(hash.to_le_bytes().as_ptr(), out, 4) };
+            }
+            out
+        }
+        unsafe extern "C" fn never_resident(_: *const u8) -> u8 {
+            0
+        }
+        unsafe extern "C" fn always_resident(_: *const u8) -> u8 {
+            1
+        }
+        unsafe extern "C" fn request_accept_or_reject(
+            out: *mut u8,
+            key: *const u8,
+            _: u32,
+            _: *const AlignedPos4,
+            _: *const RageDelegate,
+            _: *const RageDelegate,
+        ) {
+            // SAFETY: caller passes 16-byte buffers; reject hash 0xBAD0_0002.
+            let h = u32::from_le_bytes(unsafe { *(key as *const [u8; 4]) });
+            if h != 0xBAD0_0002 {
+                unsafe { std::ptr::copy_nonoverlapping(key, out, 12) };
+            }
+        }
+        unsafe extern "C" fn equip_fail(
+            _: usize,
+            _: *const u8,
+            _: u32,
+            _: u64,
+            _: *const RageDelegate,
+            _: *const RageDelegate,
+        ) -> u8 {
+            0
+        }
+
+        let info = [0u8; MODEL_INFO_GENDER_HASH_OFF + 4];
+        let mut ped = [0u8; 256];
+        ped[PED_MODEL_INFO_OFF..PED_MODEL_INFO_OFF + size_of::<usize>()]
+            .copy_from_slice(&(info.as_ptr() as usize).to_ne_bytes());
+        let ped_ptr = ped.as_ptr() as usize;
+
+        // 1. Build reject + request reject + stream timeout.
+        let build = build_echo as *const () as usize;
+        let resident0 = never_resident as *const () as usize;
+        let request = request_accept_or_reject as *const () as usize;
+        let equip = equip_fail as *const () as usize;
+        let base = build.min(resident0).min(request).min(equip);
+        let resolved = ResolvedMetaPedWardrobe {
+            metaped_build_var12_item: Some(build - base),
+            metaped_is_asset_resident: Some(resident0 - base),
+            metaped_request_asset: Some(request - base),
+            metaped_direct_equip_item: Some(equip - base),
+            ..Default::default()
+        };
+        let mut mgr = MetaPedWardrobeManager::new();
+        let req = WardrobeRequest {
+            items: vec![0xBAD0_0001, 0xBAD0_0002, 0xCAFE_0003],
+            ..Default::default()
+        };
+        mgr.queue_ped_wardrobe_from(1, ped_ptr, [0.0; 3], &req, std::time::Instant::now());
+        let s1 = mgr.tick(base, &resolved);
+        assert_eq!(s1.expired, 2); // build reject + request reject
+        assert_eq!(s1.requested, 1); // 0xCAFE_0003 queued for streaming
+        let mut timed_out = 0;
+        for _ in 0..MAX_STREAM_WAIT_TICKS {
+            timed_out += mgr.tick(base, &resolved).expired;
+        }
+        assert_eq!(timed_out, 1);
+
+        // 2. Equip retries exhaustion when resident but direct_equip fails.
+        let resident1 = always_resident as *const () as usize;
+        let base2 = build.min(resident1).min(request).min(equip);
+        let resolved2 = ResolvedMetaPedWardrobe {
+            metaped_build_var12_item: Some(build - base2),
+            metaped_is_asset_resident: Some(resident1 - base2),
+            metaped_request_asset: Some(request - base2),
+            metaped_direct_equip_item: Some(equip - base2),
+            ..Default::default()
+        };
+        let req2 = WardrobeRequest {
+            items: vec![0xCAFE_0004],
+            ..Default::default()
+        };
+        mgr.queue_ped_wardrobe_from(2, ped_ptr, [0.0; 3], &req2, std::time::Instant::now());
+        let _ = mgr.tick(base2, &resolved2); // transitions PendingBuild -> ReadyToEquip
+        let mut equip_expired = 0;
+        for _ in 0..MAX_EQUIP_RETRIES {
+            equip_expired += mgr.tick(base2, &resolved2).expired;
+        }
+        assert_eq!(equip_expired, 1);
+        std::hint::black_box((&ped, &info));
     }
 }

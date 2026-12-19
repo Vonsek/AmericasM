@@ -380,6 +380,56 @@ exports("bad", function(p, r) return LoadResourceModule(p, r) end)
 }
 
 #[test]
+fn load_resource_module_rewrites_cfx_syntax_and_block_comments() {
+    let (dir, _) = make("module_cfx", "modcfx", "", &[]);
+    fs::create_dir_all(dir.join("modules")).unwrap();
+    fs::write(
+        dir.join("modules/cfx.lua"),
+        r#"/*
+   ox_fuel style block comment
+   local ignored <close> = {}
+*/
+local x = 1
+x += 4
+return { val = x }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("modules/evil.lua"),
+        "local x <close> = {}\nreturn x\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("server/main.lua"),
+        r#"
+local cfg = LoadResourceModule("modules/cfx.lua")
+exports("val", function() return cfg.val end)
+exports("load_evil", function() return LoadResourceModule("modules/evil.lua") end)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"modcfx\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server/main.lua\"]\n[nui]\nfiles = [\"modules/cfx.lua\", \"modules/evil.lua\"]\n[exports]\nserver = [{ name = \"val\", params = [], returns = \"any\" }, { name = \"load_evil\", params = [], returns = \"any\" }]\n",
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, config());
+    rt.load_resource(&bundle, &host).unwrap();
+    assert_eq!(
+        rt.call_export("modcfx", "val", vec![], &host).unwrap(),
+        ScriptValue::Int(5)
+    );
+    assert!(
+        rt.call_export("modcfx", "load_evil", vec![], &host).is_err(),
+        "to-be-closed <close> must remain rejected inside modules"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_stand_in_answers_for_the_resource_it_provides() {
     let host = InMemoryHostApi::new();
     let mut rt = LuaScriptRuntime::new(ScriptSide::Server, config());
@@ -493,6 +543,89 @@ assert(GetResourceMetadata("mylib", "version", 1) == nil, "index past the end")
 }
 
 #[test]
+fn resource_metadata_resolves_provides_aliases_with_actual_name_precedence() {
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, config());
+
+    // 1. americasm-mysql itself reports compatible oxmysql version metadata through `provides`.
+    let mysql_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../resources/americasm-mysql");
+    let mysql_bundle = ResourceBundle::load_from_dir(&mysql_dir).unwrap();
+    rt.load_resource(&mysql_bundle, &host).unwrap();
+
+    let (d_ox_user, ox_user) = make(
+        "meta_alias",
+        "ox_user",
+        r#"
+assert(GetResourceState("oxmysql") == "started", "oxmysql alias is started")
+assert(GetResourceMetadata("oxmysql", "version", 0) == "2.7.3", "oxmysql metadata resolves via americasm-mysql")
+assert(GetNumResourceMetadata("oxmysql", "version") == 1, "oxmysql metadata count")
+assert(GetResourceMetadata("americasm-mysql", "version", 0) == "2.7.3", "actual americasm-mysql version")
+"#,
+        &[],
+    );
+    rt.load_resource(&ox_user, &host).unwrap();
+
+    // 2. Actual resource name takes precedence over a `provides` alias (even during top-level load).
+    let (d_real, _) = make(
+        "meta_alias",
+        "oxmysql",
+        r#"
+assert(GetResourceMetadata(GetCurrentResourceName(), "version", 0) == "9.9.9", "own version wins during load")
+assert(GetResourceMetadata("oxmysql", "version", 0) == "9.9.9", "actual name wins during load")
+"#,
+        &[],
+    );
+    let real_toml = fs::read_to_string(d_real.join("resource.toml")).unwrap();
+    fs::write(
+        d_real.join("resource.toml"),
+        real_toml.replace("version = \"1.0.0\"", "version = \"9.9.9\""),
+    )
+    .unwrap();
+    let real_bundle = ResourceBundle::load_from_dir(&d_real).unwrap();
+    rt.load_resource(&real_bundle, &host).unwrap();
+
+    let (d_check, check) = make(
+        "meta_alias",
+        "precedence_check",
+        r#"
+assert(GetResourceMetadata("oxmysql", "version", 0) == "9.9.9", "actual resource beats alias")
+assert(GetResourceMetadata("americasm-mysql", "version", 0) == "2.7.3", "provider keeps own metadata")
+"#,
+        &[],
+    );
+    rt.load_resource(&check, &host).unwrap();
+
+    // Unloading the actual resource falls back to the alias; unloading the provider clears it.
+    rt.unload_resource("oxmysql").unwrap();
+    let (d_fallback, fallback) = make(
+        "meta_alias",
+        "fallback_check",
+        r#"
+assert(GetResourceMetadata("oxmysql", "version", 0) == "2.7.3", "fallback to alias after unload")
+"#,
+        &[],
+    );
+    rt.load_resource(&fallback, &host).unwrap();
+
+    rt.unload_resource("americasm-mysql").unwrap();
+    let (d_gone, gone) = make(
+        "meta_alias",
+        "gone_check",
+        r#"
+assert(GetResourceMetadata("oxmysql", "version", 0) == nil, "cleared after provider unload")
+assert(GetNumResourceMetadata("oxmysql", "version") == 0, "count cleared after provider unload")
+"#,
+        &[],
+    );
+    rt.load_resource(&gone, &host).unwrap();
+
+    for dir in [d_ox_user, d_real, d_check, d_fallback, d_gone] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
 fn resources_can_be_listed_by_index() {
     let host = InMemoryHostApi::new();
     let mut rt = LuaScriptRuntime::new(ScriptSide::Server, config());
@@ -562,4 +695,172 @@ assert(#GetStateBagKeys("global") == 1, "removed key is gone")
     );
     rt.load_resource(&r, &host).unwrap();
     let _ = fs::remove_dir_all(d);
+}
+
+#[test]
+fn lib_require_preserves_nil_and_false_while_caching_once() {
+    let init_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/americasm-lib/init.lua");
+    let init_src = fs::read_to_string(&init_path).expect("read americasm-lib/init.lua");
+    let (dir, _) = make("req_nil", "reqnil", "", &[]);
+    fs::write(dir.join("init_lib.lua"), &init_src).unwrap();
+    fs::write(
+        dir.join("config.lua"),
+        "_G.__cfg_runs = (_G.__cfg_runs or 0) + 1\nif true then return end\nreturn { versionCheck = true }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("falsy.lua"),
+        "_G.__false_runs = (_G.__false_runs or 0) + 1\nreturn false\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("tbl.lua"),
+        "return { ok = true }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("server/main.lua"),
+        r#"
+local cfg1 = require 'config'
+local cfg2 = require 'config'
+assert(cfg1 == nil, "early-return module must return nil, got " .. type(cfg1) .. " (" .. tostring(cfg1) .. ")")
+assert(cfg2 == nil, "cached early-return module must still return nil")
+assert(_G.__cfg_runs == 1, "nil-returning module must stay cached after one run, ran " .. tostring(_G.__cfg_runs))
+
+local f1 = require 'falsy'
+local f2 = require 'falsy'
+assert(f1 == false and f2 == false, "false-returning module must stay false")
+assert(_G.__false_runs == 1, "false-returning module must stay cached")
+
+local t = require 'tbl'
+assert(type(t) == "table" and t.ok == true, "table-returning module works")
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"reqnil\"\nversion = \"1.0.0\"\n[scripts]\nshared = [\"init_lib.lua\"]\nserver = [\"server/main.lua\"]\n[files]\npaths = [\"config.lua\", \"falsy.lua\", \"tbl.lua\"]\n",
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, config());
+    rt.load_resource(&bundle, &host).unwrap();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn lib_locale_loads_resource_json_and_exposes_global_locale() {
+    let init_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/americasm-lib/init.lua");
+    let init_src = fs::read_to_string(&init_path).expect("read americasm-lib/init.lua");
+    let (dir, _) = make("ox_locale", "oxloc", "", &[]);
+    fs::write(dir.join("init_lib.lua"), &init_src).unwrap();
+    fs::create_dir_all(dir.join("locales")).unwrap();
+    fs::write(
+        dir.join("locales/en.json"),
+        r#"{
+  "open_dispatch": "Open Dispatch Menu",
+  "incident_too_many": "Too many active incidents (%s)",
+  "fuel_success": "Fueled to %s - $%s",
+  "only_en": "English only %s",
+  "percent_lit": "Charge 100%",
+  "nested": { "title": "Dispatch \u00e9" }
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("locales/fr.json"),
+        r#"{
+  "open_dispatch": "Ouvrir le menu",
+  "incident_too_many": "Trop d'incidents (%s)"
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("server/main.lua"),
+        r#"
+-- Implicit load (like ps-dispatch using ox_lib 'locale' directive without calling lib.locale())
+assert(type(locale) == "function", "global locale must exist")
+assert(locale("open_dispatch") == "Open Dispatch Menu", "default en lookup")
+assert(locale("incident_too_many", 5) == "Too many active incidents (5)", "single %s format")
+assert(locale("fuel_success", 80, 120) == "Fueled to 80 - $120", "multi %s format")
+assert(locale("nested.title") == "Dispatch é", "nested JSON + unicode escape")
+assert(locale("percent_lit", "ignored") == "Charge 100%", "malformed % with extra args must not crash")
+assert(locale("missing_key_xyz") == "missing_key_xyz", "missing key falls back to key")
+local allEn = lib.getLocales()
+assert(type(allEn) == "table" and allEn.open_dispatch == "Open Dispatch Menu", "lib.getLocales returns dict")
+
+-- Explicit lib.locale('fr') loads fr.json with en.json fallback
+local fn = lib.locale("fr")
+assert(type(fn) == "function", "lib.locale returns locale fn")
+assert(locale("open_dispatch") == "Ouvrir le menu", "fr lookup")
+assert(locale("incident_too_many", 3) == "Trop d'incidents (3)", "fr formatted")
+assert(locale("only_en", "ok") == "English only ok", "missing fr key falls back to en")
+assert(lib.getLocales().open_dispatch == "Ouvrir le menu", "getLocales reflects active locale")
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"oxloc\"\nversion = \"1.0.0\"\n[scripts]\nshared = [\"init_lib.lua\"]\nserver = [\"server/main.lua\"]\n[files]\npaths = [\"locales/en.json\", \"locales/fr.json\"]\n",
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, config());
+    rt.load_resource(&bundle, &host).unwrap();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn server_resource_file_loads_via_module_on_server_and_is_blocked_on_client() {
+    let (dir, _) = make("srv_mod", "srvmod", "", &[]);
+    fs::create_dir_all(dir.join("server/service")).unwrap();
+    fs::write(
+        dir.join("server/service/util.lua"),
+        "return { greet = function(n) return 'hi ' .. n end }",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("server/main.lua"),
+        r#"
+local u = LoadResourceModule("server/service/util.lua", "srvmod")
+exports("greet", function(n) return u.greet(n) end)
+"#,
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::write(
+        dir.join("client/main.lua"),
+        r#"
+local ok = pcall(LoadResourceModule, "server/service/util.lua", "srvmod")
+exports("can_load", function() return ok end)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"srvmod\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server/main.lua\"]\nclient = [\"client/main.lua\"]\n[files]\npaths = [\"server/service/util.lua\"]\n[exports]\nserver = [{ name = \"greet\", params = [], returns = \"string\" }]\nclient = [{ name = \"can_load\", params = [], returns = \"boolean\" }]\n",
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+
+    let mut srv = LuaScriptRuntime::new(ScriptSide::Server, config());
+    srv.load_resource(&bundle, &host).unwrap();
+    assert_eq!(
+        srv.call_export("srvmod", "greet", vec![ScriptValue::Str("wl".into())], &host)
+            .unwrap(),
+        ScriptValue::Str("hi wl".into())
+    );
+
+    let mut cli = LuaScriptRuntime::new(ScriptSide::Client, config());
+    cli.load_resource(&bundle, &host).unwrap();
+    assert_eq!(
+        cli.call_export("srvmod", "can_load", vec![], &host)
+            .unwrap(),
+        ScriptValue::Bool(false)
+    );
+
+    let _ = fs::remove_dir_all(dir);
 }

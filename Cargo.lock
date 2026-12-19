@@ -175,6 +175,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "americasm-platform"
+version = "3.7.0"
+dependencies = [
+ "americasm-proto",
+ "chacha20poly1305",
+ "getrandom 0.4.4",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "americasm-proto"
 version = "3.7.0"
 dependencies = [
@@ -280,6 +291,7 @@ name = "americasm-server"
 version = "3.7.0"
 dependencies = [
  "americasm-browser",
+ "americasm-platform",
  "americasm-proto",
  "americasm-resources",
  "americasm-script-cs",

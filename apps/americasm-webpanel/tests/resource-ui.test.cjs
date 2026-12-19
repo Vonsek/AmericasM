@@ -21,7 +21,13 @@ async function visit(t, filename, width = 1280, height = 720) {
     await page.close();
     assert.deepEqual(errors, []);
   });
-  await page.route(/^https?:/, route => route.abort());
+  await page.route(/^https?:/, route => {
+    // The game serves this library from its in-process NUI origin.
+    if (route.request().url() === "https://americasm-nui.local/americasm-lib/ui/theme.js") {
+      return route.fulfill({ path: path.join(root, "resources/americasm-lib/ui/theme.js") });
+    }
+    return route.abort();
+  });
   await page.goto(pathToFileURL(path.resolve(root, filename)).href);
   await page.evaluate(() => document.fonts.ready);
   return page;
@@ -40,6 +46,15 @@ async function snapshot(page, name) {
 }
 
 const loadingPage = "resources/americasm-loadingscreen/ui/loading.html";
+test("the loading screen applies the packaged server theme", async t => {
+  const page = await visit(t, loadingPage);
+  await page.evaluate(() => window.dispatchEvent(new MessageEvent("message", {
+    origin: "https://americasm-nui.local", source: window.parent,
+    data: {type: "ui:theme", brand: "#5588AA"}
+  })));
+  await page.waitForFunction(() => document.documentElement.style.getPropertyValue("--ls-accent") === "#5588AA");
+});
+
 test("idle progress starts at zero and the bar follows the server", async t => {
   const page = await visit(t, loadingPage);
   const bar = page.locator("#ls-bar-fill");

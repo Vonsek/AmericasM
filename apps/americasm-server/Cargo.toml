@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 americasm-browser.workspace = true
+americasm-platform.workspace = true
 americasm-proto.workspace = true
 americasm-resources.workspace = true
 americasm-scripting.workspace = true

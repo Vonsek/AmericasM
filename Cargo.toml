@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/americasm-platform",
     "crates/americasm-proto",
     "crates/americasm-aob",
     "crates/americasm-hook",
@@ -39,6 +40,7 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
+americasm-platform = { path = "crates/americasm-platform" }
 americasm-proto = { path = "crates/americasm-proto" }
 americasm-aob = { path = "crates/americasm-aob" }
 americasm-api-docgen = { path = "tools/americasm-api-docgen" }

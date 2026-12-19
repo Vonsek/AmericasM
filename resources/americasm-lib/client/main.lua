@@ -619,5 +619,8 @@ exports("OxSelfTest", function()
     check(type(lib.raycast.cam) == "function" and type(lib.playAnim) == "function", "raycast and playAnim")
     check(lib.requestAnimDict("mp_common") == "mp_common", "request returns the asset")
     check(lib.getVehicleProperties(0) == nil, "no properties of no vehicle")
+    check(type(lib.locale) == "table" and type(locale) == "function" and type(lib.getLocales) == "function", "lib.locale and global locale")
+    check(locale("missing.key") == "missing.key", "locale missing key fallback")
+    check(type(lib.getLocales()) == "table", "lib.getLocales returns table")
     return { ok = #failures == 0, checks = checks, failures = failures }
 end)

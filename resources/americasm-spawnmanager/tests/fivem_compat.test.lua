@@ -29,3 +29,7 @@ Test.assertEq(
 Test.triggerServerEvent(1, "cta:spawn:fivemSpawn", string.rep("x", 200))
 Test.advanceTicks(2)
 Test.assertEq(Test.callClientExport("americasm-spawnmanager", "getLastSpawn").reason, "export", "oversized id ignored")
+
+-- Calling through the `spawnmanager` provides alias reaches the same export.
+Test.callClientExport("spawnmanager", "setAutoSpawn", true)
+Test.assertEq(Test.callClientExport("spawnmanager", "isAutoSpawnEnabled"), true, "spawnmanager alias toggles autoSpawn back on")

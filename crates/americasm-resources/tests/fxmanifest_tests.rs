@@ -170,6 +170,256 @@ fn stream_folder_is_streamed_without_listing_files() {
 }
 
 #[test]
+fn explicitly_listed_game_assets_in_stream_are_still_streamed() {
+    let root = unique_temp_dir("listed_stream");
+    write(
+        &root,
+        "fxmanifest.lua",
+        r#"
+fx_version 'cerulean'
+game 'gta5'
+files { 'stream/cars/car.ZFT', 'stream/maps/**/*', 'stream/clothes/*', 'ui/index.html' }
+ui_page 'ui/index.html'
+"#,
+    );
+    let game_assets = [
+        "stream/cars/car.ZFT",
+        "stream/maps/interior/room.ztyp",
+        "stream/maps/interior/room.zmap",
+        "stream/maps/interior/room.zbn",
+        "stream/maps/legacy.ymap",
+        "stream/clothes/jacket.zdd",
+        "stream/clothes/jacket.ztd",
+        "stream/clothes/jacket.zmt",
+    ];
+    for path in game_assets {
+        write(&root, path, "asset fixture");
+    }
+    write(&root, "stream/maps/preview.png", "preview fixture");
+    write(&root, "ui/index.html", "<!doctype html>");
+    write(&root, "stream/cars/car.ztd", "unlisted texture fixture");
+
+    let conv = convert_fxmanifest_dir(&root, "listed_stream").unwrap();
+    let text = render_resource_toml(&conv.manifest, conv.runtime, &[]);
+    fs::write(root.join("resource.toml"), &text).unwrap();
+    let bundle = americasm_resources::ResourceBundle::load_from_dir(&root).unwrap();
+
+    for path in game_assets.into_iter().chain(["stream/cars/car.ztd"]) {
+        assert_eq!(
+            bundle.files[path].kind,
+            americasm_resources::FileKind::StreamAsset,
+            "{path} must reach the engine streaming plan"
+        );
+    }
+    for path in ["stream/maps/preview.png", "ui/index.html"] {
+        assert_eq!(bundle.files[path].kind, americasm_resources::FileKind::NuiFile);
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn listed_game_data_files_are_never_nui_files() {
+    let root = unique_temp_dir("game_data_not_nui");
+    write(
+        &root,
+        "fxmanifest.lua",
+        r#"
+fx_version 'cerulean'
+game 'gta5'
+ui_page 'html/index.html'
+files {
+    'html/index.html',
+    'data/vehicles.meta',
+    'data/carcols.meta',
+    'data/shop_ped_apparel.meta',
+    'data/interiorproxies.meta',
+    'data/audio/car_game.dat151.rel',
+    'data/mymap.ytyp',
+    'data/legacy.ymap',
+    'html/handling.meta',
+    'stream/props/pool.ttpf',
+}
+"#,
+    );
+    let data = [
+        "data/vehicles.meta",
+        "data/carcols.meta",
+        "data/shop_ped_apparel.meta",
+        "data/interiorproxies.meta",
+        "data/audio/car_game.dat151.rel",
+        "data/mymap.ytyp",
+        "data/legacy.ymap",
+        "html/handling.meta",
+    ];
+    for path in data {
+        write(&root, path, "<CDataFileMgr__ContentsOfDataFileXml/>");
+    }
+    write(&root, "stream/props/pool.ttpf", "pool fixture");
+    write(&root, "html/index.html", "<!doctype html>");
+
+    let conv = convert_fxmanifest_dir(&root, "game_data").unwrap();
+    let m = &conv.manifest;
+    for path in data {
+        assert!(
+            !m.nui.files.iter().any(|f| f == path),
+            "{path} is game data, not a NUI file: {:?}",
+            m.nui.files
+        );
+        assert!(m.files.paths.iter().any(|f| f == path), "{path}: {:?}", m.files.paths);
+    }
+    assert!(
+        m.stream.assets.iter().any(|f| f == "stream/props/pool.ttpf"),
+        "a listed RAGE9 texture pool belongs to the stream loader: {:?}",
+        m.stream.assets
+    );
+
+    let text = render_resource_toml(m, conv.runtime, &[]);
+    fs::write(root.join("resource.toml"), &text).unwrap();
+    let bundle = americasm_resources::ResourceBundle::load_from_dir(&root).unwrap();
+    for path in data {
+        assert_eq!(bundle.files[path].kind, americasm_resources::FileKind::ResourceFile, "{path}");
+    }
+    assert_eq!(
+        bundle.files["stream/props/pool.ttpf"].kind,
+        americasm_resources::FileKind::StreamAsset
+    );
+    assert_eq!(bundle.files["html/index.html"].kind, americasm_resources::FileKind::NuiFile);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn data_file_lines_and_map_flag_are_kept_in_resource_toml_and_indexed() {
+    let root = unique_temp_dir("data_file_toml");
+    write(
+        &root,
+        "fxmanifest.lua",
+        r#"
+fx_version 'cerulean'
+game 'gta5'
+this_is_a_map 'yes'
+data_file 'VEHICLE_METADATA_FILE' 'data/vehicles.meta'
+data_file 'CARCOLS_FILE' 'data/carcols.meta'
+data_file 'VEHICLE_VARIATION_FILE' 'data/carvariations.meta'
+data_file 'HANDLING_FILE' 'data/handling.meta'
+data_file 'DLC_ITYP_REQUEST' 'stream/interior/room.ytyp'
+data_file 'SHOP_PED_APPAREL_META_FILE' 'stream/clothes/mp_m_freemode_01_mymod.meta'
+data_file 'PED_METADATA_FILE' 'data/peds.meta'
+data_file 'INTERIOR_PROXY_ORDER_FILE' 'data/interiorproxies.meta'
+data_file 'AUDIO_GAMEDATA' 'audio/mycar_game.dat'
+"#,
+    );
+    let plain = [
+        "data/vehicles.meta",
+        "data/carcols.meta",
+        "data/carvariations.meta",
+        "data/handling.meta",
+        "stream/clothes/mp_m_freemode_01_mymod.meta",
+        "data/peds.meta",
+        "data/interiorproxies.meta",
+        "audio/mycar_game.dat",
+    ];
+    for path in plain {
+        write(&root, path, "<CDataFileMgr__ContentsOfDataFileXml/>");
+    }
+    write(&root, "stream/interior/room.ytyp", "archetypes");
+    write(&root, "stream/interior/room.zbn", "collision");
+
+    let conv = convert_fxmanifest_dir(&root, "data_map").unwrap();
+    let m = &conv.manifest;
+    assert!(m.stream.is_map, "this_is_a_map 'yes' must be kept");
+    let kinds: Vec<(&str, &str)> = m
+        .stream
+        .data_files
+        .iter()
+        .map(|d| (d.kind.as_str(), d.path.as_str()))
+        .collect();
+    assert_eq!(kinds.len(), 9, "{kinds:?}");
+    assert_eq!(kinds[0], ("VEHICLE_METADATA_FILE", "data/vehicles.meta"));
+    assert_eq!(kinds[4], ("DLC_ITYP_REQUEST", "stream/interior/room.ytyp"));
+    assert_eq!(kinds[8], ("AUDIO_GAMEDATA", "audio/mycar_game.dat"));
+    let notes = conv.notes.join("\n");
+    assert!(!notes.contains("'this_is_a_map' (game data/map streaming)"), "{notes}");
+
+    let text = render_resource_toml(m, conv.runtime, &[]);
+    assert!(text.contains("is_map = true"), "{text}");
+    assert!(
+        text.contains(r#"{ kind = "DLC_ITYP_REQUEST", path = "stream/interior/room.ytyp" }"#),
+        "{text}"
+    );
+    assert_eq!(&parse_resource_toml(&text).unwrap(), m);
+
+    // Every data_file reaches players even without a files {} line; a streamed archetype
+    // stays on the stream plan and a data .meta under stream/ is plain data.
+    fs::write(root.join("resource.toml"), &text).unwrap();
+    for (rel, body) in &conv.generated_files {
+        write(&root, rel, body);
+    }
+    let bundle = americasm_resources::ResourceBundle::load_from_dir(&root).unwrap();
+    for path in plain {
+        let f = &bundle.files[path];
+        assert_eq!(f.kind, americasm_resources::FileKind::ResourceFile, "{path}");
+        let bytes = fs::read(root.join(path)).unwrap();
+        assert_eq!(f.blake3_hex, blake3::hash(&bytes).to_hex().as_str(), "{path}");
+    }
+    for path in ["stream/interior/room.ytyp", "stream/interior/room.zbn"] {
+        assert_eq!(bundle.files[path].kind, americasm_resources::FileKind::StreamAsset, "{path}");
+    }
+    assert_eq!(bundle.manifest.stream.data_files, m.stream.data_files);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn hand_written_data_files_are_confined_indexed_and_never_leak_server_files() {
+    let root = unique_temp_dir("data_file_hand");
+    write(&root, "data/handling.meta", "<CHandlingDataMgr/>");
+    write(&root, "server/peds.meta", "<private/>");
+    let toml = r#"[resource]
+name = "dfh"
+version = "1.0.0"
+
+[stream]
+this_is_a_map = true
+data_files = [
+    { kind = "handling_file", path = "data/handling.meta" },
+    { kind = "PED_METADATA_FILE", path = "server/peds.meta" },
+]
+"#;
+    write(&root, "resource.toml", toml);
+    let bundle = americasm_resources::ResourceBundle::load_from_dir(&root).unwrap();
+    assert!(bundle.manifest.stream.is_map);
+    assert_eq!(bundle.manifest.stream.data_files[0].kind, "HANDLING_FILE");
+    assert_eq!(
+        bundle.files["data/handling.meta"].kind,
+        americasm_resources::FileKind::ResourceFile
+    );
+    let server = &bundle.files["server/peds.meta"];
+    assert_eq!(server.kind, americasm_resources::FileKind::ServerResourceFile);
+    assert!(!bundle.client_files().any(|f| f.rel_path == "server/peds.meta"));
+
+    for bad in [
+        r#"{ kind = "HANDLING_FILE", path = "../outside.meta" }"#,
+        r#"{ kind = "HANDLING_FILE", path = "C:\\Windows\\win.ini" }"#,
+        r#"{ kind = "handling file", path = "data/handling.meta" }"#,
+        r#"{ kind = "", path = "data/handling.meta" }"#,
+        r#"{ path = "data/handling.meta" }"#,
+    ] {
+        let text = format!(
+            "[resource]\nname = \"dfh\"\nversion = \"1.0.0\"\n[stream]\ndata_files = [{bad}]\n"
+        );
+        assert!(parse_resource_toml(&text).is_err(), "{bad} must be refused");
+    }
+
+    // A data_file that is not on disk refuses the resource instead of shipping a hole.
+    write(
+        &root,
+        "resource.toml",
+        "[resource]\nname = \"dfh\"\nversion = \"1.0.0\"\n[stream]\ndata_files = [{ kind = \"CARCOLS_FILE\", path = \"data/missing.meta\" }]\n",
+    );
+    assert!(americasm_resources::ResourceBundle::load_from_dir(&root).is_err());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn js_only_resources_select_the_js_runtime() {
     let root = unique_temp_dir("js");
     write(
@@ -757,4 +1007,232 @@ fn spawnmanager_dependency_maps_to_americasm_spawnmanager() {
         americasm_resources::fxmanifest::alias_for_dependency("spawnmanager"),
         Some("americasm-spawnmanager")
     );
+}
+
+#[test]
+fn script_spawnmanager_export_adds_americasm_spawnmanager_dependency() {
+    let root = unique_temp_dir("spawnmanager_export");
+    write(
+        &root,
+        "fxmanifest.lua",
+        "fx_version 'cerulean'\ngame 'gta5'\nclient_script 'client.lua'\n",
+    );
+    write(
+        &root,
+        "client.lua",
+        "AddEventHandler('onPlayerReady', function() exports.spawnmanager:setAutoSpawn(false) end)",
+    );
+    let conv = convert_fxmanifest_dir(&root, "ems-job").unwrap();
+    let deps: Vec<&str> = conv
+        .manifest
+        .resource
+        .dependencies
+        .iter()
+        .map(|d| d.name.as_str())
+        .collect();
+    assert_eq!(
+        deps.iter().filter(|d| **d == "americasm-spawnmanager").count(),
+        1,
+        "expected americasm-spawnmanager dependency in {deps:?}"
+    );
+}
+
+#[test]
+fn files_lua_and_data_entries_do_not_become_nui_files() {
+    let root = unique_temp_dir("files_non_nui");
+    write(
+        &root,
+        "fxmanifest.lua",
+        r#"
+fx_version 'cerulean'
+game 'gta5'
+ui_page 'html/medal.html'
+files {
+    'imports.lua',
+    'imports/**/client.lua',
+    'imports/**/shared.lua',
+    'locales/en.json',
+    'html/medal.html',
+    'html/medal.js',
+    'html/locales/en.json',
+}
+"#,
+    );
+    write(&root, "imports.lua", "return {}");
+    write(&root, "imports/nui/client.lua", "return {}");
+    write(&root, "imports/colors/shared.lua", "return {}");
+    write(&root, "locales/en.json", "{\"hello\":\"world\"}");
+    write(&root, "html/medal.html", "<!doctype html><html></html>");
+    write(&root, "html/medal.js", "console.log('ok');");
+    write(&root, "html/locales/en.json", "{\"ui\":\"ok\"}");
+
+    let conv = convert_fxmanifest_dir(&root, "lib_demo").unwrap();
+    let m = &conv.manifest;
+    for path in [
+        "imports.lua",
+        "imports/nui/client.lua",
+        "imports/colors/shared.lua",
+        "locales/en.json",
+    ] {
+        assert!(
+            !m.nui.files.iter().any(|f| f == path),
+            "{path} must not be classified as nui.files: {:?}",
+            m.nui.files
+        );
+        assert!(
+            m.files.paths.iter().any(|f| f == path),
+            "{path} must be classified under [files].paths: {:?}",
+            m.files.paths
+        );
+    }
+    for path in ["html/medal.html", "html/medal.js", "html/locales/en.json"] {
+        assert!(
+            m.nui.files.iter().any(|f| f == path),
+            "{path} must remain in nui.files: {:?}",
+            m.nui.files
+        );
+    }
+
+    let text = render_resource_toml(m, conv.runtime, &[]);
+    fs::write(root.join("resource.toml"), &text).unwrap();
+    let reparsed = parse_resource_toml(&text).unwrap();
+    assert_eq!(&reparsed, m);
+
+    let bundle = americasm_resources::ResourceBundle::load_from_dir(&root).unwrap();
+    assert_eq!(
+        bundle.files["imports.lua"].kind,
+        americasm_resources::FileKind::ResourceFile
+    );
+    assert_eq!(
+        bundle.files["locales/en.json"].kind,
+        americasm_resources::FileKind::ResourceFile
+    );
+    assert_eq!(
+        bundle.files["html/medal.html"].kind,
+        americasm_resources::FileKind::NuiFile
+    );
+    assert_eq!(
+        bundle.files["html/locales/en.json"].kind,
+        americasm_resources::FileKind::NuiFile
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn esx_lib_and_es_extended_wrapper_imports_rewrite_and_validate() {
+    let root = unique_temp_dir("esx_wrapper_alias");
+    write(
+        &root,
+        "fxmanifest.lua",
+        r#"
+fx_version 'cerulean'
+game 'gta5'
+shared_script '@esx_lib/imports.lua'
+server_script '@esx_lib/imports/catalog/bootstrap.lua'
+client_scripts {
+    '@es_extended/imports.lua',
+    '@es_extended/client/modules/wrapper.lua',
+    'client/main.lua',
+}
+dependency 'es_extended'
+"#,
+    );
+    write(&root, "client/main.lua", "print('menu')");
+
+    let conv = convert_fxmanifest_dir(&root, "esx_menu_dialog").unwrap();
+    let m = &conv.manifest;
+    let deps: Vec<&str> = m.resource.dependencies.iter().map(|d| d.name.as_str()).collect();
+    assert!(deps.contains(&"americasm-lib"), "{deps:?}");
+    assert!(deps.contains(&"americasm-compat-framework"), "{deps:?}");
+    assert!(!deps.contains(&"esx_lib"), "{deps:?}");
+    assert!(!deps.contains(&"es_extended"), "{deps:?}");
+    assert!(
+        m.imports.shared.iter().any(|i| i == "@americasm-lib/init.lua"),
+        "{:?}",
+        m.imports.shared
+    );
+    assert!(
+        m.imports
+            .server
+            .iter()
+            .any(|i| i == "@americasm-lib/shared/esx_catalog.lua"),
+        "{:?}",
+        m.imports.server
+    );
+    assert!(
+        m.imports
+            .client
+            .iter()
+            .any(|i| i == "@americasm-compat-framework/client/wrapper.lua"),
+        "{:?}",
+        m.imports.client
+    );
+    let mut validated = m.clone();
+    validated.validate().unwrap();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn server_lua_modules_not_in_files_are_indexed_as_server_resource_files() {
+    let root = unique_temp_dir("server_modules");
+    write(
+        &root,
+        "fxmanifest.lua",
+        r#"
+fx_version 'cerulean'
+game 'gta5'
+server_scripts { 'server/main.lua' }
+client_scripts { 'client/main.lua' }
+files { 'client/module/**/*.lua' }
+"#,
+    );
+    write(&root, "server/main.lua", "print('server')");
+    write(&root, "server/service/util.lua", "return { ok = true }");
+    write(&root, "server/module/runtimeConfig/main.lua", "return function() return {} end");
+    write(&root, "client/main.lua", "print('client')");
+    write(&root, "client/module/nui/util.lua", "return {}");
+    write(&root, "web/src/helper.lua", "return {}");
+
+    let conv = convert_fxmanifest_dir(&root, "esx_wl_demo").unwrap();
+    let m = &conv.manifest;
+    for path in ["server/service/util.lua", "server/module/runtimeConfig/main.lua"] {
+        assert!(
+            m.files.paths.iter().any(|p| p == path),
+            "{path} must be indexed under [files].paths: {:?}",
+            m.files.paths
+        );
+        assert!(
+            !m.scripts.server.iter().any(|p| p == path),
+            "{path} must not be auto-executed as [scripts].server"
+        );
+        assert!(
+            !m.nui.files.iter().any(|p| p == path),
+            "{path} must not be placed in [nui].files"
+        );
+    }
+    assert!(
+        !m.files.paths.iter().any(|p| p == "web/src/helper.lua"),
+        "non-server unlisted .lua outside files{{}} must not be added: {:?}",
+        m.files.paths
+    );
+
+    let text = render_resource_toml(m, conv.runtime, &[]);
+    fs::write(root.join("resource.toml"), &text).unwrap();
+    let bundle = americasm_resources::ResourceBundle::load_from_dir(&root).unwrap();
+    assert_eq!(
+        bundle.files["server/service/util.lua"].kind,
+        americasm_resources::FileKind::ServerResourceFile
+    );
+    assert!(
+        !bundle.files["server/service/util.lua"]
+            .kind
+            .is_client_downloadable()
+    );
+    assert_eq!(
+        bundle.files["client/module/nui/util.lua"].kind,
+        americasm_resources::FileKind::ResourceFile
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }

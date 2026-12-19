@@ -39,7 +39,7 @@ const HOSTED_TAIL: [u8; 7] = [0x0F, 0x1F, 0x40, 0x00, 0x4C, 0x8B, 0x30];
 /// Where the call sits after the start of [`SITE_PREFIX`].
 const SITE_CALL_OFFSET: usize = 26;
 /// The script id in a thread, which the game reads through the slot (`[[slot] + 8] + 0x348`).
-const THREAD_ID_OFF: usize = 0x348;
+const THREAD_ID_OFF: usize = crate::boot_spawn::SCR_THREAD_ID_OFF;
 /// The slot's offset in the game's thread-local block; `0` until read from the call site.
 static SLOT_OFF: AtomicUsize = AtomicUsize::new(0);
 /// The host's thread-local getter (returns what `gs:[0x58]` would), when it replaced that read;
@@ -191,28 +191,39 @@ pub fn with_owner<R>(hash: u64, f: impl FnOnce() -> R) -> Result<R, String> {
     if was_named != 0 && was_named != thread {
         return Err(refused());
     }
-    // SAFETY: `slot` is this thread's own slot, read and written only on this thread.
     let saved = unsafe { slot.read() };
+    struct SlotRestoreGuard {
+        slot: *mut usize,
+        saved: usize,
+        named: *mut usize,
+        was_named: usize,
+    }
+    impl Drop for SlotRestoreGuard {
+        fn drop(&mut self) {
+            // SAFETY: pointers were verified readable/writable on the current script thread.
+            unsafe {
+                self.named.write(self.was_named);
+                self.slot.write(self.saved);
+            }
+        }
+    }
     unsafe { slot.write(owner) };
     // SAFETY: as above.
     unsafe { named.write(thread) };
-    let put_back = || {
-        // SAFETY: as above.
-        unsafe {
-            named.write(was_named);
-            slot.write(saved);
-        }
+    let _restore = SlotRestoreGuard {
+        slot,
+        saved,
+        named,
+        was_named,
     };
     // SAFETY: the owner is in the slot, as when the game's own scripts call these natives.
     if !unsafe { handles_of_running() }.is_some_and(|h| h != 0) {
-        put_back();
+        drop(_restore);
         // That script ended: the next one to run is kept in its place.
         OWNER.store(0, Ordering::Release);
         return Err(refused());
     }
-    let out = f();
-    put_back();
-    Ok(out)
+    Ok(f())
 }
 
 /// The game's script lookup by id (`u32 -> thread*`, null when there is none).

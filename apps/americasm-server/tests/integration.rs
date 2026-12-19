@@ -7545,6 +7545,50 @@ GlobalState.b4_ped = SpawnServerPed(0x0000bbbb, 12.0, 20.0, 5.0, 0.0, {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn hot_reload_many_client_files_sends_one_bounded_notification() {
+    let dir = std::env::temp_dir().join(format!("am-reload-{}", std::process::id()));
+    let resource = dir.join("many-files");
+    std::fs::create_dir_all(resource.join("client")).unwrap();
+    let mut files = Vec::new();
+    for i in 0..12 {
+        let path = format!("client/script_{i}.lua");
+        std::fs::write(resource.join(&path), "print('test')").unwrap();
+        files.push(format!(r#""{path}""#));
+    }
+    let manifest = format!(
+        "[resource]\napi_version = 2\nname = \"many-files\"\nversion = \"1.0.0\"\n[scripts]\nclient = [{}]\n",
+        files.join(", ")
+    );
+    std::fs::write(resource.join("resource.toml"), manifest).unwrap();
+    let mut server = Server::bind(ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        resources_dir: dir.clone(),
+        ensured_resources: vec![],
+        ..ServerConfig::default()
+    }).unwrap();
+    let mut client = ClientTransport::new();
+    client.connect(&server.local_addr().to_string(), "Alice", 0x1001).unwrap();
+    let mut logs = vec![Vec::new()];
+    assert!(pump_until(
+        &mut server, &mut [&mut client], &mut logs, Duration::from_secs(3),
+        |_, cls, _| cls[0].status() == ConnectionStatus::Connected
+    ));
+    assert_eq!(server.start_resource("many-files").unwrap(), ["many-files"]);
+    let received = pump_until(
+        &mut server, &mut [&mut client], &mut logs, Duration::from_secs(3),
+        |_, _, evs| evs[0].iter().any(|e| matches!(e, ClientEvent::NetEvent {
+            name, payload, ..
+        } if name == EVENT_RESOURCE_HOT_RELOAD && std::str::from_utf8(payload).is_ok_and(
+            |s| s.contains(r#""resource":"many-files""#) && s.contains(r#""revision":"#)
+        )))
+    );
+    client.disconnect("done");
+    server.shutdown();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(received, "client missed the resource activation notification");
+}
+
 /// Pumps `server` and `clients` for `dur` without checking anything.
 fn audit_pump(server: &mut Server, clients: &mut [&mut ClientTransport], dur: Duration) {
     let deadline = Instant::now() + dur;
