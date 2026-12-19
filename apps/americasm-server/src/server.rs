@@ -5879,12 +5879,7 @@ impl Server {
         if !catalog.discovered().get(name).is_some_and(|b| b.root_dir == path) {
             return fail(409, "catalog path changed");
         }
-        if self.config.ensured_resources.iter().chain(&self.config.enabled_resources)
-            .any(|entry| entry.eq_ignore_ascii_case(name))
-        {
-            return fail(409, "remove the resource from startup configuration first");
-        }
-        if let Err(e) = check_dependencies(catalog, name, None) {
+        if let Err(e) = check_dependencies(catalog, name, None, &self.config) {
             return fail(409, &e);
         }
         let was_running = catalog.is_running(name);
@@ -5974,6 +5969,11 @@ impl Server {
                 return err(409, "this store entry already has an installed resource");
             }
         }
+        if exists && pack.store.is_none() && pack.overwrite
+            && std::fs::symlink_metadata(target.join(crate::resource_store::RECEIPT)).is_ok()
+        {
+            return err(409, "use the store to update or archive this managed resource first");
+        }
         if exists && !pack.overwrite {
             return err(
                 409,
@@ -6032,7 +6032,7 @@ impl Server {
         }
 
         if let Some(store) = &pack.store
-            && let Err(e) = store.prepare(self.resource_mgr.catalog(), &name, &staged)
+            && let Err(e) = store.prepare(self.resource_mgr.catalog(), &name, &staged, &self.config)
         {
             cleanup(&staging_root);
             return err(409, &e);
@@ -23847,6 +23847,64 @@ mod tests {
         }
         drop(server);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn store_guards_managed_files_and_startup_aliases() {
+        use crate::admin_http::{UploadedFile, UploadedPack};
+        use crate::resource_store::{StoreRevision, StoreUpload};
+        let root = std::env::temp_dir().join(format!("admin-store-guards-{}", std::process::id()));
+        let resources_dir = root.join("resources");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&resources_dir).unwrap();
+        let mut server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            asset_http_bind: None,
+            web_panel_bind: None,
+            resources_dir: resources_dir.clone(),
+            ..ServerConfig::default()
+        }).unwrap();
+        let mut observed = Vec::new();
+        for (i, name) in ["manual", "provider", "archive"].iter().copied().enumerate() {
+            let alias = format!("legacy_{name}");
+            let revision = StoreRevision {
+                id: i as u64 + 1,
+                repo: format!("studio/{name}"),
+                sha: "a".repeat(40),
+            };
+            let text = format!("[resource]\nname='{name}'\nversion='1.0.0'\n");
+            let mut pack = UploadedPack {
+                name: name.into(),
+                start: true,
+                overwrite: false,
+                files: vec![UploadedFile {
+                    rel_path: "resource.toml".into(),
+                    data: format!("{text}provides=['{alias}']\n").into_bytes(),
+                }],
+                store: Some(StoreUpload { revision: revision.clone(), previous: None }),
+            };
+            assert_eq!(server.install_uploaded_resource(pack.clone()).0, 200);
+            let custom = resources_dir.join(name).join("owner.txt");
+            std::fs::write(&custom, "edited").unwrap();
+            pack.overwrite = true;
+            pack.files[0].data = text.into_bytes();
+            if name != "manual" {
+                server.config.ensured_resources.push(alias);
+            }
+            pack.store = (name != "manual").then(|| StoreUpload {
+                revision: StoreRevision { sha: "b".repeat(40), ..revision.clone() },
+                previous: Some(revision.sha.clone()),
+            });
+            let status = if name == "archive" {
+                server.archive_store_resource(name, &revision).0
+            } else {
+                server.install_uploaded_resource(pack).0
+            };
+            observed.push((status, custom.is_file()));
+        }
+        drop(server);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(observed, [(409, true); 3]);
     }
 
     #[test]

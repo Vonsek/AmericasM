@@ -49,6 +49,7 @@ impl StoreUpload {
         catalog: &ResourceCatalog,
         name: &str,
         staged: &Path,
+        config: &crate::config::ServerConfig,
     ) -> Result<(), String> {
         let manifest = if staged.join("resource.toml").is_file() {
             ResourceManifest::load(&staged.join("resource.toml"))
@@ -56,7 +57,7 @@ impl StoreUpload {
             americasm_resources::convert_fxmanifest_dir(staged, name).map(|fx| fx.manifest)
         }
         .map_err(|e| e.to_string())?;
-        check_dependencies(catalog, name, Some(manifest))?;
+        check_dependencies(catalog, name, Some(manifest), config)?;
         fs::write(staged.join(RECEIPT), self.revision.json().to_string())
             .map_err(|e| format!("could not save store receipt: {e}"))
     }
@@ -68,6 +69,7 @@ pub(crate) fn check_dependencies(
     catalog: &ResourceCatalog,
     name: &str,
     candidate: Option<ResourceManifest>,
+    config: &crate::config::ServerConfig,
 ) -> Result<(), String> {
     let mut before: BTreeMap<_, _> = catalog
         .discovered()
@@ -96,6 +98,19 @@ pub(crate) fn check_dependencies(
                     .flatten()
                     .any(|m| m.resource.provides.iter().any(|alias| alias == dep))
         };
+        for entry in config.ensured_resources.iter().chain(&config.enabled_resources) {
+            if candidate.is_none() && name.eq_ignore_ascii_case(entry) {
+                return Err("remove the resource from startup configuration first".into());
+            }
+            if affected(entry) && !before.contains_key(entry) {
+                let target = std::slice::from_ref(entry);
+                if resolve_start_order(&before, target).is_ok()
+                    && resolve_start_order(&after, target).is_err()
+                {
+                    return Err(format!("startup depends on the alias {entry}"));
+                }
+            }
+        }
         for (key, manifest) in &before {
             if key == name
                 || !manifest
