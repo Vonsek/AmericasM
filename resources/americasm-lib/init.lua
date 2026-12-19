@@ -2689,19 +2689,30 @@ end
 -- lib.require("modules.name"): runs a Lua file of this resource once and returns its result
 -- (files listed in the manifest's files or scripts).
 local modules = {}
+local NIL_MODULE = {}
 function lib.require(name)
     name = tostring(name)
     local m = modules[name]
     if m ~= nil then
+        if m == NIL_MODULE then
+            return nil
+        end
         return m
     end
     local loader = rawget(_G, "LoadResourceModule")
     if type(loader) ~= "function" then
         error(("lib.require('%s'): modules can't be loaded here"):format(name), 2)
     end
-    local resource, path = name:match("^@([^%.]+)%.(.+)$")
+    local resource, path
+    if name:sub(1, 1) == "@" then
+        local sep = name:find("[%./]")
+        if sep and sep > 2 and sep < #name then
+            resource = name:sub(2, sep - 1)
+            path = name:sub(sep + 1)
+        end
+    end
     resource = resource or lib.resource
-    path = (path or name):gsub("%.", "/") .. ".lua"
+    path = (path or name):gsub("%.lua$", ""):gsub("%.", "/") .. ".lua"
     modules[name] = false
     local ok, result = pcall(loader, path, resource)
     if not ok then
@@ -2709,7 +2720,8 @@ function lib.require(name)
         error(result, 2)
     end
     if result == nil then
-        result = true
+        modules[name] = NIL_MODULE
+        return nil
     end
     modules[name] = result
     return result

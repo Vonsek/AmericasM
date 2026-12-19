@@ -613,3 +613,55 @@ assert(#GetStateBagKeys("global") == 1, "removed key is gone")
     rt.load_resource(&r, &host).unwrap();
     let _ = fs::remove_dir_all(d);
 }
+
+#[test]
+fn lib_require_preserves_nil_and_false_while_caching_once() {
+    let init_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/americasm-lib/init.lua");
+    let init_src = fs::read_to_string(&init_path).expect("read americasm-lib/init.lua");
+    let (dir, _) = make("req_nil", "reqnil", "", &[]);
+    fs::write(dir.join("init_lib.lua"), &init_src).unwrap();
+    fs::write(
+        dir.join("config.lua"),
+        "_G.__cfg_runs = (_G.__cfg_runs or 0) + 1\nif true then return end\nreturn { versionCheck = true }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("falsy.lua"),
+        "_G.__false_runs = (_G.__false_runs or 0) + 1\nreturn false\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("tbl.lua"),
+        "return { ok = true }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("server/main.lua"),
+        r#"
+local cfg1 = require 'config'
+local cfg2 = require 'config'
+assert(cfg1 == nil, "early-return module must return nil, got " .. type(cfg1) .. " (" .. tostring(cfg1) .. ")")
+assert(cfg2 == nil, "cached early-return module must still return nil")
+assert(_G.__cfg_runs == 1, "nil-returning module must stay cached after one run, ran " .. tostring(_G.__cfg_runs))
+
+local f1 = require 'falsy'
+local f2 = require 'falsy'
+assert(f1 == false and f2 == false, "false-returning module must stay false")
+assert(_G.__false_runs == 1, "false-returning module must stay cached")
+
+local t = require 'tbl'
+assert(type(t) == "table" and t.ok == true, "table-returning module works")
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"reqnil\"\nversion = \"1.0.0\"\n[scripts]\nshared = [\"init_lib.lua\"]\nserver = [\"server/main.lua\"]\n[files]\npaths = [\"config.lua\", \"falsy.lua\", \"tbl.lua\"]\n",
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, config());
+    rt.load_resource(&bundle, &host).unwrap();
+    let _ = fs::remove_dir_all(dir);
+}
