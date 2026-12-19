@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use crate::index::{is_node_script, is_typescript};
 use crate::manifest::validate_relative_path;
 
-type Files = BTreeMap<String, Vec<u8>>;
+type Files = BTreeMap<String, Arc<[u8]>>;
 
 static ROOTS: RwLock<Vec<(PathBuf, Arc<Files>)>> = RwLock::new(Vec::new());
 static COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -66,7 +66,7 @@ impl Scope {
             if !paths.insert(lower) {
                 return Err(OverlayError::Duplicate(norm));
             }
-            map.insert(norm, data);
+            map.insert(norm, Arc::from(data));
         }
         if !map.contains_key("resource.toml") {
             return Err(OverlayError::NoManifest);
@@ -139,7 +139,7 @@ pub(crate) fn files_of(root: &Path) -> Option<Arc<Files>> {
 }
 
 /// The bytes of `path` when it lies in a virtual folder. `None` for every real path.
-pub fn lookup(path: &Path) -> Option<std::io::Result<Vec<u8>>> {
+pub fn lookup(path: &Path) -> Option<std::io::Result<Arc<[u8]>>> {
     if COUNT.load(Ordering::Acquire) == 0 {
         return None;
     }

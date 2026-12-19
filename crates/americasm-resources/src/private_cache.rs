@@ -122,7 +122,7 @@ pub fn unscramble(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
 /// plain file.
 pub fn read(path: &Path) -> io::Result<Vec<u8>> {
     if let Some(bytes) = crate::overlay::lookup(path) {
-        return bytes;
+        return bytes.map(|shared| shared.to_vec());
     }
     unscramble(fs::read(path)?)
 }
