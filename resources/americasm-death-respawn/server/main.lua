@@ -608,7 +608,9 @@ local function persistDowned(pid, entry)
         now,
         math.max(0, (entry.canRespawnAt or now) - now),
         math.max(1, (entry.bleedoutAt or now) - now))
-    if entry.x ~= nil then
+    -- A coordinate this big would make the record too long to read back (escape by relog):
+    -- save the timers alone then.
+    if entry.x ~= nil and math.abs(entry.x) < 1e5 and math.abs(entry.y) < 1e5 and math.abs(entry.z) < 1e5 then
         record = record .. string.format(",%.2f,%.2f,%.2f", entry.x, entry.y, entry.z)
     end
     SetResourceKvp(key, record)
