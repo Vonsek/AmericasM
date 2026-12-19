@@ -22,8 +22,8 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// Revision 3: `runtimes` on each function and the `nodeGlobals` list. Revision 4: the
 /// `pageMessages` and `pageGlobals` lists. Revision 5: `scope`, `otherSide`, `resultCount` and
 /// `callerReceives` on each resource export; the `scriptGlobals`, `imports`, `importExports`
-/// and `compat` sections.
-pub const SCHEMA_REVISION: u32 = 5;
+/// and `compat` sections. Revision 6: `optional` and `optionalSlots` in `callerReceives`.
+pub const SCHEMA_REVISION: u32 = 6;
 
 /// `returnValues` entries for a `returns` string, with names and table types where known.
 fn return_values(owner: &str, returns: &str) -> Vec<Value> {
@@ -208,7 +208,7 @@ pub fn render_json(
         list.iter()
             .map(|x| {
                 let values = return_values("", &x.returns);
-                let (lua, node) = match values.len() {
+                let (mut lua, mut node) = match values.len() {
                     0 => (json!({ "kind": "none" }), json!({ "kind": "none", "type": "undefined" })),
                     1 => (
                         json!({ "kind": "value", "type": values[0]["type"] }),
@@ -219,6 +219,16 @@ pub fn render_json(
                         json!({ "kind": "array", "items": values.iter().map(|v| v["type"].clone()).collect::<Vec<_>>() }),
                     ),
                 };
+                // Keep the existing type strings intact for readers of older revisions.
+                if values.iter().any(|v| v["optional"] == true) {
+                    let (key, flags) = if values.len() == 1 {
+                        ("optional", Value::Bool(true))
+                    } else {
+                        ("optionalSlots", values.iter().map(|v| v["optional"].clone()).collect())
+                    };
+                    lua[key] = flags.clone();
+                    node[key] = flags;
+                }
                 let mut v = json!({
                     "name": x.name,
                     "scope": scope,
@@ -588,6 +598,8 @@ mod tests {
                 sig("Notify", &["target: integer", "message: string"], "boolean"),
                 sig("Same", &["a: string"], "table"),
                 sig("AddMoney", &["src: integer"], "boolean, integer|string"),
+                sig("GetPlayerIdentifier", &[], "string?"),
+                sig("SetJob", &[], "boolean, string | nil"),
                 sig("Nothing", &[], "nil"),
                 sig("OnlyServer", &[], "string"),
             ],
@@ -625,6 +637,32 @@ mod tests {
         assert_eq!(by("server", "Same")["callerReceives"]["node"]["kind"], "value");
         assert_eq!(by("server", "Nothing")["callerReceives"]["lua"]["kind"], "none");
         assert_eq!(by("server", "Nothing")["resultCount"], 0);
+        let id = by("server", "GetPlayerIdentifier");
+        let job = by("server", "SetJob");
+        for caller in ["lua", "node"] {
+            assert_eq!(
+                id["callerReceives"][caller],
+                json!({ "kind": "value", "type": "string", "optional": true })
+            );
+            assert_eq!(
+                job["callerReceives"][caller]["optionalSlots"],
+                json!([false, true])
+            );
+            assert!(
+                by("server", "Same")["callerReceives"][caller]
+                    .get("optional")
+                    .is_none()
+            );
+            assert!(add["callerReceives"][caller].get("optionalSlots").is_none());
+        }
+        assert_eq!(
+            job["callerReceives"]["lua"]["types"],
+            json!(["boolean", "string"])
+        );
+        assert_eq!(
+            job["callerReceives"]["node"]["items"],
+            json!(["boolean", "string"])
+        );
         // The new sections.
         let globals = v["scriptGlobals"].as_array().unwrap();
         assert_eq!(v["counts"]["scriptGlobals"], globals.len());

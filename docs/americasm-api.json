@@ -76482,10 +76482,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "string"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "string"
             }
           },
@@ -76751,10 +76753,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -77458,10 +77462,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -77576,10 +77582,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -77647,10 +77655,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "integer"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "integer"
             }
           },
@@ -78440,10 +78450,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -79411,10 +79423,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -79642,10 +79656,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "string"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "string"
             }
           },
@@ -80265,10 +80281,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -80645,10 +80663,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -80920,10 +80940,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -81096,10 +81118,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -81600,10 +81624,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -81670,6 +81696,10 @@
           "callerReceives": {
             "lua": {
               "kind": "values",
+              "optionalSlots": [
+                true,
+                true
+              ],
               "types": [
                 "string",
                 "string"
@@ -81680,7 +81710,11 @@
                 "string",
                 "string"
               ],
-              "kind": "array"
+              "kind": "array",
+              "optionalSlots": [
+                true,
+                true
+              ]
             }
           },
           "description": "Validates, persists, and broadcasts a new runtime map marker; returns its id (or nil, err).",
@@ -81720,6 +81754,10 @@
           "callerReceives": {
             "lua": {
               "kind": "values",
+              "optionalSlots": [
+                false,
+                true
+              ],
               "types": [
                 "boolean",
                 "string"
@@ -81730,7 +81768,11 @@
                 "boolean",
                 "string"
               ],
-              "kind": "array"
+              "kind": "array",
+              "optionalSlots": [
+                false,
+                true
+              ]
             }
           },
           "description": "Removes a marker by id (and deletes its database row if runtime-created) and broadcasts the removal.",
@@ -81770,6 +81812,10 @@
           "callerReceives": {
             "lua": {
               "kind": "values",
+              "optionalSlots": [
+                false,
+                true
+              ],
               "types": [
                 "boolean",
                 "string"
@@ -81780,7 +81826,11 @@
                 "boolean",
                 "string"
               ],
-              "kind": "array"
+              "kind": "array",
+              "optionalSlots": [
+                false,
+                true
+              ]
             }
           },
           "description": "Updates fields on an existing marker, persists runtime changes, and broadcasts the delta.",
@@ -82002,10 +82052,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -82037,10 +82089,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -82467,10 +82521,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -82907,10 +82963,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -82944,10 +83002,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -82981,10 +83041,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -83067,10 +83129,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -83110,10 +83174,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "integer"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "integer"
             }
           },
@@ -83196,10 +83262,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "integer"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "integer"
             }
           },
@@ -84222,10 +84290,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "integer"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "integer"
             }
           },
@@ -84638,10 +84708,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -84671,10 +84743,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -84827,10 +84901,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -85065,10 +85141,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -86763,10 +86841,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -87028,10 +87108,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -87923,10 +88005,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -88057,10 +88141,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -88115,10 +88201,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -88157,10 +88245,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -88194,10 +88284,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -88316,10 +88408,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "integer"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "integer"
             }
           },
@@ -88685,10 +88779,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "integer"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "integer"
             }
           },
@@ -89028,6 +89124,10 @@
           "callerReceives": {
             "lua": {
               "kind": "values",
+              "optionalSlots": [
+                false,
+                true
+              ],
               "types": [
                 "boolean",
                 "string"
@@ -89038,7 +89138,11 @@
                 "boolean",
                 "string"
               ],
-              "kind": "array"
+              "kind": "array",
+              "optionalSlots": [
+                false,
+                true
+              ]
             }
           },
           "description": "Sets job and grade (off duty).",
@@ -89188,6 +89292,10 @@
           "callerReceives": {
             "lua": {
               "kind": "values",
+              "optionalSlots": [
+                false,
+                true
+              ],
               "types": [
                 "boolean",
                 "string"
@@ -89198,7 +89306,11 @@
                 "boolean",
                 "string"
               ],
-              "kind": "array"
+              "kind": "array",
+              "optionalSlots": [
+                false,
+                true
+              ]
             }
           },
           "description": "Clocks in or out.",
@@ -89273,10 +89385,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "string"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "string"
             }
           },
@@ -89439,6 +89553,10 @@
           "callerReceives": {
             "lua": {
               "kind": "values",
+              "optionalSlots": [
+                false,
+                true
+              ],
               "types": [
                 "boolean",
                 "string"
@@ -89449,7 +89567,11 @@
                 "boolean",
                 "string"
               ],
-              "kind": "array"
+              "kind": "array",
+              "optionalSlots": [
+                false,
+                true
+              ]
             }
           },
           "description": "Stores a metadata value (saved on the next flush).",
@@ -89624,10 +89746,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -89717,6 +89841,10 @@
           "callerReceives": {
             "lua": {
               "kind": "values",
+              "optionalSlots": [
+                false,
+                true
+              ],
               "types": [
                 "boolean",
                 "string"
@@ -89727,7 +89855,11 @@
                 "boolean",
                 "string"
               ],
-              "kind": "array"
+              "kind": "array",
+              "optionalSlots": [
+                false,
+                true
+              ]
             }
           },
           "description": "Deletes one of the player's characters that is not loaded.",
@@ -89835,6 +89967,10 @@
           "callerReceives": {
             "lua": {
               "kind": "values",
+              "optionalSlots": [
+                false,
+                true
+              ],
               "types": [
                 "boolean",
                 "string"
@@ -89845,7 +89981,11 @@
                 "boolean",
                 "string"
               ],
-              "kind": "array"
+              "kind": "array",
+              "optionalSlots": [
+                false,
+                true
+              ]
             }
           },
           "description": "Saves and unloads the player's character.",
@@ -89891,6 +90031,10 @@
           "callerReceives": {
             "lua": {
               "kind": "values",
+              "optionalSlots": [
+                false,
+                true
+              ],
               "types": [
                 "boolean",
                 "string"
@@ -89901,7 +90045,11 @@
                 "boolean",
                 "string"
               ],
-              "kind": "array"
+              "kind": "array",
+              "optionalSlots": [
+                false,
+                true
+              ]
             }
           },
           "description": "Writes the player's character to the database now.",
@@ -90020,6 +90168,10 @@
           "callerReceives": {
             "lua": {
               "kind": "values",
+              "optionalSlots": [
+                false,
+                true
+              ],
               "types": [
                 "boolean",
                 "string"
@@ -90030,7 +90182,11 @@
                 "boolean",
                 "string"
               ],
-              "kind": "array"
+              "kind": "array",
+              "optionalSlots": [
+                false,
+                true
+              ]
             }
           },
           "description": "Saves and applies the character's appearance.",
@@ -90123,10 +90279,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "string"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "string"
             }
           },
@@ -90647,10 +90805,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -91216,10 +91376,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "string"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "string"
             }
           },
@@ -91342,10 +91504,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -91379,10 +91543,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -91459,10 +91625,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -91580,10 +91748,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "integer"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "integer"
             }
           },
@@ -92353,10 +92523,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -92390,10 +92562,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -92427,10 +92601,12 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             },
             "node": {
               "kind": "value",
+              "optional": true,
               "type": "table"
             }
           },
@@ -92471,7 +92647,7 @@
       "version": "0.1.0"
     }
   ],
-  "schemaRevision": 5,
+  "schemaRevision": 6,
   "schemaVersion": 1,
   "scriptGlobals": [
     {
