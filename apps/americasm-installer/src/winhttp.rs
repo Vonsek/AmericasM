@@ -128,6 +128,16 @@ pub fn validate_allowed_https_url(
             "refusing disallowed download host '{host}'"
         )));
     }
+    // Update downloads (GitHub) only ever use the default port; media and masterlist hosts may not.
+    let is_github = GITHUB_API_ALLOWED_HOSTS
+        .iter()
+        .chain(GITHUB_ASSET_ALLOWED_HOSTS)
+        .any(|h| host.eq_ignore_ascii_case(h));
+    if is_github && port != 443 {
+        return Err(InstallerError::Manifest(format!(
+            "refusing non-default HTTPS port {port} on '{host}'"
+        )));
+    }
     Ok(ParsedHttpsUrl {
         host,
         port,
@@ -649,4 +659,19 @@ pub fn https_post_json(
     Err(InstallerError::Manifest(
         "native WinHTTP HTTPS POST requires Windows".to_owned(),
     ))
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+
+    #[test]
+    fn github_hosts_must_use_the_default_port_but_other_allowlisted_hosts_may_not() {
+        let gh = ["api.github.com"];
+        assert!(validate_allowed_https_url("https://api.github.com/x", &gh).is_ok());
+        assert!(validate_allowed_https_url("https://api.github.com:443/x", &gh).is_ok());
+        assert!(validate_allowed_https_url("https://api.github.com:8080/x", &gh).is_err());
+        let media = ["media.example"];
+        assert!(validate_allowed_https_url("https://media.example:8443/x.png", &media).is_ok());
+    }
 }

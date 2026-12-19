@@ -2636,8 +2636,24 @@ fn server_listing_json_accepts_control_char_and_unicode_escapes() {
         r#"\udc00"#,
     ] {
         let json = format!(r#"[{{"name":"{bad}"}}]"#);
-        assert!(parse_server_listings_json(&json).is_err(), "{bad}");
+        // A bad entry is skipped, it no longer fails the whole list.
+        assert!(parse_server_listings_json(&json).unwrap().is_empty(), "{bad}");
     }
+}
+
+#[test]
+fn server_listings_skip_bad_entries_and_truncate_at_4096() {
+    let good = r#"{"name":"ok","endpoint":"a.example:30120","profile":"high","players":1,"max_players":8}"#;
+    let list = format!(
+        r#"[{{"name":"neg","players":-1}},{good},{{"name":"frac","players":12.5}},{{"name":"big","players":70000}},{{"name":"p","profile":"nope"}},{{"name":"esc\q"}},{good}]"#
+    );
+    let l = parse_server_listings_json(&list).unwrap();
+    assert_eq!(l.len(), 2);
+    assert!(l.iter().all(|x| x.name == "ok"));
+    // Truncated JSON is still a structural error.
+    assert!(parse_server_listings_json(r#"[{"name":"a"},{"name":"b""#).is_err());
+    let many = format!("[{}]", vec![good; 5000].join(","));
+    assert_eq!(parse_server_listings_json(&many).unwrap().len(), 4096);
 }
 
 #[test]

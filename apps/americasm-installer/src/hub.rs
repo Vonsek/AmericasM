@@ -411,16 +411,21 @@ pub fn sanitize_direct_connect_addr(raw: &str) -> Result<ConnectTarget, String> 
 /// Detects and collapses an accidental double-paste (adjacent or space/comma-separated identical halves).
 fn deduplicate_double_paste(input: &str) -> String {
     let s = input.trim();
+    // A host name like "dada" is legitimately a repeat; only an address-looking half is a paste.
+    let addr_like = |x: &str| x.contains(':') || x.contains('.');
     if s.len() >= 2 && s.len().is_multiple_of(2) {
         let half = s.len() / 2;
-        if s.is_char_boundary(half) && s[..half].eq_ignore_ascii_case(&s[half..]) {
+        if s.is_char_boundary(half) && s[..half].eq_ignore_ascii_case(&s[half..]) && addr_like(&s[..half]) {
             return s[..half].to_owned();
         }
     }
 
     // Space-separated double-paste: `"127.0.0.1:30120 127.0.0.1:30120"`
     let ws_parts: Vec<&str> = s.split_whitespace().collect();
-    if ws_parts.len() == 2 && ws_parts[0].eq_ignore_ascii_case(ws_parts[1]) {
+    if ws_parts.len() == 2
+        && ws_parts[0].eq_ignore_ascii_case(ws_parts[1])
+        && addr_like(ws_parts[0])
+    {
         return ws_parts[0].to_owned();
     }
 
@@ -428,7 +433,11 @@ fn deduplicate_double_paste(input: &str) -> String {
     if let Some((a, b)) = s.split_once(',') {
         let a_t = a.trim();
         let b_t = b.trim();
-        if !a_t.is_empty() && !b_t.contains(',') && a_t.eq_ignore_ascii_case(b_t) {
+        if !a_t.is_empty()
+            && !b_t.contains(',')
+            && a_t.eq_ignore_ascii_case(b_t)
+            && addr_like(a_t)
+        {
             return a_t.to_owned();
         }
     }
@@ -634,6 +643,21 @@ pub fn make_known_server_meta(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn double_paste_only_collapses_address_like_halves() {
+        assert_eq!(super::deduplicate_double_paste("dada"), "dada");
+        assert_eq!(super::deduplicate_double_paste("dada dada"), "dada dada");
+        assert_eq!(super::deduplicate_double_paste("1.2.3.41.2.3.4"), "1.2.3.4");
+        assert_eq!(
+            super::deduplicate_double_paste("a.example:30120 a.example:30120"),
+            "a.example:30120"
+        );
+        assert_eq!(
+            super::deduplicate_double_paste("a.example,a.example"),
+            "a.example"
+        );
+    }
+
     use super::*;
 
     #[test]

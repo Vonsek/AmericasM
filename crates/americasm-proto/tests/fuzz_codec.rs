@@ -1156,7 +1156,7 @@ fn fuzz_browser_json_and_config_parsers_2000() {
     assert!(SignedHeartbeat::parse_json(overflow_hb).is_err());
 
     let overflow_list = r#"[{"server_id":"cta:00","name":"x","endpoint":"127.0.0.1:30120","profile":"high","players":1,"max_players":99999,"tags":[],"last_seen_unix":1}]"#;
-    assert!(parse_server_listings_json(overflow_list).is_err());
+    assert!(parse_server_listings_json(overflow_list).unwrap().is_empty());
 
     let mut raw = Vec::with_capacity(512);
     for _ in 0..2_000 {

@@ -369,20 +369,44 @@ pub fn anonymise(line: &str, own_names: &[String]) -> String {
     s
 }
 
+/// Case-insensitive replace that matches on the original string. Each original char is folded
+/// with `to_lowercase` on the fly, so offsets are always original char boundaries even when the
+/// fold changes the byte length (`İ`, U+212A Kelvin, U+212B Angstrom).
 fn replace_ci(s: &str, needle: &str, with: &str) -> String {
-    let lower = s.to_lowercase();
-    let n = needle.to_lowercase();
-    if n.is_empty() || lower.len() != s.len() {
+    let n: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if n.is_empty() {
         return s.to_owned();
     }
+    // Byte end of a match starting at `start`, if the folded text there equals the folded needle.
+    let match_end = |start: usize| -> Option<usize> {
+        let mut k = 0;
+        for (off, ch) in s[start..].char_indices() {
+            for f in ch.to_lowercase() {
+                if n.get(k) != Some(&f) {
+                    return None;
+                }
+                k += 1;
+            }
+            if k == n.len() {
+                return Some(start + off + ch.len_utf8());
+            }
+        }
+        None
+    };
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
-    while let Some(pos) = lower[i..].find(&n) {
-        out.push_str(&s[i..i + pos]);
-        out.push_str(with);
-        i += pos + n.len();
+    for (pos, ch) in s.char_indices() {
+        if pos < i {
+            continue;
+        }
+        if let Some(end) = match_end(pos) {
+            out.push_str(with);
+            i = end;
+        } else {
+            out.push(ch);
+            i = pos + ch.len_utf8();
+        }
     }
-    out.push_str(&s[i..]);
     out
 }
 
@@ -1208,6 +1232,11 @@ pub fn run_once(
                 let _ = fs::remove_file(&p);
                 out.sent += 1;
             }
+            Err(e) if is_permanent_rejection(&e) => {
+                // Refused for good: drop this report and carry on with the next.
+                let _ = fs::remove_file(&p);
+                out.error = Some(e);
+            }
             Err(e) => {
                 out.error = Some(e);
                 break;
@@ -1699,6 +1728,16 @@ pub fn send_player_outbox(
     out
 }
 
+/// True when the server answered with a permanent client error (4xx except 408 and 429): the
+/// same report would be refused again, so it must not block the rest of the queue.
+fn is_permanent_rejection(err: &str) -> bool {
+    let Some(rest) = err.split("answered HTTP ").nth(1) else {
+        return false;
+    };
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    matches!(digits.parse::<u16>(), Ok(400..=499)) && !matches!(digits.as_str(), "408" | "429")
+}
+
 /// Sends one report to [`BUG_REPORT_URL`].
 pub fn send_report(json: &str) -> Result<(), String> {
     crate::winhttp::https_post_json(
@@ -1723,6 +1762,45 @@ pub fn newest_mtime(paths: &[PathBuf]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permanent_rejections_are_4xx_except_408_and_429() {
+        assert!(is_permanent_rejection("x.example answered HTTP 400"));
+        assert!(is_permanent_rejection("x.example answered HTTP 413"));
+        assert!(!is_permanent_rejection("x.example answered HTTP 408"));
+        assert!(!is_permanent_rejection("x.example answered HTTP 429"));
+        assert!(!is_permanent_rejection("x.example answered HTTP 503"));
+        assert!(!is_permanent_rejection("couldn't connect to x.example"));
+    }
+
+    #[test]
+    fn permanent_rejection_drops_report_and_continues_queue() {
+        let d = tmp("perm");
+        let app = d.join("app");
+        let log = d.join("americasm.log");
+        fs::write(&log, "[2026-12-17T12:00:01.000Z] [v3.5.0 proto=7] [script] [shop] ERROR: boom\n").unwrap();
+        let mut s = BugReportSettings::default();
+        s.set_consent(true, "2026-12-17T11:00:00.000Z", 0);
+        s.save(&app).unwrap();
+        let r = run_once(&app, std::slice::from_ref(&log), &[], &|_| {
+            Err("x.example answered HTTP 400".into())
+        });
+        assert_eq!((r.sent, r.still_queued), (0, 0));
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn replace_ci_is_char_boundary_safe_when_lowercase_changes_length() {
+        assert_eq!(replace_ci("C:\\Users\\Alice\\x ALICE", "alice", "<user>"), "C:\\Users\\<user>\\x <user>");
+        // U+0130 lowercases to two chars and is longer in bytes after folding.
+        assert_eq!(replace_ci("path \u{130}stvan end", "\u{130}stvan", "<user>"), "path <user> end");
+        assert_eq!(replace_ci("\u{130} alice", "alice", "<user>"), "\u{130} <user>");
+        // Kelvin sign and Angstrom sign fold to ASCII k and a-ring.
+        assert_eq!(replace_ci("\u{212A}im home", "kim", "<user>"), "<user> home");
+        assert_eq!(replace_ci("x \u{212B}ke y", "\u{e5}ke", "<user>"), "x <user> y");
+        assert_eq!(replace_ci("nothing here", "", "<user>"), "nothing here");
+        assert_eq!(replace_ci("aaa", "aa", "X"), "Xa");
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("am-bugrep-{name}-{}", new_report_id()));

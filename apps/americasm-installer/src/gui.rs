@@ -4486,6 +4486,37 @@ fn run_quick_play_launch_splash(
     run_splash_window(Some(target_dir), None, connect_target, true, pending_watch)
 }
 
+const ALREADY_RUNNING_MESSAGE: &str =
+    "AmericasM is already running. Close it first, then try again.";
+
+/// Named mutex serialising launches; `was_taken` means another launcher already holds it.
+struct LaunchMutexGuard {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    was_taken: bool,
+}
+
+impl LaunchMutexGuard {
+    fn acquire() -> Option<Self> {
+        use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        let name = to_wide("Local\\AmericasMLaunchSplashMutex");
+        let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return None;
+        }
+        let was_taken = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        Some(Self { handle, was_taken })
+    }
+}
+
+impl Drop for LaunchMutexGuard {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
 fn run_splash_window(
     target_override: Option<PathBuf>,
     pubkey_override: Option<String>,
@@ -4499,8 +4530,23 @@ fn run_splash_window(
     let class = to_wide("AmericasMLaunchSplashWnd");
     let open =
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW(class.as_ptr(), null()) };
-    if !open.is_null() && !pending_watch.as_ref().is_some_and(|pw| pw.game.is_some()) {
-        bring_to_front(open);
+    let resuming_game = pending_watch.as_ref().is_some_and(|pw| pw.game.is_some());
+    // The window may not exist yet when two launches race: a named mutex closes that gap. It is
+    // held until the splash returns.
+    let launch_guard = if resuming_game {
+        None
+    } else {
+        LaunchMutexGuard::acquire()
+    };
+    let already_running = !open.is_null() || launch_guard.as_ref().is_some_and(|g| g.was_taken);
+    if already_running && !resuming_game {
+        if !open.is_null() {
+            bring_to_front(open);
+        }
+        if connect_target.is_some() {
+            // The running launcher keeps its own target; say so instead of dropping the link silently.
+            show_info_box("AmericasM", ALREADY_RUNNING_MESSAGE);
+        }
         return Ok(());
     }
     // No game folder to start: Setup finds the game or installs AmericasM, instead of a launcher

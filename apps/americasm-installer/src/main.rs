@@ -325,7 +325,12 @@ fn main() -> Result<()> {
     // Started from a terminal or a script (output goes somewhere), not from Explorer or Settings.
     #[cfg(windows)]
     let has_console = {
-        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        // `args()` panics on non-Unicode arguments; refuse them with a plain error instead.
+        let raw_args: Vec<String> = std::env::args_os()
+            .skip(1)
+            .map(|a| a.into_string())
+            .collect::<Result<_, _>>()
+            .map_err(|_| anyhow::anyhow!("invalid launch arguments"))?;
         is_explicit_cli_invocation(&raw_args) && gui::attach_parent_console_if_needed()
     };
 
@@ -422,7 +427,11 @@ fn main() -> Result<()> {
     if let Some(uri) = cli.connect_uri.as_deref()
         && cli.command.is_none()
     {
-        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        let raw_args: Vec<String> = std::env::args_os()
+            .skip(1)
+            .map(|a| a.into_string())
+            .collect::<Result<_, _>>()
+            .map_err(|_| anyhow::anyhow!("invalid launch arguments"))?;
         americasm_installer::deeplink::protocol_handler_args_are_exact(&raw_args)
             .map_err(|e| anyhow::anyhow!("invalid americasm:// protocol launch: {e}"))?;
         let connect_target = parse_americasm_deep_link(uri)

@@ -253,7 +253,15 @@ pub fn fetch_masterlist_servers_cached(
 }
 
 fn parse_listings(body: &str) -> Result<Vec<ServerListing>, BrowserError> {
-    parse_server_listings_json(body).map_err(|e| BrowserError::MalformedResponse(e.to_owned()))
+    let servers = parse_server_listings_json(body)
+        .map_err(|e| BrowserError::MalformedResponse(e.to_owned()))?;
+    // Every entry bad: an error, so the last-good cache is not overwritten by an empty list.
+    if servers.is_empty() && !body.chars().filter(|c| !c.is_whitespace()).eq("[]".chars()) {
+        return Err(BrowserError::MalformedResponse(
+            "directory answer holds no valid listings".to_owned(),
+        ));
+    }
+    Ok(servers)
 }
 
 type Validators = (Option<String>, Option<String>);
@@ -467,6 +475,12 @@ fn fetch_http_body(
                 .then(|| v.trim().to_owned())
         })
     };
+    // This reader does not decode transfer framing; a chunked body would corrupt the JSON.
+    if hdr("transfer-encoding").is_some() {
+        return Err(BrowserError::MalformedResponse(
+            "unsupported Transfer-Encoding in masterlist response".to_owned(),
+        ));
+    }
     let body = String::from_utf8(raw[split + 4..].to_vec())
         .map_err(|_| BrowserError::MalformedResponse("non-UTF8 JSON body".to_owned()))?;
     Ok(Fetched::Body {
@@ -768,6 +782,50 @@ mod tests {
             reqs
         });
         (url, handle)
+    }
+
+    #[test]
+    fn chunked_plain_http_response_is_rejected_and_cache_is_used() {
+        let cache = std::env::temp_dir().join(format!("am_te_ml_cache_{}", std::process::id()));
+        let _ = std::fs::remove_file(&cache);
+        let sample = vec![ServerListing {
+            server_id: "srv-a".into(),
+            name: "Alpha".into(),
+            endpoint: "198.51.100.10:30120".into(),
+            profile: ServerProfile::High,
+            players: 1,
+            max_players: 8,
+            last_seen_unix: 1_750_000_000,
+            ..ServerListing::default()
+        }];
+        let body = encode_server_listings_json(&sample);
+        let ok = format!("HTTP/1.0 200 OK\r\n\r\n{body}");
+        let chunked = format!(
+            "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+            body.len()
+        );
+        let bad = "[{\"name\":\"x\",\"players\":-1}]";
+        let bad_resp = format!("HTTP/1.0 200 OK\r\n\r\n{bad}");
+        let (url, h) = serve_once(vec![ok, chunked.clone(), bad_resp]);
+        let r1 = fetch_masterlist_servers_cached(&url, Duration::from_secs(2), &cache).unwrap();
+        assert!(!r1.stale);
+        // Chunked answer: the cached path falls back to the last-good Alpha row, marked stale.
+        let r2 = fetch_masterlist_servers_cached(&url, Duration::from_secs(2), &cache).unwrap();
+        assert!(r2.stale);
+        assert_eq!(r2.servers[0].name, "Alpha");
+        // An answer whose entries are all bad must not replace the last-good cache either.
+        let r3 = fetch_masterlist_servers_cached(&url, Duration::from_secs(2), &cache).unwrap();
+        assert!(r3.stale);
+        assert_eq!(r3.servers[0].name, "Alpha");
+        let _ = h.join();
+        // The plain fetch reports a clean error.
+        let (url2, h2) = serve_once(vec![chunked]);
+        assert!(matches!(
+            fetch_masterlist_servers(&url2, Duration::from_secs(2)),
+            Err(BrowserError::MalformedResponse(_))
+        ));
+        let _ = h2.join();
+        let _ = std::fs::remove_file(&cache);
     }
 
     #[test]
