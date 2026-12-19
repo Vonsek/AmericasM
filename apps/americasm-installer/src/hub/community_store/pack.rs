@@ -117,6 +117,9 @@ fn build_pack(
         prefix.trim_end_matches('/')
     };
     let name = name.unwrap_or_else(|| {
+        if let Some((current, _)) = installed {
+            return current.to_owned();
+        }
         fallback
             .rsplit('/')
             .next()
@@ -376,6 +379,14 @@ mod tests {
 
     fn tree(files: Vec<Value>) -> Value {
         json!({"truncated":false,"sha":OLD,"tree":files})
+    }
+
+    #[test]
+    fn fxmanifest_update_preserves_the_panel_install_name() {
+        let files = tree(vec![blob("sub/fxmanifest.lua", 0)]);
+        let pack = fixture(files.clone(), Some(("renamed", OLD))).unwrap();
+        assert!(pack.starts_with(b"AMPACK1\nname renamed\noverwrite 1\n"));
+        assert!(fixture(files, Some(("unsafe\nname", OLD))).is_err());
     }
 
     #[test]
