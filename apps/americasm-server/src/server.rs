@@ -17985,6 +17985,8 @@ impl Server {
             if first_this_life {
                 self.dispatch_baseevents_death(pid, None, 0, pos);
             }
+            // The hooks' writes (`player:downed`) land before the built-in respawn looks at them.
+            self.flush_script_outputs(now);
         }
         if self.sp_switches.server_controls_respawn && !self.script_owns_respawn(pid) {
             self.trigger_server_respawn(pid, now);
@@ -24801,6 +24803,28 @@ end)
         );
         server.flush_script_outputs(now);
         assert_eq!(life_flag(&server, pid, "player:downed"), Some(BagValue::Bool(true)));
+    }
+
+    #[test]
+    fn a_script_death_stays_downed_when_the_server_controls_respawn() {
+        let mut server = life_cycle_server(&[]);
+        server.sp_switches.server_controls_respawn = true;
+        let (pid, _client) = review_connect(&mut server);
+        let now = Instant::now();
+        server.process_server_world_ops(
+            vec![ServerWorldOp::SetPlayerHealth {
+                target_id: pid,
+                health: 0.0,
+            }],
+            now,
+        );
+        server.flush_script_outputs(now);
+        server.flush_script_outputs(now);
+        assert_eq!(life_flag(&server, pid, "player:downed"), Some(BagValue::Bool(true)));
+        assert!(
+            server.lag_comp.is_dead(pid),
+            "the built-in respawn took a death americasm-death-respawn owns"
+        );
     }
 
     #[test]
