@@ -468,7 +468,7 @@ const SAFE_HASH_KEYS: [&str; 9] = [
 ];
 
 /// Non-PII VM/crash attribution keys whose offsets/codes/classifications must survive redaction.
-const SAFE_DIAG_KEYS: [&str; 19] = [
+const SAFE_DIAG_KEYS: [&str; 24] = [
     "rva",
     "ip_rva",
     "pc_rva",
@@ -480,6 +480,11 @@ const SAFE_DIAG_KEYS: [&str; 19] = [
     "case",
     "exception",
     "exception_code",
+    "exception_rva",
+    "last_script_prog",
+    "script_tid",
+    "vm_active",
+    "session_id",
     "fault_class",
     "fault_offset_class",
     "fault_offset",
@@ -491,7 +496,7 @@ const SAFE_DIAG_KEYS: [&str; 19] = [
 ];
 
 /// Register/pointer keys whose `0x...` values above 64 KiB are raw ASLR/heap/stack pointers.
-const POINTER_KEYS: [&str; 24] = [
+const POINTER_KEYS: [&str; 25] = [
     "rax",
     "rbx",
     "rcx",
@@ -516,10 +521,108 @@ const POINTER_KEYS: [&str; 24] = [
     "heap_ptr",
     "stack_ptr",
     "ret_addr",
+    "previous",
 ];
 
 fn is_key_in(key: &str, list: &[&str]) -> bool {
     list.iter().any(|k| key.eq_ignore_ascii_case(k))
+}
+
+fn is_hex_str(s: &str, min_len: usize, max_len: usize) -> bool {
+    let len = s.len();
+    len >= min_len && len <= max_len && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_safe_hash_value(key: &str, val: &str) -> bool {
+    let v = val.trim_end_matches([',', ';', ')', ']']);
+    if v.is_empty() || v.contains('@') {
+        return false;
+    }
+    if key.eq_ignore_ascii_case("title_build") {
+        return v.len() <= 32
+            && v.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            && v.bytes().any(|b| b.is_ascii_hexdigit());
+    }
+    let hex = v
+        .strip_prefix("0x")
+        .or_else(|| v.strip_prefix("0X"))
+        .unwrap_or(v);
+    is_hex_str(hex, 1, 128)
+}
+
+fn is_safe_diag_value(key: &str, val: &str) -> bool {
+    let v = val.trim_end_matches([',', ';', ')', ']']);
+    if v.is_empty() || v.contains('@') {
+        return false;
+    }
+    if is_key_in(key, &["last_native", "native", "native_hash"]) {
+        let Some(hex) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) else {
+            return false;
+        };
+        return is_hex_str(hex, 1, 16);
+    }
+    if is_key_in(
+        key,
+        &[
+            "rva",
+            "ip_rva",
+            "pc_rva",
+            "ret_rva",
+            "offset",
+            "exception",
+            "exception_code",
+            "fault_offset",
+            "exception_rva",
+            "last_script_prog",
+        ],
+    ) {
+        if key.eq_ignore_ascii_case("exception_rva") && v == "outside-title" {
+            return true;
+        }
+        if let Some(hex) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+            return is_hex_str(hex, 1, 8);
+        }
+        return key.eq_ignore_ascii_case("offset")
+            && v.len() <= 10
+            && v.bytes().all(|b| b.is_ascii_digit());
+    }
+    if is_key_in(
+        key,
+        &[
+            "vm_case",
+            "vm_op",
+            "vm_opcode",
+            "case",
+            "script_tid",
+            "vm_active",
+        ],
+    ) {
+        if let Some(hex) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+            return is_hex_str(hex, 1, 8);
+        }
+        return v.len() <= 10 && v.bytes().all(|b| b.is_ascii_digit());
+    }
+    if key.eq_ignore_ascii_case("session_id") {
+        return v.len() <= 32
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    }
+    if key.eq_ignore_ascii_case("fault_class") || key.eq_ignore_ascii_case("fault_offset_class") {
+        return v.len() <= 40
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    }
+    if key.eq_ignore_ascii_case("asi") {
+        return v.len() <= 48
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    }
+    if key.eq_ignore_ascii_case("version") {
+        return v.len() <= 40
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'));
+    }
+    false
 }
 
 fn parse_hex_literal(s: &str) -> Option<(u64, usize)> {
@@ -540,7 +643,7 @@ fn parse_hex_literal(s: &str) -> Option<(u64, usize)> {
 fn redact_pointer_value(val: &str, force_check: bool) -> Option<String> {
     let (n, end) = parse_hex_literal(val)?;
     let hex_len = end.saturating_sub(2);
-    let looks_like_x64_va = val[2..].starts_with("0000") && (12..=16).contains(&hex_len);
+    let looks_like_x64_va = hex_len >= 9;
     if n > 0xFFFF && (force_check || looks_like_x64_va) {
         Some(format!("[PTR]{}", &val[end..]))
     } else {
@@ -580,7 +683,10 @@ fn redact_word(word: &str) -> String {
         if key.eq_ignore_ascii_case("vm_ctx") || key.eq_ignore_ascii_case("vm_context") {
             return format!("{k}={}", redact_structured_diag(v));
         }
-        if is_key_in(key, &SAFE_HASH_KEYS) || is_key_in(key, &SAFE_DIAG_KEYS) {
+        if is_key_in(key, &SAFE_HASH_KEYS) && is_safe_hash_value(key, v) {
+            return word.to_owned();
+        }
+        if is_key_in(key, &SAFE_DIAG_KEYS) && is_safe_diag_value(key, v) {
             return word.to_owned();
         }
         if is_key_in(key, &POINTER_KEYS) || k.is_empty() {
@@ -596,10 +702,19 @@ fn redact_word(word: &str) -> String {
         }
         return format!("{k}={}", redact_word(v));
     }
-    if let Some((k, _)) = word.split_once(':') {
+    if let Some((k, v)) = word.split_once(':') {
         let key = k.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-        if is_key_in(key, &SAFE_HASH_KEYS) || is_key_in(key, &SAFE_DIAG_KEYS) {
-            return word.to_owned();
+        if is_key_in(key, &SAFE_HASH_KEYS) {
+            if is_safe_hash_value(key, v) {
+                return word.to_owned();
+            }
+            return format!("{k}:{}", redact_word(v));
+        }
+        if is_key_in(key, &SAFE_DIAG_KEYS) {
+            if is_safe_diag_value(key, v) {
+                return word.to_owned();
+            }
+            return format!("{k}:{}", redact_word(v));
         }
     }
     let core = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '@' && c != '.');
@@ -614,10 +729,13 @@ fn redact_word(word: &str) -> String {
     if is_email {
         return word.replace(core, "[EMAIL]");
     }
-    if let Some(redacted) = redact_pointer_value(word, false) {
-        return redacted;
+    let trimmed = word.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'));
+    if let Some(redacted) = redact_pointer_value(trimmed, false) {
+        return word.replacen(trimmed, &redacted, 1);
     }
-    if parse_hex_literal(word).is_some() {
+    if let Some((_n, end)) = parse_hex_literal(trimmed)
+        && end.saturating_sub(2) <= 8
+    {
         return word.to_owned();
     }
     let hex_run = longest_run(word, |c| c.is_ascii_hexdigit());
@@ -3078,21 +3196,25 @@ mod tests {
 
     #[test]
     fn redactor_preserves_safe_vm_rva_and_hash_fields_while_redacting_pii_and_raw_pointers() {
-        let own = vec!["LucasPC".to_owned(), "lucas".to_owned()];
-        let line = concat!(
-            r"[americasm-veh] UNHANDLED process terminating exception=0xc0000005 (ACCESS_VIOLATION) ",
-            r"sha=abc12345 rip=0x00007ff603de5770 (title+0x03de5770) rsp=0x000000fe3c1ff840 ",
-            r"fault_addr=0x0000000000000018 fault_class=low_offset fault_offset_class=null_page ",
-            r"title_base=0x00007ff600000000 title_build=675b2000-9a3000 ",
-            r"RAX=0x0000024a8f103c40 RBX=0x000000000000003e R8 =0x000000fe3c1ff840 ",
-            r"ret [rsp+0x0040] 0x00007ff6006fa435 (title+0x006fa435) ",
-            r"vm_ctx=case=62,script_prog_hash=a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90,rva=0x03de5770 ",
-            r"script_prog_hash=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef ",
-            r"last_native=0x61e3f9c208a4f29d ",
-            r"C:\Users\Lucas\AppData token=secret_tok endpoint=203.0.113.42:30120 name=Bob ",
-            r"key=7f3a9c2e7f3a9c2e7f3a9c2e7f3a9c2e7f3a",
+        let own = vec!["PlayerPC".to_owned(), "player".to_owned()];
+        let profile_path = ["C:", "Users", "Player", "AppData"].join("\\");
+        let line = format!(
+            concat!(
+                r"[americasm-veh] UNHANDLED process terminating exception=0xc0000005 (ACCESS_VIOLATION) ",
+                r"sha=abc12345 rip=0x00007ff603de5770 (title+0x03de5770) rsp=0x000000fe3c1ff840 ",
+                r"fault_addr=0x0000000000000018 fault_class=low_offset fault_offset_class=null_page ",
+                r"title_base=0x00007ff600000000 title_build=675b2000-9a3000 ",
+                r"RAX=0x0000024a8f103c40 RBX=0x000000000000003e R8 =0x000000fe3c1ff840 ",
+                r"ret [rsp+0x0040] 0x00007ff6006fa435 (title+0x006fa435) ",
+                r"vm_ctx=case=62,script_prog_hash=a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90,rva=0x03de5770 ",
+                r"script_prog_hash=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef ",
+                r"last_native=0x61e3f9c208a4f29d ",
+                r"{} token=secret_tok endpoint=203.0.113.42:30120 name=Bob ",
+                r"key=7f3a9c2e7f3a9c2e7f3a9c2e7f3a9c2e7f3a",
+            ),
+            profile_path
         );
-        let out = anonymise(line, &own);
+        let out = anonymise(&line, &own);
         for safe in [
             "exception=0xc0000005",
             "(title+0x03de5770)",
@@ -3111,7 +3233,7 @@ mod tests {
             assert!(out.contains(safe), "missing safe field `{safe}` in: {out}");
         }
         for sensitive in [
-            "Lucas",
+            "Player",
             "secret_tok",
             "203.0.113.42",
             "Bob",
@@ -3126,6 +3248,50 @@ mod tests {
                 !out.contains(sensitive),
                 "leaked sensitive/raw-ptr `{sensitive}` in: {out}"
             );
+        }
+    }
+
+    #[test]
+    fn redactor_blocks_allowlist_value_spoofing_and_unpadded_x64_pointers() {
+        let own = vec!["PlayerPC".to_owned(), "player".to_owned()];
+        let line = concat!(
+            "previous=0x7ff612345678 ",
+            "(0x00007ff603de5770) ",
+            "0xfffff80012345678 ",
+            "case=alice@example.com ",
+            "offset=0x0000024a8f103c40 ",
+            "native:76561198012345678 ",
+            "vm_ctx: session_id=s1a2b-1934f-1 script_prog_hash=0x5b5eeffe script_tid=19 vm_active=1 ",
+            "last_script_prog=0x5b5eeffe exception_rva=0x03de5770 fault_class=null-page fault_offset=0x003e ",
+            "reg_classes: RAX=null-page(0x003e) RCX=title+0x03de2550 RDX=non-canonical RSI=low-offset(0x00020010) RDI=stack(+0x0048)"
+        );
+        let out = anonymise(line, &own);
+        for leaked in [
+            "0x7ff612345678",
+            "0x00007ff603de5770",
+            "0xfffff80012345678",
+            "alice@example.com",
+            "0x0000024a8f103c40",
+            "76561198012345678",
+        ] {
+            assert!(!out.contains(leaked), "leaked `{leaked}` in: {out}");
+        }
+        for safe in [
+            "session_id=s1a2b-1934f-1",
+            "script_prog_hash=0x5b5eeffe",
+            "script_tid=19",
+            "vm_active=1",
+            "last_script_prog=0x5b5eeffe",
+            "exception_rva=0x03de5770",
+            "fault_class=null-page",
+            "fault_offset=0x003e",
+            "RAX=null-page(0x003e)",
+            "RCX=title+0x03de2550",
+            "RDX=non-canonical",
+            "RSI=low-offset(0x00020010)",
+            "RDI=stack(+0x0048)",
+        ] {
+            assert!(out.contains(safe), "missing safe field `{safe}` in: {out}");
         }
     }
 
