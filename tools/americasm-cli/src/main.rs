@@ -796,6 +796,28 @@ fn dispatch(cli: Cli) -> ExitCode {
                         }
                     }
                 }
+                let counts: Vec<String> = report
+                    .category_counts()
+                    .iter()
+                    .map(|(category, n)| format!("{category} {n}"))
+                    .collect();
+                if !counts.is_empty() {
+                    println!("  Categories: {}", counts.join(", "));
+                }
+                if let Some(is_map) = report.is_map {
+                    println!(
+                        "  this_is_a_map: {}, data_file entries: {}",
+                        if is_map { "yes" } else { "no" },
+                        report.data_files.len()
+                    );
+                }
+                for d in &report.diagnostics {
+                    let tag = match d.severity {
+                        americasm_cli::asset_check::DiagnosticSeverity::Warn => "WARN",
+                        americasm_cli::asset_check::DiagnosticSeverity::Error => "ERROR",
+                    };
+                    eprintln!("  [{tag}] {}: {}", d.path, d.message);
+                }
                 if report.all_passed() {
                     ExitCode::SUCCESS
                 } else {
