@@ -95,6 +95,13 @@ const ALIASES: &[(&str, &[&str])] = &[(
     ],
 )];
 
+pub(super) fn aliases_for(name: &str) -> &'static [&'static str] {
+    ALIASES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or(&[][..], |(_, a)| *a)
+}
+
 /// Every alias of every function.
 pub fn aliases_of_all() -> Vec<&'static str> {
     ALIASES.iter().flat_map(|(_, a)| a.iter().copied()).collect()
@@ -164,7 +171,7 @@ pub fn render_json(
                 "returns": e.returns,
                 "returnValues": return_values(e.name, e.returns),
                 "example": e.example,
-                "aliases": ALIASES.iter().find(|(n, _)| *n == e.name).map_or(&[][..], |(_, a)| *a),
+                "aliases": aliases_for(e.name),
                 "overloads": shapes::OVERLOADS.iter().find(|(n, _)| *n == e.name).map_or_else(Vec::new, |(_, list)| {
                     list.iter().map(|o| json!({
                         "description": o.description,

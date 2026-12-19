@@ -7,6 +7,8 @@
 //! functions and the members of `lib` and `MySQL` come from the type files in `src/ts/`, so a
 //! new one shows up by itself. Tests check the lists against the Lua sources.
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 
 use americasm_scripting::ApiDocEntry;
@@ -276,18 +278,8 @@ fn interface_members(text: &str, interface: &str) -> Vec<Value> {
 // ---- compat functions ----
 
 /// Functions and values that `americasm-compat-fivem` adds on `side`, from the type file of that
-/// side: those the API table and the named natives do not list already.
-fn compat_functions(
-    side: &str,
-    text: &str,
-    entries: &[ApiDocEntry],
-    natives: &[NamedNative],
-) -> Vec<Value> {
-    let known = |name: &str| {
-        entries.iter().any(|e| e.name == name)
-            || natives.iter().any(|n| n.name == name)
-            || crate::json_api::aliases_of_all().contains(&name)
-    };
+/// side: those the API table and named natives do not already cover on that side.
+fn compat_functions(side: &str, text: &str, known: &HashSet<&str>) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     for s in statements(text) {
         let Some(rest) = s.text.strip_prefix("declare ") else {
@@ -307,7 +299,7 @@ fn compat_functions(
             .chars()
             .take_while(|c| c.is_alphanumeric() || *c == '_')
             .collect();
-        if name.is_empty() || known(&name) {
+        if name.is_empty() || known.contains(name.as_str()) {
             continue;
         }
         let sig = squash(rest);
@@ -337,17 +329,31 @@ fn compat_functions(
 
 /// What `americasm-compat-fivem` adds, by side.
 pub fn compat(entries: &[ApiDocEntry], natives: &[NamedNative]) -> Value {
+    let names_on = |side: &str| {
+        entries
+            .iter()
+            .filter(|e| e.side == side || e.side == "shared")
+            .flat_map(|e| {
+                std::iter::once(e.name).chain(crate::json_api::aliases_for(e.name).iter().copied())
+            })
+            .collect::<HashSet<_>>()
+    };
+    let server = names_on("server");
+    let mut client = names_on("client");
+    client.extend(natives.iter().map(|n| n.name.as_str()));
+    // A shared helper is redundant only when both sides already provide it.
+    let shared = client.intersection(&server).copied().collect();
     let mut functions = Vec::new();
-    for (side, text) in [
-        ("shared", SHARED_COMPAT),
-        ("server", SERVER_COMPAT),
-        ("client", CLIENT_COMPAT),
+    for (side, text, known) in [
+        ("shared", SHARED_COMPAT, &shared),
+        ("server", SERVER_COMPAT, &server),
+        ("client", CLIENT_COMPAT, &client),
     ] {
-        functions.extend(compat_functions(side, text, entries, natives));
+        functions.extend(compat_functions(side, text, known));
     }
     json!({
         "resource": COMPAT_RESOURCE,
-        "summary": "Functions and values a resource gets from americasm-compat-fivem, which the engine's own function list and the named natives do not already contain. `shared` ones exist on both sides.",
+        "summary": "Functions and values a resource gets from americasm-compat-fivem that the engine's function list and named natives do not already cover on that side. Named natives are client-only. `shared` helpers are omitted only when both sides already cover them.",
         "requires": {
             "dependency": COMPAT_RESOURCE,
             "imports": {
@@ -931,7 +937,41 @@ mod tests {
         );
         assert_eq!(find("msgpack")["kind"], "value");
         assert_eq!(find("LocalPlayer")["side"], "client");
-        // Functions the API table lists are not repeated.
+        // Client natives must not hide the server signature or a shared helper.
+        assert_eq!(find("GetHashKey")["side"], "shared");
+        assert_eq!(find("GetPlayerPed")["side"], "server");
+        let player = &find("GetPlayerPed")["overloads"][0]["params"][0];
+        assert_eq!(player["type"], "number | string");
+        let client_has = |name: &str| {
+            list.iter()
+                .any(|f| f["name"] == name && f["side"] == "client")
+        };
+        assert!(!client_has("GetPlayerPed"));
+        assert!(!client_has("AddTextComponentSubstringPlayerName"));
+    }
+
+    #[test]
+    fn compat_checks_builtin_coverage_per_side() {
+        let entry = |name, side| ApiDocEntry {
+            name,
+            side,
+            ..BUILTIN_API_DOCS[0]
+        };
+        let entries = [
+            entry("GetPlayerPed", "server"),
+            entry("GetEntityCoords", "shared"),
+            entry("GetHashKey", "client"),
+            entry("GetHashKey", "server"),
+        ];
+        let c = compat(&entries, &[]);
+        let list = c["functions"].as_array().unwrap();
+        let has_ped = |side: &str| {
+            list.iter()
+                .any(|f| f["name"] == "GetPlayerPed" && f["side"] == side)
+        };
+        assert!(has_ped("client"));
+        assert!(!has_ped("server"));
+        assert!(list.iter().all(|f| f["name"] != "GetEntityCoords"));
         assert!(list.iter().all(|f| f["name"] != "GetHashKey"));
     }
 
