@@ -101,9 +101,17 @@ pub fn file_extension(name: &str) -> Option<String> {
     Some(ext.to_ascii_lowercase())
 }
 
-/// `true` when `name` has a RAGE9 streamable extension.
+/// `true` when `name` has a RAGE9 streamable extension (loose streamer resource or `.ttpf` pool).
 pub fn is_engine_stream_file(name: &str) -> bool {
     file_extension(name).is_some_and(|e| ENGINE_STREAM_EXTENSIONS.contains(&e.as_str()))
+}
+
+/// `true` when RAGE9's loose file registrar (`str_register_individual_file`) accepts `name`.
+///
+/// `.ttpf` texture pool files are staged into `<data-mp>/stream-cache/<resource>/` alongside loose
+/// resources, but RAGE9's loose registrar rejects `.ttpf` as an unknown extension.
+pub fn is_loose_registrar_file(name: &str) -> bool {
+    !matches!(file_extension(name).as_deref(), Some("ttpf")) && is_engine_stream_file(name)
 }
 
 /// `true` when `name` is a GTA V resource format.
@@ -350,6 +358,7 @@ pub struct RegisterReport {
     pub mounted_now: bool,
     pub registered: Vec<(String, u32)>,
     pub already_registered: usize,
+    pub staged_only: Vec<String>,
     pub failed: Vec<(String, String)>,
 }
 
@@ -357,12 +366,13 @@ impl RegisterReport {
     /// One-line summary for the diagnostics log.
     pub fn summary(&self) -> String {
         format!(
-            "resource={} prefix={} mounted_now={} registered={} reused={} failed={}",
+            "resource={} prefix={} mounted_now={} registered={} reused={} staged_only={} failed={}",
             self.resource,
             self.prefix,
             self.mounted_now,
             self.registered.len(),
             self.already_registered,
+            self.staged_only.len(),
             self.failed.len()
         )
     }
@@ -448,6 +458,10 @@ impl EngineStreamState {
         let mut ordered = files.to_vec();
         sort_registration_order(&mut ordered);
         for name in ordered {
+            if !is_loose_registrar_file(&name) {
+                report.staged_only.push(name);
+                continue;
+            }
             let full = format!("{prefix}{name}");
             if self.has_registered(&full) {
                 report.already_registered += 1;
@@ -1614,10 +1628,10 @@ mod tests {
             Ok(seen.len() as u32)
         });
         assert!(report.failed.is_empty());
+        assert_eq!(report.staged_only, vec!["f_pool.ttpf"]);
         assert_eq!(
             seen,
             vec![
-                "amres_my_interior:/f_pool.ttpf",
                 "amres_my_interior:/e_tex.ztd",
                 "amres_my_interior:/d_col.zbn",
                 "amres_my_interior:/c_mesh.zdr",
