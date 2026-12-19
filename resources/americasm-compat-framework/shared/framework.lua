@@ -869,6 +869,7 @@ if not IS_SERVER then
             submit = submit,
             cancel = cancel,
             change = change,
+            closeCb = close,
             close = function()
                 ESX.UI.Menu.Close(menuType, namespace, name)
             end,
@@ -949,6 +950,9 @@ if not IS_SERVER then
             local registered = ESX.UI.Menu.RegisteredTypes[m.type]
             if registered and registered.close then
                 registered.close(m.namespace, m.name)
+            end
+            if type(m.closeCb) == "function" then
+                m.closeCb(m)
             end
         end
     end
