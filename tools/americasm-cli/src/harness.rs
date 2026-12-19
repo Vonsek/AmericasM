@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use americasm_proto::{EventTarget, PlayerId};
 use americasm_resources::{
     ConflictDetectorConfig, ConflictReport, ResourceBundle, ResourceManifest,
-    detect_conflicts_in_dirs, resolve_start_order,
+    detect_startup_conflicts_in_dirs, resolve_start_order,
 };
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::LuaSandboxConfig;
@@ -682,7 +682,7 @@ pub fn run_resource_tests_profiled(
         .filter_map(|name| pool.get(name).map(|b| b.root_dir.clone()))
         .collect();
     let pool_dirs: Vec<PathBuf> = pool.values().map(|b| b.root_dir.clone()).collect();
-    let conflict_report = detect_conflicts_in_dirs(
+    let conflict_report = detect_startup_conflicts_in_dirs(
         &closure_dirs,
         &ConflictDetectorConfig {
             extra_pool_dirs: pool_dirs,

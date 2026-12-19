@@ -629,6 +629,57 @@ server = ["server.js"]
 }
 
 #[test]
+fn harness_only_registers_commands_from_resources_it_starts() {
+    let root = unique_tmp_dir("inactive_provider");
+    for name in ["active-core", "other-core"] {
+        write_resource(
+            &root,
+            name,
+            &format!(
+                r#"
+[resource]
+api_version = 2
+name = "{name}"
+version = "1.0.0"
+[scripts]
+server = ["server.lua"]
+"#
+            ),
+            &[("server.lua", "RegisterCommand('job', function() end, false)\n")],
+        );
+    }
+
+    let target = root.join("active-core");
+    let report = run_resource_tests(&target, Some(&root)).expect("other-core is not started");
+    assert!(!report.conflict_report.has_conflicts());
+    let full = run_conflicts_check(&target, Some(&root)).expect("explicit collection scan");
+    assert!(full.has_conflicts(), "both providers still conflict when scanned together");
+    fs::remove_dir_all(&root).expect("cleanup");
+}
+
+#[test]
+fn harness_checks_optional_exports_without_starting_the_provider() {
+    let root = unique_tmp_dir("optional_provider");
+    let provider = write_resource(
+        &root,
+        "extras",
+        "[resource]\napi_version=2\nname='extras'\nversion='1.0.0'\n[scripts]\nserver=['server.lua']\n",
+        &[("server.lua", "exports('lookup', function() return 42 end)\nerror('not a dependency')\n")],
+    );
+    let target = write_resource(
+        &root,
+        "consumer",
+        "[resource]\napi_version=2\nname='consumer'\nversion='1.0.0'\n[scripts]\nserver=['server.lua']\n",
+        &[("server.lua", "function optionalLookup() return exports.extras:lookup() end\n")],
+    );
+    run_resource_tests(&target, Some(&root)).expect("optional provider remains discoverable");
+    fs::write(provider.join("server.lua"), "return 42\n").unwrap();
+    let err = run_resource_tests(&target, Some(&root)).expect_err("missing export");
+    assert!(err.contains("AM-CONF-007"), "{err}");
+    fs::remove_dir_all(&root).expect("cleanup");
+}
+
+#[test]
 fn validate_and_harness_fail_on_confirmed_conflicts() {
     let root = unique_tmp_dir("validate_harness_integration");
 

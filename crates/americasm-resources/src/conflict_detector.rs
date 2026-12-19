@@ -483,6 +483,23 @@ pub fn detect_conflicts_in_dirs(
     target_dirs: &[PathBuf],
     config: &ConflictDetectorConfig,
 ) -> Result<ConflictReport, String> {
+    scan_directories(target_dirs, config, false)
+}
+
+/// Check one resolved startup set. Optional providers can satisfy export lookups
+/// without registering commands, callbacks or UI layers in a VM that never starts.
+pub fn detect_startup_conflicts_in_dirs(
+    target_dirs: &[PathBuf],
+    config: &ConflictDetectorConfig,
+) -> Result<ConflictReport, String> {
+    scan_directories(target_dirs, config, true)
+}
+
+fn scan_directories(
+    target_dirs: &[PathBuf],
+    config: &ConflictDetectorConfig,
+    startup_only: bool,
+) -> Result<ConflictReport, String> {
     let mut report = ConflictReport::new();
 
     // Canonicalize target set so we know which resources are primary targets vs context pool.
@@ -568,6 +585,13 @@ pub fn detect_conflicts_in_dirs(
         });
     }
 
+    // The target directories precede the deduplicated discovery pool.
+    let optional = if startup_only {
+        loaded.split_off(loaded.partition_point(|res| res.is_target))
+    } else {
+        Vec::new()
+    };
+
     // 1. Conflicting resource names (exact + case-insensitive) among loaded resources.
     check_conflicting_resource_names(&loaded, &mut report);
 
@@ -589,23 +613,8 @@ pub fn detect_conflicts_in_dirs(
     // 5. Static script scan for commands, keybinds, callbacks, exports, and shared event listeners.
     let mut facts = CollectedScriptFacts::default();
 
-    // Seed declared [exports] from every loaded resource (targets + pool) so cross-resource
-    // export calls against pool dependencies resolve accurately.
     for res in &loaded {
-        for exp in res.manifest.exports.on_server() {
-            facts
-                .declared_exports
-                .entry(res.name.clone())
-                .or_default()
-                .insert((exp.name.clone(), ConflictSide::Server));
-        }
-        for exp in res.manifest.exports.on_client() {
-            facts
-                .declared_exports
-                .entry(res.name.clone())
-                .or_default()
-                .insert((exp.name.clone(), ConflictSide::Client));
-        }
+        record_manifest_exports(res, &mut facts);
     }
 
     for res in &loaded {
@@ -623,6 +632,25 @@ pub fn detect_conflicts_in_dirs(
     check_conflicting_keybinds(&facts, &target_names, &mut report);
     check_exclusive_callbacks(&facts, &target_names, &mut report);
     check_nui_callback_collisions(&facts, &target_names, &mut report);
+    for provider in optional {
+        if by_name.contains_key(&provider.name) {
+            continue;
+        }
+        // Keep the installed bridge names for virtual exports. Only scan script
+        // declarations for providers actually referenced by the startup set.
+        if facts.export_calls.iter().any(|call| call.target_resource == provider.name) {
+            let mut exports = CollectedScriptFacts::default();
+            scan_resource_scripts(&provider, &mut exports, &mut report)?;
+            let symbols = facts.declared_exports.entry(provider.name.clone()).or_default();
+            if let Some(script_exports) = exports.declared_exports.remove(&provider.name) {
+                symbols.extend(script_exports);
+            }
+            record_manifest_exports(&provider, &mut facts);
+            facts.dynamic_export_providers.extend(exports.dynamic_export_providers);
+        }
+        by_name.insert(provider.name.clone(), loaded.len());
+        loaded.push(provider);
+    }
     check_missing_exports(&loaded, &by_name, &facts, &target_names, &mut report);
     collect_shared_event_listeners(&facts, &target_names, &mut report);
 
@@ -2785,6 +2813,16 @@ fn check_nui_callback_collisions(
             ),
             owners: owners.clone(),
         });
+    }
+}
+
+fn record_manifest_exports(res: &LoadedResource, facts: &mut CollectedScriptFacts) {
+    let symbols = facts.declared_exports.entry(res.name.clone()).or_default();
+    for exp in res.manifest.exports.on_server() {
+        symbols.insert((exp.name.clone(), ConflictSide::Server));
+    }
+    for exp in res.manifest.exports.on_client() {
+        symbols.insert((exp.name.clone(), ConflictSide::Client));
     }
 }
 

@@ -32,7 +32,7 @@ pub use conflict_detector::{
     CONFLICT_REPORT_SCHEMA_VERSION, ConflictDetectorConfig, ConflictDiagnostic, ConflictExitCode,
     ConflictKind, ConflictOwner, ConflictReport, ConflictSeverity, ConflictSide,
     MAX_SCANNED_SCRIPT_BYTES, SharedEventSummary, detect_conflicts_in_dirs,
-    detect_conflicts_in_path,
+    detect_conflicts_in_path, detect_startup_conflicts_in_dirs,
 };
 
 pub use fxmanifest::{
