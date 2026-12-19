@@ -1119,6 +1119,7 @@ impl ClientResourceManager {
             self.vfs.unmount_resource(name);
         }
         self.active_bundles.remove(name);
+        self.pending_stream_plans.retain(|p| p.resource != name);
         if let Ok(mut guard) = self.shared_bundles.write() {
             guard.remove(name);
         }
@@ -2203,7 +2204,7 @@ impl ClientResourceManager {
                 .values()
                 .filter(|f| f.kind == FileKind::StreamAsset)
                 .filter(|f| {
-                    let base = f.rel_path.rsplit('/').next().unwrap_or(&f.rel_path);
+                    let base = f.rel_path.rsplit(['/', '\\']).next().unwrap_or(&f.rel_path);
                     crate::engine_stream::is_engine_stream_file(base)
                         || crate::engine_stream::is_gta5_stream_file(base)
                 })
@@ -2215,7 +2216,9 @@ impl ClientResourceManager {
                 })
                 .collect();
             if !engine_files.is_empty() {
-                engine_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+                engine_files.sort_by(|a, b| {
+                    crate::engine_stream::compare_registration_order(&a.rel_path, &b.rel_path)
+                });
                 self.pending_stream_plans.retain(|p| p.resource != name);
                 self.pending_stream_plans
                     .push(crate::engine_stream::StreamPlan {
@@ -3528,15 +3531,25 @@ fn run_sync_job(
                 }
             };
 
-            // Content check (path, forbidden magic, DDS/OGG/WAV headers, per-resource VRAM budget)
-            // for every stream asset, cached or freshly downloaded, before it can reach a mount.
-            if is_stream_asset
-                && let Err(e) =
+            // Content check (path, forbidden magic, DDS/OGG/WAV/RSC8/TTPF headers, per-resource VRAM budget)
+            // for every stream asset, cached or freshly downloaded, before it can reach a mount; also
+            // reject forbidden shader/executable extensions smuggled via `[files]` or `[nui]`.
+            if is_stream_asset {
+                if let Err(e) =
                     vram_budget.validate_and_reserve(res_name, &norm_path, &verified_bytes)
+                {
+                    result.errors.push(format!(
+                        "{res_name}: stream asset {norm_path} rejected: {e}"
+                    ));
+                    res_ok = false;
+                    continue;
+                }
+            } else if matches!(kind, FileKind::ResourceFile | FileKind::NuiFile)
+                && let Err(e) = americasm_vfs::validate_asset_path(&norm_path)
             {
-                result.errors.push(format!(
-                    "{res_name}: stream asset {norm_path} rejected: {e}"
-                ));
+                result
+                    .errors
+                    .push(format!("{res_name}: asset {norm_path} rejected: {e}"));
                 res_ok = false;
                 continue;
             }
@@ -5294,6 +5307,272 @@ mod audit_sync_tests {
         let _ = std::fs::remove_dir_all(&root);
         assert!(mounted.is_ok(), "mount failed: {:?}", mounted.err());
         assert!(pinned);
+    }
+}
+
+#[cfg(test)]
+mod step5_stream_validation_tests {
+    use super::*;
+
+    fn unique_dir(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "am_s5_stream_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ))
+    }
+
+    fn build_valid_rsc8(version: u8, sys_size: usize, gfx_size: usize) -> Vec<u8> {
+        let sys_big = (sys_size & 0x7FFF_0000) as u32;
+        let sys_tail = (sys_size & 0xFFF0) as u32;
+        let gfx_big = (gfx_size & 0xFFFF_0000) as u32;
+        let gfx_tail = (gfx_size & 0xFFF0) as u32;
+        let d0 = sys_big | sys_tail | u32::from((version >> 4) & 0xF);
+        let d1 = gfx_big | gfx_tail | u32::from(version & 0xF);
+        let mut out = Vec::with_capacity(16 + sys_size + gfx_size);
+        out.extend_from_slice(americasm_vfs::RSC8_MAGIC);
+        let ver_word = (u32::from(americasm_vfs::RSC8_FLAG_UNENCRYPTED) << 8) | u32::from(version);
+        out.extend_from_slice(&ver_word.to_le_bytes());
+        out.extend_from_slice(&d0.to_le_bytes());
+        out.extend_from_slice(&d1.to_le_bytes());
+        out.resize(16 + sys_size + gfx_size, 0x22);
+        out
+    }
+
+    fn build_valid_rsc8_zlib(version: u8, sys_size: usize, gfx_size: usize, payload_len: usize) -> Vec<u8> {
+        let mut buf = build_valid_rsc8(version, sys_size, 0);
+        let sys_big = (sys_size & 0x7FFF_0000) as u32;
+        let sys_tail = (sys_size & 0xFFF0) as u32;
+        let gfx_big = (gfx_size & 0xFFFF_0000) as u32;
+        let gfx_tail = (gfx_size & 0xFFF0) as u32;
+        let d0 = sys_big | sys_tail | u32::from((version >> 4) & 0xF);
+        let d1 = gfx_big | gfx_tail | u32::from(version & 0xF);
+        buf.truncate(8);
+        buf.extend_from_slice(&d0.to_le_bytes());
+        buf.extend_from_slice(&d1.to_le_bytes());
+        buf.push(0x78);
+        buf.push(0x9C);
+        buf.resize(16 + payload_len.max(16), 0x33);
+        buf
+    }
+
+    fn build_valid_ttpf_single(key: u64, w: u32, h: u32, dxgi: u8) -> Vec<u8> {
+        let entry_count = 3usize;
+        let etpf_offset = 0x100usize;
+        let etpf_len = 16 + 16 + 8;
+        let data_phys = (etpf_offset + etpf_len).next_multiple_of(256);
+        let data_chunk_phys_len = 4096usize;
+        let total_file_len = data_phys + data_chunk_phys_len;
+        let index_virt_bytes = 4096u64;
+        let data_virt_bytes = 64 * 1024u64;
+        let virtual_size = index_virt_bytes + data_virt_bytes;
+
+        let encode_chunk = |phys: u64, codec: u8, virt: u64| -> u64 {
+            (phys / 256) | (u64::from(codec & 0xF) << 26) | ((virt / 4096) << 30)
+        };
+
+        let mut buf = vec![0u8; total_file_len];
+        buf[0..4].copy_from_slice(americasm_vfs::RDS5_MAGIC);
+        buf[4..8].copy_from_slice(&(entry_count as u32).to_le_bytes());
+        buf[8..16].copy_from_slice(&(virtual_size | (0x16u64 << 56)).to_le_bytes());
+        buf[16..24].copy_from_slice(&encode_chunk(etpf_offset as u64, 0, 0).to_le_bytes());
+        buf[24..32].copy_from_slice(&encode_chunk(data_phys as u64, 8, index_virt_bytes).to_le_bytes());
+        buf[32..40].copy_from_slice(&encode_chunk(total_file_len as u64, 0, virtual_size).to_le_bytes());
+
+        buf[etpf_offset..etpf_offset + 4].copy_from_slice(americasm_vfs::ETPF_MAGIC);
+        buf[etpf_offset + 4..etpf_offset + 8].copy_from_slice(&0x027Au32.to_le_bytes());
+        buf[etpf_offset + 8..etpf_offset + 12].copy_from_slice(&1u32.to_le_bytes());
+        let a = (w - 1) | ((h - 1) << 14) | (1u32 << 28);
+        let b = (u32::from(dxgi & 0x7F) << 3) | (1u32 << 21) | (1u32 << 23);
+        let c = 1u32;
+        buf[etpf_offset + 16..etpf_offset + 20].copy_from_slice(&a.to_le_bytes());
+        buf[etpf_offset + 20..etpf_offset + 24].copy_from_slice(&b.to_le_bytes());
+        buf[etpf_offset + 24..etpf_offset + 28].copy_from_slice(&c.to_le_bytes());
+        buf[etpf_offset + 40..etpf_offset + 48].copy_from_slice(&key.to_le_bytes());
+        buf
+    }
+
+    fn seed_cache(
+        store: &mut ResourceCacheStore,
+        files: &mut BTreeMap<String, ([u8; 32], u64)>,
+        rel: &str,
+        bytes: &[u8],
+    ) {
+        let hash = blake3::hash(bytes);
+        store.put_verified(&hash.to_hex(), bytes).unwrap();
+        files.insert(rel.to_owned(), (*hash.as_bytes(), bytes.len() as u64));
+    }
+
+    #[test]
+    fn sync_validates_all_14_rage9_extensions_mounts_orders_and_reports_gta5_skips() {
+        let root = unique_dir("all14");
+        let cache_dir = root.join("resource-cache");
+        let data_mp = root.join("data-mp");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&data_mp).unwrap();
+        let mut store =
+            ResourceCacheStore::open(&cache_dir, vfs_budget_bytes(ServerProfile::default())).unwrap();
+        let mut files = BTreeMap::new();
+
+        // All 13 RSC8 `.z*` extensions + `.ttpf` container + 2 GTA V `.y*` files.
+        let rsc8_cases: &[(&str, u8, usize, usize)] = &[
+            ("stream/a_place.zmap", 19, 1024, 0),
+            ("stream/a_arch.ztyp", 122, 1024, 0),
+            ("stream/b_car.zft", 98, 512, 1024),
+            ("stream/b_prop.zdr", 177, 512, 1024),
+            ("stream/b_cloth.zdd", 177, 512, 1024),
+            ("stream/b_col.zbn", 47, 1024, 0),
+            ("stream/b_tex.ztd", 3, 256, 2048),
+            ("stream/c_meta.zmt", 1, 512, 0),
+            ("stream/c_nav.znv", 1, 512, 0),
+            ("stream/c_lod.zld", 1, 512, 0),
+            ("stream/c_rec.zvr", 1, 512, 0),
+            ("stream/c_clip.zcd", 1, 512, 0),
+            ("stream/c_ptfx.zpt", 1, 512, 0),
+        ];
+        for &(path, ver, sys, gfx) in rsc8_cases {
+            let payload = build_valid_rsc8(ver, sys, gfx);
+            seed_cache(&mut store, &mut files, path, &payload);
+        }
+        let ttpf_payload = build_valid_ttpf_single(0x1111, 512, 512, 98);
+        seed_cache(&mut store, &mut files, "stream/z_pool.ttpf", &ttpf_payload);
+        seed_cache(&mut store, &mut files, "stream/legacy_car.yft", b"gtav-yft");
+        seed_cache(&mut store, &mut files, "stream/legacy_map.ymap", b"gtav-ymap");
+
+        let mut auth = AuthenticatedManifestMap::new();
+        auth.insert("mixed_pack".to_owned(), files);
+        drop(store);
+
+        let res = run_sync_job(
+            "127.0.0.1:1".parse().unwrap(),
+            cache_dir.clone(),
+            ServerProfile::default(),
+            1,
+            auth,
+            Vec::new(),
+        );
+        assert!(res.errors.is_empty(), "errors: {:?}", res.errors);
+        assert_eq!(res.bundles.len(), 1);
+
+        let mut mgr = ClientResourceManager::new();
+        mgr.cache_dir = cache_dir;
+        mgr.load_verified_bundle(res.bundles.into_iter().next().unwrap())
+            .unwrap();
+        assert_eq!(mgr.vfs_mounted_count(), 16);
+
+        let plans = mgr.take_stream_plans();
+        assert_eq!(plans.len(), 1);
+        let plan_names: Vec<&str> = plans[0]
+            .files
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .collect();
+        // Textures (.ttpf, .ztd) and bounds (.zbn) and drawables MUST precede .ztyp and .zmap!
+        let idx_ttpf = plan_names.iter().position(|p| p.ends_with(".ttpf")).unwrap();
+        let idx_ztd = plan_names.iter().position(|p| p.ends_with(".ztd")).unwrap();
+        let idx_zbn = plan_names.iter().position(|p| p.ends_with(".zbn")).unwrap();
+        let idx_zft = plan_names.iter().position(|p| p.ends_with(".zft")).unwrap();
+        let idx_ztyp = plan_names.iter().position(|p| p.ends_with(".ztyp")).unwrap();
+        let idx_zmap = plan_names.iter().position(|p| p.ends_with(".zmap")).unwrap();
+        assert!(idx_ttpf < idx_ztd);
+        assert!(idx_ztd < idx_zbn);
+        assert!(idx_zbn < idx_zft);
+        assert!(idx_zft < idx_ztyp);
+        assert!(idx_ztyp < idx_zmap);
+
+        let staged = crate::engine_stream::stage_plan(&data_mp, &plans[0]).unwrap();
+        assert_eq!(staged.files.len(), 14);
+        assert_eq!(staged.skipped.len(), 2);
+        assert!(
+            staged
+                .skipped
+                .iter()
+                .any(|(p, why)| p == "stream/legacy_car.yft" && why.contains("GTA V"))
+        );
+        assert!(
+            staged
+                .skipped
+                .iter()
+                .any(|(p, why)| p == "stream/legacy_map.ymap" && why.contains("GTA V"))
+        );
+
+        // Unloading before draining drops queued stream plans cleanly.
+        let bundle2 = ResourceBundle {
+            files: mgr.active_bundles["mixed_pack"].files.clone(),
+            manifest: mgr.active_bundles["mixed_pack"].manifest.clone(),
+            root_dir: mgr.active_bundles["mixed_pack"].root_dir.clone(),
+            resolved_imports: BTreeMap::new(),
+            compiled: None,
+        };
+        mgr.load_verified_bundle(bundle2).unwrap();
+        mgr.unload_resource("mixed_pack");
+        assert!(mgr.take_stream_plans().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_rejects_corrupt_rage9_magic_vram_overflow_traversal_and_smuggled_forbidden_ext() {
+        let root = unique_dir("rejects");
+        let cache_dir = root.join("resource-cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let mut store =
+            ResourceCacheStore::open(&cache_dir, vfs_budget_bytes(ServerProfile::default())).unwrap();
+
+        // 1. Corrupt RSC8 version / magic on .zft
+        let mut files1 = BTreeMap::new();
+        let bad_zft = build_valid_rsc8(177, 512, 512); // wrong version for .zft (expects 98)
+        seed_cache(&mut store, &mut files1, "stream/bad.zft", &bad_zft);
+
+        // 2. Corrupt .ttpf magic
+        let mut files2 = BTreeMap::new();
+        seed_cache(&mut store, &mut files2, "stream/bad.ttpf", b"NOT_RDS5_PAYLOAD_0000000000000000");
+
+        // 3. Per-resource VRAM budget exceeded (> 256 MiB across two zlib-framed .ztd files)
+        let mut files3 = BTreeMap::new();
+        let big_ztd = build_valid_rsc8_zlib(3, 256, 130 * 1024 * 1024, 160 * 1024);
+        seed_cache(&mut store, &mut files3, "stream/a.ztd", &big_ztd);
+        let mut big_ztd2 = big_ztd;
+        big_ztd2[20] ^= 0x01;
+        seed_cache(&mut store, &mut files3, "stream/b.ztd", &big_ztd2);
+
+        // 4. Path traversal
+        let mut files4 = BTreeMap::new();
+        seed_cache(&mut store, &mut files4, "stream/../escape.zft", &build_valid_rsc8(98, 256, 256));
+
+        // 5. Forbidden shader extension smuggled via [files] in resource.toml
+        let mut files5 = BTreeMap::new();
+        let toml = b"[resource]\nname = \"smuggle\"\n[files]\npaths = [\"stream/evil.pso\"]\n";
+        seed_cache(&mut store, &mut files5, "resource.toml", toml);
+        seed_cache(&mut store, &mut files5, "stream/evil.pso", b"dummy pso");
+
+        drop(store);
+
+        let mut auth = AuthenticatedManifestMap::new();
+        auth.insert("bad_zft".to_owned(), files1);
+        auth.insert("bad_ttpf".to_owned(), files2);
+        auth.insert("vram_over".to_owned(), files3);
+        auth.insert("traversal".to_owned(), files4);
+        auth.insert("smuggle".to_owned(), files5);
+
+        let res = run_sync_job(
+            "127.0.0.1:1".parse().unwrap(),
+            cache_dir,
+            ServerProfile::default(),
+            1,
+            auth,
+            Vec::new(),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(res.bundles.is_empty(), "none of the invalid resources may load");
+        assert!(res.errors.iter().any(|e| e.contains("bad_zft:")), "{:?}", res.errors);
+        assert!(res.errors.iter().any(|e| e.contains("bad_ttpf:")), "{:?}", res.errors);
+        assert!(res.errors.iter().any(|e| e.contains("vram_over:") && e.contains("VRAM")), "{:?}", res.errors);
+        assert!(res.errors.iter().any(|e| e.contains("traversal:")), "{:?}", res.errors);
+        assert!(res.errors.iter().any(|e| e.contains("smuggle:")), "{:?}", res.errors);
     }
 }
 
