@@ -685,14 +685,6 @@ AddEventHandler("playerJoining", function(playerId)
     end
 end)
 
-AddEventHandler("playerSpawned", function(playerId)
-    local pid = parsePlayerId(playerId) or parsePlayerId(source)
-    if pid ~= nil then
-        activePlayers[pid] = true
-        ensureLedger(pid)
-    end
-end)
-
 local economyCallbacksRegistered = false
 local function registerEconomyCallbacks()
     if economyCallbacksRegistered then

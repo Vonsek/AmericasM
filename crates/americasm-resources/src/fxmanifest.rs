@@ -74,6 +74,7 @@ const DEPENDENCY_ALIASES: &[(&str, &str, &[(&str, &str)])] = &[
     ),
     ("ghmattimysql", MYSQL_BRIDGE_RESOURCE, &[]),
     ("ox_inventory", "americasm-oxinventory", &[]),
+    ("spawnmanager", "americasm-spawnmanager", &[]),
     (
         "PolyZone",
         "americasm-polyzone",
