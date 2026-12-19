@@ -283,15 +283,15 @@ pub fn block_is(m: &dyn Mem, image: (usize, usize), block: usize, class: u32) ->
         if !in_image(vt) {
             return None;
         }
-        let fun = m.ptr(vt + 8)?;
+        let fun = m.ptr(vt.checked_add(8)?)?;
         if !in_image(fun) {
             return None;
         }
         let head = m.u32(fun)?;
-        if head & 0x00FF_FFFF != 0x05_8B48 || m.u8(fun + 7)? != 0xC3 {
+        if head & 0x00FF_FFFF != 0x05_8B48 || m.u8(fun.checked_add(7)?)? != 0xC3 {
             return None;
         }
-        let rel = m.u32(fun + 3)? as i32 as isize;
+        let rel = m.u32(fun.checked_add(3)?)? as i32 as isize;
         let global = (fun as isize).checked_add(7)?.checked_add(rel)? as usize;
         if !in_image(global) {
             return None;
@@ -299,7 +299,7 @@ pub fn block_is(m: &dyn Mem, image: (usize, usize), block: usize, class: u32) ->
         let schema = m.ptr(global)?;
         SCHEMA_HASH_OFFSETS
             .iter()
-            .any(|&o| m.u32(schema + o) == Some(class))
+            .any(|&o| schema.checked_add(o).and_then(|a| m.u32(a)) == Some(class))
             .then_some(())
     })()
     .is_some()
@@ -307,13 +307,16 @@ pub fn block_is(m: &dyn Mem, image: (usize, usize), block: usize, class: u32) ->
 
 /// The block of class `class` in handling component `comp`.
 pub fn find_block(m: &dyn Mem, image: (usize, usize), comp: usize, class: u32) -> Option<usize> {
-    let count = m.u32(comp + COMP_BLOCK_COUNT)?;
+    let count = m.u32(comp.checked_add(COMP_BLOCK_COUNT)?)?;
     if count == 0 || count > MAX_BLOCKS {
         return None;
     }
-    let blocks = m.ptr(comp + COMP_BLOCKS)?;
+    let blocks = m.ptr(comp.checked_add(COMP_BLOCKS)?)?;
     (0..count as usize)
-        .filter_map(|i| m.ptr(blocks + 8 * i))
+        .filter_map(|i| {
+            let off = 8usize.checked_mul(i)?;
+            m.ptr(blocks.checked_add(off)?)
+        })
         .find(|&b| block_is(m, image, b, class))
 }
 
@@ -325,8 +328,8 @@ pub fn read_field(m: &dyn Mem, at: usize, kind: Kind) -> Option<Vec<f64>> {
         Kind::U16 => Some(vec![f64::from(m.u16(at)?)]),
         Kind::Vec3 => Some(vec![
             finite(m.f32(at))?,
-            finite(m.f32(at + 4))?,
-            finite(m.f32(at + 8))?,
+            finite(m.f32(at.checked_add(4)?))?,
+            finite(m.f32(at.checked_add(8)?))?,
         ]),
     }
 }
@@ -359,25 +362,38 @@ pub trait MemWrite {
 static ORIGINALS: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
 
 /// Writes `words` at `at` (word by word), keeping each old word the first time.
+/// Rolls back any words already written if a later word write fails.
 pub fn write_field(m: &dyn Mem, w: &dyn MemWrite, at: usize, words: &[u32]) -> bool {
     let Some(olds) = words
         .iter()
         .enumerate()
         .map(|(i, _)| {
-            let a = at.checked_add(4 * i)?;
+            let a = at.checked_add(4usize.checked_mul(i)?)?;
             Some((a, m.u32(a)?))
         })
         .collect::<Option<Vec<_>>>()
     else {
         return false;
     };
-    let mut orig = ORIGINALS.lock().unwrap_or_else(|e| e.into_inner());
-    let orig = orig.get_or_insert_with(HashMap::new);
+    let mut written: Vec<(usize, u32)> = Vec::with_capacity(olds.len());
     for (i, &(a, old)) in olds.iter().enumerate() {
-        orig.entry(a).or_insert(old);
         if !w.write_u32(a, words[i]) {
+            for &(prev_a, prev_old) in written.iter().rev() {
+                if !w.write_u32(prev_a, prev_old) {
+                    let mut orig = ORIGINALS.lock().unwrap_or_else(|e| e.into_inner());
+                    orig.get_or_insert_with(HashMap::new)
+                        .entry(prev_a)
+                        .or_insert(prev_old);
+                }
+            }
             return false;
         }
+        written.push((a, old));
+    }
+    let mut orig = ORIGINALS.lock().unwrap_or_else(|e| e.into_inner());
+    let orig = orig.get_or_insert_with(HashMap::new);
+    for (a, old) in written {
+        orig.entry(a).or_insert(old);
     }
     true
 }
@@ -809,6 +825,53 @@ mod tests {
             "word 0 must stay untouched when word 1 is unreadable"
         );
         assert_eq!(restore_with(&m), 0, "failed write must not record originals");
+    }
+
+    #[test]
+    fn address_helpers_handle_usize_max_and_rollback_partial_vec3_writes() {
+        let m = Fake::default();
+        assert!(!block_is(&m, IMG, usize::MAX - 4, CHASSIS));
+        assert_eq!(find_block(&m, IMG, usize::MAX - 4, CHASSIS), None);
+        assert_eq!(read_field(&m, usize::MAX - 2, Kind::Vec3), None);
+
+        struct FailOnSecond {
+            mem: Fake,
+            calls: RefCell<usize>,
+        }
+        impl MemWrite for FailOnSecond {
+            fn write_u32(&self, at: usize, v: u32) -> bool {
+                let mut c = self.calls.borrow_mut();
+                *c += 1;
+                if *c == 2 {
+                    return false;
+                }
+                self.mem.write_u32(at, v)
+            }
+        }
+
+        let _guard = TEST_ORIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = restore_with(&Fake::default());
+        let (car_mem, _, chassis) = car();
+        let inertia = FIELDS
+            .iter()
+            .find(|f| f.name == "vecInertiaMultiplier")
+            .unwrap();
+        let words = encode(inertia, &[4.0, 5.0, 6.0]).unwrap();
+        let writer = FailOnSecond {
+            mem: car_mem,
+            calls: RefCell::new(0),
+        };
+        assert!(!write_field(&writer.mem, &writer, chassis + 0x30, &words));
+        assert_eq!(
+            writer.mem.f32(chassis + 0x30),
+            Some(1.0),
+            "partial Vec3 write must roll back word 0 when word 1 write fails"
+        );
+        assert_eq!(
+            restore_with(&writer.mem),
+            0,
+            "rolled-back Vec3 write must not leave recorded originals"
+        );
     }
 
     #[test]
