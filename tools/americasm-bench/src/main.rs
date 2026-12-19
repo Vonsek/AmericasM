@@ -5,7 +5,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::time::Instant;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use americasm_proto::{
     EntityDelta, EntityDeltaFrame, EntitySnapshot, Lmp3Capabilities, UNCOMPRESSED_ENTITY_WIRE_SIZE,
@@ -38,6 +40,94 @@ struct Cli {
     /// Emit machine-readable JSON output.
     #[arg(long)]
     json: bool,
+
+    /// Write qualification.py-compatible run artifacts into this directory.
+    #[arg(long)]
+    run_dir: Option<PathBuf>,
+}
+
+fn json_f64_non_negative(value: f64) -> String {
+    if value.is_finite() && value >= 0.0 {
+        let normalized = if value == 0.0 { 0.0 } else { value };
+        format!("{normalized:.3}")
+    } else {
+        "null".to_string()
+    }
+}
+
+fn json_f64_signed(value: f64) -> String {
+    if value.is_finite() {
+        let normalized = if value == 0.0 { 0.0 } else { value };
+        format!("{normalized:.2}")
+    } else {
+        "null".to_string()
+    }
+}
+
+fn validate_aoi_radius(radius_m: f32) -> Result<f32, String> {
+    if radius_m.is_finite() && radius_m >= 0.0 {
+        Ok(radius_m)
+    } else {
+        Err(format!(
+            "invalid --aoi-radius-m value {radius_m}: expected finite number >= 0"
+        ))
+    }
+}
+
+fn format_rfc3339_utc_micros(total_us: u128) -> String {
+    let total_secs = (total_us / 1_000_000) as i64;
+    let micros = (total_us % 1_000_000) as u32;
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant civil_from_days (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{micros:06}Z")
+}
+
+struct MonotonicClock {
+    base_unix_us: u128,
+    base_instant: Instant,
+    last_us: u128,
+}
+
+impl MonotonicClock {
+    fn now() -> Self {
+        let base_unix_us = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros();
+        Self {
+            base_unix_us,
+            base_instant: Instant::now(),
+            last_us: base_unix_us,
+        }
+    }
+
+    fn next_us(&mut self) -> u128 {
+        let elapsed_us = self.base_instant.elapsed().as_micros();
+        let ts = self.base_unix_us.saturating_add(elapsed_us);
+        let monotonic = ts.max(self.last_us.saturating_add(1));
+        self.last_us = monotonic;
+        monotonic
+    }
+
+    fn next_rfc3339(&mut self) -> String {
+        format_rfc3339_utc_micros(self.next_us())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -62,24 +152,65 @@ struct BenchMetrics {
 impl BenchMetrics {
     fn to_json_object(&self) -> String {
         format!(
-            "{{\"clients\":{},\"ticks\":{},\"tick_rate_hz\":{},\"avg_aoi_peers\":{:.2},\"tick_p50_us\":{:.2},\"tick_p95_us\":{:.2},\"tick_p99_us\":{:.2},\"tick_max_us\":{:.2},\"decode_p50_us\":{:.2},\"decode_p95_us\":{:.2},\"decode_p99_us\":{:.2},\"bytes_per_sec_per_client\":{:.2},\"avg_bytes_per_tick_per_client\":{:.2},\"compression_reduction_pct\":{:.2},\"total_elapsed_ms\":{:.2}}}",
+            "{{\"clients\":{},\"ticks\":{},\"tick_rate_hz\":{},\"avg_aoi_peers\":{},\"tick_p50_us\":{},\"tick_p95_us\":{},\"tick_p99_us\":{},\"tick_max_us\":{},\"decode_p50_us\":{},\"decode_p95_us\":{},\"decode_p99_us\":{},\"bytes_per_sec_per_client\":{},\"avg_bytes_per_tick_per_client\":{},\"compression_reduction_pct\":{},\"total_elapsed_ms\":{}}}",
             self.clients,
             self.ticks,
             self.tick_rate_hz,
-            self.avg_aoi_peers,
-            self.tick_p50_us,
-            self.tick_p95_us,
-            self.tick_p99_us,
-            self.tick_max_us,
-            self.decode_p50_us,
-            self.decode_p95_us,
-            self.decode_p99_us,
-            self.bytes_per_sec_per_client,
-            self.avg_bytes_per_tick_per_client,
-            self.compression_reduction_pct,
-            self.total_elapsed_ms,
+            json_f64_non_negative(self.avg_aoi_peers),
+            json_f64_non_negative(self.tick_p50_us),
+            json_f64_non_negative(self.tick_p95_us),
+            json_f64_non_negative(self.tick_p99_us),
+            json_f64_non_negative(self.tick_max_us),
+            json_f64_non_negative(self.decode_p50_us),
+            json_f64_non_negative(self.decode_p95_us),
+            json_f64_non_negative(self.decode_p99_us),
+            json_f64_non_negative(self.bytes_per_sec_per_client),
+            json_f64_non_negative(self.avg_bytes_per_tick_per_client),
+            json_f64_signed(self.compression_reduction_pct),
+            json_f64_non_negative(self.total_elapsed_ms),
         )
     }
+
+    fn to_stage_summary_json(&self, tick_deadline_misses: u64) -> String {
+        format!(
+            "{{\"players\":{},\"clients\":{},\"ticks\":{},\"tick_rate_hz\":{},\"avg_aoi_peers\":{},\"tick_p50_us\":{},\"tick_p95_us\":{},\"tick_p99_us\":{},\"tick_max_us\":{},\"decode_p50_us\":{},\"decode_p95_us\":{},\"decode_p99_us\":{},\"bytes_per_sec_per_client\":{},\"avg_bytes_per_tick_per_client\":{},\"compression_reduction_pct\":{},\"total_elapsed_ms\":{},\"tick_deadline_misses\":{}}}",
+            self.clients,
+            self.clients,
+            self.ticks,
+            self.tick_rate_hz,
+            json_f64_non_negative(self.avg_aoi_peers),
+            json_f64_non_negative(self.tick_p50_us),
+            json_f64_non_negative(self.tick_p95_us),
+            json_f64_non_negative(self.tick_p99_us),
+            json_f64_non_negative(self.tick_max_us),
+            json_f64_non_negative(self.decode_p50_us),
+            json_f64_non_negative(self.decode_p95_us),
+            json_f64_non_negative(self.decode_p99_us),
+            json_f64_non_negative(self.bytes_per_sec_per_client),
+            json_f64_non_negative(self.avg_bytes_per_tick_per_client),
+            json_f64_signed(self.compression_reduction_pct),
+            json_f64_non_negative(self.total_elapsed_ms),
+            tick_deadline_misses,
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ResmonSnapshot {
+    ts: String,
+    tick_rate_hz: u32,
+    tick_p99_us: f64,
+    tick_deadline_misses: u64,
+}
+
+#[derive(Clone, Debug)]
+struct StageRun {
+    stage_name: String,
+    metrics: BenchMetrics,
+    start_ts: String,
+    end_ts: String,
+    stage_deadline_misses: u64,
+    resmon_snapshots: Vec<ResmonSnapshot>,
 }
 
 fn axis_z_quat(yaw: f32) -> [f32; 4] {
@@ -167,7 +298,20 @@ fn collect_aoi_deltas(
     }
 }
 
-fn run_scenario(clients: usize, ticks: u32, tick_rate_hz: u32, aoi_radius_m: f32) -> BenchMetrics {
+fn rolling_p99(samples: &[f64]) -> f64 {
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    percentile_us(&sorted, 99)
+}
+
+fn run_scenario_with_artifacts(
+    clients: usize,
+    ticks: u32,
+    tick_rate_hz: u32,
+    aoi_radius_m: f32,
+    clock: &mut MonotonicClock,
+    cumulative_misses: &mut u64,
+) -> StageRun {
     // Verify LMP3 capability negotiation once up front using only implemented capability bits.
     let caps = Lmp3Capabilities::IMPLEMENTED;
     let neg = negotiate_capabilities(caps, caps);
@@ -176,8 +320,10 @@ fn run_scenario(clients: usize, ticks: u32, tick_rate_hz: u32, aoi_radius_m: f32
 
     let clients = clients.max(1);
     let ticks = ticks.max(1);
-    let dt = 1.0 / (tick_rate_hz.max(1) as f32);
+    let tick_rate_hz = tick_rate_hz.max(1);
+    let dt = 1.0 / (tick_rate_hz as f32);
     let aoi_sq = aoi_radius_m * aoi_radius_m;
+    let budget_us = 1_000_000.0 / f64::from(tick_rate_hz);
 
     let mut baseline = init_entities(clients);
     let mut current = baseline.clone();
@@ -189,12 +335,17 @@ fn run_scenario(clients: usize, ticks: u32, tick_rate_hz: u32, aoi_radius_m: f32
     let mut total_fanout_bytes: u64 = 0;
     let mut total_uncompressed_bytes: u64 = 0;
     let mut total_aoi_peers: u64 = 0;
+    let mut stage_deadline_misses: u64 = 0;
+    let mut resmon_snapshots = Vec::new();
 
     let mut wire_buf = Vec::with_capacity(4096);
     let mut fanout_buf = Vec::with_capacity(4096);
     let mut aoi_deltas = Vec::with_capacity(clients);
 
+    let start_ts = clock.next_rfc3339();
     let suite_start = Instant::now();
+    let mut last_snap_at = suite_start;
+    let mid_tick = if ticks >= 2 { Some(ticks / 2) } else { None };
 
     for tick in 1..=ticks {
         step_entities(&mut current, tick, dt);
@@ -228,7 +379,25 @@ fn run_scenario(clients: usize, ticks: u32, tick_rate_hz: u32, aoi_radius_m: f32
         }
 
         let tick_us = tick_start.elapsed().as_secs_f64() * 1_000_000.0;
+        if tick_us >= budget_us {
+            *cumulative_misses += 1;
+            stage_deadline_misses += 1;
+        }
         tick_latencies_us.push(tick_us);
+
+        if ticks >= 2
+            && (Some(tick) == mid_tick
+                || tick == ticks
+                || last_snap_at.elapsed() >= Duration::from_secs(5))
+        {
+            resmon_snapshots.push(ResmonSnapshot {
+                ts: clock.next_rfc3339(),
+                tick_rate_hz,
+                tick_p99_us: rolling_p99(&tick_latencies_us),
+                tick_deadline_misses: *cumulative_misses,
+            });
+            last_snap_at = Instant::now();
+        }
 
         // 3. Measure client-side packet decode + apply latency on the canonical delta frame.
         let decode_start = Instant::now();
@@ -241,13 +410,14 @@ fn run_scenario(clients: usize, ticks: u32, tick_rate_hz: u32, aoi_radius_m: f32
     }
 
     let total_elapsed_ms = suite_start.elapsed().as_secs_f64() * 1_000.0;
+    let end_ts = clock.next_rfc3339();
 
     tick_latencies_us.sort_by(|a, b| a.total_cmp(b));
     decode_latencies_us.sort_by(|a, b| a.total_cmp(b));
 
     let denom_client_ticks = (clients as f64) * (ticks as f64);
     let avg_bytes_per_tick_per_client = (total_fanout_bytes as f64) / denom_client_ticks;
-    let bytes_per_sec_per_client = avg_bytes_per_tick_per_client * (tick_rate_hz as f64);
+    let bytes_per_sec_per_client = avg_bytes_per_tick_per_client * f64::from(tick_rate_hz);
     let avg_aoi_peers = (total_aoi_peers as f64) / denom_client_ticks;
     let compression_reduction_pct = if total_uncompressed_bytes > 0 {
         (1.0 - (total_fanout_bytes as f64 / total_uncompressed_bytes as f64)) * 100.0
@@ -255,7 +425,7 @@ fn run_scenario(clients: usize, ticks: u32, tick_rate_hz: u32, aoi_radius_m: f32
         0.0
     };
 
-    BenchMetrics {
+    let metrics = BenchMetrics {
         clients,
         ticks,
         tick_rate_hz,
@@ -271,20 +441,141 @@ fn run_scenario(clients: usize, ticks: u32, tick_rate_hz: u32, aoi_radius_m: f32
         avg_bytes_per_tick_per_client,
         compression_reduction_pct,
         total_elapsed_ms,
+    };
+
+    StageRun {
+        stage_name: format!("p{clients:04}"),
+        metrics,
+        start_ts,
+        end_ts,
+        stage_deadline_misses,
+        resmon_snapshots,
     }
+}
+
+#[cfg(test)]
+fn run_scenario(clients: usize, ticks: u32, tick_rate_hz: u32, aoi_radius_m: f32) -> BenchMetrics {
+    let mut clock = MonotonicClock::now();
+    let mut misses = 0;
+    run_scenario_with_artifacts(clients, ticks, tick_rate_hz, aoi_radius_m, &mut clock, &mut misses)
+        .metrics
+}
+
+fn escape_json_str(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn write_run_artifacts(
+    dir: &Path,
+    stages: &[StageRun],
+    clock: &mut MonotonicClock,
+) -> std::io::Result<()> {
+    let stages_dir = dir.join("stages");
+    let resmon_dir = dir.join("monitor").join("api");
+    fs::create_dir_all(&stages_dir)?;
+    fs::create_dir_all(&resmon_dir)?;
+
+    let stage_list: Vec<String> = stages
+        .iter()
+        .map(|s| s.metrics.clients.to_string())
+        .collect();
+    let ticks = stages.first().map_or(0, |s| s.metrics.ticks);
+    let tick_hz = stages.first().map_or(0, |s| s.metrics.tick_rate_hz);
+    let stamp = stages
+        .first()
+        .map_or_else(|| clock.next_rfc3339(), |s| s.start_ts.clone());
+
+    let env_txt = format!(
+        "run: {stamp}  onesync=lmp3-synthetic  net=synthetic-inproc  stages=[{}]  ticks={ticks}  tick={tick_hz}\ncaps: mode=synthetic-lmp3\n",
+        stage_list.join(" ")
+    );
+    fs::write(dir.join("environment.txt"), env_txt)?;
+
+    let mut marks = String::new();
+    let mut resmon_lines = String::new();
+    for stage in stages {
+        let stage_dir = stages_dir.join(&stage.stage_name);
+        fs::create_dir_all(&stage_dir)?;
+        marks.push_str(&format!(
+            "{} start {} players={}\n{} end {} rc=0\n",
+            stage.start_ts, stage.stage_name, stage.metrics.clients, stage.end_ts, stage.stage_name
+        ));
+        fs::write(
+            stage_dir.join("summary.json"),
+            stage
+                .metrics
+                .to_stage_summary_json(stage.stage_deadline_misses)
+                + "\n",
+        )?;
+        for snap in &stage.resmon_snapshots {
+            let body = format!(
+                "{{\"tick_rate_hz\":{},\"tick_p99_us\":{},\"tick_deadline_misses\":{}}}",
+                snap.tick_rate_hz,
+                json_f64_non_negative(snap.tick_p99_us),
+                snap.tick_deadline_misses
+            );
+            resmon_lines.push_str(&format!(
+                "{{\"ts\":\"{}\",\"body\":\"{}\"}}\n",
+                snap.ts,
+                escape_json_str(&body)
+            ));
+        }
+    }
+
+    fs::write(stages_dir.join("marks.txt"), marks)?;
+    fs::write(resmon_dir.join("resmon.jsonl"), resmon_lines)?;
+    fs::write(dir.join("crashes.txt"), "")?;
+
+    let start_hms = &stamp[11..19];
+    let done_ts = clock.next_rfc3339();
+    let done_hms = &done_ts[11..19];
+    let run_log = format!("{start_hms} starting synthetic americasm-bench\n{done_hms} summarising\n");
+    fs::write(dir.join("run.log"), run_log)?;
+
+    Ok(())
 }
 
 fn main() {
     let cli = Cli::parse();
+    let aoi_radius_m = match validate_aoi_radius(cli.aoi_radius_m) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(2);
+        }
+    };
     let client_counts: Vec<usize> = match cli.clients {
         Some(n) => vec![n],
         None => vec![64, 128, 256],
     };
 
-    let results: Vec<BenchMetrics> = client_counts
+    let mut clock = MonotonicClock::now();
+    let mut cumulative_misses = 0u64;
+    let stage_runs: Vec<StageRun> = client_counts
         .into_iter()
-        .map(|n| run_scenario(n, cli.ticks, cli.tick_rate_hz, cli.aoi_radius_m))
+        .map(|n| {
+            run_scenario_with_artifacts(
+                n,
+                cli.ticks,
+                cli.tick_rate_hz,
+                aoi_radius_m,
+                &mut clock,
+                &mut cumulative_misses,
+            )
+        })
         .collect();
+
+    if let Some(ref run_dir) = cli.run_dir
+        && let Err(err) = write_run_artifacts(run_dir, &stage_runs, &mut clock)
+    {
+        eprintln!(
+            "failed to write qualification artifacts to {}: {err}",
+            run_dir.display()
+        );
+        std::process::exit(1);
+    }
+
+    let results: Vec<BenchMetrics> = stage_runs.into_iter().map(|s| s.metrics).collect();
 
     if cli.json {
         if results.len() == 1 {
@@ -413,5 +704,73 @@ mod tests {
         // Viewer 2 (entity 3 at x=502) must exclude itself and NOT see far entity 2.
         collect_aoi_deltas(&current, &full_delta, 2, aoi_sq, &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn utc_timestamp_formatter_produces_valid_rfc3339_micros() {
+        assert_eq!(format_rfc3339_utc_micros(0), "1970-01-01T00:00:00.000000Z");
+        // 2024-02-29T23:59:59.123456Z = 19782 days * 86400 + 86399 seconds + 123456 us
+        let leap_us: u128 = ((19_782u128 * 86_400) + 86_399) * 1_000_000 + 123_456;
+        assert_eq!(
+            format_rfc3339_utc_micros(leap_us),
+            "2024-02-29T23:59:59.123456Z"
+        );
+    }
+
+    #[test]
+    fn json_f64_and_aoi_validation_reject_non_finite_and_negative() {
+        assert_eq!(json_f64_non_negative(f64::NAN), "null");
+        assert_eq!(json_f64_non_negative(f64::INFINITY), "null");
+        assert_eq!(json_f64_non_negative(-0.5), "null");
+        assert_eq!(json_f64_non_negative(-0.0), "0.000");
+        assert_eq!(json_f64_signed(f64::NAN), "null");
+        assert_eq!(json_f64_signed(-12.345), "-12.35");
+        assert!(validate_aoi_radius(160.0).is_ok());
+        assert!(validate_aoi_radius(-1.0).is_err());
+        assert!(validate_aoi_radius(f32::NAN).is_err());
+        assert!(validate_aoi_radius(f32::INFINITY).is_err());
+    }
+
+    #[test]
+    fn artifact_writer_emits_qualification_compatible_run_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "americasm-bench-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut clock = MonotonicClock::now();
+        let mut misses = 0u64;
+        let stage = run_scenario_with_artifacts(64, 20, 30, 160.0, &mut clock, &mut misses);
+        write_run_artifacts(&dir, &[stage], &mut clock).expect("write artifacts");
+
+        let env_txt = std::fs::read_to_string(dir.join("environment.txt")).unwrap();
+        assert!(env_txt.contains("net=synthetic-inproc"));
+        assert!(!env_txt.contains("max-players="));
+
+        let marks = std::fs::read_to_string(dir.join("stages/marks.txt")).unwrap();
+        assert!(marks.contains(" start p0064 players=64\n"));
+        assert!(marks.contains(" end p0064 rc=0\n"));
+
+        let summary = std::fs::read_to_string(dir.join("stages/p0064/summary.json")).unwrap();
+        assert!(summary.contains("\"players\":64"));
+        assert!(summary.contains("\"tick_p99_us\":"));
+        assert!(!summary.contains("rtt_ms"));
+        assert!(!summary.contains("peak_online"));
+        assert!(!summary.contains("generator_overloaded"));
+
+        let resmon = std::fs::read_to_string(dir.join("monitor/api/resmon.jsonl")).unwrap();
+        let lines: Vec<&str> = resmon.lines().collect();
+        assert!(lines.len() >= 2, "expected at least 2 resmon snapshots");
+        assert!(lines[0].contains("tick_p99_us"));
+        assert!(lines[0].contains("tick_rate_hz"));
+        assert!(lines[0].contains("tick_deadline_misses"));
+
+        let run_log = std::fs::read_to_string(dir.join("run.log")).unwrap();
+        assert!(run_log.contains(" summarising\n"));
+        assert_eq!(std::fs::read_to_string(dir.join("crashes.txt")).unwrap(), "");
+        assert!(!dir.join("monitor/proc.csv").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
