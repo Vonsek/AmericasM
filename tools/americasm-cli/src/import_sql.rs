@@ -276,6 +276,64 @@ mod tests {
     }
 
     #[test]
+    fn added_columns_precede_existing_table_constraints() {
+        fixture("esx-add", |dump, dest| {
+            fs::write(
+                dump,
+                "CREATE TABLE users (id INT NOT NULL, PRIMARY KEY (id));
+                 ALTER TABLE users ADD COLUMN pincode INT NULL;
+                 INSERT INTO users VALUES (1, 5678);",
+            )
+            .unwrap();
+            import_sql(dump, dest).unwrap();
+            let conn = Connection::open(dest).unwrap();
+            let pin: i64 = conn
+                .query_row("SELECT pincode FROM res_mysql__users WHERE id=1", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(pin, 5678);
+        });
+    }
+
+    #[test]
+    fn added_columns_preserve_mysql_positions_for_unnamed_values() {
+        fixture("qbx-add", |dump, dest| {
+            fs::write(
+                dump,
+                "CREATE TABLE players(id INT, name TEXT, last_updated INT, PRIMARY KEY(id));
+                 ALTER TABLE players ADD COLUMN IF NOT EXISTS last_logged_out INT AFTER last_updated,
+                     ADD COLUMN userId INT AFTER id;
+                 ALTER TABLE players ADD COLUMN IF NOT EXISTS userid INT AFTER id;
+                 ALTER TABLE players ADD COLUMN season INT FIRST;
+                 INSERT INTO players VALUES (9,1,7,'test',10,11);",
+            )
+            .unwrap();
+            import_sql(dump, dest).unwrap();
+            let conn = Connection::open(dest).unwrap();
+            let matches: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM res_mysql__players WHERE season=9 AND id=1
+                     AND userId=7 AND name='test' AND last_updated=10 AND last_logged_out=11",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(matches, 1);
+        });
+    }
+
+    #[test]
+    fn added_columns_reject_unknown_positions_and_unconditional_duplicates() {
+        fixture("bad-add", |dump, dest| {
+            for def in ["name TEXT AFTER missing", "ID INT"] {
+                let script = format!("CREATE TABLE users (id INT); ALTER TABLE users ADD {def};");
+                fs::write(dump, script).unwrap();
+                assert!(import_sql(dump, dest).is_err());
+                assert!(!dest.exists());
+            }
+        });
+    }
+
+    #[test]
     fn large_export_never_reorders_rows_ahead_of_their_table() {
         fixture("early-row", |dump, dest| {
             let tail = "INSERT INTO users VALUES (2);\n".repeat(4100);

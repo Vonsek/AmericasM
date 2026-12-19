@@ -1786,10 +1786,10 @@ fn dump_alter_table(
                 if is_sym_at(&def, 0, "(") {
                     let close = matching_paren(&def, 0).unwrap_or(def.len() - 1);
                     for col in split_top_level(&def[1..close]) {
-                        add_dump_column(&table, col, tables, order);
+                        add_dump_column(&table, col, tables, order, notes);
                     }
                 } else {
-                    add_dump_column(&table, def, tables, order);
+                    add_dump_column(&table, def, tables, order, notes);
                 }
             }
             ("MODIFY", _) | ("CHANGE", _) => {
@@ -1832,12 +1832,60 @@ fn dump_alter_table(
 
 fn add_dump_column(
     table: &str,
-    def: Vec<Tok>,
+    mut def: Vec<Tok>,
     tables: &mut HashMap<String, DumpTable>,
     order: &mut Vec<DumpEntry>,
+    notes: &mut Vec<String>,
 ) {
     if let Some(t) = tables.get_mut(table) {
-        t.entries.push(def);
+        let optional = is_kw_at(&def, 0, "IF")
+            && is_kw_at(&def, 1, "NOT")
+            && is_kw_at(&def, 2, "EXISTS");
+        if optional {
+            def.drain(..3);
+        }
+        // SQLite requires all columns before table constraints. Preserve MySQL
+        // column order too, since INSERTs may omit the column list.
+        let end = t.entries.iter().position(|entry| {
+            ["PRIMARY", "UNIQUE", "FOREIGN", "CHECK", "CONSTRAINT", "KEY",
+             "INDEX", "FULLTEXT", "SPATIAL"]
+                .iter()
+                .any(|kw| is_kw_at(entry, 0, kw))
+        }).unwrap_or(t.entries.len());
+        let position = |name: &str| {
+            t.entries[..end].iter().position(|entry| {
+                entry.first().and_then(Tok::name)
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            })
+        };
+        let Some(name) = def.first().and_then(Tok::name) else {
+            notes.push(format!("missing column name on `{table}`"));
+            return;
+        };
+        if position(name).is_some() {
+            if !optional {
+                notes.push(format!("duplicate column `{name}` on `{table}`"));
+            }
+            return;
+        }
+        let at = if def.last().is_some_and(|t| t.is_kw("FIRST")) {
+            def.pop();
+            0
+        } else if def.len() >= 2 && def[def.len() - 2].is_kw("AFTER") {
+            let Some(anchor) = def.last().and_then(Tok::name).and_then(position) else {
+                notes.push(format!("unknown AFTER column on `{table}`"));
+                return;
+            };
+            def.truncate(def.len() - 2);
+            anchor + 1
+        } else {
+            end
+        };
+        if def.len() < 2 {
+            notes.push(format!("missing column type on `{table}`"));
+            return;
+        }
+        t.entries.insert(at, def);
         return;
     }
     let mut stmt = vec![
