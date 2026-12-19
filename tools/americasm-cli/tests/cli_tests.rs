@@ -656,7 +656,7 @@ exports("testServer", function()
     local ok2 = limiter:consume("p1")
     local ok3 = limiter:consume("p1")
     local raw = LoadResourceFile(GetCurrentResourceName(), "locales/en.json")
-    return ok1 == true and ok2 == true and ok3 == false and type(raw) == "string" and raw:find("Demo") ~= nil
+    return ok1 == true and ok2 == true and ok3 == false and xLib.isEnhanced() == false and type(raw) == "string" and raw:find("Demo") ~= nil
 end)
 "#,
     )

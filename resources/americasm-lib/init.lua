@@ -4177,6 +4177,9 @@ if type(xLib) ~= "table" then
     xLib = {
         name = lib.resource,
         side = isServerSide and "server" or "client",
+        isEnhanced = function()
+            return false
+        end,
         require = lib.require,
         waitFor = lib.waitFor,
         addKeybind = lib.addKeybind,
