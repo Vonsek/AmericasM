@@ -17,10 +17,16 @@ function catalog() {
     return new Promise(resolve => pending.push({url, resolve: data => resolve({ok:true,json:async()=>data})}));
   }
   function node() {return {appendChild() {},addEventListener() {}};}
-  const api = vm.runInNewContext(part + "\n({scSearch, scRating})", {
-    URL, document: {createElement:node}, el, fetch, setMsg:(element,msg)=>{element.textContent=msg;}
+  const panel = vm.runInNewContext(part + "\n({scSearch, scRating})", {
+    URL,
+    document: {createElement:node},
+    el,
+    fetch,
+    api: async () => ({status: 200, data: {packages: {}}}),
+    describe: (res) => `HTTP ${res.status}`,
+    setMsg:(element,msg)=>{element.textContent=msg;}
   });
-  return {el, pending, ...api};
+  return {el, pending, ...panel};
 }
 test("browser labels user votes separately from repository stars", () => {
   const {scRating} = catalog();
