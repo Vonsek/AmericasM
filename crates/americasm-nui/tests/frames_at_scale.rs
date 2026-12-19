@@ -80,6 +80,84 @@ fn any_number_of_pages_mount_load_and_clean_up() {
 }
 
 #[test]
+fn one_hundred_restarts_drop_only_the_stopped_pages_work() {
+    let mut nui = NuiManager::new_headless();
+    mount(&mut nui, "hud");
+    nui.set_nui_focus_for("hud", true, false);
+    let common = r#"{"type":"same"}"#;
+    nui.send_nui_message(common).unwrap();
+    nui.send_nui_message_to("hud", common).unwrap();
+    nui.enqueue_inbound_callback(req("hud", "", 0)).unwrap();
+
+    for id in 1..=100 {
+        mount(&mut nui, "phone");
+        nui.set_nui_focus_keep_input_for("phone", true);
+        nui.set_nui_focus_for("phone", true, true);
+        assert!(nui.focus().keep_input);
+        nui.send_nui_message_to("phone", common).unwrap();
+        nui.enqueue_inbound_callback(req("phone", "", id)).unwrap();
+        assert!(nui.unregister_resource("phone"));
+        assert_eq!(nui.focus_owner(), Some("hud"));
+        assert!(!nui.focus().keep_input);
+        assert_eq!(nui.mounted_frame_count(), 1);
+    }
+
+    assert_eq!(nui.stats().outbound_queue, 2);
+    assert_eq!(nui.drain_outbound_messages(), [common, common]);
+    assert_eq!(
+        nui.drain_outbound_resource_messages(),
+        [("hud".to_owned(), common.to_owned())]
+    );
+    assert_eq!(nui.drain_inbound_callbacks(128), [req("hud", "", 0)]);
+}
+
+#[test]
+fn draining_one_view_does_not_remove_ownership_from_the_other() {
+    let mut nui = NuiManager::new_headless();
+    for tagged_first in [true, false] {
+        mount(&mut nui, "menu");
+        nui.send_nui_message_to("menu", "{}").unwrap();
+        if tagged_first {
+            assert_eq!(nui.drain_outbound_resource_messages().len(), 1);
+        } else {
+            assert_eq!(nui.drain_outbound_messages(), ["{}"]);
+        }
+        nui.unregister_resource("menu");
+        assert!(nui.drain_outbound_messages().is_empty());
+        assert!(nui.drain_outbound_resource_messages().is_empty());
+    }
+}
+
+#[test]
+fn queued_calls_to_a_stopped_target_cannot_reach_its_replacement() {
+    let mut nui = NuiManager::new_headless();
+    mount(&mut nui, "hud");
+    mount(&mut nui, "bank");
+    nui.set_frame_options(
+        "bank",
+        NuiFrameOptions {
+            callback_strict_mode: false,
+            ..NuiFrameOptions::default()
+        },
+    );
+    for request in [
+        req("hud", "", 1),
+        req("hud", "BANK", 2),
+        req("bank", "hud", 3),
+        req("hud", "banking", 4),
+    ] {
+        nui.enqueue_inbound_callback(request).unwrap();
+    }
+    nui.unregister_resource("bank");
+    mount(&mut nui, "bank");
+    nui.enqueue_inbound_callback(req("hud", "bank", 5)).unwrap();
+    assert_eq!(
+        nui.drain_inbound_callbacks(8),
+        [req("hud", "", 1), req("hud", "banking", 4), req("hud", "bank", 5)]
+    );
+}
+
+#[test]
 fn a_lazy_page_loads_on_first_message_focus_or_reload() {
     let lazy = NuiFrameOptions {
         lazy: true,

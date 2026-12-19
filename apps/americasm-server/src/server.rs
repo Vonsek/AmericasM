@@ -2,6 +2,8 @@
 //! with Ed25519 identity authentication, admin authorization, rate limiting,
 //! persistent bans, anticheat sanity checks, vehicle entity registry, and simulated ghost bots.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 pub(crate) mod history;
 pub mod maintenance;
 mod moderation;
@@ -1261,11 +1263,42 @@ const PLAYER_SCOPE_TAG: u32 = 0x8000_0000;
 /// fallback bags immediately on hello or after this brief hold.
 const LEGACY_REMOTE_BAGS_HOLD: Duration = Duration::from_millis(350);
 
+/// Report a failed fallback to the server launcher instead of panicking during bind.
+fn open_resource_configs(
+    path: &std::path::Path,
+    open: impl Fn(&std::path::Path) -> Result<
+        crate::resource_config_store::ResourceConfigStore,
+        crate::resource_config_store::ConfigStoreError,
+    >,
+) -> io::Result<crate::resource_config_store::ResourceConfigStore> {
+    match open(path) {
+        Ok(store) => Ok(store),
+        Err(err) if crate::webhook_queue::is_in_memory_sqlite_path(path) => {
+            Err(io::Error::other(format!("cannot initialize resource configs in memory: {err}")))
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "resource config database unavailable, changes will not persist");
+            open(std::path::Path::new(":memory:")).map_err(|fallback| {
+                io::Error::other(format!(
+                    "cannot initialize resource configs: {err}, in-memory fallback failed: {fallback}"
+                ))
+            })
+        }
+    }
+}
+
 /// Packs a list of replicated [`StateBagDelta`]s into MTU-safe `StateBagDelta`/`StateBagBatch` messages.
 fn pack_state_bag_batches(deltas: Vec<StateBagDelta>) -> Vec<ReliableMsg> {
-    if deltas.is_empty() {
-        return Vec::new();
+    fn flush(batch: Vec<StateBagDelta>, out: &mut Vec<ReliableMsg>) {
+        if batch.is_empty() {
+            return;
+        }
+        out.push(match <[StateBagDelta; 1]>::try_from(batch) {
+            Ok([only]) => ReliableMsg::StateBagDelta(only),
+            Err(many) => ReliableMsg::StateBagBatch(many),
+        });
     }
+
     let max_body = MAX_PACKET_SIZE.saturating_sub(PACKET_HEADER_SIZE + 2);
     let mut out = Vec::new();
     let mut batch: Vec<StateBagDelta> = Vec::with_capacity(deltas.len().min(MAX_STATE_BAGS_PER_BATCH));
@@ -1275,24 +1308,13 @@ fn pack_state_bag_batches(deltas: Vec<StateBagDelta>) -> Vec<ReliableMsg> {
         if !batch.is_empty()
             && (batch.len() >= MAX_STATE_BAGS_PER_BATCH || batch_bytes + item_bytes > max_body)
         {
-            let to_send = std::mem::take(&mut batch);
+            flush(std::mem::take(&mut batch), &mut out);
             batch_bytes = 0;
-            out.push(if to_send.len() == 1 {
-                ReliableMsg::StateBagDelta(to_send.into_iter().next().unwrap())
-            } else {
-                ReliableMsg::StateBagBatch(to_send)
-            });
         }
         batch_bytes += item_bytes;
         batch.push(delta);
     }
-    if !batch.is_empty() {
-        out.push(if batch.len() == 1 {
-            ReliableMsg::StateBagDelta(batch.into_iter().next().unwrap())
-        } else {
-            ReliableMsg::StateBagBatch(batch)
-        });
-    }
+    flush(batch, &mut out);
     out
 }
 
@@ -4231,13 +4253,10 @@ impl Server {
                     crate::webhook_queue::derive_sibling_sqlite_path(p, "resource_configs.sqlite")
                 })
                 .unwrap_or_else(|| std::path::PathBuf::from(":memory:"));
-            let mut store = crate::resource_config_store::ResourceConfigStore::open(&cfg_db_path)
-                .unwrap_or_else(|_| {
-                    crate::resource_config_store::ResourceConfigStore::open(
-                        std::path::Path::new(":memory:"),
-                    )
-                    .expect("in-memory F16 ResourceConfigStore")
-                });
+            let mut store = open_resource_configs(
+                &cfg_db_path,
+                crate::resource_config_store::ResourceConfigStore::open,
+            )?;
             for (name, bundle) in resource_mgr.catalog().discovered() {
                 if let Ok(Some(schema)) =
                     americasm_resources::ResourceConfigSchema::load_from_resource_dir(
@@ -5688,18 +5707,22 @@ impl Server {
                 {
                     continue;
                 }
-                let file = probe.files.pop().expect("pushed above");
+                let Some(file) = probe.files.pop() else {
+                    tracing::error!(resource = %res_name, "manifest split lost its pending entry");
+                    continue;
+                };
                 if !probe.files.is_empty() {
                     chunks.push(std::mem::take(&mut probe.files));
                 }
                 probe.files.push(file);
-                if !manifest_chunk_encodes(&probe, &mut scratch) {
+                if !manifest_chunk_encodes(&probe, &mut scratch)
+                    && let Some(skipped) = probe.files.pop()
+                {
                     tracing::warn!(
                         resource = %res_name,
-                        path = %probe.files[0].path,
+                        path = %skipped.path,
                         "manifest entry skipped: it does not fit into one packet, so clients cannot load this file"
                     );
-                    probe.files.clear();
                 }
             }
             if !probe.files.is_empty() {
@@ -24037,6 +24060,62 @@ mod chat_name_tests {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn startup_config_failure_is_reported_without_panicking() {
+        use crate::resource_config_store::{ConfigStoreError, ResourceConfigStore};
+        use std::path::Path;
+
+        let disk = Path::new("resource_configs.sqlite");
+        let memory = Path::new(":memory:");
+        let unavailable = |path: &Path| {
+            Err(ConfigStoreError::Storage(if path == memory {
+                "memory failed".to_owned()
+            } else {
+                "disk failed".to_owned()
+            }))
+        };
+        let Err(err) = open_resource_configs(disk, unavailable) else {
+            panic!("both stores failed");
+        };
+        assert!(err.to_string().contains("disk failed"));
+        assert!(err.to_string().contains("memory failed"));
+        let calls = std::cell::Cell::new(0);
+        assert!(open_resource_configs(memory, |path| {
+            calls.set(calls.get() + 1);
+            unavailable(path)
+        }).is_err());
+        assert_eq!(calls.get(), 1);
+        open_resource_configs(disk, |path| {
+            if path == memory {
+                ResourceConfigStore::open_in_memory()
+            } else {
+                unavailable(path)
+            }
+        }).expect("disk failure still permits the in-memory fallback");
+    }
+
+    #[test]
+    fn state_bag_batches_preserve_singletons_at_both_sides_of_a_split() {
+        let item = |revision, len| StateBagDelta {
+            target: BagTarget::Global,
+            key: "k".to_owned(),
+            value: BagValue::Bytes(vec![0; len]),
+            revision,
+            replicated: true,
+        };
+        assert!(pack_state_bag_batches(Vec::new()).is_empty());
+        let deltas = [item(1, 800), item(2, 400), item(3, 400), item(4, 800)];
+        let packets = pack_state_bag_batches(deltas.to_vec());
+        let [ReliableMsg::StateBagDelta(first), ReliableMsg::StateBagBatch(middle), ReliableMsg::StateBagDelta(last)] =
+            packets.as_slice()
+        else {
+            panic!("expected single, batch, single");
+        };
+        assert_eq!(first, &deltas[0]);
+        assert_eq!(middle, &deltas[1..3]);
+        assert_eq!(last, &deltas[3]);
+    }
+
     #[test]
     fn store_lifecycle_preserves_source_and_blocks_stale_or_incompatible_updates() {
         use crate::admin_http::{AdminApiRequest, parse_upload_pack};

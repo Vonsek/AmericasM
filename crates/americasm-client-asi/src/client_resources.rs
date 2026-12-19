@@ -6243,7 +6243,7 @@ mod prefetch_tests {
     #[test]
     fn a_second_join_downloads_nothing() {
         let (auth, served) = manifest(12);
-        let (addr, hits) = serve_assets(served, Duration::ZERO);
+        let (addr, server) = serve_assets(served, 1);
         let root = unique_dir("rejoin");
         let cache_dir = root.join("resource-cache");
         let first = run_sync_job(
@@ -6254,9 +6254,9 @@ mod prefetch_tests {
             auth.clone(),
             Vec::new(),
         );
-        let after_first = hits.load(Ordering::Relaxed);
+        let after_first = server.hits.load(Ordering::Relaxed);
         let second = run_sync_job(addr, cache_dir, ServerProfile::default(), 2, auth, Vec::new());
-        let after_second = hits.load(Ordering::Relaxed);
+        let after_second = server.hits.load(Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&root);
         assert!(first.errors.is_empty(), "{:?}", first.errors);
         assert_eq!(after_first, 12);
@@ -6299,7 +6299,7 @@ mod prefetch_tests {
             served.insert(hash.to_hex().to_string(), body.to_vec());
         }
         let auth = BTreeMap::from([("res".to_owned(), files)]);
-        let (addr, hits) = serve_assets(served, Duration::ZERO);
+        let (addr, server) = serve_assets(served, 1);
         let root = unique_dir("private");
         let cache_dir = root.join("resource-cache");
         let first = run_sync_job(
@@ -6319,7 +6319,7 @@ mod prefetch_tests {
             .and_then(|f| private_cache::read(&f.disk_path).ok())
             .unwrap_or_default();
         let second = run_sync_job(addr, cache_dir, ServerProfile::default(), 2, auth, Vec::new());
-        let requests = hits.load(Ordering::Relaxed);
+        let requests = server.hits.load(Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&root);
 
         assert!(first.errors.is_empty(), "{:?}", first.errors);
@@ -6349,7 +6349,7 @@ mod prefetch_tests {
     fn a_plain_script_from_an_older_cache_moves_to_the_private_cache() {
         private_cache::set_install_key(TEST_INSTALL_KEY);
         let (auth, served) = manifest(3);
-        let (addr, hits) = serve_assets(served.clone(), Duration::ZERO);
+        let (addr, server) = serve_assets(served.clone(), 1);
         let root = unique_dir("migrate");
         let cache_dir = root.join("resource-cache");
         {
@@ -6363,7 +6363,7 @@ mod prefetch_tests {
         let private = files_in(&private_cache_dir(&cache_dir));
         let _ = std::fs::remove_dir_all(&root);
         assert!(res.errors.is_empty(), "{:?}", res.errors);
-        assert_eq!(hits.load(Ordering::Relaxed), 0, "nothing is downloaded again");
+        assert_eq!(server.hits.load(Ordering::Relaxed), 0, "nothing is downloaded again");
         assert_eq!(res.cached_hits, 3);
         assert!(shared.is_empty(), "plain copies stay behind");
         assert_eq!(private.len(), 3);
@@ -6380,46 +6380,85 @@ mod prefetch_tests {
         ))
     }
 
-    /// Serves `/asset/<hex>` from `files`, one request per connection, each answer `delay` late
-    /// (the round trip to a remote server). Returns the address and the number of requests seen.
+    struct AssetServer {
+        addr: SocketAddr,
+        hits: Arc<AtomicU64>,
+        worker: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Drop for AssetServer {
+        fn drop(&mut self) {
+            // An empty connection wakes accept even when the cache needed no downloads.
+            if let Some(worker) = self.worker.take() {
+                if !worker.is_finished()
+                    && TcpStream::connect_timeout(&self.addr, ASSET_CONNECT_TIMEOUT).is_err()
+                    && !worker.is_finished()
+                {
+                    assert!(thread::panicking(), "could not wake the test asset listener");
+                    return;
+                }
+                if let Err(err) = worker.join()
+                    && !thread::panicking()
+                {
+                    std::panic::resume_unwind(err);
+                }
+            }
+        }
+    }
+
+    /// Each batch must have sent all its requests before any of them gets a reply.
+    /// The client read timeout bounds a missing worker. Retries fail the exact hit count.
     fn serve_assets(
         files: HashMap<String, Vec<u8>>,
-        delay: Duration,
-    ) -> (SocketAddr, Arc<AtomicU64>) {
+        batch_size: usize,
+    ) -> (SocketAddr, AssetServer) {
+        use std::io::{BufRead, BufReader};
+
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let hits = Arc::new(AtomicU64::new(0));
-        let files = Arc::new(files);
         let seen = hits.clone();
-        thread::spawn(move || {
+        let worker = thread::spawn(move || {
+            let mut pending = Vec::with_capacity(batch_size);
             for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                let (files, seen) = (files.clone(), seen.clone());
-                thread::spawn(move || {
-                    let mut req = [0u8; 1024];
-                    let n = stream.read(&mut req).unwrap_or(0);
-                    let line = String::from_utf8_lossy(&req[..n]);
-                    let path = line.split_whitespace().nth(1).unwrap_or("");
-                    seen.fetch_add(1, Ordering::Relaxed);
-                    thread::sleep(delay);
-                    let hex = path.strip_prefix("/asset/").unwrap_or("");
-                    let resp = match files.get(hex) {
-                        Some(body) => {
-                            let mut r = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                body.len()
-                            )
-                            .into_bytes();
-                            r.extend_from_slice(body);
-                            r
-                        }
-                        None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
-                    };
-                    let _ = stream.write_all(&resp);
-                });
+                let stream = stream.unwrap();
+                let mut lines = BufReader::new(&stream).lines();
+                let Some(request) = lines.next() else { break };
+                let request = request.unwrap();
+                for line in lines {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                let path = request.split_whitespace().nth(1).unwrap();
+                let hex = path.strip_prefix("/asset/").unwrap();
+                seen.fetch_add(1, Ordering::Relaxed);
+                pending.push((stream, files.get(hex)));
+                if pending.len() == batch_size {
+                    for (mut stream, body) in pending.drain(..) {
+                        let (status, bytes) = match body {
+                            Some(body) => ("200 OK", body.as_slice()),
+                            None => ("404 Not Found", &[][..]),
+                        };
+                        write!(
+                            stream,
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        )
+                        .unwrap();
+                        stream.write_all(bytes).unwrap();
+                    }
+                }
             }
         });
-        (addr, hits)
+        (
+            addr,
+            AssetServer {
+                addr,
+                hits,
+                worker: Some(worker),
+            },
+        )
     }
 
     fn manifest(count: usize) -> (AuthenticatedManifestMap, HashMap<String, Vec<u8>>) {
@@ -6440,9 +6479,8 @@ mod prefetch_tests {
     #[test]
     fn prefetch_stores_every_missing_file_in_parallel() {
         let (auth, served) = manifest(16);
-        // Long enough that scheduling noise on a loaded machine stays small next to it.
-        let delay = Duration::from_millis(200);
-        let (addr, hits) = serve_assets(served, delay);
+        // Four concurrent requests per batch, even when the runner is busy.
+        let (addr, server) = serve_assets(served, 4);
         let root = unique_dir("parallel");
         let mut cache =
             ResourceCacheStore::open(root.join("c"), vfs_budget_bytes(ServerProfile::default()))
@@ -6450,15 +6488,12 @@ mod prefetch_tests {
         let mut priv_cache =
             ResourceCacheStore::open(root.join("p"), vfs_budget_bytes(ServerProfile::default()))
                 .unwrap();
-        let started = Instant::now();
         let stored = prefetch_missing_assets(addr, &auth, &mut cache, &mut priv_cache);
-        let took = started.elapsed();
+        let missing = missing_assets(&auth, &cache, &priv_cache);
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(stored, 16);
-        assert_eq!(hits.load(Ordering::Relaxed), 16);
-        // One file at a time would take 16 x 200 ms = 3.2 s.
-        assert!(took < delay * 10, "prefetch took {took:?}");
-        assert!(missing_assets(&auth, &cache, &priv_cache).is_empty());
+        assert_eq!(server.hits.load(Ordering::Relaxed), 16);
+        assert!(missing.is_empty());
     }
 
     #[test]
@@ -6467,7 +6502,7 @@ mod prefetch_tests {
         for body in served.values_mut() {
             body[0] = b'X';
         }
-        let (addr, _) = serve_assets(served, Duration::ZERO);
+        let (addr, _server) = serve_assets(served, 1);
         let root = unique_dir("tampered");
         let mut cache =
             ResourceCacheStore::open(root.join("c"), vfs_budget_bytes(ServerProfile::default()))

@@ -131,9 +131,12 @@ when the fix lands.
 | `soak_32_clients_wan_3pct_loss_100ms_rtt_jitter_reordering_and_nat_rebind` | Linux, macOS | 4 | soak timing | nightly tier |
 | `slow_db_and_export_wait_do_not_double_credit_or_hide_cpu_spin` | macOS | 7 | export-wait timing; bound widened 2026-12-17, watch | E-runtime (watchdog) |
 | `f07_tests_every_core_screen_launcher_and_proton_fallback_renderer_with_instant_restore` | Windows | 4 | pixel compare after Streamer Mode; caret fix 2026-12-17, watch | gate |
-| `prefetch_stores_every_missing_file_in_parallel` | Windows | 1 | wall-clock limit on prefetch | gate |
 | `hover_scroll_and_typing_immediately_invalidate_fingerprint` | Windows | 1 | render fingerprint timing | gate |
 | `soak_wan_5pct_loss_jitter_and_reordering` | macOS | 1 | a WAN client kept a car without its model after loss; models only travel in unreliable snapshots, so this may be a real sync gap (#277) | sync |
+
+The asset prefetch test now requires four outstanding requests before each batch gets a reply.
+It still checks all 16 files and the exact request count. A slow runner can take longer than
+two seconds without changing the result.
 
 Fixed: `sqlite_wal_persistence_legacy_import_off_tick_latency_and_lua_isolation` (the 2 ms
 watchdog stopped `mod_b` during slow first SQLite writes; the test now uses a runaway-size
