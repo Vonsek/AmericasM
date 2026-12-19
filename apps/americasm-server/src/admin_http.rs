@@ -5426,7 +5426,7 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
 
         <section class="card">
           <div class="card-h"><h2>Install from the Scripts page</h2><a class="btn btn-sm" href="https://americasm.tech/scripts" target="_blank" rel="noopener">Open the Scripts page</a></div>
-          <p class="muted">Scripts shared on americasm.tech. You see the GitHub repository and every file before anything is installed.</p>
+          <p class="muted">Install and Update start community code on your server. Only use repositories you trust. Choose Review to inspect the file list first.</p>
           <form id="sc-form" class="row" autocomplete="off">
             <select id="sc-category" class="input" aria-label="Resource category">
               <option value="">All categories</option><option value="scripts">Scripts</option>
@@ -5452,8 +5452,6 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
             <label class="field"><span>Resource name</span><input id="sc-name" type="text" class="input mono" maxlength="64"></label>
             <div id="sc-files" class="console-box file-list" role="list"></div>
             <div class="row">
-              <label class="check"><input id="sc-overwrite" type="checkbox"> Replace existing</label>
-              <label class="check"><input id="sc-start" type="checkbox" checked> Start it</label>
               <button id="sc-install" type="button" class="btn btn-primary">Install</button>
               <button id="sc-cancel" type="button" class="btn">Cancel</button>
             </div>
@@ -6748,8 +6746,10 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     }
     refresh();
   });
-  async function sendPack(name, overwrite, start, entries) {
-    const parts = ["AMPACK1\nname " + name + "\noverwrite " + (overwrite ? "1" : "0") + "\nstart " + (start ? "1" : "0") + "\n"];
+  async function sendPack(name, plan, entries) {
+    const overwrite = !!plan.installed;
+    const parts = ["AMPACK1\nname " + name + "\noverwrite " + (overwrite ? "1" : "0") + "\nstart 1\n"];
+    parts.push("store " + plan.id + " " + plan.repo + " " + plan.sha + " " + (overwrite ? plan.installed.sha : "-") + "\n");
     for (const e of entries) {
       parts.push("file " + e.blob.size + " " + e.rel + "\n");
       parts.push(e.blob);
@@ -6803,14 +6803,30 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   function safeName(s) { return String(s || "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64); }
   let scPage = 1;
   let scRequest = 0;
+  let scWriting = false;
+  function scReset() {
+    el("sc-confirm").hidden = true;
+    scPlan = null;
+    return ++scRequest;
+  }
+  function scButton(cell, label, action) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "btn btn-sm" + (label === "Install" || label === "Update" ? " btn-primary" : "");
+    b.textContent = label;
+    b.addEventListener("click", action);
+    cell.appendChild(b);
+  }
   function scRating(item) {
     const score = item.rating_average;
     const count = item.rating_count;
     if (!Number.isSafeInteger(count) || count < 1 || !Number.isFinite(score) || score < 1 || score > 5) return "—";
     return score.toFixed(1) + " / 5 (" + count + ")";
   }
-  async function scSearch(page = 1) {
-    const request = ++scRequest;
+  async function scSearch(page = 1, notice = "") {
+    if (scWriting) return;
+    const request = scReset();
+    el("sc-rows").textContent = "";
     const url = new URL(SCRIPTS_API + "/scripts");
     url.searchParams.set("q", el("sc-q").value.trim());
     url.searchParams.set("page", String(page));
@@ -6821,14 +6837,19 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     const body = el("sc-rows");
     const msg = el("sc-msg");
     setMsg(msg, "Loading scripts...", "");
-    let data;
+    let data, packages;
     try {
-      const res = await fetch(url.href, { cache: "no-store" });
+      const [res, local] = await Promise.all([fetch(url.href, { cache: "no-store" }), api("GET", "/v1/resources")]);
+      if (local.status !== 200) throw new Error(describe(local));
+      if (res.status === 206) throw new Error("Incomplete scripts list.");
+      packages = local.data.packages;
+      if (!packages || typeof packages !== "object" || Array.isArray(packages)) throw new Error("Missing installed package list.");
       data = await res.json();
       if (!res.ok) { throw new Error(data && data.error ? data.error : "HTTP " + res.status); }
+      if (!Array.isArray(data?.scripts)) throw new Error("Missing scripts list.");
     } catch (e) {
       if (request !== scRequest) return;
-      setMsg(msg, "Couldn't reach the Scripts page: " + e.message, "err");
+      setMsg(msg, notice + " Couldn't load scripts: " + e.message, "err");
       return;
     }
     if (request !== scRequest) return;
@@ -6838,7 +6859,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     el("sc-page").textContent = "Page " + scPage + " of " + pages;
     el("sc-prev").disabled = scPage <= 1;
     el("sc-next").disabled = scPage >= pages;
-    const list = Array.isArray(data.scripts) ? data.scripts.filter(s => s && s.repo) : [];
+    const list = data.scripts.filter(s => s && s.repo);
     if (!list.length) {
       const tr = document.createElement("tr");
       const td = scCell(tr, "No installable resources on this page.");
@@ -6852,36 +6873,68 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       scCell(tr, s.repo).className = "mono";
       scCell(tr, scRating(s));
       const act = scCell(tr, "");
-      const b = document.createElement("button");
-      b.type = "button"; b.className = "btn btn-sm btn-primary"; b.textContent = "Install";
-      b.addEventListener("click", function () { scPrepare(s, b); });
-      act.appendChild(b);
+      if (!Number.isSafeInteger(s.id) || s.id <= 0 || typeof s.repo !== "string" ||
+          !/^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/.test(s.repo) || s.repo.includes("..") || s.repo.endsWith("/.")) {
+        act.textContent = "Invalid listing";
+      } else {
+        const matches = Object.keys(packages).filter(name => {
+          const store = packages[name]?.store;
+          return store && store.id === s.id && store.repo === s.repo;
+        });
+        if (!matches.length) {
+          scButton(act, "Install", () => scPrepare(s, packages, null, false));
+          scButton(act, "Review", () => scPrepare(s, packages, null, true));
+        }
+        for (const name of matches) {
+          const installed = { ...packages[name].store, resource: name };
+          const label = document.createElement("div");
+          label.textContent = "Installed " + packageLabel(name, packages);
+          act.appendChild(label);
+          if (!/^[0-9a-f]{40}$/.test(installed.sha)) continue;
+          scButton(act, "Update", () => scPrepare(s, packages, installed, false));
+          scButton(act, "Review", () => scPrepare(s, packages, installed, true));
+          scButton(act, "Remove", () => scRemove(installed));
+        }
+      }
       body.appendChild(tr);
     }
-    setMsg(msg, "", "");
+    setMsg(msg, notice, notice ? "ok" : "");
   }
   async function gh(path) {
     const res = await fetch("https://api.github.com" + path, { headers: { Accept: "application/vnd.github+json" }, cache: "no-store" });
     const data = await res.json().catch(function () { return {}; });
-    if (!res.ok) { throw new Error(res.status === 403 ? "GitHub is limiting requests. Try again in a while." : (data.message || "HTTP " + res.status)); }
+    if (res.status !== 200) { throw new Error(res.status === 403 ? "GitHub is limiting requests. Try again in a while." : (data.message || "HTTP " + res.status)); }
     return data;
   }
   function scShowRoot() {
+    if (!scPlan || scWriting) return;
     const root = el("sc-root").value;
     const prefix = root ? root + "/" : "";
     const files = [];
-    let skipped = 0;
     let bytes = 0;
+    el("sc-install").disabled = true;
+    scPlan.files = [];
+    el("sc-files").textContent = "";
+    el("sc-name").value = "";
     for (const t of scPlan.tree) {
-      if (t.type !== "blob" || !t.path.startsWith(prefix)) { continue; }
+      if (!t.path.startsWith(prefix) || t.type === "tree") continue;
       const rel = t.path.slice(prefix.length);
-      if (rel.split("/").some(function (p) { return p.charAt(0) === "."; })) { continue; }
-      if (BLOCKED.test(rel)) { skipped++; continue; }
-      files.push({ path: t.path, rel: rel, size: t.size || 0 });
-      bytes += t.size || 0;
+      if (rel.split("/").some(p => p.startsWith("."))) continue;
+      if (t.type !== "blob" || t.mode === "120000" || BLOCKED.test(rel) ||
+          !Number.isSafeInteger(t.size) || t.size < 0 || /[\x00-\x1f\\]/.test(rel)) {
+        setMsg(el("sc-msg"), "Unsupported or incomplete file: " + rel, "err");
+        return;
+      }
+      files.push({ path: t.path, rel, size: t.size });
+      bytes += t.size;
+      if (bytes > 63 * 1024 * 1024 || files.length > 4096) {
+        setMsg(el("sc-msg"), "This resource exceeds the size or file limit.", "err");
+        return;
+      }
     }
     scPlan.files = files;
-    el("sc-name").value = safeName(root ? root.split("/").pop() : scPlan.repo.split("/")[1]);
+    el("sc-name").readOnly = !!scPlan.installed;
+    el("sc-name").value = scPlan.installed?.resource || safeName(root ? root.split("/").pop() : scPlan.repo.split("/")[1]);
     const box = el("sc-files");
     box.textContent = "";
     for (const f of files) {
@@ -6890,25 +6943,31 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       div.textContent = f.rel + "  (" + Math.max(1, Math.round(f.size / 1024)) + " KiB)";
       box.appendChild(div);
     }
-    el("sc-confirm-title").textContent = "Install from github.com/" + scPlan.repo + " (" + scPlan.branch + " at " + scPlan.sha.slice(0, 7) + "): " + files.length + " files, " + Math.max(1, Math.round(bytes / 1024)) + " KiB." + (skipped ? " Left out " + skipped + (skipped === 1 ? " program or shell file." : " program or shell files.") : "");
-    el("sc-install").disabled = !files.length || bytes > 63 * 1024 * 1024 || files.length > 4096;
+    el("sc-confirm-title").textContent = "github.com/" + scPlan.repo + " (" + scPlan.branch + " at " + scPlan.sha.slice(0, 7) + "): " + files.length + " files, " + Math.max(1, Math.round(bytes / 1024)) + " KiB.";
+    el("sc-install").disabled = !files.length;
+    setMsg(el("sc-msg"), "", "");
   }
-  async function scPrepare(s, btn) {
+  async function scPrepare(s, packages, installed, review) {
+    if (scWriting) return;
+    const request = scReset();
     const msg = el("sc-msg");
-    btn.disabled = true;
     setMsg(msg, "Reading github.com/" + s.repo + "...", "");
     try {
-      if (!/^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/.test(s.repo) || s.repo.indexOf("..") >= 0) { throw new Error("That isn't a GitHub repository name."); }
       const info = await gh("/repos/" + s.repo);
-      const branch = info.default_branch || "main";
+      if (request !== scRequest) return;
+      const branch = info.default_branch;
+      if (!branch) throw new Error("Missing default branch.");
       // Pin one commit: the files shown for review are exactly the files that get downloaded,
       // even if the repository changes in between.
       const head = await gh("/repos/" + s.repo + "/commits/" + encodeURIComponent(branch));
+      if (request !== scRequest) return;
       const sha = String(head.sha || "");
       if (!/^[0-9a-f]{40}$/.test(sha)) { throw new Error("GitHub didn't name a commit for " + branch + "."); }
       const tree = await gh("/repos/" + s.repo + "/git/trees/" + sha + "?recursive=1");
+      if (request !== scRequest) return;
+      if (tree.truncated !== false || !Array.isArray(tree.tree)) throw new Error("Truncated or incomplete repository tree.");
       const roots = [];
-      for (const t of tree.tree || []) {
+      for (const t of tree.tree) {
         const base = t.path.split("/").pop();
         if (t.type === "blob" && MANIFESTS.indexOf(base) >= 0) {
           const dir = t.path.slice(0, Math.max(0, t.path.length - base.length - 1));
@@ -6917,65 +6976,105 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       }
       if (!roots.length) { throw new Error("That repository has no resource.toml or fxmanifest.lua, so it isn't a resource."); }
       roots.sort(function (a, b) { return a.length - b.length || a.localeCompare(b); });
-      scPlan = { repo: s.repo, branch: branch, sha: sha, tree: tree.tree || [], files: [] };
+      scPlan = { id: s.id, repo: s.repo, branch, sha, installed, packages, tree: tree.tree, files: [] };
       const sel = el("sc-root");
       sel.textContent = "";
+      el("sc-install").textContent = installed ? "Update" : "Install";
+      if (roots.length > 1) {
+        const prompt = document.createElement("option");
+        prompt.disabled = true;
+        prompt.selected = true;
+        prompt.textContent = "Choose a resource folder";
+        sel.appendChild(prompt);
+        el("sc-install").disabled = true;
+        el("sc-confirm-title").textContent = prompt.textContent;
+        el("sc-name").value = "";
+        el("sc-files").textContent = "";
+      }
       for (const r of roots) {
         const o = document.createElement("option");
         o.value = r; o.textContent = r || "(top of the repository)";
         sel.appendChild(o);
       }
       el("sc-root-wrap").hidden = roots.length < 2;
-      scShowRoot();
       el("sc-confirm").hidden = false;
-      setMsg(msg, tree.truncated ? "This repository is very large; only part of it is listed." : "", tree.truncated ? "err" : "");
+      setMsg(msg, "", "");
+      if (roots.length === 1) {
+        sel.value = roots[0];
+        scShowRoot();
+        if (!review && !el("sc-install").disabled) await scInstall();
+      }
     } catch (e) {
-      setMsg(msg, "Couldn't read the repository: " + e.message, "err");
+      if (scRequest === request) setMsg(msg, "Couldn't read the repository: " + e.message, "err");
     }
-    btn.disabled = false;
   }
-  el("sc-root").addEventListener("change", scShowRoot);
-  el("sc-cancel").addEventListener("click", function () { el("sc-confirm").hidden = true; scPlan = null; setMsg(el("sc-msg"), "", ""); });
+  el("sc-root").addEventListener("change", function () {
+    if (scPlan && !scWriting) { ++scRequest; scShowRoot(); }
+  });
+  el("sc-cancel").addEventListener("click", function () {
+    if (!scWriting) { scReset(); setMsg(el("sc-msg"), "", ""); }
+  });
   el("sc-prev").addEventListener("click", () => scSearch(Math.max(1, scPage - 1)));
   el("sc-next").addEventListener("click", () => scSearch(Math.min(500, scPage + 1)));
   el("sc-category").addEventListener("change", () => scSearch());
   el("sc-form").addEventListener("submit", function (ev) { ev.preventDefault(); scSearch(); });
-  el("sc-install").addEventListener("click", async function () {
+  el("sc-install").addEventListener("click", scInstall);
+  async function scInstall() {
+    const plan = scPlan;
+    if (scWriting || !plan?.files.length || el("sc-install").disabled) return;
     const msg = el("sc-msg");
-    const btn = el("sc-install");
-    const name = el("sc-name").value.trim();
-    if (!scPlan || !scPlan.files.length) { return; }
+    const name = plan.installed?.resource || el("sc-name").value.trim();
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) { setMsg(msg, "Use letters, numbers, - and _ for the name.", "err"); return; }
-    btn.disabled = true;
+    if (!plan.installed && Object.keys(plan.packages).some(key => key.toLowerCase() === name.toLowerCase())) {
+      setMsg(msg, "That resource already exists. Choose a different name.", "err");
+      return;
+    }
+    const request = ++scRequest;
+    const files = plan.files;
+    el("sc-install").disabled = true;
+    el("sc-name").readOnly = true;
     const entries = [];
     try {
-      let done = 0;
-      for (const f of scPlan.files) {
-        setMsg(msg, "Downloading " + (++done) + " of " + scPlan.files.length + "...", "");
-        const url = "https://raw.githubusercontent.com/" + scPlan.repo + "/" + scPlan.sha + "/" + f.path.split("/").map(encodeURIComponent).join("/");
+      for (const f of files) {
+        setMsg(msg, "Downloading " + (entries.length + 1) + " of " + files.length + "...", "");
+        const url = "https://raw.githubusercontent.com/" + plan.repo + "/" + plan.sha + "/" + f.path.split("/").map(encodeURIComponent).join("/");
         const res = await fetch(url, { cache: "no-store" });
-        if (!res.ok) { throw new Error(f.rel + ": HTTP " + res.status); }
-        entries.push({ rel: f.rel, blob: await res.blob() });
+        if (res.status !== 200) throw new Error(f.rel + ": HTTP " + res.status);
+        const blob = await res.blob();
+        if (request !== scRequest) return;
+        if (blob.size !== f.size) throw new Error("Incomplete download: " + f.rel);
+        entries.push({ rel: f.rel, blob });
       }
     } catch (e) {
-      btn.disabled = false;
+      if (request !== scRequest) return;
+      el("sc-install").disabled = false;
+      el("sc-name").readOnly = !!plan.installed;
       setMsg(msg, "Download failed, nothing was installed: " + e.message, "err");
       return;
     }
-    setMsg(msg, "Installing...", "");
-    const r = await sendPack(name, el("sc-overwrite").checked, el("sc-start").checked, entries);
-    btn.disabled = false;
-    if (r.ok) {
-      const d = r.data;
-      setMsg(msg, (d.replaced ? "Replaced " : "Installed ") + d.resource + " from " + scPlan.repo + (d.started ? " and started it." : "."), "ok");
-      appendLog("Installed resource " + d.resource + " from github.com/" + scPlan.repo);
-      el("sc-confirm").hidden = true;
-      scPlan = null;
-    } else {
-      setMsg(msg, "Install refused: " + describe(r), "err");
-    }
+    await scWrite(name, plan.installed ? "Updated" : "Installed", () => sendPack(name, plan, entries));
+  }
+  async function scRemove(installed) {
+    if (scWriting || !confirm("Move " + installed.resource + " to the recovery archive?")) return;
+    const { resource, id, repo, sha } = installed;
+    await scWrite(resource, "Archived", () => api("POST", "/v1/resources/remove", { resource, id, repo, sha }));
+  }
+  async function scWrite(name, action, submit) {
+    scWriting = true;
+    scReset();
+    const msg = el("sc-msg");
+    setMsg(msg, "Applying changes to " + name + "...", "");
+    const r = await submit();
+    scWriting = false;
     refresh();
-  });
+    if (!r.ok) {
+      setMsg(msg, "Couldn't change " + name + ": " + describe(r), "err");
+      return;
+    }
+    const notice = action + " " + name + (action === "Archived" ? "." : r.data.started ? " and started it." : ". The resource did not start.");
+    appendLog(notice);
+    await scSearch(scPage, notice);
+  }
 
   el("cmd-form").addEventListener("submit", async function (ev) {
     ev.preventDefault();
