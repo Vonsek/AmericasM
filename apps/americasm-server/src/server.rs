@@ -17949,14 +17949,14 @@ impl Server {
         bucket: u32,
         now: Instant,
     ) {
-        let first_this_life = match self.clients.get_mut(&pid) {
-            Some(c) => {
-                let first = c.last_death_life_gen != Some(c.life_generation);
+        // A death already announced this life (the game's own report came first) is not
+        // announced again.
+        match self.clients.get_mut(&pid) {
+            Some(c) if c.last_death_life_gen != Some(c.life_generation) => {
                 c.last_death_life_gen = Some(c.life_generation);
-                first
             }
-            None => return,
-        };
+            _ => return,
+        }
         self.broadcast_reliable_in_bucket(
             bucket,
             ReliableMsg::PlayerDied(PlayerDied {
@@ -17982,9 +17982,7 @@ impl Server {
                     ScriptValue::Float(f64::from(pos[2])),
                 ],
             );
-            if first_this_life {
-                self.dispatch_baseevents_death(pid, None, 0, pos);
-            }
+            self.dispatch_baseevents_death(pid, None, 0, pos);
             // The hooks' writes (`player:downed`) land before the built-in respawn looks at them.
             self.flush_script_outputs(now);
         }
@@ -24825,6 +24823,67 @@ end)
             server.lag_comp.is_dead(pid),
             "the built-in respawn took a death americasm-death-respawn owns"
         );
+    }
+
+    #[test]
+    fn a_script_death_after_a_reported_one_runs_the_death_hook_once() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm_script_death_once_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let dir = root.join("died-count");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("resource.toml"),
+            "[resource]\nname = \"died-count\"\nversion = \"1.0.0\"\napi_version = 2\n\n[scripts]\nserver = [\"server.lua\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("server.lua"),
+            "local n = 0\nAddEventHandler(\"playerDied\", function()\n    n = n + 1\n    GlobalState.died = n\nend)\n",
+        )
+        .unwrap();
+        let mut server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            asset_http_bind: None,
+            web_panel_bind: None,
+            resources_dir: root.clone(),
+            ensured_resources: vec!["died-count".to_owned()],
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        let (pid, _c) = review_connect(&mut server);
+        let now = Instant::now();
+        server.handle_client_reliable(
+            pid,
+            ReliableMsg::PlayerDied(PlayerDied {
+                player_id: pid,
+                killer_id: None,
+                weapon_hash: 0,
+                pos: [1.0, 2.0, 30.0],
+            }),
+            now,
+        );
+        server.flush_script_outputs(now);
+        server.process_server_world_ops(
+            vec![ServerWorldOp::SetPlayerHealth {
+                target_id: pid,
+                health: 0.0,
+            }],
+            now,
+        );
+        server.flush_script_outputs(now);
+        server.flush_script_outputs(now);
+        let died = match server.state_bags.get(BagTarget::Global, "died") {
+            Some(BagValue::Int(n)) => Some(*n),
+            Some(BagValue::Float(f)) => Some(*f as i64),
+            _ => None,
+        };
+        assert_eq!(died, Some(1), "the same death ran the playerDied hook twice");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
