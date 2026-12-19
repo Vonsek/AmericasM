@@ -67,6 +67,73 @@ pub const BUILD_GIT_SHA: &str = env!("AMERICASM_GIT_SHA");
 /// Cargo build profile (`release` / `debug`) stamped into `[session_start]`.
 pub const BUILD_PROFILE: &str = env!("AMERICASM_BUILD_PROFILE");
 
+const MAX_SESSION_ID_LEN: usize = 32;
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
+static SESSION_ID_LEN: AtomicUsize = AtomicUsize::new(0);
+static SESSION_ID_BUF: [AtomicU8; MAX_SESSION_ID_LEN] =
+    [const { AtomicU8::new(0) }; MAX_SESSION_ID_LEN];
+static SESSION_ID_INIT: Mutex<()> = Mutex::new(());
+
+fn write_session_id_atoms(id: &str) {
+    let bytes = id.as_bytes();
+    let n = bytes.len().min(MAX_SESSION_ID_LEN);
+    SESSION_ID_LEN.store(0, Ordering::Release);
+    for (i, &b) in bytes[..n].iter().enumerate() {
+        SESSION_ID_BUF[i].store(b, Ordering::Relaxed);
+    }
+    SESSION_ID_LEN.store(n, Ordering::Release);
+}
+
+fn format_new_session_id() -> String {
+    let seq = SESSION_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let pid = std::process::id();
+    let unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis()) as u64;
+    format!("s{pid:x}-{unix_ms:x}-{seq:x}")
+}
+
+/// Ensures a unique session ID exists for this process/session and returns it.
+pub fn ensure_session_id() -> String {
+    let cur = session_id();
+    if !cur.is_empty() {
+        return cur;
+    }
+    let _guard = SESSION_ID_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    let cur = session_id();
+    if !cur.is_empty() {
+        return cur;
+    }
+    let fresh = format_new_session_id();
+    write_session_id_atoms(&fresh);
+    fresh
+}
+
+/// Generates and stores a fresh monotonic session ID (used on in-process re-attach after detach).
+pub fn rotate_session_id() -> String {
+    let _guard = SESSION_ID_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    let fresh = format_new_session_id();
+    write_session_id_atoms(&fresh);
+    fresh
+}
+
+/// Returns the active session ID (empty before [`ensure_session_id`] / [`init_session`]).
+pub fn session_id() -> String {
+    let mut buf = [0u8; MAX_SESSION_ID_LEN];
+    let n = copy_session_id_lockfree(&mut buf);
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+/// Copies the active session ID into `dst` with zero heap allocations and zero locks.
+pub fn copy_session_id_lockfree(dst: &mut [u8]) -> usize {
+    let len = SESSION_ID_LEN.load(Ordering::Acquire).min(MAX_SESSION_ID_LEN);
+    let n = len.min(dst.len());
+    for (i, out) in dst[..n].iter_mut().enumerate() {
+        *out = SESSION_ID_BUF[i].load(Ordering::Relaxed);
+    }
+    n
+}
+
 /// Maximum recent formatted log lines retained in memory for one-click `F8 diag` export.
 const MAX_RECENT_RING_LINES: usize = 160;
 
@@ -221,8 +288,7 @@ pub fn resolve_log_paths(local_app_data: Option<&Path>, dll_dir: Option<&Path>) 
     paths
 }
 
-/// Formats `unix_ms` (milliseconds since Unix epoch) as `YYYY-MM-DDTHH:MM:SS.mmmZ`.
-pub fn format_utc_timestamp(unix_ms: u128) -> String {
+fn utc_timestamp_parts(unix_ms: u128) -> (i64, u64, u64, i64, i64, i64, u32) {
     let total_secs = (unix_ms / 1000) as i64;
     let millis = (unix_ms % 1000) as u32;
     let days = total_secs.div_euclid(86_400);
@@ -242,8 +308,93 @@ pub fn format_utc_timestamp(unix_ms: u128) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(month <= 2);
+    (year, month, day, hour, minute, second, millis)
+}
 
+/// Formats `unix_ms` (milliseconds since Unix epoch) as `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+pub fn format_utc_timestamp(unix_ms: u128) -> String {
+    let (year, month, day, hour, minute, second, millis) = utc_timestamp_parts(unix_ms);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Formats one `[ts] [v<ver> proto=<p>] [<cat>] <detail>\n` line into `dst` with zero heap
+/// allocations and zero locks, suitable for crash-time log tail flushing.
+pub fn format_crash_log_line_buf(
+    dst: &mut [u8],
+    unix_ms: u128,
+    category: &[u8],
+    detail: &[u8],
+) -> usize {
+    let mut pos = 0usize;
+    let push = |dst: &mut [u8], pos: &mut usize, src: &[u8]| {
+        let avail = dst.len().saturating_sub(*pos);
+        let n = src.len().min(avail);
+        if n > 0 {
+            dst[*pos..*pos + n].copy_from_slice(&src[..n]);
+            *pos += n;
+        }
+    };
+    let push_digits = |dst: &mut [u8], pos: &mut usize, mut val: u64, width: usize| {
+        let mut tmp = [b'0'; 20];
+        let mut i = tmp.len();
+        loop {
+            i -= 1;
+            tmp[i] = b'0' + (val % 10) as u8;
+            val /= 10;
+            if val == 0 {
+                break;
+            }
+        }
+        let start = i.min(tmp.len().saturating_sub(width));
+        push(dst, pos, &tmp[start..]);
+    };
+
+    let (year, month, day, hour, minute, second, millis) = utc_timestamp_parts(unix_ms);
+    let year_u = u64::try_from(year.max(0)).unwrap_or(0);
+    push(dst, &mut pos, b"[");
+    push_digits(dst, &mut pos, year_u, 4);
+    push(dst, &mut pos, b"-");
+    push_digits(dst, &mut pos, month, 2);
+    push(dst, &mut pos, b"-");
+    push_digits(dst, &mut pos, day, 2);
+    push(dst, &mut pos, b"T");
+    push_digits(dst, &mut pos, hour as u64, 2);
+    push(dst, &mut pos, b":");
+    push_digits(dst, &mut pos, minute as u64, 2);
+    push(dst, &mut pos, b":");
+    push_digits(dst, &mut pos, second as u64, 2);
+    push(dst, &mut pos, b".");
+    push_digits(dst, &mut pos, u64::from(millis), 3);
+    push(dst, &mut pos, b"Z] [v");
+    push(dst, &mut pos, CLIENT_VERSION.as_bytes());
+    push(dst, &mut pos, b" proto=");
+    push_digits(dst, &mut pos, u64::from(active_protocol_version()), 1);
+    push(dst, &mut pos, b"] [");
+    push(dst, &mut pos, category);
+    push(dst, &mut pos, b"] ");
+    let sid_room = 40;
+    let mut sid = [0u8; MAX_SESSION_ID_LEN];
+    let sid_n = copy_session_id_lockfree(&mut sid);
+    if sid_n > 0 && dst.len().saturating_sub(pos) > sid_n + sid_room {
+        push(dst, &mut pos, b"session_id=");
+        push(dst, &mut pos, &sid[..sid_n]);
+        push(dst, &mut pos, b" ");
+    }
+    let max_detail = dst.len().saturating_sub(pos).saturating_sub(1);
+    for &b in detail.iter().take(max_detail) {
+        let safe = if b == b'\r' || b == b'\n' || b < 0x20 || b == 0x7f {
+            b' '
+        } else {
+            b
+        };
+        dst[pos] = safe;
+        pos += 1;
+    }
+    if pos < dst.len() {
+        dst[pos] = b'\n';
+        pos += 1;
+    }
+    pos
 }
 
 /// Strips control/newline characters, bounds length, and redacts any credential/token patterns
@@ -524,10 +675,11 @@ pub fn init_session(dll_dir: Option<&Path>, host_ui_active: bool, masterlist_url
         return;
     }
 
+    let sid = ensure_session_id();
     let header = format_log_line(
         "session_start",
         &format!(
-            "version=v{CLIENT_VERSION} sha={BUILD_GIT_SHA} profile={BUILD_PROFILE} protocol={PROTOCOL_VERSION} host_ui_active={host_ui_active} masterlist_url={masterlist_url}"
+            "session_id={sid} version=v{CLIENT_VERSION} sha={BUILD_GIT_SHA} profile={BUILD_PROFILE} protocol={PROTOCOL_VERSION} host_ui_active={host_ui_active} masterlist_url={masterlist_url}"
         ),
     );
     record_crash_breadcrumb(&header);
@@ -538,12 +690,196 @@ pub fn init_session(dll_dir: Option<&Path>, host_ui_active: bool, masterlist_url
         st.recent_lines.pop_front();
     }
     st.recent_lines.push_back(header.clone());
-    for path in &st.sinks {
+    for (idx, path) in st.sinks.iter().enumerate() {
         if first_init {
             let _ = reset_file_with_line(path, &header);
         } else {
             let _ = append_line_rolling(path, &header);
         }
+        #[cfg(windows)]
+        if idx < MAX_CRASH_SINKS
+            && let Ok(safe) = crate::sp_isolation::guard_mp_write_path(path)
+        {
+            let tail = tail_log_path(&safe);
+            if crate::sp_isolation::guard_mp_write_path(&tail).is_ok() {
+                store_utf16_sink(idx, &safe, &tail);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = idx;
+    }
+}
+
+const MAX_CRASH_SINKS: usize = 2;
+#[cfg(windows)]
+const MAX_CRASH_PATH_U16: usize = 520;
+#[cfg(windows)]
+static CRASH_SINK_UTF16: [[std::sync::atomic::AtomicU16; MAX_CRASH_PATH_U16]; MAX_CRASH_SINKS] =
+    [const { [const { std::sync::atomic::AtomicU16::new(0) }; MAX_CRASH_PATH_U16] };
+        MAX_CRASH_SINKS];
+#[cfg(windows)]
+static CRASH_TAIL_UTF16: [[std::sync::atomic::AtomicU16; MAX_CRASH_PATH_U16]; MAX_CRASH_SINKS] =
+    [const { [const { std::sync::atomic::AtomicU16::new(0) }; MAX_CRASH_PATH_U16] };
+        MAX_CRASH_SINKS];
+#[cfg(windows)]
+static CRASH_SINK_READY: [std::sync::atomic::AtomicBool; MAX_CRASH_SINKS] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; MAX_CRASH_SINKS];
+
+#[cfg(windows)]
+fn store_utf16_into(slot: &[std::sync::atomic::AtomicU16; MAX_CRASH_PATH_U16], path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let mut i = 0usize;
+    for u in path.as_os_str().encode_wide() {
+        if i + 1 >= MAX_CRASH_PATH_U16 {
+            return false;
+        }
+        slot[i].store(u, Ordering::Relaxed);
+        i += 1;
+    }
+    slot[i].store(0, Ordering::Relaxed);
+    i > 0
+}
+
+#[cfg(windows)]
+fn store_utf16_sink(idx: usize, main_path: &Path, tail_path: &Path) {
+    if idx >= MAX_CRASH_SINKS {
+        return;
+    }
+    CRASH_SINK_READY[idx].store(false, Ordering::Release);
+    if store_utf16_into(&CRASH_SINK_UTF16[idx], main_path)
+        && store_utf16_into(&CRASH_TAIL_UTF16[idx], tail_path)
+    {
+        CRASH_SINK_READY[idx].store(true, Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+fn current_unix_ms_lockfree() -> u128 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemTimeAsFileTime(lp_system_time_as_file_time: *mut FILETIME);
+    }
+    let mut ft = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: valid mutable FILETIME out-pointer.
+    unsafe { GetSystemTimeAsFileTime(&mut ft) };
+    let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+    const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+    u128::from(ticks.saturating_sub(EPOCH_DIFF_100NS) / 10_000)
+}
+
+#[cfg(windows)]
+unsafe fn append_bytes_to_utf16_slot(
+    slot: &[std::sync::atomic::AtomicU16; MAX_CRASH_PATH_U16],
+    bytes: &[u8],
+    check_size_cap: bool,
+) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    const FILE_APPEND_DATA: u32 = 0x0004;
+    const FILE_SHARE_READ: u32 = 0x0001;
+    const FILE_SHARE_WRITE: u32 = 0x0002;
+    const OPEN_ALWAYS: u32 = 4;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0080;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const core::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+        fn WriteFile(
+            h_file: *mut core::ffi::c_void,
+            lp_buffer: *const u8,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+        fn GetFileSizeEx(h_file: *mut core::ffi::c_void, lp_file_size: *mut i64) -> i32;
+    }
+
+    let mut path = [0u16; MAX_CRASH_PATH_U16];
+    for (dst, src) in path.iter_mut().zip(slot.iter()) {
+        let v = src.load(Ordering::Relaxed);
+        *dst = v;
+        if v == 0 {
+            break;
+        }
+    }
+    path[MAX_CRASH_PATH_U16 - 1] = 0;
+    let h = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            FILE_APPEND_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            core::ptr::null(),
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            core::ptr::null_mut(),
+        )
+    };
+    if h.is_null() || h == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let mut size: i64 = 0;
+    let fits = if check_size_cap && unsafe { GetFileSizeEx(h, &mut size) } != 0 && size >= 0 {
+        (size as u64).saturating_add(bytes.len() as u64) <= MAX_LOG_BYTES
+    } else {
+        true
+    };
+    let ok = if fits {
+        let mut written = 0u32;
+        unsafe {
+            WriteFile(
+                h,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+                &mut written,
+                core::ptr::null_mut(),
+            ) != 0
+        }
+    } else {
+        false
+    };
+    unsafe { CloseHandle(h) };
+    ok
+}
+
+/// Appends one terminating crash diagnostic line directly to the pre-validated `americasm.log`
+/// (or `.tail.log`) sinks using zero heap allocations and zero Rust locks.
+pub fn write_crash_line_lockfree(category: &[u8], detail: &[u8]) {
+    #[cfg(windows)]
+    {
+        let mut line = [0u8; 768];
+        let unix_ms = current_unix_ms_lockfree();
+        let n = format_crash_log_line_buf(&mut line, unix_ms, category, detail);
+        if n == 0 {
+            return;
+        }
+        for idx in 0..MAX_CRASH_SINKS {
+            if !CRASH_SINK_READY[idx].load(Ordering::Acquire) {
+                continue;
+            }
+            // SAFETY: `CRASH_SINK_READY[idx]` is only set after `guard_mp_write_path` succeeded.
+            let wrote_main =
+                unsafe { append_bytes_to_utf16_slot(&CRASH_SINK_UTF16[idx], &line[..n], true) };
+            if !wrote_main {
+                let _ = unsafe {
+                    append_bytes_to_utf16_slot(&CRASH_TAIL_UTF16[idx], &line[..n], false)
+                };
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (category, detail);
     }
 }
 
@@ -1078,5 +1414,30 @@ mod tests {
         assert!(fs::read_to_string(&path).unwrap().ends_with("line 4\n"));
         assert_eq!(fs::read_to_string(&tail).unwrap().lines().count(), 100);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_id_rotates_uniquely_and_formats_crash_tail_line() {
+        let s1 = ensure_session_id();
+        let s2 = rotate_session_id();
+        assert!(!s1.is_empty());
+        assert!(!s2.is_empty());
+        assert_ne!(s1, s2);
+        assert_eq!(session_id(), s2);
+
+        let mut buf = [0u8; 512];
+        // 2026-12-19T05:30:00.123Z -> 1797658200123 ms
+        let n = format_crash_log_line_buf(
+            &mut buf,
+            1_797_658_200_123,
+            b"crash",
+            b"exception=0xc0000005\nforged",
+        );
+        let line = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(line.starts_with("[2026-12-19T05:30:00.123Z] [v"));
+        assert!(line.contains("] [crash] session_id="));
+        assert!(line.contains(&s2));
+        assert!(line.contains("exception=0xc0000005 forged\n"));
+        assert_eq!(line.matches('\n').count(), 1);
     }
 }
