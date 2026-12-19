@@ -1387,7 +1387,7 @@ mod r08_client_tests {
 
         // 4. Full dual-VM Lua test suite inside resources/americasm-lib/tests/ passes cleanly.
         let rep = run_resource_tests(&lib_dir, lib_dir.parent()).expect("americasm-lib tests");
-        assert_eq!(rep.test_files_executed, 6); // + target_idle_keys, callback_busy_retry, oxlib_parity, a_nil_args_notify
+        assert_eq!(rep.test_files_executed, 7); // + target_idle_keys, callback_busy_retry, oxlib_parity, a_nil_args_notify, oxlib_locale
         assert_eq!(rep.server_leaked_handles, 0);
         assert_eq!(rep.client_leaked_handles, 0);
     }
