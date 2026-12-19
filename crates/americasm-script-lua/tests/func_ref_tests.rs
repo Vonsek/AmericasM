@@ -665,3 +665,66 @@ assert(type(t) == "table" and t.ok == true, "table-returning module works")
     rt.load_resource(&bundle, &host).unwrap();
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn lib_locale_loads_resource_json_and_exposes_global_locale() {
+    let init_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/americasm-lib/init.lua");
+    let init_src = fs::read_to_string(&init_path).expect("read americasm-lib/init.lua");
+    let (dir, _) = make("ox_locale", "oxloc", "", &[]);
+    fs::write(dir.join("init_lib.lua"), &init_src).unwrap();
+    fs::create_dir_all(dir.join("locales")).unwrap();
+    fs::write(
+        dir.join("locales/en.json"),
+        r#"{
+  "open_dispatch": "Open Dispatch Menu",
+  "incident_too_many": "Too many active incidents (%s)",
+  "fuel_success": "Fueled to %s - $%s",
+  "only_en": "English only %s",
+  "percent_lit": "Charge 100%",
+  "nested": { "title": "Dispatch \u00e9" }
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("locales/fr.json"),
+        r#"{
+  "open_dispatch": "Ouvrir le menu",
+  "incident_too_many": "Trop d'incidents (%s)"
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("server/main.lua"),
+        r#"
+-- Implicit load (like ps-dispatch using ox_lib 'locale' directive without calling lib.locale())
+assert(type(locale) == "function", "global locale must exist")
+assert(locale("open_dispatch") == "Open Dispatch Menu", "default en lookup")
+assert(locale("incident_too_many", 5) == "Too many active incidents (5)", "single %s format")
+assert(locale("fuel_success", 80, 120) == "Fueled to 80 - $120", "multi %s format")
+assert(locale("nested.title") == "Dispatch é", "nested JSON + unicode escape")
+assert(locale("percent_lit", "ignored") == "Charge 100%", "malformed % with extra args must not crash")
+assert(locale("missing_key_xyz") == "missing_key_xyz", "missing key falls back to key")
+local allEn = lib.getLocales()
+assert(type(allEn) == "table" and allEn.open_dispatch == "Open Dispatch Menu", "lib.getLocales returns dict")
+
+-- Explicit lib.locale('fr') loads fr.json with en.json fallback
+local fn = lib.locale("fr")
+assert(type(fn) == "function", "lib.locale returns locale fn")
+assert(locale("open_dispatch") == "Ouvrir le menu", "fr lookup")
+assert(locale("incident_too_many", 3) == "Trop d'incidents (3)", "fr formatted")
+assert(locale("only_en", "ok") == "English only ok", "missing fr key falls back to en")
+assert(lib.getLocales().open_dispatch == "Ouvrir le menu", "getLocales reflects active locale")
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"oxloc\"\nversion = \"1.0.0\"\n[scripts]\nshared = [\"init_lib.lua\"]\nserver = [\"server/main.lua\"]\n[files]\npaths = [\"locales/en.json\", \"locales/fr.json\"]\n",
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, config());
+    rt.load_resource(&bundle, &host).unwrap();
+    let _ = fs::remove_dir_all(dir);
+}
