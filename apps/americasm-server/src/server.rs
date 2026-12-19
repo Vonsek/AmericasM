@@ -8353,6 +8353,7 @@ impl Server {
                     else {
                         continue;
                     };
+                    let was_dead = self.lag_comp.is_dead(target_id);
                     let clamped = self.lag_comp.set_player_health(target_id, health);
                     self.anticheat_v2.record_authorized_heal(
                         target_id,
@@ -8370,6 +8371,9 @@ impl Server {
                         hit_pos: pos,
                     };
                     self.broadcast_scoped_damage_ack(bucket, bucket, ack, now);
+                    if clamped <= 0.0 && !was_dead && !self.has_pending_respawn(target_id) {
+                        self.announce_script_death(target_id, pos, bucket, now);
+                    }
                 }
                 ServerWorldOp::GivePlayerWeapon {
                     target_id,
@@ -17925,6 +17929,58 @@ impl Server {
         }
     }
 
+    /// A script set a living player's health to 0 (`SetPlayerHealth`): the same death as one the
+    /// game reports, so `americasm-death-respawn` downs the player. The client takes the lethal
+    /// health as its own death and never reports one, so before this nothing told the scripts.
+    fn announce_script_death(
+        &mut self,
+        pid: PlayerId,
+        pos: [f32; 3],
+        bucket: u32,
+        now: Instant,
+    ) {
+        let first_this_life = match self.clients.get_mut(&pid) {
+            Some(c) => {
+                let first = c.last_death_life_gen != Some(c.life_generation);
+                c.last_death_life_gen = Some(c.life_generation);
+                first
+            }
+            None => return,
+        };
+        self.broadcast_reliable_in_bucket(
+            bucket,
+            ReliableMsg::PlayerDied(PlayerDied {
+                player_id: pid,
+                killer_id: None,
+                weapon_hash: 0,
+                pos,
+            }),
+            None,
+            now,
+        );
+        self.script_revived_in_hook.clear();
+        if !self.resource_mgr.catalog().running().is_empty() {
+            let _ = self.resource_mgr.dispatch_server_hook(
+                "playerDied",
+                None,
+                vec![
+                    ScriptValue::Int(i64::from(pid.raw())),
+                    ScriptValue::Int(0),
+                    ScriptValue::Int(0),
+                    ScriptValue::Float(f64::from(pos[0])),
+                    ScriptValue::Float(f64::from(pos[1])),
+                    ScriptValue::Float(f64::from(pos[2])),
+                ],
+            );
+            if first_this_life {
+                self.dispatch_baseevents_death(pid, None, 0, pos);
+            }
+        }
+        if self.sp_switches.server_controls_respawn && !self.script_owns_respawn(pid) {
+            self.trigger_server_respawn(pid, now);
+        }
+    }
+
     /// FiveM `baseevents` for server scripts, with `source` = the victim:
     /// `baseevents:onPlayerKilled(killerId, data)` for a kill by another player, otherwise
     /// `baseevents:onPlayerDied(killerType = -1, { x, y, z })`. As in FiveM (where the client
@@ -24702,6 +24758,36 @@ end)
 
     fn life_flag(server: &Server, pid: PlayerId, key: &str) -> Option<BagValue> {
         server.state_bags.get(BagTarget::Player(pid), key).cloned()
+    }
+
+    #[test]
+    fn a_script_setting_health_to_zero_downs_the_player_like_any_death() {
+        let mut server = life_cycle_server(&[]);
+        let (pid, _client) = review_connect(&mut server);
+        let now = Instant::now();
+        server.process_server_world_ops(
+            vec![ServerWorldOp::SetPlayerHealth {
+                target_id: pid,
+                health: 0.0,
+            }],
+            now,
+        );
+        server.flush_script_outputs(now);
+        assert!(server.lag_comp.is_dead(pid));
+        assert_eq!(life_flag(&server, pid, "player:downed"), Some(BagValue::Bool(true)));
+        let life = server.clients.get(&pid).map(|c| c.life_generation);
+        assert_eq!(server.clients.get(&pid).unwrap().last_death_life_gen, life);
+
+        // Setting it to 0 again while dead is not a second death.
+        server.process_server_world_ops(
+            vec![ServerWorldOp::SetPlayerHealth {
+                target_id: pid,
+                health: 0.0,
+            }],
+            now,
+        );
+        server.flush_script_outputs(now);
+        assert_eq!(life_flag(&server, pid, "player:downed"), Some(BagValue::Bool(true)));
     }
 
     #[test]
