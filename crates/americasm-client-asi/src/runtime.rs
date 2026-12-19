@@ -5925,6 +5925,7 @@ extern "C" fn on_script_tick_after(_regs: *mut HookRegs, _user: usize) {
     // The game's scripts have all run: from here until they run again, nothing that happens on
     // this thread is a game script's doing.
     crate::story_guard::note_running_script(0);
+    crate::crash_context::leave_script_vm();
     ffi_guard("asi::on_script_tick_after", (), || {
         let entered = Instant::now();
         record_script_tick_heartbeat();

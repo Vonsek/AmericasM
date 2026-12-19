@@ -1019,15 +1019,197 @@ unsafe fn write_addr_module_label(
     }
 }
 
+const fn in_span(addr: usize, base: usize, size: usize) -> bool {
+    base != 0 && addr >= base && addr < base.saturating_add(size)
+}
+
+/// Safe non-PII classification of a faulting memory address for crash diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultAddrClass {
+    /// Address inside the 64 KiB null guard page (`0x0000..0x10000`), safe small offset.
+    NullPage(u64),
+    /// Low unmapped offset (`0x10000..0x1000000`, < 16 MiB), safe small offset.
+    LowOffset(u64),
+    /// Address inside the loaded title image (`title+0x<rva>`).
+    ModuleRelative(usize),
+    /// Non-canonical x86_64 address hole (`0x0000_8000_0000_0000..=0xFFFF_7FFF_FFFF_FFFF`).
+    NonCanonical,
+    /// Kernel-space canonical address (`>= 0xFFFF_8000_0000_0000`).
+    KernelSpace,
+    /// Canonical user-space address outside the title image (raw pointer never logged in `vm_ctx`).
+    UserSpace,
+}
+
+/// Classifies `addr` without exposing raw user-mode heap/stack pointers or PII.
+pub fn classify_fault_addr(addr: u64, title_base: usize, title_size: usize) -> FaultAddrClass {
+    if usize::try_from(addr).is_ok_and(|u| in_span(u, title_base, title_size)) {
+        return FaultAddrClass::ModuleRelative((addr as usize).saturating_sub(title_base));
+    }
+    if addr < 0x1_0000 {
+        FaultAddrClass::NullPage(addr)
+    } else if addr < 0x100_0000 {
+        FaultAddrClass::LowOffset(addr)
+    } else if addr >= 0xFFFF_8000_0000_0000 {
+        FaultAddrClass::KernelSpace
+    } else if addr >= 0x0000_8000_0000_0000 {
+        FaultAddrClass::NonCanonical
+    } else {
+        FaultAddrClass::UserSpace
+    }
+}
+
+fn push_fault_class_fields(
+    w: &mut StackBufWriter<'_>,
+    fault_addr: Option<u64>,
+    title_base: usize,
+    title_size: usize,
+) {
+    w.push_bytes(b" fault_class=");
+    let Some(addr) = fault_addr else {
+        w.push_bytes(b"n/a");
+        return;
+    };
+    match classify_fault_addr(addr, title_base, title_size) {
+        FaultAddrClass::NullPage(off) => {
+            w.push_bytes(b"null-page fault_offset=0x");
+            w.push_hex(off, 4);
+        }
+        FaultAddrClass::LowOffset(off) => {
+            w.push_bytes(b"low-offset fault_offset=0x");
+            w.push_hex(off, 8);
+        }
+        FaultAddrClass::ModuleRelative(rva) => {
+            w.push_bytes(b"module-relative fault_offset=title+0x");
+            w.push_hex(rva as u64, 8);
+        }
+        FaultAddrClass::NonCanonical => w.push_bytes(b"non-canonical"),
+        FaultAddrClass::KernelSpace => w.push_bytes(b"kernel-space"),
+        FaultAddrClass::UserSpace => w.push_bytes(b"user-space"),
+    }
+}
+
+/// Formats the lock-free `  vm_ctx: ...` diagnostic line into `buf` with zero heap allocations
+/// and zero PII / raw user heap pointers.
+pub fn format_vm_context_line_buf(
+    buf: &mut [u8],
+    rip: u64,
+    fault_addr: Option<u64>,
+    title_base: usize,
+    title_size: usize,
+    vm: crate::crash_context::ScriptVmSnapshot,
+) -> usize {
+    let mut w = StackBufWriter::new(buf);
+    w.push_bytes(b"  vm_ctx:");
+    let mut sid = [0u8; 32];
+    let sid_n = crate::diag_log::copy_session_id_lockfree(&mut sid);
+    if sid_n > 0 {
+        w.push_bytes(b" session_id=");
+        w.push_bytes(&sid[..sid_n]);
+    }
+    w.push_bytes(b" script_prog_hash=0x");
+    w.push_hex(u64::from(vm.active_prog_hash), 8);
+    w.push_bytes(b" script_tid=");
+    w.push_dec(u64::from(vm.active_thread_id));
+    w.push_bytes(b" vm_active=");
+    w.push_bytes(if vm.vm_active { b"1" } else { b"0" });
+    w.push_bytes(b" last_script_prog=0x");
+    w.push_hex(u64::from(vm.last_prog_hash), 8);
+    w.push_bytes(b" exception_rva=");
+    if usize::try_from(rip).is_ok_and(|u| in_span(u, title_base, title_size)) {
+        w.push_bytes(b"0x");
+        w.push_hex(((rip as usize) - title_base) as u64, 8);
+    } else {
+        w.push_bytes(b"outside-title");
+    }
+    push_fault_class_fields(&mut w, fault_addr, title_base, title_size);
+    w.push_bytes(b"\n");
+    w.pos
+}
+
+/// Formats safe, non-PII register classifications (`null`, `null-page`, `low-offset`, `title+0x...`,
+/// `stack`, `non-canonical`, `kernel`) into `buf`. Normal user-space heap addresses are omitted so
+/// raw pointers and PII are never exposed even in redacted crash reports.
+pub fn format_reg_classes_line_buf(
+    buf: &mut [u8],
+    regs: &[(&[u8], u64)],
+    rsp: u64,
+    title_base: usize,
+    title_size: usize,
+) -> usize {
+    let mut w = StackBufWriter::new(buf);
+    let mut any = false;
+    for &(name, val) in regs {
+        let is_stack = rsp >= 0x1_0000
+            && val >= rsp
+            && val.saturating_sub(rsp) < 64 * 1024;
+        enum RegClass {
+            Null,
+            NullPage(u64),
+            LowOffset(u64),
+            Title(usize),
+            Stack(u64),
+            NonCanonical,
+            Kernel,
+        }
+        let cls = if val == 0 {
+            RegClass::Null
+        } else if usize::try_from(val).is_ok_and(|u| in_span(u, title_base, title_size)) {
+            RegClass::Title((val as usize).saturating_sub(title_base))
+        } else if is_stack {
+            RegClass::Stack(val.saturating_sub(rsp))
+        } else if val < 0x1_0000 {
+            RegClass::NullPage(val)
+        } else if val < 0x100_0000 {
+            RegClass::LowOffset(val)
+        } else if val >= 0xFFFF_8000_0000_0000 {
+            RegClass::Kernel
+        } else if val >= 0x0000_8000_0000_0000 {
+            RegClass::NonCanonical
+        } else {
+            continue;
+        };
+        if !any {
+            w.push_bytes(b"  reg_classes:");
+            any = true;
+        }
+        w.push_bytes(b" ");
+        w.push_bytes(name);
+        w.push_bytes(b"=");
+        match cls {
+            RegClass::Null => w.push_bytes(b"null"),
+            RegClass::NullPage(off) => {
+                w.push_bytes(b"null-page(0x");
+                w.push_hex(off, 4);
+                w.push_bytes(b")");
+            }
+            RegClass::LowOffset(off) => {
+                w.push_bytes(b"low-offset(0x");
+                w.push_hex(off, 8);
+                w.push_bytes(b")");
+            }
+            RegClass::Title(rva) => {
+                w.push_bytes(b"title+0x");
+                w.push_hex(rva as u64, 8);
+            }
+            RegClass::Stack(off) => {
+                w.push_bytes(b"stack(+0x");
+                w.push_hex(off, 4);
+                w.push_bytes(b")");
+            }
+            RegClass::NonCanonical => w.push_bytes(b"non-canonical"),
+            RegClass::Kernel => w.push_bytes(b"kernel"),
+        }
+    }
+    if any {
+        w.push_bytes(b"\n");
+    }
+    w.pos
+}
+
 /// Lowest and highest user-mode addresses worth a `VirtualQuery`.
 #[cfg(all(windows, target_arch = "x86_64"))]
 const fn is_candidate_user_addr(addr: usize) -> bool {
     addr >= 0x1_0000 && addr < 0x7FFF_FFFF_0000
-}
-
-#[cfg(all(windows, target_arch = "x86_64"))]
-const fn in_span(addr: usize, base: usize, size: usize) -> bool {
-    base != 0 && addr >= base && addr < base.saturating_add(size)
 }
 
 /// True when the 11 bytes at `addr` are inside the title image and in one readable region.
@@ -1389,6 +1571,25 @@ unsafe fn build_report(
             w.push_hex(val, 16);
         }
         w.push_bytes(b"\n");
+        let reg_pairs: [(&[u8], u64); 15] = [
+            (b"RAX", c.Rax),
+            (b"RBX", c.Rbx),
+            (b"RCX", c.Rcx),
+            (b"RDX", c.Rdx),
+            (b"RSI", c.Rsi),
+            (b"RDI", c.Rdi),
+            (b"RBP", c.Rbp),
+            (b"R8", c.R8),
+            (b"R9", c.R9),
+            (b"R10", c.R10),
+            (b"R11", c.R11),
+            (b"R12", c.R12),
+            (b"R13", c.R13),
+            (b"R14", c.R14),
+            (b"R15", c.R15),
+        ];
+        let at = w.pos;
+        w.pos = at + format_reg_classes_line_buf(&mut w.buf[at..], &reg_pairs, c.Rsp, base, size);
         write_register_targets(w, c, base, size);
         write_stack_scan(w, c.Rsp, base, size);
     }
@@ -1407,6 +1608,17 @@ unsafe fn build_report(
     } else {
         w.pos = spare_start + n;
     }
+    let vm = crate::crash_context::script_vm_snapshot();
+    let at = w.pos;
+    w.pos = at
+        + format_vm_context_line_buf(
+            &mut w.buf[at..],
+            rip,
+            fault.map(|(_, a)| a),
+            base,
+            size,
+            vm,
+        );
     // Last line: build, last resource and last native (read by the launcher's crash ID).
     let at = w.pos;
     w.pos = at + crate::crash_context::write_context_line(&mut w.buf[at..]);
@@ -1533,6 +1745,45 @@ unsafe extern "system" fn unhandled_filter(
             let rec = unsafe { &*rec_ptr };
             let ctx = unsafe { ctx_ptr.as_ref() };
             unsafe { write_full_report(rec, ctx, b"UNHANDLED process terminating") };
+            // Flush terminating crash attribution into americasm.log and boot-state.txt before
+            // the dump / Breakpad / OS terminates the process (zero allocations, zero locks).
+            let code = rec.ExceptionCode as u32;
+            let rip = ctx.map_or(rec.ExceptionAddress as u64, |c| c.Rip);
+            let base = TITLE_BASE_FOR_CRASH.load(Ordering::Acquire);
+            let size = TITLE_SIZE_FOR_CRASH.load(Ordering::Acquire);
+            let title_rva = usize::try_from(rip)
+                .ok()
+                .filter(|&u| in_span(u, base, size))
+                .map(|u| u.saturating_sub(base));
+            crate::boot_guard::record_crash_exit_lockfree(code, title_rva);
+            let fault_addr = ((code == 0xC000_0005 || code == 0xC000_0006)
+                && rec.NumberParameters >= 2)
+                .then_some(rec.ExceptionInformation[1] as u64);
+            let vm = crate::crash_context::script_vm_snapshot();
+            let mut line = [0u8; 512];
+            let ln = {
+                let mut w = StackBufWriter::new(&mut line);
+                w.push_bytes(b"[americasm-veh] UNHANDLED exception=0x");
+                w.push_hex(u64::from(code), 8);
+                w.push_bytes(b" (");
+                w.push_bytes(exception_code_name(code).as_bytes());
+                w.push_bytes(b") rip=");
+                if let Some(rva) = title_rva {
+                    w.push_bytes(b"title+0x");
+                    w.push_hex(rva as u64, 8);
+                } else {
+                    w.push_bytes(b"outside-title");
+                }
+                w.push_bytes(b" script_prog_hash=0x");
+                w.push_hex(u64::from(vm.active_prog_hash), 8);
+                w.push_bytes(b" script_tid=");
+                w.push_dec(u64::from(vm.active_thread_id));
+                w.push_bytes(b" vm_active=");
+                w.push_bytes(if vm.vm_active { b"1" } else { b"0" });
+                push_fault_class_fields(&mut w, fault_addr, base, size);
+                w.pos
+            };
+            crate::diag_log::write_crash_line_lockfree(b"crash", &line[..ln]);
             // A small local dump the player can choose to send (see `crash_dump`).
             unsafe { crate::crash_dump::write_dump(info.cast()) };
             leave_report_section();
@@ -1863,5 +2114,90 @@ mod report_format_tests {
         assert!(on_disk.contains("1x*[wait>201000,202000]"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fault_addr_classification_covers_null_low_module_noncanonical_and_hides_user_ptrs() {
+        let base = 0x0000_7FF7_1000_0000usize;
+        let size = 0x0800_0000usize;
+        assert_eq!(
+            classify_fault_addr(0x0, base, size),
+            FaultAddrClass::NullPage(0x0)
+        );
+        assert_eq!(
+            classify_fault_addr(0x3e, base, size),
+            FaultAddrClass::NullPage(0x3e)
+        );
+        assert_eq!(
+            classify_fault_addr(0x2_0040, base, size),
+            FaultAddrClass::LowOffset(0x2_0040)
+        );
+        assert_eq!(
+            classify_fault_addr((base + 0x03DE_5770) as u64, base, size),
+            FaultAddrClass::ModuleRelative(0x03DE_5770)
+        );
+        assert_eq!(
+            classify_fault_addr(0x8000_0000_0000_0000, base, size),
+            FaultAddrClass::NonCanonical
+        );
+        assert_eq!(
+            classify_fault_addr(0xFFFF_8000_1234_5678, base, size),
+            FaultAddrClass::KernelSpace
+        );
+        assert_eq!(
+            classify_fault_addr(0x0000_01E4_AABB_CCDD, base, size),
+            FaultAddrClass::UserSpace
+        );
+    }
+
+    #[test]
+    fn vm_context_and_reg_classes_attribute_rva_03de5770_without_leaking_heap_ptrs() {
+        let sid = crate::diag_log::ensure_session_id();
+        let base = 0x0000_7FF7_1000_0000usize;
+        let size = 0x0800_0000usize;
+        let rip = (base + 0x03DE_5770) as u64;
+        let vm = crate::crash_context::ScriptVmSnapshot {
+            active_prog_hash: 0x5b5e_effe,
+            active_thread_id: 19,
+            vm_active: true,
+            last_prog_hash: 0x5b5e_effe,
+            last_thread_id: 19,
+        };
+
+        let mut vm_buf = [0u8; 512];
+        let n = format_vm_context_line_buf(&mut vm_buf, rip, Some(0x0000_01E4_AABB_CCDD), base, size, vm);
+        let vm_line = std::str::from_utf8(&vm_buf[..n]).unwrap();
+        assert!(vm_line.contains(&format!("session_id={sid}")));
+        assert!(vm_line.contains("script_prog_hash=0x5b5eeffe"));
+        assert!(vm_line.contains("script_tid=19"));
+        assert!(vm_line.contains("vm_active=1"));
+        assert!(vm_line.contains("exception_rva=0x03de5770"));
+        assert!(vm_line.contains("fault_class=user-space"));
+        assert!(!vm_line.contains("aabbccdd"), "raw user heap pointer must never appear in vm_ctx");
+
+        let mut low_buf = [0u8; 512];
+        let n_low = format_vm_context_line_buf(&mut low_buf, rip, Some(0x0000_0000_0000_003e), base, size, vm);
+        let low_line = std::str::from_utf8(&low_buf[..n_low]).unwrap();
+        assert!(low_line.contains("fault_class=null-page fault_offset=0x003e"));
+
+        let rsp = 0x0000_0080_1000_0000u64;
+        let regs: [(&[u8], u64); 6] = [
+            (b"RAX", 0x0000_0000_0000_003e),
+            (b"RBX", 0x0000_01E4_AABB_CCDD),
+            (b"RCX", (base + 0x03DE_2550) as u64),
+            (b"RDX", 0xDEAD_BEEF_0000_0000),
+            (b"RSI", 0x0000_0000_0002_0010),
+            (b"RDI", rsp + 0x48),
+        ];
+        let mut reg_buf = [0u8; 512];
+        let nr = format_reg_classes_line_buf(&mut reg_buf, &regs, rsp, base, size);
+        let reg_line = std::str::from_utf8(&reg_buf[..nr]).unwrap();
+        assert!(reg_line.contains("RAX=null-page(0x003e)"));
+        assert!(reg_line.contains("RCX=title+0x03de2550"));
+        assert!(reg_line.contains("RDX=non-canonical"));
+        assert!(reg_line.contains("RSI=low-offset(0x00020010)"));
+        assert!(reg_line.contains("RDI=stack(+0x0048)"));
+        assert!(!reg_line.contains("RBX="), "normal user-space heap pointer must be omitted");
+        assert!(!reg_line.contains("aabbccdd"));
     }
 }
