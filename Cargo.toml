@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/americasm-platform",
     "crates/americasm-proto",
     "crates/americasm-aob",
     "crates/americasm-hook",
