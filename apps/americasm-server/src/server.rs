@@ -33417,6 +33417,329 @@ end)
         assert_eq!(vehicles.index_of(DENSE_VID_LIMIT as u32 + 77), None);
     }
 
+    /// Deterministic 64-bit LCG so the fanout churn tests and benches replay exactly offline.
+    fn fanout_lcg(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *state >> 33
+    }
+
+    fn fanout_shuffle<T>(items: &mut [T], rng: &mut u64) {
+        for i in (1..items.len()).rev() {
+            let j = (fanout_lcg(rng) as usize) % (i + 1);
+            items.swap(i, j);
+        }
+    }
+
+    #[test]
+    fn compact_index_tracks_linear_scan_across_churned_ticks() {
+        const MAX_PID: u16 = 300;
+        const BUCKETS: [u32; 5] = [0, 0, 0, 3, 9];
+        let dense = DENSE_VID_LIMIT as u32;
+        let vid_pool: Vec<u32> = (1..=200u32)
+            .chain([dense - 1, dense, dense + 1, 70_000, 1_000_000])
+            .collect();
+        let mut rng = 0x5EED_u64;
+        let mut actors = CompactActorBuffers::default();
+        let mut vehicles = CompactVehicleBuffers::default();
+        for tick in 1..=60u32 {
+            // A random subset joins in a random order each tick, as after disconnects, slot
+            // reuse and bot spawns. Some ticks are empty or hold a single actor/vehicle.
+            let mut pids: Vec<u16> = (1..=MAX_PID)
+                .filter(|_| !fanout_lcg(&mut rng).is_multiple_of(3))
+                .collect();
+            let mut vids: Vec<u32> = vid_pool
+                .iter()
+                .copied()
+                .filter(|_| !fanout_lcg(&mut rng).is_multiple_of(3))
+                .collect();
+            fanout_shuffle(&mut pids, &mut rng);
+            fanout_shuffle(&mut vids, &mut rng);
+            match tick % 17 {
+                0 => {
+                    pids.clear();
+                    vids.clear();
+                }
+                5 => {
+                    pids.truncate(1);
+                    vids.truncate(1);
+                }
+                _ => {}
+            }
+
+            actors.clear();
+            let mut want_actors: Vec<(u16, u32)> = Vec::with_capacity(pids.len());
+            for &pid in &pids {
+                let bucket = BUCKETS[(fanout_lcg(&mut rng) as usize) % BUCKETS.len()];
+                actors.push_actor(
+                    &PlayerState {
+                        player_id: PlayerId(pid),
+                        ped_model: 0x705E_61F2,
+                        ..PlayerState::default()
+                    },
+                    true,
+                    bucket,
+                    tick,
+                );
+                want_actors.push((pid, bucket));
+            }
+            assert_eq!(actors.meta.len(), want_actors.len(), "tick {tick}");
+            for raw in 0..=MAX_PID + 2 {
+                let want = want_actors.iter().position(|&(pid, _)| pid == raw);
+                assert_eq!(
+                    actors.index_of(u32::from(raw)),
+                    want,
+                    "tick {tick} actor {raw}"
+                );
+                for bucket in [0u32, 3, 9, 42] {
+                    let want = want_actors
+                        .iter()
+                        .any(|&(pid, b)| pid != raw && b == bucket);
+                    assert_eq!(
+                        actors.has_other_actor_in_bucket(PlayerId(raw), bucket),
+                        want,
+                        "tick {tick} actor {raw} bucket {bucket}"
+                    );
+                }
+            }
+
+            vehicles.clear();
+            for &vid in &vids {
+                vehicles.push_vehicle(
+                    &VehicleState {
+                        net_id: NetEntityId(vid),
+                        model: 0x1234,
+                        rot_quat: [0.0, 0.0, 0.0, 1.0],
+                        ..VehicleState::default()
+                    },
+                    VehicleDelivery::Changed,
+                    0,
+                );
+            }
+            assert_eq!(vehicles.meta.len(), vids.len(), "tick {tick}");
+            for raw in vid_pool.iter().copied().chain([0, 201, dense + 2]) {
+                let want = vids.iter().position(|&vid| vid == raw);
+                assert_eq!(vehicles.index_of(raw), want, "tick {tick} vehicle {raw}");
+            }
+        }
+    }
+
+    /// The indexed Scoped/Off gather emits candidates in scope (ID) order, the old scan in
+    /// table order. The budgeted sort must put the same records first either way.
+    #[test]
+    fn budgeted_sort_head_ignores_gather_order() {
+        let mut rng = 0xC0FF_EE00_u64;
+        for round in 0..400u32 {
+            let meta_len = 1 + (fanout_lcg(&mut rng) as usize) % 300;
+            let n = 1 + (fanout_lcg(&mut rng) as usize) % meta_len.min(64);
+            let mut idxs: Vec<usize> = (0..meta_len).collect();
+            fanout_shuffle(&mut idxs, &mut rng);
+            idxs.truncate(n);
+            // Few priority levels, so most of the order comes from the cursor tie-break.
+            let scope_order: Vec<(usize, u32, f32, bool, bool)> = idxs
+                .iter()
+                .map(|&idx| {
+                    let prio = (fanout_lcg(&mut rng) % 4) as f32;
+                    (idx, 1000 + idx as u32, prio, false, true)
+                })
+                .collect();
+            let cursor = (fanout_lcg(&mut rng) as usize) % (2 * meta_len);
+            let sendable = (fanout_lcg(&mut rng) as usize) % (n + 2);
+            let head = if sendable > 0 && sendable < n {
+                sendable
+            } else {
+                n
+            };
+
+            let mut table_order = scope_order.clone();
+            table_order.sort_unstable_by_key(|c| c.0);
+            let mut reversed = table_order.clone();
+            reversed.reverse();
+            let mut a = scope_order.clone();
+            sort_snapshot_candidates(&mut a, meta_len, cursor, sendable);
+            for mut other in [table_order, reversed] {
+                sort_snapshot_candidates(&mut other, meta_len, cursor, sendable);
+                assert_eq!(a[..head], other[..head], "actors round {round}");
+            }
+
+            let to_vehicle = |c: &(usize, u32, f32, bool, bool)| VehicleSnapshotCandidate {
+                idx: c.0,
+                raw_vid: c.1,
+                prio: c.2,
+                first_sync: false,
+                is_near: true,
+                phase: 0,
+            };
+            let mut va: Vec<VehicleSnapshotCandidate> =
+                scope_order.iter().map(to_vehicle).collect();
+            let mut vb: Vec<VehicleSnapshotCandidate> = va.clone();
+            vb.sort_unstable_by_key(|c| c.idx);
+            sort_vehicle_candidates(&mut va, meta_len, cursor, sendable);
+            sort_vehicle_candidates(&mut vb, meta_len, cursor, sendable);
+            let ia: Vec<usize> = va[..head].iter().map(|c| c.idx).collect();
+            let ib: Vec<usize> = vb[..head].iter().map(|c| c.idx).collect();
+            assert_eq!(ia, ib, "vehicles round {round}");
+        }
+    }
+
+    #[test]
+    #[ignore = "offline gather+ordering microbenchmark; run with --release --lib -- --ignored --nocapture"]
+    fn bench_scoped_gather_vs_global_scan_by_population() {
+        const SCOPE_CAP: usize = 64;
+        const WARMUP: usize = 5;
+        const TICKS: usize = 60;
+        const SENDABLE: usize = 24;
+        const BLIP_DIVISOR: u32 = 25;
+
+        let prio_of = |raw: u32, tick: u32| ((raw.wrapping_mul(2_654_435_761) ^ tick) >> 28) as f32;
+        let pct = |v: &mut Vec<f64>, p: usize| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[(v.len() * p / 100).min(v.len() - 1)]
+        };
+
+        for players in [64usize, 256, 512, 1024] {
+            let mut rng = 0xFA40_u64 ^ players as u64;
+            // Churned table: metadata order is a shuffle of the IDs, as after swap removal.
+            let mut ids: Vec<u16> = (1..=players as u16).collect();
+            fanout_shuffle(&mut ids, &mut rng);
+            let mut actors = CompactActorBuffers::default();
+            for &pid in &ids {
+                let i = usize::from(pid);
+                actors.push_actor(
+                    &PlayerState {
+                        player_id: PlayerId(pid),
+                        pos: [(i % 32) as f32 * 25.0, (i / 32) as f32 * 25.0, 20.0],
+                        ped_model: 0x705E_61F2,
+                        ..PlayerState::default()
+                    },
+                    true,
+                    0,
+                    1,
+                );
+            }
+            assert_eq!(actors.meta.len(), players);
+
+            // Each observer scopes a window of up to 64 other IDs, sorted like `scoped_actors`.
+            let scope_len = SCOPE_CAP.min(players - 1);
+            let scopes: Vec<Vec<(u32, LodTier)>> = (1..=players as u32)
+                .map(|obs| {
+                    let mut v: Vec<(u32, LodTier)> = (1..=players as u32)
+                        .cycle()
+                        .skip(obs as usize)
+                        .take(players - 1)
+                        .take(scope_len)
+                        .enumerate()
+                        .map(|(rank, id)| {
+                            let lod = match rank {
+                                0..16 => LodTier::Near,
+                                16..40 => LodTier::Mid,
+                                _ => LodTier::Far,
+                            };
+                            (id, lod)
+                        })
+                        .collect();
+                    v.sort_unstable_by_key(|&(id, _)| id);
+                    v
+                })
+                .collect();
+
+            let mut cands: Vec<(usize, u32, f32, bool, bool)> = Vec::with_capacity(players);
+            let mut sink = 0usize;
+            let mut samples: [Vec<f64>; 5] = std::array::from_fn(|_| Vec::with_capacity(TICKS));
+            let names = [
+                "global_scan",
+                "global_scan+budget_sort",
+                "scoped_scan(pre-delta)",
+                "scoped_index+meta_sort",
+                "scoped_index+budget_sort",
+            ];
+
+            for tick in 0..(WARMUP + TICKS) as u32 {
+                let mut times = [0f64; 5];
+                for (mode, slot) in times.iter_mut().enumerate() {
+                    let t0 = Instant::now();
+                    for (o, scope) in scopes.iter().enumerate() {
+                        let id = PlayerId((o + 1) as u16);
+                        let raw_obs = (o + 1) as u32;
+                        cands.clear();
+                        if mode <= 2 {
+                            for (idx, &(sid, _p, _d, bucket, ..)) in actors.meta.iter().enumerate()
+                            {
+                                if sid == id || bucket != 0 {
+                                    continue;
+                                }
+                                let raw = u32::from(sid.raw());
+                                match scope.binary_search_by_key(&raw, |&(eid, _)| eid) {
+                                    Ok(si) => cands.push((
+                                        idx,
+                                        raw,
+                                        prio_of(raw, tick),
+                                        false,
+                                        scope[si].1 == LodTier::Near,
+                                    )),
+                                    Err(_)
+                                        if mode < 2
+                                            && tick
+                                                .wrapping_sub(raw_obs.wrapping_add(raw))
+                                                .is_multiple_of(BLIP_DIVISOR) =>
+                                    {
+                                        cands.push((idx, raw, 1.0, false, false));
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        } else {
+                            for &(raw, lod) in scope {
+                                let Some(idx) = actors.index_of(raw) else {
+                                    continue;
+                                };
+                                let (sid, _p, _d, bucket, ..) = actors.meta[idx];
+                                if sid == id || bucket != 0 {
+                                    continue;
+                                }
+                                cands.push((
+                                    idx,
+                                    raw,
+                                    prio_of(raw, tick),
+                                    false,
+                                    lod == LodTier::Near,
+                                ));
+                            }
+                        }
+                        match mode {
+                            1 | 4 => sort_snapshot_candidates(&mut cands, players, o * 7, SENDABLE),
+                            3 if cands.len() > 1 => cands.sort_unstable_by_key(|c| c.0),
+                            _ => {}
+                        }
+                        sink = sink.wrapping_add(std::hint::black_box(&cands).len());
+                        if let Some(c) = cands.first() {
+                            sink = sink.wrapping_add(c.0);
+                        }
+                    }
+                    *slot = t0.elapsed().as_secs_f64() * 1e6;
+                }
+                if tick as usize >= WARMUP {
+                    for (s, t) in samples.iter_mut().zip(times) {
+                        s.push(t);
+                    }
+                }
+            }
+
+            eprintln!(
+                "[bench_gather] players={players} scope={scope_len} ticks={TICKS} sendable={SENDABLE} sink={sink}"
+            );
+            for (name, s) in names.iter().zip(samples.iter_mut()) {
+                let p50 = pct(s, 50);
+                let p95 = pct(s, 95);
+                eprintln!(
+                    "  {name:<26} p50={p50:>9.1}us p95={p95:>9.1}us per_observer_p50={:>7.1}ns",
+                    p50 * 1000.0 / players as f64
+                );
+            }
+        }
+    }
+
     #[test]
     #[ignore = "1024-player before-vs-after hot-path microbenchmark; run with --release --lib -- --ignored --nocapture"]
     fn bench_1024p_before_vs_after_hot_paths() {
