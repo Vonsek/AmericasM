@@ -2,7 +2,7 @@
 //! AmericasM's `#TODO` unthrottled write storm per `performance design guidelines` §3.1),
 //! centralized [`ResourceOwnershipRegistry`], [`AceEngine`] integration, and [`InMemoryHostApi`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use americasm_proto::{
@@ -1133,7 +1133,7 @@ impl CoalescedBagQueue {
     }
 }
 
-/// Most world operations (spawns, deletes, ...) that wait for the next server step.
+/// Script admission limit and maximum number of operations applied per server step.
 const WORLD_OP_QUEUE_CAP: usize = 512;
 
 /// Logs once per 10 s per `what` that something was dropped, naming the limit (R3).
@@ -1199,7 +1199,7 @@ struct HostState {
     player_in_vehicle: BTreeMap<PlayerId, bool>,
     player_buckets: BTreeMap<PlayerId, u32>,
     routing_bucket_ops: Vec<RoutingBucketOp>,
-    world_ops: Vec<ServerWorldOp>,
+    world_ops: VecDeque<ServerWorldOp>,
     next_entity_id: u32,
     deferral_actions: Vec<DeferralAction>,
     local_player: Option<LocalPlayerSnapshot>,
@@ -1267,7 +1267,7 @@ impl InMemoryHostApi {
         if !st.world_ops_room() {
             return Ok(false);
         }
-        st.world_ops.push(op);
+        st.world_ops.push_back(op);
         Ok(true)
     }
 
@@ -1287,7 +1287,7 @@ impl InMemoryHostApi {
         if !owns || !st.world_ops_room() {
             return Ok(false);
         }
-        st.world_ops.push(op);
+        st.world_ops.push_back(op);
         Ok(true)
     }
 
@@ -1312,7 +1312,7 @@ impl InMemoryHostApi {
                 player_in_vehicle: BTreeMap::new(),
                 player_buckets: BTreeMap::new(),
                 routing_bucket_ops: Vec::new(),
-                world_ops: Vec::new(),
+                world_ops: VecDeque::new(),
                 next_entity_id: 1,
                 deferral_actions: Vec::new(),
                 local_player: None,
@@ -1725,7 +1725,13 @@ impl InMemoryHostApi {
 
     /// Drains queued server-authoritative combat, vehicle, and world-door ops emitted by Lua.
     pub fn drain_world_ops(&self) -> Vec<ServerWorldOp> {
-        std::mem::take(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()).world_ops)
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.world_ops.len() > WORLD_OP_QUEUE_CAP {
+            // Only stop-time cleanup can extend the queue beyond one batch. Keep it
+            // ahead of work from restarted resources without raising the step budget.
+            return st.world_ops.drain(..WORLD_OP_QUEUE_CAP).collect();
+        }
+        std::mem::take(&mut st.world_ops).into()
     }
 
     /// Updates optional per-player heading, health, and vehicle occupancy telemetry.
@@ -2136,7 +2142,7 @@ impl ScriptHostApi for InMemoryHostApi {
         }
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.world_ops_room() {
-            st.world_ops.push(ServerWorldOp::SetWorldEnv(patch));
+            st.world_ops.push_back(ServerWorldOp::SetWorldEnv(patch));
             return Ok(true);
         }
         Ok(false)
@@ -2715,7 +2721,7 @@ impl ScriptHostApi for InMemoryHostApi {
         let clamped = health.clamp(1.0, 200.0);
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.world_ops_room() {
-            st.world_ops.push(ServerWorldOp::RevivePlayer {
+            st.world_ops.push_back(ServerWorldOp::RevivePlayer {
                 target_id,
                 health: clamped,
             });
@@ -2735,7 +2741,7 @@ impl ScriptHostApi for InMemoryHostApi {
         }
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.world_ops_room() {
-            st.world_ops.push(ServerWorldOp::TeleportPlayer {
+            st.world_ops.push_back(ServerWorldOp::TeleportPlayer {
                 target_id,
                 pos,
                 heading,
@@ -2765,7 +2771,7 @@ impl ScriptHostApi for InMemoryHostApi {
         };
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.world_ops_room() {
-            st.world_ops.push(ServerWorldOp::DropPlayer {
+            st.world_ops.push_back(ServerWorldOp::DropPlayer {
                 target_id,
                 reason: final_reason,
             });
@@ -2785,7 +2791,7 @@ impl ScriptHostApi for InMemoryHostApi {
         if st.world_ops.len() >= 512 {
             return Ok(false);
         }
-        st.world_ops.push(ServerWorldOp::HttpRespond {
+        st.world_ops.push_back(ServerWorldOp::HttpRespond {
             resource: resource.to_owned(),
             id,
             status,
@@ -2816,7 +2822,7 @@ impl ScriptHostApi for InMemoryHostApi {
         };
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.world_ops_room() {
-            st.world_ops.push(ServerWorldOp::BanPlayer {
+            st.world_ops.push_back(ServerWorldOp::BanPlayer {
                 target_id,
                 reason: final_reason,
             });
@@ -2837,7 +2843,7 @@ impl ScriptHostApi for InMemoryHostApi {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.player_healths.insert(target_id, clamped);
         if st.world_ops_room() {
-            st.world_ops.push(ServerWorldOp::SetPlayerHealth {
+            st.world_ops.push_back(ServerWorldOp::SetPlayerHealth {
                 target_id,
                 health: clamped,
             });
@@ -2857,7 +2863,7 @@ impl ScriptHostApi for InMemoryHostApi {
         }
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.world_ops_room() {
-            st.world_ops.push(ServerWorldOp::GivePlayerWeapon {
+            st.world_ops.push_back(ServerWorldOp::GivePlayerWeapon {
                 target_id,
                 weapon_hash,
                 ammo: ammo.min(9999),
@@ -2877,7 +2883,7 @@ impl ScriptHostApi for InMemoryHostApi {
         }
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.world_ops_room() {
-            st.world_ops.push(ServerWorldOp::RemovePlayerWeapon {
+            st.world_ops.push_back(ServerWorldOp::RemovePlayerWeapon {
                 target_id,
                 weapon_hash,
             });
@@ -2932,6 +2938,9 @@ impl ScriptHostApi for InMemoryHostApi {
             1000.0
         };
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.world_ops_room() {
+            return Ok(NetEntityId::NONE);
+        }
         let assigned = if net_id.is_valid() {
             net_id
         } else {
@@ -2946,16 +2955,14 @@ impl ScriptHostApi for InMemoryHostApi {
             st.ownership
                 .register(resource, OwnedKind::EphemeralVehicle(assigned));
         }
-        if st.world_ops_room() {
-            st.world_ops.push(ServerWorldOp::SpawnServerVehicle {
-                resource: resource.to_owned(),
-                net_id: assigned,
-                model_hash,
-                pos,
-                heading,
-                opts,
-            });
-        }
+        st.world_ops.push_back(ServerWorldOp::SpawnServerVehicle {
+            resource: resource.to_owned(),
+            net_id: assigned,
+            model_hash,
+            pos,
+            heading,
+            opts,
+        });
         Ok(assigned)
     }
 
@@ -2973,14 +2980,15 @@ impl ScriptHostApi for InMemoryHostApi {
             return Ok(false);
         }
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.world_ops_room() {
+            return Ok(false);
+        }
         let _ = st.ownership.remove_matching(
             resource,
             |k| matches!(k, OwnedKind::EphemeralVehicle(id) if *id == net_id),
         );
-        if st.world_ops_room() {
-            st.world_ops
-                .push(ServerWorldOp::DeleteServerVehicle { net_id });
-        }
+        st.world_ops
+            .push_back(ServerWorldOp::DeleteServerVehicle { net_id });
         Ok(true)
     }
 
@@ -2995,7 +3003,7 @@ impl ScriptHostApi for InMemoryHostApi {
         }
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.world_ops_room() {
-            st.world_ops.push(ServerWorldOp::SetVehicleDirt {
+            st.world_ops.push_back(ServerWorldOp::SetVehicleDirt {
                 net_id,
                 level: level.clamp(0.0, 15.0),
             });
@@ -3020,7 +3028,7 @@ impl ScriptHostApi for InMemoryHostApi {
         };
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.world_ops_room() {
-            st.world_ops.push(ServerWorldOp::SetDoorState {
+            st.world_ops.push_back(ServerWorldOp::SetDoorState {
                 door_hash,
                 locked,
                 open_ratio: clamped_ratio,
@@ -3058,6 +3066,9 @@ impl ScriptHostApi for InMemoryHostApi {
         }
         opts.meta_json = truncate_utf8(opts.meta_json.trim(), 1024).to_owned();
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.world_ops_room() {
+            return Ok(NetEntityId::NONE);
+        }
         let assigned = if net_id.is_valid() {
             net_id
         } else {
@@ -3072,16 +3083,14 @@ impl ScriptHostApi for InMemoryHostApi {
             st.ownership
                 .register(resource, OwnedKind::WorldProp(assigned));
         }
-        if st.world_ops_room() {
-            st.world_ops.push(ServerWorldOp::SpawnWorldProp {
-                resource: resource.to_owned(),
-                net_id: assigned,
-                model_hash,
-                pos,
-                heading,
-                opts,
-            });
-        }
+        st.world_ops.push_back(ServerWorldOp::SpawnWorldProp {
+            resource: resource.to_owned(),
+            net_id: assigned,
+            model_hash,
+            pos,
+            heading,
+            opts,
+        });
         Ok(assigned)
     }
 
@@ -3091,13 +3100,14 @@ impl ScriptHostApi for InMemoryHostApi {
             return Ok(false);
         }
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.world_ops_room() {
+            return Ok(false);
+        }
         let _ = st.ownership.remove_matching(
             resource,
             |k| matches!(k, OwnedKind::WorldProp(id) if *id == net_id),
         );
-        if st.world_ops_room() {
-            st.world_ops.push(ServerWorldOp::DeleteWorldProp { net_id });
-        }
+        st.world_ops.push_back(ServerWorldOp::DeleteWorldProp { net_id });
         Ok(true)
     }
 
@@ -3134,6 +3144,9 @@ impl ScriptHostApi for InMemoryHostApi {
             .check_capability(resource, ResourceCapability::PedDamage)
             .is_ok();
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.world_ops_room() {
+            return Ok(NetEntityId::NONE);
+        }
         let assigned = if net_id.is_valid() {
             net_id
         } else {
@@ -3146,16 +3159,14 @@ impl ScriptHostApi for InMemoryHostApi {
         );
         st.ownership
             .register(resource, OwnedKind::ServerPed(assigned));
-        if st.world_ops_room() {
-            st.world_ops.push(ServerWorldOp::SpawnServerPed {
-                resource: resource.to_owned(),
-                net_id: assigned,
-                model_hash,
-                pos,
-                heading,
-                opts,
-            });
-        }
+        st.world_ops.push_back(ServerWorldOp::SpawnServerPed {
+            resource: resource.to_owned(),
+            net_id: assigned,
+            model_hash,
+            pos,
+            heading,
+            opts,
+        });
         Ok(assigned)
     }
 
@@ -3165,13 +3176,14 @@ impl ScriptHostApi for InMemoryHostApi {
             return Ok(false);
         }
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.world_ops_room() {
+            return Ok(false);
+        }
         let _ = st.ownership.remove_matching(
             resource,
             |k| matches!(k, OwnedKind::ServerPed(id) if *id == net_id),
         );
-        if st.world_ops_room() {
-            st.world_ops.push(ServerWorldOp::DeleteServerPed { net_id });
-        }
+        st.world_ops.push_back(ServerWorldOp::DeleteServerPed { net_id });
         Ok(true)
     }
 
@@ -3346,7 +3358,7 @@ impl ScriptHostApi for InMemoryHostApi {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.world_ops_room() {
             st.world_ops
-                .push(ServerWorldOp::SetEntityOrphanMode { net_id, mode });
+                .push_back(ServerWorldOp::SetEntityOrphanMode { net_id, mode });
         }
         Ok(())
     }
@@ -3365,7 +3377,7 @@ impl ScriptHostApi for InMemoryHostApi {
             return Ok(false);
         }
         st.world_ops
-            .push(ServerWorldOp::SetPlayerAppearance { target_id, patch });
+            .push_back(ServerWorldOp::SetPlayerAppearance { target_id, patch });
         Ok(true)
     }
 
@@ -4017,22 +4029,26 @@ impl ScriptHostApi for InMemoryHostApi {
         st.net_event_limiter.remove_resource(resource);
         st.resource_capabilities.remove(resource);
         let _ = st.ace.lock().unwrap_or_else(|e| e.into_inner()).revoke_resource(resource);
+        // Each live handle transfers at most one delete. There is no longer an
+        // owner to retry it, so let these deletes wait behind already accepted work.
+        let before = st.world_ops.len();
         for (_, kind) in &report.disposed {
-            match kind {
-                OwnedKind::EphemeralVehicle(net_id) if st.world_ops_room() => {
-                    st.world_ops
-                        .push(ServerWorldOp::DeleteServerVehicle { net_id: *net_id });
-                }
-                OwnedKind::WorldProp(net_id) if st.world_ops_room() => {
-                    st.world_ops
-                        .push(ServerWorldOp::DeleteWorldProp { net_id: *net_id });
-                }
-                OwnedKind::ServerPed(net_id) if st.world_ops_room() => {
-                    st.world_ops
-                        .push(ServerWorldOp::DeleteServerPed { net_id: *net_id });
-                }
-                _ => {}
-            }
+            let op = match *kind {
+                OwnedKind::EphemeralVehicle(net_id) => ServerWorldOp::DeleteServerVehicle { net_id },
+                OwnedKind::WorldProp(net_id) => ServerWorldOp::DeleteWorldProp { net_id },
+                OwnedKind::ServerPed(net_id) => ServerWorldOp::DeleteServerPed { net_id },
+                _ => continue,
+            };
+            st.world_ops.push_back(op);
+        }
+        let deferred = st.world_ops.len().saturating_sub(before.max(WORLD_OP_QUEUE_CAP));
+        if deferred > 0 {
+            tracing::warn!(
+                resource,
+                deferred,
+                limit = WORLD_OP_QUEUE_CAP,
+                "SCRIPT CLEANUP: world operation limit reached, entity deletes queued for later steps"
+            );
         }
         if report.released_nui_focus {
             st.nui_focus_updates.push(NuiFocusUpdate {
