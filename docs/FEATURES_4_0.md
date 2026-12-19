@@ -76,6 +76,35 @@ The two Windows runs used a local diagnostic rebuild of `17f88be0` with the repl
 
 Find the unedited diagnostics under `Z:\Americas\Codex\AmericasM-build\import-check-14\diag\package14`. The adjacent `proof` directory contains `diag.json`, `sql-validation.txt`, `server-receipts.log`, `client-receipts.log`, `report.png`, `world.png` and a 33.12-second `import-game.mp4` from 165 frames. The previous run is in `import-check-13`. Both used test server folders with selected upstream components. Neither tested full ESX or Qbox gameplay, a production database, or a signed integrated release.
 
+### Export dependencies and unpacked Windows preview
+
+The local Windows preview is `Z:\Americas\Codex\AmericasM-build\import-check-15\AmericasM-Import-1a981cf8-win64-preview.zip`. All 497 packaged files matched after extraction. The extra README is specific to this preview. It contains the debug CLI and server, the picker, adapters and .NET runtime components. The diagnostic client remains separate. No release or installer workflow ran.
+
+I tried the same 23 upstream SQL files individually before and after the changes. The original CLI accepted 11. The intermediate version accepted 16, but a separate table-dependency check found two empty schemas with absent parent tables. SQLite's foreign key check returned no row violations on either. The regression test reproduced the false acceptance. At `1a981cf8` both imports stop before publishing the database. Including the correct parent schema lets the same files import.
+
+- **14 standalone** files converted with valid SQLite integrity checks, no missing parents and no foreign key violations. These include the ESX core schema, ESX Legacy and Qbox core.
+- **7 dependent** files converted with prerequisites. ESX identity, skin and multicharacter together with the ESX core created 5 tables and 2 seed records. Two separate door data sets restored 31 and 11 rows with their base schema. QB vehicle shop and Qbox vehicle financing loaded with the corresponding players and vehicles schemas.
+- **2 migrations** use queries against an existing installation. QB inventory and Qbox vehicle shop `migrate.sql` are outside the literal SQL export format. Export the resulting data with its schema from the source system. The importer will not execute arbitrary migration queries or destructive schema updates.
+
+The unpacked CLI imported a 4,665,989-byte synthetic dump in 2.547 seconds on this PC. All 100,000 ordered rows matched the expected ID, Unicode text and amount. SQLite integrity was OK. See `proof/bulk.json`.
+
+The CLI library ran 48 passing tests with one existing ignore. Scripting ran 89 passing library tests. Workspace all-target Clippy passed with warnings denied. The local `proof` folder contains `final-originals.json`, `final-audit.json`, `sql-final.txt`, `archive-check.txt` and the paired failure and success logs for the missing-parent test.
+
+### Game check of the unpacked preview
+
+Both runs started the imported server through the extracted picker with explicit paths, consent and script character management. The same unsigned diagnostic client build was used as in run 14. The source fixture combined the ESX core, three ESX add-ons, vehicle and financing schemas with synthetic player and balance records. A test resource requested two server-side MySQL reads, then displayed the returned values through a client notification. The notification is part of the test fixture.
+
+| Test | Server and client receipts | In-game observation | Diagnostic session |
+| --- | --- | --- | --- |
+| 15 | Ada, 24680 | The notification clipped the amount. | PASS, 8,637 records, 0 script errors |
+| 16 | Mira, 73519 | Both values were visible in the HUD. | PASS, 8,619 records, 0 script errors |
+
+Run 16 used a new server and profile, different SQL fixture values and shorter notification text. The executable, picker and client hashes matched. The authenticated report had six resources. Overall am-diag still returns **MISSING_DATA** for movement and lifecycle checks with a single participant. The client, server and import processes exited and the game lease was released.
+
+Local evidence is in `Z:\Americas\Codex\AmericasM-build\import-check-16\proof`. See `import-hud.mp4` (17.16 s), `world.png`, `report.png`, both receipt logs, hashes and `diag.json`. The untrimmed clip is `import-game.mp4`. Compare the first attempt under `import-check-15`.
+
+The Windows workspace run launched at `745ce680` had 4,255 passed, zero failed and 28 ignored in 237 summaries. The later schema and missing-parent changes were checked with the targeted tests and Clippy described above. No claim is made that every framework resource works unchanged.
+
 ## 2. Admin
 
 The standalone webpanel already exposes moderation, history, console, resource controls and scheduled restarts. Added live XY plotting, tick history and local message search. The server's separate embedded panel now also has a player plot, history lookup, tick trend and log filtering. Both panels use the same local compatibility report reader. The plot is a coordinate view without map tiles or per-instance filtering. Log filtering covers retained messages. The embedded panel now provides a moderation form that confirms the target identity against the current roster, a Start action for stopped resources and a schedule editor for supervised servers. The final mutation still targets a player ID, so a reconnect between lookup and mutation needs an atomic server guard.
