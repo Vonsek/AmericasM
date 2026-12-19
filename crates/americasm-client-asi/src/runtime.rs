@@ -3716,6 +3716,9 @@ impl AsiRuntime {
         self.connected_at = None;
         self.entered_world_notified = false;
         self.join_ready = false;
+        self.join_last_step = None;
+        self.join_failures_shown.clear();
+        crate::story_guard::forget_old_refs();
         self.pending_despawn_all = true;
         self.pending_local_session_reset = true;
         self.clear_session_intents();
@@ -17894,6 +17897,18 @@ mod f06_production_wiring_tests {
             "detach() must clear americasm_hook::global_registry() so tripped slots reset"
         );
         DETACHING.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn end_session_state_clears_join_step_and_failures_for_retry() {
+        let mut rt = AsiRuntime::new();
+        rt.join_last_step = Some(crate::join_gate::JoinStep::LoadingWorld);
+        rt.join_failures_shown = vec![("res-a".to_owned(), "stalled".to_owned())];
+
+        rt.end_session_state();
+
+        assert_eq!(rt.join_last_step, None);
+        assert!(rt.join_failures_shown.is_empty());
     }
 
     #[test]
