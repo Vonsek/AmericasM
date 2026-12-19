@@ -9277,3 +9277,314 @@ end)
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn load_resource_file_does_not_bypass_dep_check_on_colliding_provides_alias() {
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_alias_collision_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let provider_dir = dir.join("provider");
+    let foo_dir = dir.join("foo");
+    let caller_dir = dir.join("caller");
+    fs::create_dir_all(&provider_dir).unwrap();
+    fs::create_dir_all(&foo_dir).unwrap();
+    fs::create_dir_all(&caller_dir).unwrap();
+
+    fs::write(provider_dir.join("own.json"), "{\"from\":\"provider\"}").unwrap();
+    fs::write(
+        provider_dir.join("client.lua"),
+        "exports('readOwnViaAlias', function() return LoadResourceFile('alias_only', 'own.json') end)\n",
+    )
+    .unwrap();
+    fs::write(
+        provider_dir.join("resource.toml"),
+        r#"[resource]
+name = "provider"
+version = "1.0.0"
+provides = ["foo", "alias_only"]
+
+[scripts]
+client = ["client.lua"]
+
+[files]
+paths = ["own.json"]
+"#,
+    )
+    .unwrap();
+
+    fs::write(foo_dir.join("secret.json"), "{\"from\":\"real_foo\"}").unwrap();
+    fs::write(
+        foo_dir.join("resource.toml"),
+        r#"[resource]
+name = "foo"
+version = "1.0.0"
+
+[files]
+paths = ["secret.json"]
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        caller_dir.join("client.lua"),
+        r#"
+exports('readRealFoo', function()
+    local ok = pcall(LoadResourceFile, 'foo', 'secret.json')
+    return ok
+end)
+exports('readAliasOnly', function()
+    return LoadResourceFile('alias_only', 'own.json')
+end)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        caller_dir.join("resource.toml"),
+        r#"[resource]
+name = "caller"
+version = "1.0.0"
+dependencies = ["provider"]
+
+[scripts]
+client = ["client.lua"]
+"#,
+    )
+    .unwrap();
+
+    let provider_bundle = ResourceBundle::load_from_dir(&provider_dir).unwrap();
+    let foo_bundle = ResourceBundle::load_from_dir(&foo_dir).unwrap();
+    let caller_bundle = ResourceBundle::load_from_dir(&caller_dir).unwrap();
+
+    let host = InMemoryHostApi::new();
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    // Load provider first so aliases["foo"] = "provider" before real "foo" loads.
+    client.load_resource(&provider_bundle, &host).unwrap();
+    client.load_resource(&foo_bundle, &host).unwrap();
+    client.load_resource(&caller_bundle, &host).unwrap();
+
+    let res = client
+        .call_export("caller", "readRealFoo", vec![], &host)
+        .unwrap();
+    assert_eq!(
+        res,
+        ScriptValue::Bool(false),
+        "caller depending only on provider must NOT read colliding real resource 'foo': {res:?}"
+    );
+
+    assert_eq!(
+        client
+            .call_export("provider", "readOwnViaAlias", vec![], &host)
+            .unwrap(),
+        ScriptValue::Str("{\"from\":\"provider\"}".to_owned()),
+        "resource must be able to read its own file via its own provides alias"
+    );
+    assert_eq!(
+        client
+            .call_export("caller", "readAliasOnly", vec![], &host)
+            .unwrap(),
+        ScriptValue::Str("{\"from\":\"provider\"}".to_owned()),
+        "caller depending on provider can still read via non-colliding provides alias"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compat_framework_chunk_nui_callback_handles_malformed_json_and_size_cap() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let wrapper_path = manifest_dir
+        .join("..")
+        .join("..")
+        .join("resources")
+        .join("americasm-compat-framework")
+        .join("client")
+        .join("wrapper.lua");
+    let wrapper_src = fs::read_to_string(&wrapper_path).expect("read wrapper.lua");
+
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_wrapper_chunk_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::write(
+        dir.join("client/wrapper.lua"),
+        format!(
+            "local received = {{}}\n\
+             json = {{ decode = function(s) if s == '{{\"ok\":true}}' then return {{ ok = true }} end error('bad json') end }}\n\
+             local nativeTrigger = TriggerEvent\n\
+             TriggerEvent = function(name, msg)\n\
+                 if name == 'chunk_test:message:demo' then received[#received + 1] = msg end\n\
+                 return nativeTrigger(name, msg)\n\
+             end\n\
+             exports('receivedCount', function() return #received end)\n\
+             {wrapper_src}"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        r#"[resource]
+name = "chunk_test"
+version = "1.0.0"
+api_version = 2
+
+[capabilities]
+nui = true
+
+[scripts]
+client = ["client/wrapper.lua"]
+"#,
+    )
+    .unwrap();
+
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    client.load_resource(&bundle, &host).unwrap();
+
+    // Malformed JSON must not raise an error and must still invoke cb("").
+    let (ok, reply) = client
+        .dispatch_nui_callback(
+            Some("chunk_test"),
+            "__chunk",
+            r#"{"id":"bad","__type":"demo","chunk":"{not-json","end":true}"#,
+            &host,
+        )
+        .unwrap();
+    assert!(ok, "malformed JSON must not fail __chunk callback: {reply}");
+    assert_eq!(reply, r#"{"result":""}"#);
+    assert_eq!(
+        client
+            .call_export("chunk_test", "receivedCount", vec![], &host)
+            .unwrap(),
+        ScriptValue::Int(0)
+    );
+
+    // Oversized (> 1 MiB) per-id buffer must be dropped without dispatching.
+    // Stay under MAX_NUI_JSON_BYTES (64 KiB) per callback frame.
+    let part = "a".repeat(48 * 1024);
+    let mid_payload = format!(r#"{{"id":"big","__type":"demo","chunk":"{part}","end":false}}"#);
+    for idx in 0..21 {
+        let (ok_i, r_i) = client
+            .dispatch_nui_callback(Some("chunk_test"), "__chunk", &mid_payload, &host)
+            .unwrap();
+        assert!(ok_i && r_i == r#"{"result":""}"#, "chunk {idx}: {ok_i} {r_i}");
+    }
+    let overflow_end = format!(r#"{{"id":"big","__type":"demo","chunk":"{part}","end":true}}"#);
+    let (ok_end, r_end) = client
+        .dispatch_nui_callback(Some("chunk_test"), "__chunk", &overflow_end, &host)
+        .unwrap();
+    assert!(
+        ok_end && r_end == r#"{"result":""}"#,
+        "overflow chunk: {ok_end} {r_end}"
+    );
+    assert_eq!(
+        client
+            .call_export("chunk_test", "receivedCount", vec![], &host)
+            .unwrap(),
+        ScriptValue::Int(0),
+        "oversized chunk buffer must be cleared without dispatching"
+    );
+    // Buffer for "big" was cleared, so a fresh small JSON chunk succeeds.
+    let (ok_fresh, r_fresh) = client
+        .dispatch_nui_callback(
+            Some("chunk_test"),
+            "__chunk",
+            r#"{"id":"big","__type":"demo","chunk":"{\"ok\":true}","end":true}"#,
+            &host,
+        )
+        .unwrap();
+    assert!(ok_fresh && r_fresh == r#"{"result":""}"#, "fresh chunk: {ok_fresh} {r_fresh}");
+    assert_eq!(
+        client
+            .call_export("chunk_test", "receivedCount", vec![], &host)
+            .unwrap(),
+        ScriptValue::Int(1),
+        "cleared chunk id must accept subsequent valid JSON message"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compat_framework_esx_ui_menu_invokes_close_callback() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fw_path = manifest_dir
+        .join("..")
+        .join("..")
+        .join("resources")
+        .join("americasm-compat-framework")
+        .join("shared")
+        .join("framework.lua");
+    let fw_src = fs::read_to_string(&fw_path).expect("read framework.lua");
+
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_esx_menu_close_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("shared")).unwrap();
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::write(dir.join("shared/framework.lua"), fw_src).unwrap();
+    fs::write(
+        dir.join("client/test.lua"),
+        r#"
+exports('testMenuClose', function()
+    ESX.UI.Menu.RegisterType('test_menu', function() end, function() end)
+    local closed = {}
+    local m1 = ESX.UI.Menu.Open('test_menu', 'ns', 'first', { title = 'One' }, nil, nil, nil, function(m)
+        closed[#closed + 1] = m.name
+    end)
+    assert(m1 ~= nil)
+    m1.close()
+    local m2 = ESX.UI.Menu.Open('test_menu', 'ns', 'second', { title = 'Two' }, nil, nil, nil, function(m)
+        closed[#closed + 1] = m.name
+    end)
+    assert(m2 ~= nil)
+    ESX.UI.Menu.CloseAll()
+    return tostring(#closed) .. ':' .. tostring(closed[1]) .. ':' .. tostring(closed[2])
+end)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        r#"[resource]
+name = "esx_menu_test"
+version = "1.0.0"
+api_version = 2
+
+[scripts]
+shared = ["shared/framework.lua"]
+client = ["client/test.lua"]
+"#,
+    )
+    .unwrap();
+
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    client.load_resource(&bundle, &host).unwrap();
+    let res = client
+        .call_export("esx_menu_test", "testMenuClose", vec![], &host)
+        .unwrap();
+    assert_eq!(
+        res,
+        ScriptValue::Str("2:first:second".to_owned()),
+        "ESX.UI.Menu close callback must fire on both menu.close() and CloseAll()"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

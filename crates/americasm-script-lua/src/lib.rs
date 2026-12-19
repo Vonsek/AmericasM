@@ -10021,32 +10021,40 @@ fn install_resource_file_loader(
     let bundles = Arc::clone(bundles);
     let aliases = Arc::clone(aliases);
     let f = lua.create_function(move |lua, (resource_name, file_name): (String, String)| {
-        let is_own = resource_name == own;
-        let target_bundle = if is_own {
-            Arc::clone(&own_arc)
+        let (is_own, target_bundle) = if resource_name == own {
+            (true, Arc::clone(&own_arc))
         } else {
-            let canonical = aliases.lock_recover().get(&resource_name).cloned();
-            let declared = own_arc.manifest.resource.has_dependency(&resource_name)
-                || canonical
-                    .as_ref()
-                    .is_some_and(|c| own_arc.manifest.resource.has_dependency(c));
-            if !declared {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "LoadResourceFile: '{own}' cannot read undeclared dependency '{resource_name}'"
-                )));
+            // Resolve target bundle name first, giving real loaded bundles precedence over aliases
+            // (matching resolve_metadata_resource_name) without nesting mutex locks.
+            let direct_bundle = bundles.lock_recover().get(&resource_name).cloned();
+            let (resolved_name, maybe_bundle) = if let Some(bundle) = direct_bundle {
+                (resource_name.clone(), Some(bundle))
+            } else {
+                let canonical = aliases.lock_recover().get(&resource_name).cloned();
+                match canonical {
+                    Some(c) => {
+                        let bundle = bundles.lock_recover().get(&c).cloned();
+                        (c, bundle)
+                    }
+                    None => (resource_name.clone(), None),
+                }
+            };
+            if resolved_name == own {
+                (true, Arc::clone(&own_arc))
+            } else {
+                let declared = own_arc.manifest.resource.has_dependency(&resolved_name)
+                    || (resolved_name != resource_name
+                        && own_arc.manifest.resource.has_dependency(&resource_name));
+                if !declared {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "LoadResourceFile: '{own}' cannot read undeclared dependency '{resource_name}'"
+                    )));
+                }
+                let Some(dep) = maybe_bundle else {
+                    return Ok(Value::Nil);
+                };
+                (false, dep)
             }
-            let lookup_name = canonical.as_deref().unwrap_or(&resource_name);
-            let found = {
-                let guard = bundles.lock_recover();
-                guard
-                    .get(&resource_name)
-                    .or_else(|| guard.get(lookup_name))
-                    .cloned()
-            };
-            let Some(dep) = found else {
-                return Ok(Value::Nil);
-            };
-            dep
         };
 
         let norm = americasm_resources::validate_relative_path(&file_name).map_err(|e| {
