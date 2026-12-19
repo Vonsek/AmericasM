@@ -808,6 +808,34 @@ fn spawnmanager_dependency_maps_to_americasm_spawnmanager() {
 }
 
 #[test]
+fn script_spawnmanager_export_adds_americasm_spawnmanager_dependency() {
+    let root = unique_temp_dir("spawnmanager_export");
+    write(
+        &root,
+        "fxmanifest.lua",
+        "fx_version 'cerulean'\ngame 'gta5'\nclient_script 'client.lua'\n",
+    );
+    write(
+        &root,
+        "client.lua",
+        "AddEventHandler('onPlayerReady', function() exports.spawnmanager:setAutoSpawn(false) end)",
+    );
+    let conv = convert_fxmanifest_dir(&root, "ems-job").unwrap();
+    let deps: Vec<&str> = conv
+        .manifest
+        .resource
+        .dependencies
+        .iter()
+        .map(|d| d.name.as_str())
+        .collect();
+    assert_eq!(
+        deps.iter().filter(|d| **d == "americasm-spawnmanager").count(),
+        1,
+        "expected americasm-spawnmanager dependency in {deps:?}"
+    );
+}
+
+#[test]
 fn files_lua_and_data_entries_do_not_become_nui_files() {
     let root = unique_temp_dir("files_non_nui");
     write(

@@ -924,6 +924,22 @@ fn scripts_reference_mysql(root_dir: &Path, scripts: &crate::manifest::ScriptsMa
     )
 }
 
+/// `true` when a Lua script calls `exports.spawnmanager` / `exports['spawnmanager']`.
+fn scripts_reference_spawnmanager(
+    root_dir: &Path,
+    scripts: &crate::manifest::ScriptsManifest,
+) -> bool {
+    scripts_contain_any(
+        root_dir,
+        scripts,
+        &[
+            "exports.spawnmanager",
+            "exports['spawnmanager']",
+            "exports[\"spawnmanager\"]",
+        ],
+    )
+}
+
 fn scripts_contain_any(
     root_dir: &Path,
     scripts: &crate::manifest::ScriptsManifest,
@@ -1240,6 +1256,11 @@ pub fn convert_fxmanifest(
                     .insert(0, MYSQL_SCHEMA_SCRIPT.to_owned());
             }
         }
+    }
+    let uses_spawnmanager = deps.iter().any(|d| d == "americasm-spawnmanager")
+        || scripts_reference_spawnmanager(root_dir, &manifest.scripts);
+    if lua_runtime && uses_spawnmanager && resource_name != "americasm-spawnmanager" {
+        push_dep("americasm-spawnmanager".to_owned(), &mut notes, &mut deps);
     }
     manifest.imports.shared = imports_shared;
     manifest.imports.server = imports_server;
