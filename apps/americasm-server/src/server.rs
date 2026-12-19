@@ -5806,6 +5806,14 @@ impl Server {
     /// Stops a running resource, disposes its owned handles, and broadcasts
     /// `cta:resource_stopped` so connected clients unload ONLY that resource without disconnecting.
     pub fn stop_resource(&mut self, name: &str) -> Result<bool, String> {
+        let stopped = self.stop_resource_locally(name)?;
+        if stopped {
+            self.publish_resource_stopped(name);
+        }
+        Ok(stopped)
+    }
+
+    fn stop_resource_locally(&mut self, name: &str) -> Result<bool, String> {
         let now = Instant::now();
         self.sync_script_snapshot();
         let stopped = self.resource_mgr.stop(name).map_err(|e| e.to_string())?;
@@ -5815,25 +5823,28 @@ impl Server {
             self.discard_deferred_manifest(name);
             self.log_buffer
                 .push("INFO", "resources", format!("stopped resource '{name}'"));
-            self.manifest_revision = self.manifest_revision.wrapping_add(1).max(1);
-            let payload = format!(
-                r#"{{"resource":"{}","revision":{}}}"#,
-                escape_json_str(name),
-                self.manifest_revision
-            )
-            .into_bytes();
-            self.broadcast_reliable(
-                ReliableMsg::NetEvent {
-                    target: EventTarget::Broadcast,
-                    sender_id: PlayerId::SERVER,
-                    name: EVENT_RESOURCE_STOPPED.to_owned(),
-                    payload,
-                },
-                None,
-                now,
-            );
         }
         Ok(stopped)
+    }
+
+    fn publish_resource_stopped(&mut self, name: &str) {
+        self.manifest_revision = self.manifest_revision.wrapping_add(1).max(1);
+        let payload = format!(
+            r#"{{"resource":"{}","revision":{}}}"#,
+            escape_json_str(name),
+            self.manifest_revision
+        )
+        .into_bytes();
+        self.broadcast_reliable(
+            ReliableMsg::NetEvent {
+                target: EventTarget::Broadcast,
+                sender_id: PlayerId::SERVER,
+                name: EVENT_RESOURCE_STOPPED.to_owned(),
+                payload,
+            },
+            None,
+            Instant::now(),
+        );
     }
 
     /// Only catalog installs have a receipt. Keep the entire folder outside
@@ -6028,29 +6039,39 @@ impl Server {
         }
 
         let was_running = self.resource_mgr.catalog().is_running(&name);
-        if was_running && let Err(e) = self.stop_resource(&name) {
+        // A replacement is one hot reload. A stop in the same receive batch
+        // would discard the replacement manifest before the client consumes it.
+        if was_running && let Err(e) = self.stop_resource_locally(&name) {
             cleanup(&staging_root);
             return err(500, &format!("could not stop the running copy: {e}"));
         }
-        let restore_old = |this: &mut Self| {
-            let _ = std::fs::remove_dir_all(&target);
-            if std::fs::rename(&backup, &target).is_ok() {
-                let _ = this.resource_mgr.refresh();
-                if was_running {
-                    let _ = this.start_resource(&name);
-                }
+        let resume = |this: &mut Self| -> Result<(), String> {
+            if was_running && let Err(e) = this.start_resource(&name) {
+                this.publish_resource_stopped(&name);
+                return Err(format!("previous resource could not restart: {e}"));
             }
+            Ok(())
+        };
+        let restore_old = |this: &mut Self| -> Result<(), String> {
+            if let Err(e) = std::fs::rename(&backup, &target) {
+                if was_running {
+                    this.publish_resource_stopped(&name);
+                }
+                return Err(format!("restore failed: {e}. Backup kept at {}", backup.display()));
+            }
+            let _ = this.resource_mgr.refresh();
+            resume(this)
         };
         if exists && let Err(e) = std::fs::rename(&target, &backup) {
-            if was_running {
-                let _ = self.start_resource(&name);
-            }
             cleanup(&staging_root);
+            if let Err(why) = resume(self) {
+                return err(500, &why);
+            }
             return err(500, &format!("could not move the old copy aside: {e}"));
         }
         if let Err(e) = std::fs::rename(&staged, &target) {
-            if exists {
-                restore_old(self);
+            if exists && let Err(why) = restore_old(self) {
+                return err(500, &why);
             }
             cleanup(&staging_root);
             return err(500, &format!("could not install the resource: {e}"));
@@ -6114,11 +6135,20 @@ impl Server {
             }
             Err(e) => {
                 // Never leave a broken pack in place of a working one.
-                let _ = self.stop_resource(&name);
+                if let Err(why) = self.stop_resource_locally(&name) {
+                    return err(500, &format!("could not stop rejected resource: {why}"));
+                }
+                if let Err(why) = std::fs::rename(&target, &staged) {
+                    if was_running {
+                        self.publish_resource_stopped(&name);
+                    }
+                    return err(500, &format!("could not move rejected resource aside: {why}"));
+                }
                 if exists {
-                    restore_old(self);
+                    if let Err(why) = restore_old(self) {
+                        return err(500, &why);
+                    }
                 } else {
-                    let _ = std::fs::remove_dir_all(&target);
                     let _ = self.resource_mgr.refresh();
                 }
                 cleanup(&staging_root);
@@ -23758,6 +23788,63 @@ mod tests {
         assert!(root.join(record["archive"].as_str().unwrap()).join("resource.toml").is_file());
         assert!(!resources_dir.join("radio").exists());
         assert!(snapshot(&mut server)["packages"]["radio"].is_null());
+        drop(server);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn store_update_keeps_the_manifest_for_the_connected_client() {
+        use crate::admin_http::parse_upload_pack;
+        use americasm_proto::ClientEvent;
+        let root = std::env::temp_dir().join(format!("admin-reload-{}", std::process::id()));
+        let resources_dir = root.join("resources");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&resources_dir).unwrap();
+        let mut server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            asset_http_bind: None,
+            web_panel_bind: None,
+            resources_dir,
+            ..ServerConfig::default()
+        }).unwrap();
+        let (_, mut client) = review_connect(&mut server);
+        let mut old = "-".to_owned();
+        for (v, sha) in [(1, "a".repeat(40)), (2, "b".repeat(40))] {
+            let manifest = format!("[resource]\nname='tuner'\nversion='{v}.0.0'\n[scripts]\nclient=['client.lua']\n");
+            let code = format!("print('version {v}')");
+            let pack = parse_upload_pack(format!(
+                "AMPACK1\nname tuner\noverwrite {}\nstart 1\nstore 43 studio/tuner {sha} {old}\nfile {} resource.toml\n{manifest}file {} client.lua\n{code}end\n",
+                v - 1, manifest.len(), code.len()
+            ).as_bytes()).unwrap();
+            let (status, msg) = server.install_uploaded_resource(pack);
+            assert_eq!(status, 200, "{msg}");
+            old = sha;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut observed = false;
+            while !observed && Instant::now() < deadline {
+                server.step(Instant::now());
+                for event in client.poll().events {
+                    if let ClientEvent::NetEvent { name, .. } = event {
+                        // Same order as the game dispatch loop after poll has processed
+                        // the batch of authenticated manifests.
+                        if name == super::EVENT_RESOURCE_STOPPED {
+                            client.remove_authenticated_manifest("tuner");
+                        }
+                        if name == super::EVENT_RESOURCE_HOT_RELOAD {
+                            let loaded = client.authenticated_manifests().get("tuner");
+                            assert_eq!(
+                                loaded.and_then(|m| m.get("client.lua")).map(|entry| entry.0),
+                                Some(*blake3::hash(code.as_bytes()).as_bytes()),
+                                "v{v} reload lost its authenticated script"
+                            );
+                            observed = true;
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(observed, "missing reload v{v}");
+        }
         drop(server);
         std::fs::remove_dir_all(root).unwrap();
     }
