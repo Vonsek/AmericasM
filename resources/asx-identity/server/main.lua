@@ -67,8 +67,11 @@ end
 
 -- A character picked on the selection screen (asx-multichar) loads without this resource; a new
 -- one loads from asx:identity:spawn, which begins the creator after the selection has ended.
+-- Once a character is loaded it is no longer "just created".
 AddEventHandler("asx:playerLoaded", function(src, snap)
-    local new = pending[src]
+    local key = tonumber(src) or 0
+    local new = pending[key]
+    pending[key] = nil
     if new ~= nil and type(snap) == "table" and snap.citizenid == new.citizenid then
         return
     end
@@ -143,11 +146,6 @@ lib.callback.register("asx:identity:cancel", function(src)
         end
     end
     return { ok = true }
-end)
-
--- Once a character is loaded it is no longer "just created".
-AddEventHandler("asx:playerLoaded", function(src)
-    pending[tonumber(src) or 0] = nil
 end)
 
 AddEventHandler("playerDropped", function(playerId)
