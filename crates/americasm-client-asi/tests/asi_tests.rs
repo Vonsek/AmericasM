@@ -2806,6 +2806,10 @@ GlobalState.v21_dialog_id = lib.inputDialog("Order", { { type = "number", label 
         out_msgs.iter().any(|m| m.contains("\"openInputDialog\"")),
         "lib.inputDialog must emit openInputDialog NUI payload"
     );
+    assert!(
+        out_msgs.iter().any(|m| m.contains("\"showTextUI\"")),
+        "lib.showTextUI must emit showTextUI NUI payload"
+    );
     let Some(BagValue::Int(dialog_id)) = mgr.get_state_bag(BagTarget::Global, "v21_dialog_id")
     else {
         panic!("missing Order dialog id");
@@ -2833,6 +2837,9 @@ GlobalState.v21_dialog_id = lib.inputDialog("Order", { { type = "number", label 
     let t0 = Instant::now();
     let f1 = mgr.poll_and_tick(t0, players.clone(), &bags, &[], Some(&lp));
     assert_eq!(f1.nui_callbacks_processed, 8);
+    // The NUI prompt stays until lib.hideTextUI; the game's timed, queued hint box is only the
+    // fallback when the NUI message cannot be sent.
+    assert_eq!(f1.help_text, None, "lib.showTextUI must not also post the game's hint");
     assert_eq!(
         mgr.get_state_bag(BagTarget::Global, "v21_cb_hits"),
         Some(BagValue::Int(8))

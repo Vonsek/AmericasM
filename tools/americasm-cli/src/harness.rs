@@ -1093,6 +1093,37 @@ fn run_lua_test_file(path: &Path, state: Arc<Mutex<DualVmState>>) -> Result<(), 
             .map_err(|e| e.to_string())?;
     }
 
+    // Test.triggerLocalServerEvent(eventName, ...): a server-local hook (`source` nil), such as
+    // `playerDropped` or `americasm:playerReady`, which a network event never reaches.
+    {
+        let st_arc = Arc::clone(&state);
+        test_tbl
+            .set(
+                "triggerLocalServerEvent",
+                lua.create_function(move |_, (name, rest): (String, MultiValue)| {
+                    let args = multi_to_script_values(rest)?;
+                    let mut st = st_arc.lock().expect("state lock");
+                    let ev = ScriptEvent {
+                        name,
+                        source: None,
+                        args,
+                    };
+                    let DualVmState {
+                        server_rt,
+                        server_host,
+                        ..
+                    } = &mut *st;
+                    server_rt
+                        .dispatch_event(&ev, server_host)
+                        .map_err(mlua::Error::external)?;
+                    st.pump_bridges().map_err(mlua::Error::external)?;
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+    }
+
     // Test.triggerClientEvent(eventName, ...)
     {
         let st_arc = Arc::clone(&state);

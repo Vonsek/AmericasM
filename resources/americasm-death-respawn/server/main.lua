@@ -11,16 +11,6 @@ do
     else
         DeathRespawnConfig.rpDownedStateEnabled = IsRoleplayPreset()
     end
-    -- Downed on disconnect: "auto" is on for the roleplay preset only.
-    local persist = string.lower(tostring(GetConvar("amdeath_persist_downed",
-        tostring(DeathRespawnConfig.persistDownedOnDisconnect))))
-    if persist == "true" or persist == "on" or persist == "yes" then
-        DeathRespawnConfig.persistDownedOnDisconnect = true
-    elseif persist == "false" or persist == "off" or persist == "no" then
-        DeathRespawnConfig.persistDownedOnDisconnect = false
-    else
-        DeathRespawnConfig.persistDownedOnDisconnect = IsRoleplayPreset()
-    end
     -- Roleplay waits for EMS; on the other presets the downed player is back in play quickly.
     if not IsRoleplayPreset() then
         DeathRespawnConfig.respawnTimerSecs =
@@ -28,6 +18,19 @@ do
         DeathRespawnConfig.bleedoutTimerSecs =
             DeathRespawnConfig.freeroamBleedoutTimerSecs or DeathRespawnConfig.bleedoutTimerSecs
     end
+end
+
+-- Downed on disconnect: "auto" is on for the roleplay preset only. Read on use, so the convar
+-- `amdeath_persist_downed` also works when it is set after the resource started.
+local function persistDownedEnabled()
+    local persist = string.lower(tostring(GetConvar("amdeath_persist_downed",
+        tostring(DeathRespawnConfig.persistDownedOnDisconnect))))
+    if persist == "true" or persist == "on" or persist == "yes" then
+        return true
+    elseif persist == "false" or persist == "off" or persist == "no" then
+        return false
+    end
+    return IsRoleplayPreset()
 end
 
 local downedPlayers = {} -- [playerId] = { downedAt, canRespawnAt, bleedoutAt, hospital, generation }
@@ -347,7 +350,11 @@ local function markPlayerDowned(playerId, x, y, z, resume)
         hospital = hospital,
         generation = gen,
     }
-    if DeathRespawnConfig.persistDownedOnDisconnect then
+    if IsFiniteDeathCoord(x) and IsFiniteDeathCoord(y) and IsFiniteDeathCoord(z) then
+        -- Kept for a rejoin: the hospital and the EMS ping follow where the body is.
+        entry.x, entry.y, entry.z = x, y, z
+    end
+    if persistDownedEnabled() then
         entry.persistKey = persistKey(pid)
     end
     downedPlayers[pid] = entry
@@ -388,7 +395,8 @@ local function markPlayerDowned(playerId, x, y, z, resume)
         "cta:ui:chatMessage",
         pid,
         "Medical",
-        "You are incapacitated. Wait for EMS (/revive) or use /respawn in "
+        (type(resume) == "table" and "You left while incapacitated: you are still down. " or "You are incapacitated. ")
+            .. "Wait for EMS (/revive) or use /respawn in "
             .. tostring(respawnSecs)
             .. "s."
     )
@@ -586,7 +594,7 @@ function persistKey(pid)
 end
 
 local function persistDowned(pid, entry)
-    if not DeathRespawnConfig.persistDownedOnDisconnect or entry == nil or entry.downedAt == nil
+    if not persistDownedEnabled() or entry == nil or entry.downedAt == nil
         or type(SetResourceKvp) ~= "function" then
         return
     end
@@ -596,10 +604,61 @@ local function persistDowned(pid, entry)
         return
     end
     local now = os.time()
-    SetResourceKvp(key, string.format("%d,%d,%d",
+    local record = string.format("%d,%d,%d",
         now,
         math.max(0, (entry.canRespawnAt or now) - now),
-        math.max(1, (entry.bleedoutAt or now) - now)))
+        math.max(1, (entry.bleedoutAt or now) - now))
+    -- A coordinate this big would make the record too long to read back (escape by relog):
+    -- save the timers alone then.
+    if entry.x ~= nil and math.abs(entry.x) < 1e5 and math.abs(entry.y) < 1e5 and math.abs(entry.z) < 1e5 then
+        record = record .. string.format(",%.2f,%.2f,%.2f", entry.x, entry.y, entry.z)
+    end
+    SetResourceKvp(key, record)
+end
+
+-- "savedAt,respawnLeft,bleedoutLeft" with ",x,y,z" (where the player went down) when known.
+local function parsePersisted(raw)
+    raw = tostring(raw)
+    if #raw > 128 then
+        return nil
+    end
+    -- Every field, empty ones included ("1,,2,3" is refused). The script sandbox allows three
+    -- quantifiers per pattern, so each field is matched on its own instead of one whole pattern.
+    local f, start = {}, 1
+    while #f < 7 do
+        local comma = string.find(raw, ",", start, true)
+        f[#f + 1] = string.sub(raw, start, (comma or 0) - 1)
+        if comma == nil then
+            break
+        end
+        start = comma + 1
+    end
+    if #f ~= 3 and #f ~= 6 then
+        return nil
+    end
+    for i = 1, 3 do
+        if string.match(f[i], "^%d+$") == nil then
+            return nil
+        end
+    end
+    local x, y, z
+    if #f == 6 then
+        -- Written with "%.2f" by persistDowned.
+        for i = 4, 6 do
+            if string.match(f[i], "^%-?%d+%.%d%d$") == nil then
+                return nil
+            end
+        end
+        x, y, z = tonumber(f[4]), tonumber(f[5]), tonumber(f[6])
+    end
+    return {
+        savedAt = tonumber(f[1]),
+        respawnSecsLeft = tonumber(f[2]),
+        bleedoutSecsLeft = tonumber(f[3]),
+        x = x,
+        y = y,
+        z = z,
+    }
 end
 
 local function takePersistedDowned(pid)
@@ -617,12 +676,11 @@ local function takePersistedDowned(pid)
     if type(DeleteResourceKvp) == "function" then
         DeleteResourceKvp(key)
     end
-    local savedAt, respawnLeft, bleedoutLeft = string.match(tostring(raw), "^(%d+),(%d+),(%d+)$")
-    savedAt, respawnLeft, bleedoutLeft = tonumber(savedAt), tonumber(respawnLeft), tonumber(bleedoutLeft)
-    if savedAt == nil or os.time() - savedAt > PERSIST_MAX_AGE_SECS then
+    local rec = parsePersisted(raw)
+    if rec == nil or os.time() - rec.savedAt > PERSIST_MAX_AGE_SECS then
         return nil
     end
-    return { respawnSecsLeft = respawnLeft, bleedoutSecsLeft = bleedoutLeft }
+    return rec
 end
 
 -- Players who never come back would leave their record forever: drop the expired ones (and
@@ -649,8 +707,8 @@ local function sweepExpiredDowned()
     end
     local now, removed = os.time(), 0
     for i = 1, #keys do
-        local savedAt = tonumber(string.match(tostring(GetResourceKvpString(keys[i])), "^(%d+),%d+,%d+$"))
-        if savedAt == nil or now - savedAt > PERSIST_MAX_AGE_SECS then
+        local rec = parsePersisted(GetResourceKvpString(keys[i]))
+        if rec == nil or now - rec.savedAt > PERSIST_MAX_AGE_SECS then
             DeleteResourceKvp(keys[i])
             removed = removed + 1
         end
@@ -664,13 +722,16 @@ AddEventHandler("americasm:playerReady", function(playerId)
         return
     end
     local resume = takePersistedDowned(pid)
-    if resume == nil or not DeathRespawnConfig.persistDownedOnDisconnect
+    if resume == nil or not persistDownedEnabled()
         or not DeathRespawnConfig.enabled or not DeathRespawnConfig.rpDownedStateEnabled
         or downedPlayers[pid] ~= nil then
         return
     end
-    local x, y, z
-    if type(GetPlayerCoords) == "function" then
+    -- The ready player stands at the join spawn: a character resource puts them back where they
+    -- went down only after this. The hospital and the EMS ping follow the saved spot.
+    local x, y, z = resume.x, resume.y, resume.z
+    if not (IsFiniteDeathCoord(x) and IsFiniteDeathCoord(y) and IsFiniteDeathCoord(z))
+        and type(GetPlayerCoords) == "function" then
         x, y, z = GetPlayerCoords(pid)
     end
     -- Flags first: the game death that follows is then already owned by this resource.
@@ -679,7 +740,6 @@ AddEventHandler("americasm:playerReady", function(playerId)
     if type(SetPlayerHealth) == "function" then
         SetPlayerHealth(pid, 0)
     end
-    TriggerClientEvent("cta:ui:chatMessage", pid, "Medical", "You left while incapacitated: you are still down.")
 end)
 
 -- A restarted client script asks for the state it lost.
