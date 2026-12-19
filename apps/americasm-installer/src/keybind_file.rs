@@ -165,6 +165,14 @@ pub struct Keybinds {
 }
 
 impl Keybinds {
+    /// The built-in defaults with no backing file path (never touches disk).
+    pub fn defaults() -> Self {
+        Self {
+            binds: parse(""),
+            path: PathBuf::new(),
+        }
+    }
+
     /// The built-in actions with whatever `<data_mp>\keybinds.json` changed, plus the binds
     /// resources registered. A missing or damaged file is the defaults.
     pub fn load(data_mp: &Path) -> Self {
@@ -260,6 +268,12 @@ impl Keybinds {
 
     /// Writes the file in one step. Does nothing when there is nothing to keep and no file.
     pub fn save(&self) -> io::Result<()> {
+        if self.path.as_os_str().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "keybinds path is unset",
+            ));
+        }
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -563,5 +577,13 @@ mod tests {
             "T"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn defaults_does_not_read_disk_and_refuses_save() {
+        let kb = Keybinds::defaults();
+        assert_eq!(kb.binds().len(), BUILT_IN.len());
+        assert!(!kb.any_changed());
+        assert!(kb.save().is_err(), "Keybinds::defaults() must refuse save()");
     }
 }

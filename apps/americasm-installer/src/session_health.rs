@@ -351,22 +351,25 @@ fn file_stamp(path: &Path) -> Option<String> {
 }
 
 fn read_crash_since(path: &Path, offset: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_file() {
         return None;
     }
-    let bytes = fs::read(path).ok()?;
-    let base = if offset as usize <= bytes.len() {
-        offset as usize
-    } else {
-        0
-    };
-    let slice = &bytes[base..];
-    if slice.is_empty() {
+    let len = meta.len();
+    let base = if offset <= len { offset } else { 0 };
+    if base >= len {
         return None;
     }
-    let from = slice.len().saturating_sub(MAX_READ as usize);
-    Some(String::from_utf8_lossy(&slice[from..]).into_owned())
+    let start = base.max(len.saturating_sub(MAX_READ));
+    let mut file = fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::with_capacity((len - start).min(MAX_READ) as usize);
+    file.take(MAX_READ).read_to_end(&mut bytes).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Records that the game was just started. Settles a session left from an earlier start first.

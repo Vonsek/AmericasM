@@ -422,10 +422,12 @@ impl LaunchSettings {
                 "display_mode" => out.display_mode = DisplayMode::from_key(&v),
                 "hdr" => out.enable_hdr = flag(),
                 "fps_cap" => {
-                    out.fps_cap = (!v.starts_with('0'))
-                        .then(num)
-                        .flatten()
-                        .filter(|f| valid_fps_cap(*f))
+                    out.fps_cap = (!v.is_empty()
+                        && !v.starts_with('0')
+                        && v.bytes().all(|b| b.is_ascii_digit()))
+                    .then(num)
+                    .flatten()
+                    .filter(|f| valid_fps_cap(*f))
                 }
                 "vsync" => out.vsync = flag(),
                 "ultrawide" => out.ultrawide = flag(),
@@ -1020,7 +1022,7 @@ mod tests {
             assert_eq!(opt.choices[opt.selected], format!("{fps} fps"));
             assert_eq!(LaunchSettings::parse(&s.to_text()), s);
         }
-        for invalid in ["0", "00", "060", "1001", "unlimited", "-60"] {
+        for invalid in ["0", "00", "060", "+60", "+060", "1001", "unlimited", "-60"] {
             let s = LaunchSettings::parse(&format!("fps_cap={invalid}\n"));
             assert_eq!(s.fps_cap, None, "invalid={invalid}");
             assert!(s.env(None).is_empty(), "invalid={invalid}");

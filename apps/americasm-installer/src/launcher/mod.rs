@@ -676,7 +676,7 @@ impl State {
             cache_scan_gen: 0,
             series_s,
             launch: americasm_installer::launch_settings::LaunchSettings::default(),
-            keybinds: americasm_installer::keybind_file::Keybinds::load(std::path::Path::new("")),
+            keybinds: americasm_installer::keybind_file::Keybinds::defaults(),
             bind_capture: None,
             bind_note: None,
             prefs_loaded: false,
@@ -2793,7 +2793,7 @@ impl State {
             self.keybinds = americasm_installer::keybind_file::Keybinds::load(&dir);
         } else {
             self.launch = americasm_installer::launch_settings::LaunchSettings::default();
-            self.keybinds = americasm_installer::keybind_file::Keybinds::load(std::path::Path::new(""));
+            self.keybinds = americasm_installer::keybind_file::Keybinds::defaults();
         }
     }
 
