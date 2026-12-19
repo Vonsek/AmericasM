@@ -16,7 +16,6 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
 use americasm_resources::NuiLayer;
@@ -938,10 +937,27 @@ pub fn is_valid_window(hwnd: usize) -> bool {
     }
 }
 
+/// The browser and the game share one bounded inbox. Stopping a resource can now
+/// remove queued calls without consuming or reordering calls for other pages.
+#[derive(Default)]
+struct CallbackInbox(Mutex<std::collections::VecDeque<NuiCallbackRequest>>);
+
+impl CallbackInbox {
+    #[cfg(any(windows, test))]
+    fn try_send(&self, req: NuiCallbackRequest) -> Result<(), NuiCallbackRequest> {
+        let mut queue = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if queue.len() >= MAX_INBOUND_CALLBACK_QUEUE {
+            return Err(req);
+        }
+        queue.push_back(req);
+        Ok(())
+    }
+}
+
 /// Live WebView2 STA bridge handle owned by [`crate::NuiManager`].
 pub struct WebView2Bridge {
     cmd_queue: Arc<Mutex<BoundedNuiCommandQueue>>,
-    cb_rx: Receiver<NuiCallbackRequest>,
+    callbacks: Arc<CallbackInbox>,
     shell_ready: Arc<AtomicBool>,
     shell_fallback: Arc<AtomicBool>,
     backend_description: String,
@@ -1020,14 +1036,22 @@ impl WebView2Bridge {
 
     /// Drains up to `max_count` inbound JS->Rust callback requests without blocking.
     pub fn drain_callbacks(&self, max_count: usize) -> Vec<NuiCallbackRequest> {
-        let mut out = Vec::with_capacity(max_count.min(16));
-        while out.len() < max_count {
-            match self.cb_rx.try_recv() {
-                Ok(req) => out.push(req),
-                Err(_) => break,
-            }
-        }
-        out
+        let mut queue = match self.callbacks.0.try_lock() {
+            Ok(queue) => queue,
+            Err(std::sync::TryLockError::WouldBlock) => return Vec::new(),
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+        };
+        let count = queue.len().min(max_count);
+        queue.drain(..count).collect()
+    }
+
+    pub(super) fn take_stopped_callbacks(&self, resource: &str, cancelled: &mut Vec<(String, u64)>) {
+        let mut queue = self
+            .callbacks
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        super::take_stopped_callbacks(&mut queue, resource, cancelled);
     }
 }
 
@@ -1075,7 +1099,6 @@ mod win_impl {
     use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
-    use std::sync::mpsc;
     use std::thread;
 
     use windows_sys::Win32::Foundation::{
@@ -1260,7 +1283,7 @@ mod win_impl {
 
     use super::{
         AssetResolver, BoundedNuiCommandQueue, MAX_DRAIN_BYTES_PER_SLICE, MAX_DRAIN_CMDS_PER_SLICE,
-        MAX_DRAIN_TIME_PER_SLICE, MAX_INBOUND_CALLBACK_QUEUE, NuiCallbackRequest, NuiHostCmd,
+        CallbackInbox, MAX_DRAIN_TIME_PER_SLICE, NuiHostCmd,
         ShellReadinessAction, ShellReadinessGate, ShellReadyAck, WebView2Bridge, WebView2Config,
         encode_host_cmd_json, parse_inbound_web_message, parse_shell_ready_message,
     };
@@ -2073,7 +2096,7 @@ mod win_impl {
         parent_hwnd: HWND,
         allow_devtools: bool,
         resolver: AssetResolver,
-        cb_tx: mpsc::SyncSender<NuiCallbackRequest>,
+        cb_tx: Arc<CallbackInbox>,
         env: *mut c_void,
         controller: *mut c_void,
         webview: *mut c_void,
@@ -3047,7 +3070,7 @@ mod win_impl {
                 com_release(wv4);
             }
 
-            // WebMessageReceived handler: verify origin + XSS + bounds and forward to mpsc.
+            // WebMessageReceived handler: verify origin + XSS + bounds and queue the callback.
             let msg_handler =
                 CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(IID_ICOREWEBVIEW2_WEB_MESSAGE_RECEIVED_EVENT_HANDLER, move |_sender, args| {
                 if args.is_null() {
@@ -3094,7 +3117,7 @@ mod win_impl {
                     return S_OK;
                 }
                 if let Ok(req) = parse_inbound_web_message(origin_only, &raw)
-                    && let Err(mpsc::TrySendError::Full(rejected)) = cb_tx.try_send(req)
+                    && let Err(rejected) = cb_tx.try_send(req)
                 {
                     // Explicitly resolve the JS callback on overload rather than silently hanging (U11).
                     let reply = NuiHostCmd::CallbackReply {
@@ -3346,7 +3369,8 @@ mod win_impl {
 
         let cmd_queue = Arc::new(std::sync::Mutex::new(BoundedNuiCommandQueue::new()));
         let cmd_queue_bg = Arc::clone(&cmd_queue);
-        let (cb_tx, cb_rx) = mpsc::sync_channel::<NuiCallbackRequest>(MAX_INBOUND_CALLBACK_QUEUE);
+        let callbacks = Arc::new(CallbackInbox::default());
+        let cb_tx = Arc::clone(&callbacks);
         let shell_ready_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shell_ready_bg = Arc::clone(&shell_ready_flag);
         let shell_fallback_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3614,7 +3638,7 @@ mod win_impl {
         // connects while queued commands drain automatically once `americasm-nui-sta` is ready.
         Ok(WebView2Bridge {
             cmd_queue,
-            cb_rx,
+            callbacks,
             shell_ready: shell_ready_flag,
             shell_fallback: shell_fallback_flag,
             backend_description,
@@ -4904,6 +4928,84 @@ mod u10_u11_tests {
         assert!(
             !rem_cbs.iter().any(|c| c.resource == "menu"),
             "unregister_resource must drop/cancel pending inbound callbacks for stopped resource"
+        );
+    }
+
+    fn test_bridge() -> (std::sync::Arc<super::CallbackInbox>, super::WebView2Bridge) {
+        let tx = std::sync::Arc::new(super::CallbackInbox::default());
+        let bridge = super::WebView2Bridge {
+            cmd_queue: Default::default(),
+            callbacks: tx.clone(),
+            shell_ready: Default::default(),
+            shell_fallback: Default::default(),
+            backend_description: "test".to_owned(),
+            #[cfg(windows)]
+            sta_hwnd: Default::default(),
+            #[cfg(windows)]
+            thread: None,
+        };
+        (tx, bridge)
+    }
+
+    #[test]
+    fn stop_cancels_both_ends_of_pending_bridge_calls_and_preserves_fifo() {
+        let (tx, bridge) = test_bridge();
+        let mut mgr = crate::NuiManager::new_headless();
+        mgr.bridge = Some(bridge);
+        let call = |sender: &str, target: &str, req_id| NuiCallbackRequest {
+            resource: sender.to_owned(),
+            callback: "submit".to_owned(),
+            req_id,
+            payload_json: "{}".to_owned(),
+            target: target.to_owned(),
+        };
+        tx.try_send(call("hud", "", 1)).unwrap();
+        tx.try_send(call("hud", "MENU", 2)).unwrap();
+        tx.try_send(call("menu", "hud", 3)).unwrap();
+        tx.try_send(call("hud", "other", 4)).unwrap();
+        mgr.unregister_resource("menu");
+        tx.try_send(call("hud", "menu", 5)).unwrap();
+        assert_eq!(mgr.drain_inbound_callbacks(1), [call("hud", "", 1)]);
+        assert_eq!(
+            mgr.drain_inbound_callbacks(8),
+            [call("hud", "other", 4), call("hud", "menu", 5)]
+        );
+        let bridge = mgr.bridge.as_ref().unwrap();
+        let replies = bridge.cmd_queue.lock().unwrap().drain_slice(8, 4096);
+        let cancelled: Vec<_> = replies
+            .iter()
+            .filter_map(|cmd| match cmd {
+                NuiHostCmd::CallbackReply { resource, req_id, ok: false, payload_json }
+                    if payload_json.contains("resource_stopped") => Some((resource.as_str(), *req_id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cancelled, [("hud", 2), ("menu", 3)]);
+    }
+
+    #[test]
+    fn bridge_inbox_rejects_overflow_and_stop_frees_only_its_slots() {
+        let (tx, bridge) = test_bridge();
+        let request = |req_id| NuiCallbackRequest {
+            resource: "hud".to_owned(),
+            callback: "submit".to_owned(),
+            req_id,
+            payload_json: "{}".to_owned(),
+            target: if req_id == 0 { "menu".to_owned() } else { String::new() },
+        };
+        let capacity = super::MAX_INBOUND_CALLBACK_QUEUE as u64;
+        for id in 0..capacity {
+            tx.try_send(request(id)).unwrap();
+        }
+        let rejected = tx.try_send(request(capacity)).unwrap_err();
+        assert_eq!(rejected.req_id, capacity);
+        let mut cancelled = Vec::new();
+        bridge.take_stopped_callbacks("menu", &mut cancelled);
+        assert_eq!(cancelled, [("hud".to_owned(), 0)]);
+        tx.try_send(rejected).unwrap();
+        assert_eq!(
+            bridge.drain_callbacks(usize::MAX),
+            (1..=capacity).map(request).collect::<Vec<_>>()
         );
     }
 

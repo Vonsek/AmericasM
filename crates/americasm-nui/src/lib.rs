@@ -381,7 +381,9 @@ pub struct NuiManager {
     audio_muted: bool,
     /// Keyed by (owning resource or `None` for host, callback name).
     callbacks: HashMap<(Option<String>, String), NuiCallbackFn>,
-    outbound_messages: VecDeque<String>,
+    // The manual pump includes broadcasts (None) and targeted messages. Keep ownership
+    // even when a caller has already drained the separate resource-tagged queue.
+    outbound_messages: VecDeque<(Option<String>, String)>,
     outbound_resource_messages: VecDeque<(String, String)>,
     inbound_queue: VecDeque<NuiCallbackRequest>,
     /// Focus grants are ignored until this instant (set by a user `Shift+Esc`).
@@ -398,6 +400,21 @@ pub struct NuiManager {
     load_ms_total: u64,
     load_count: u64,
     load_ms_max: u64,
+}
+
+fn take_stopped_callbacks(
+    queue: &mut VecDeque<NuiCallbackRequest>,
+    resource: &str,
+    cancelled: &mut Vec<(String, u64)>,
+) {
+    queue.retain(|req| {
+        if req.resource == resource || req.target_resource().eq_ignore_ascii_case(resource) {
+            cancelled.push((req.resource.clone(), req.req_id));
+            false
+        } else {
+            true
+        }
+    });
 }
 
 impl Default for NuiManager {
@@ -1106,25 +1123,24 @@ impl NuiManager {
         let _ = self.unmount_frame(resource);
         self.callbacks
             .retain(|(owner, _), _| owner.as_deref() != Some(resource));
+        self.outbound_messages
+            .retain(|(owner, _)| owner.as_deref() != Some(resource));
         self.outbound_resource_messages
             .retain(|(owner, _)| owner != resource);
-        // Explicitly cancel and resolve any pending inbound callbacks owned by this resource (U11).
-        let mut kept = VecDeque::with_capacity(self.inbound_queue.len());
-        while let Some(req) = self.inbound_queue.pop_front() {
-            if req.resource == resource {
-                if let Some(bridge) = &self.bridge {
-                    bridge.send(NuiHostCmd::CallbackReply {
-                        resource: req.resource,
-                        req_id: req.req_id,
-                        ok: false,
-                        payload_json: r#"{"error":"resource_stopped"}"#.to_owned(),
-                    });
-                }
-            } else {
-                kept.push_back(req);
+        // A pending call belongs to both ends. Never hand a pre-stop request to a new VM.
+        let mut cancelled = Vec::new();
+        take_stopped_callbacks(&mut self.inbound_queue, resource, &mut cancelled);
+        if let Some(bridge) = &self.bridge {
+            bridge.take_stopped_callbacks(resource, &mut cancelled);
+            for (sender, req_id) in cancelled {
+                bridge.send(NuiHostCmd::CallbackReply {
+                    resource: sender,
+                    req_id,
+                    ok: false,
+                    payload_json: r#"{"error":"resource_stopped"}"#.to_owned(),
+                });
             }
         }
-        self.inbound_queue = kept;
         self.frame_rt.remove(resource);
         self.keep_input_pref.remove(resource);
         let was_owner = self.focus_owner.as_deref() == Some(resource);
@@ -1407,7 +1423,7 @@ impl NuiManager {
         while self.outbound_messages.len() >= MAX_OUTBOUND_QUEUE {
             self.outbound_messages.pop_front();
         }
-        self.outbound_messages.push_back(json_payload.to_owned());
+        self.outbound_messages.push_back((None, json_payload.to_owned()));
         self.broadcasts_sent = self.broadcasts_sent.saturating_add(1);
         self.remember_broadcast(json_payload);
         if let Some(bridge) = &self.bridge {
@@ -1570,7 +1586,8 @@ impl NuiManager {
         while self.outbound_messages.len() >= MAX_OUTBOUND_QUEUE {
             self.outbound_messages.pop_front();
         }
-        self.outbound_messages.push_back(json_payload.to_owned());
+        self.outbound_messages
+            .push_back((Some(resource.to_owned()), json_payload.to_owned()));
         if self.outbound_resource_messages.len() >= MAX_OUTBOUND_QUEUE {
             warn_nui_drop("NUI messages to the page", MAX_OUTBOUND_QUEUE);
         }
@@ -1595,7 +1612,7 @@ impl NuiManager {
 
     /// Drains queued outbound `SendNUIMessage` payloads (for tests or manual pumping).
     pub fn drain_outbound_messages(&mut self) -> Vec<String> {
-        self.outbound_messages.drain(..).collect()
+        self.outbound_messages.drain(..).map(|(_, json)| json).collect()
     }
 
     /// Drains queued resource-tagged outbound `(resource, json)` messages.
@@ -1603,7 +1620,7 @@ impl NuiManager {
         self.outbound_resource_messages.drain(..).collect()
     }
 
-    /// Pushes an inbound callback request (used by headless/unit tests; live WebView2 pushes via `mpsc`).
+    /// Pushes an inbound callback request (used by headless/unit tests; live WebView2 has its own queue).
     pub fn enqueue_inbound_callback(&mut self, req: NuiCallbackRequest) -> Result<(), NuiError> {
         validate_callback_name(&req.callback)?;
         validate_nui_json_payload(&req.payload_json)?;
