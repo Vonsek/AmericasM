@@ -137,7 +137,7 @@ local function ownedStash(template, owner)
     end
     stash = {
         id = key, label = template.label, slots = template.slots, maxWeight = template.maxWeight,
-        groups = template.groups, items = {}, type = "stash",
+        groups = template.groups, coords = template.coords, owned = true, items = {}, type = "stash",
     }
     if type(GetResourceKvpString) == "function" then
         local ok, text = pcall(GetResourceKvpString, KVP_PREFIX .. key)
@@ -150,7 +150,7 @@ local function ownedStash(template, owner)
     return stash
 end
 
-local function registerStash(id, label, slots, maxWeight, owner, groups)
+local function registerStash(id, label, slots, maxWeight, owner, groups, coords)
     if type(id) ~= "string" and type(id) ~= "number" then
         return
     end
@@ -179,6 +179,13 @@ local function registerStash(id, label, slots, maxWeight, owner, groups)
     stash.maxWeight = math.max(0, tonumber(maxWeight) or 100000)
     stash.owner = owner
     stash.groups = type(groups) == "table" and groups or nil
+    -- A stash with a known point can be opened by a client standing there; without one it opens
+    -- only when a server script opens it for the player (forceOpenInventory).
+    if type(coords) == "table" and tonumber(coords.x) and tonumber(coords.y) and tonumber(coords.z) then
+        stash.coords = { x = tonumber(coords.x), y = tonumber(coords.y), z = tonumber(coords.z) }
+    else
+        stash.coords = nil
+    end
 end
 
 -- Inventories ------------------------------------------------------------------------------
@@ -481,7 +488,11 @@ exports("removeHooks", function(id)
         end
     end
 end)
+local openSessionFor -- set below, once stash lookups exist
 exports("forceOpenInventory", function(src, kind, data)
+    if kind == "stash" and type(openSessionFor) == "function" then
+        openSessionFor(tonumber(src), type(data) == "table" and data.id or data)
+    end
     if type(TriggerClientEvent) == "function" then
         TriggerClientEvent("americasm-oxinventory:open", tonumber(src), kind, data)
     end
@@ -583,6 +594,72 @@ local function playerStash(src, id)
     return stash
 end
 
+-- A stash is used only in a session: the server opened it for the player, the player stood at
+-- its registered point, or its group or owner rule passed. Moves then need the player still near that point.
+local STASH_REACH, STASH_SESSION_SECONDS = 10.0, 600
+local stashSessions = {} -- [src] = { id, x, y, z, at }
+
+local function coordsOf(src)
+    if type(GetPlayerCoords) ~= "function" then
+        return nil
+    end
+    local x, y, z = GetPlayerCoords(src)
+    if tonumber(x) and tonumber(y) and tonumber(z) then
+        return { x = x, y = y, z = z }
+    end
+    return nil
+end
+
+local function within(a, b, reach)
+    return (a.x - b.x) ^ 2 + (a.y - b.y) ^ 2 + (a.z - b.z) ^ 2 <= reach * reach
+end
+
+--- Server-side open: remembers where the player stood.
+openSessionFor = function(src, id)
+    local stash = src and id ~= nil and playerStash(src, id) or nil
+    local at = stash and coordsOf(src)
+    if stash and at then
+        stashSessions[src] = { id = stash.id, x = at.x, y = at.y, z = at.z, at = os.time() }
+    end
+end
+
+--- A client open request: allowed at the stash's registered point or inside a server-opened session.
+local function clientMayOpen(src, stash)
+    local me = coordsOf(src)
+    if me == nil then
+        return false
+    end
+    local s = stashSessions[src]
+    if s ~= nil and s.id == stash.id and os.time() - s.at <= STASH_SESSION_SECONDS and within(me, s, STASH_REACH) then
+        s.at = os.time()
+        return true
+    end
+    if stash.coords ~= nil and within(me, stash.coords, STASH_REACH) then
+        stashSessions[src] = { id = stash.id, x = stash.coords.x, y = stash.coords.y, z = stash.coords.z, at = os.time() }
+        return true
+    end
+    -- Like ox_inventory: a stash with a group or owner rule opens from the client once that rule
+    -- passed (playerStash checked it); the session starts where the player stands.
+    if stash.groups ~= nil or stash.owned == true then
+        stashSessions[src] = { id = stash.id, x = me.x, y = me.y, z = me.z, at = os.time() }
+        return true
+    end
+    return false
+end
+
+local function stashSessionLive(src, stash)
+    local s, me = stashSessions[src], coordsOf(src)
+    if s == nil or me == nil or s.id ~= stash.id or os.time() - s.at > STASH_SESSION_SECONDS or not within(me, s, STASH_REACH) then
+        return false
+    end
+    s.at = os.time()
+    return true
+end
+
+AddEventHandler("playerDropped", function()
+    stashSessions[tonumber(source) or -1] = nil
+end)
+
 -- Runs when the script loads: americasm-inventory (a dependency) is already running.
 do
     loadItems()
@@ -591,7 +668,7 @@ do
             return nil
         end
         local stash = playerStash(src, id)
-        if stash == nil then
+        if stash == nil or not clientMayOpen(src, stash) then
             return nil
         end
         return { id = stash.id, label = stash.label, items = slotList({ items = stash.items }) }
@@ -602,7 +679,7 @@ do
         end
         local stash = playerStash(src, id)
         count = toCount(count, 1)
-        if stash == nil or type(item) ~= "string" or count == nil then
+        if stash == nil or type(item) ~= "string" or count == nil or not stashSessionLive(src, stash) then
             return false
         end
         item = item:lower()

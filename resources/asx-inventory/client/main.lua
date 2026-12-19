@@ -127,6 +127,11 @@ RegisterNetEvent("asx:inventory:open", function(data)
     show()
 end)
 
+-- Going down closes the window and hands the mouse back, as the weapon wheel does.
+RegisterNetEvent("cta:death:downed", function()
+    close()
+end)
+
 RegisterNetEvent("asx:playerLogout", function()
     close()
     pockets, other = nil, nil

@@ -54,6 +54,44 @@ local function online(id)
     return nil
 end
 
+-- Rank ladder shared with americasm-admin / americasm-admin-menu: staff may only act on strictly
+-- lower-ranked players. Groups outside the ladder (operator-defined) are not ranked.
+local GROUP_RANK = {
+    user = 10,
+    vip = 20,
+    police = 30,
+    ems = 30,
+    mod = 50,
+    admin = 80,
+    owner = 100,
+}
+
+local function groupRankOf(pid)
+    local ok, group = pcall(function()
+        return exports["americasm-permissions"]:GetGroup(pid)
+    end)
+    if not ok then
+        return nil
+    end
+    return GROUP_RANK[group]
+end
+
+local function canActOnTarget(src, tid)
+    if src == tid or exports["americasm-permissions"] == nil then
+        return true
+    end
+    local actorRank = groupRankOf(src)
+    local targetRank = groupRankOf(tid)
+    return actorRank == nil or targetRank == nil or actorRank > targetRank
+end
+
+local function sameBucket(a, b)
+    if type(GetPlayerRoutingBucket) ~= "function" then
+        return true
+    end
+    return GetPlayerRoutingBucket(a) == GetPlayerRoutingBucket(b)
+end
+
 local function cleanText(text, max)
     if type(text) ~= "string" then
         return nil
@@ -85,6 +123,12 @@ handlers["players.goto"] = function(src, args)
     if target == nil or target == src then
         return false, "That player is not online."
     end
+    if not canActOnTarget(src, target) then
+        return false, "That player has an equal or higher rank."
+    end
+    if not sameBucket(src, target) then
+        return false, "That player is in a different world (routing bucket)."
+    end
     local x, y, z = GetPlayerCoords(target)
     if not finite(x) then
         return false, "That player is not in the world yet."
@@ -98,6 +142,12 @@ handlers["players.bring"] = function(src, args)
     local target = online(args[1])
     if target == nil or target == src then
         return false, "That player is not online."
+    end
+    if not canActOnTarget(src, target) then
+        return false, "That player has an equal or higher rank."
+    end
+    if not sameBucket(src, target) then
+        return false, "That player is in a different world (routing bucket)."
     end
     local x, y, z = GetPlayerCoords(src)
     if not finite(x) then
@@ -122,6 +172,9 @@ handlers["players.kick"] = function(src, args)
     local target = online(args[1])
     if target == nil or target == src then
         return false, "That player is not online."
+    end
+    if not canActOnTarget(src, target) then
+        return false, "That player has an equal or higher rank."
     end
     local reason = cleanText(args[2], Config.maxReason) or "Kicked"
     log(src, "kick", tostring(target) .. " " .. reason)

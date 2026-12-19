@@ -2845,6 +2845,25 @@ end)
         for cycle in 1..=400u16 {
             let pid = PlayerId(cycle);
             let cta = format!("cta:cc-{cycle:04}");
+            // The creator session opens first; the server record appears while it is open.
+            mgr.sync_player_identities(BTreeMap::from([(pid, cta.clone())]));
+            mgr.sync_snapshot(
+                BTreeMap::from([(pid, [0.0, 0.0, 30.0])]),
+                BTreeMap::from([(pid, 0u32)]),
+                &bags,
+                Vec::new(),
+            );
+            let begun = mgr
+                .call_export(
+                    "americasm-character-creator",
+                    "BeginCreator",
+                    vec![ScriptValue::Int(i64::from(cycle))],
+                )
+                .unwrap();
+            assert!(
+                format!("{begun:?}").contains("Bool(true)"),
+                "BeginCreator failed at cycle {cycle}: {begun:?}"
+            );
             bags.apply_authoritative(
                 BagTarget::Player(pid),
                 "character:appearance",

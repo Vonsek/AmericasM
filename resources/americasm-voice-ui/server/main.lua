@@ -147,6 +147,52 @@ local function canUseRadioChannel(pid, freq)
     return true
 end
 
+local function radioRequiresItem()
+    local raw = GetConvar("amvoice_radio_requires_item", "")
+    if raw == nil or raw == "" then
+        return VoiceUiConfig.radioRequiresItem == true
+    end
+    raw = string.lower(tostring(raw))
+    return raw == "true" or raw == "1" or raw == "yes" or raw == "on"
+end
+
+-- Asks each inventory in turn whether the player holds a radio item and ORs the answers.
+-- Fails closed: an inventory that is not running, or whose call errors, counts as no radio.
+local function playerHasRadioItem(pid)
+    local items = VoiceUiConfig.radioItems
+    if type(items) ~= "table" or #items == 0 then
+        items = { "radio_handset" }
+    end
+    local function anyItem(check)
+        for i = 1, #items do
+            local ok, has = pcall(check, items[i])
+            if ok and has == true then
+                return true
+            end
+        end
+        return false
+    end
+    -- americasm-inventory: HasItem(src, item, qty)
+    if anyItem(function(item)
+        return exports["americasm-inventory"]:HasItem(pid, item, 1)
+    end) then
+        return true
+    end
+    -- asx-inventory: pockets id from PlayerInventoryId(src), then GetItemCount(invId, item)
+    local okInv, invId = pcall(function()
+        return exports["asx-inventory"]:PlayerInventoryId(pid)
+    end)
+    if okInv and invId ~= nil and anyItem(function(item)
+        return (tonumber(exports["asx-inventory"]:GetItemCount(invId, item)) or 0) > 0
+    end) then
+        return true
+    end
+    -- americasm-oxinventory: GetItemCount(src, item)
+    return anyItem(function(item)
+        return (tonumber(exports["americasm-oxinventory"]:GetItemCount(pid, item)) or 0) > 0
+    end)
+end
+
 -- checkAccess = true for player-initiated changes; server exports may assign any channel.
 local function setPlayerRadio(playerId, freq, checkAccess)
     local pid = parsePlayerId(playerId)
@@ -157,6 +203,9 @@ local function setPlayerRadio(playerId, freq, checkAccess)
     local f = math.floor(n)
     if checkAccess == true and not canUseRadioChannel(pid, f) then
         return false, "radio channel " .. tostring(f) .. " is restricted"
+    end
+    if checkAccess == true and f ~= 0 and radioRequiresItem() and not playerHasRadioItem(pid) then
+        return false, "you need a radio to use radio channels"
     end
     local st = ensureVoiceState(pid)
     st.radioFreq = f
@@ -248,6 +297,15 @@ RegisterNetEvent("cta:voice:setCarStation", function(stationId)
     if station == nil or station.action == "comms" then
         return
     end
+    -- The car radio belongs to the car: only a player sitting in one may tune it.
+    local inCar = false
+    if type(IsPlayerInVehicle) == "function" then
+        local okV, seated = pcall(IsPlayerInVehicle, pid)
+        inCar = okV and seated == true
+    end
+    if not inCar then
+        return
+    end
     local st = ensureVoiceState(pid)
     st.carStation = station.id
     syncPlayerVoice(pid)
@@ -302,6 +360,10 @@ local function endCall(playerId, reason)
     return true, "call ended"
 end
 
+local RING_TIMEOUT_MS = 30000
+local RING_COOLDOWN_SECONDS = 10
+local lastRing = {} -- ["caller:callee"] = os.time() of the last ring
+
 local function startCall(callerId, calleeId)
     local caller, callee = parsePlayerId(callerId), parsePlayerId(calleeId)
     if caller == nil or callee == nil or caller == callee then
@@ -316,8 +378,23 @@ local function startCall(callerId, calleeId)
     if calls[callee] ~= nil then
         return false, "line busy"
     end
-    calls[caller] = { peer = callee, state = "ringing", outgoing = true }
+    local pairKey = caller .. ":" .. callee
+    local now = os.time()
+    if lastRing[pairKey] ~= nil and now - lastRing[pairKey] < RING_COOLDOWN_SECONDS then
+        return false, "wait a moment before calling them again"
+    end
+    lastRing[pairKey] = now
+    local mine = { peer = callee, state = "ringing", outgoing = true }
+    calls[caller] = mine
     calls[callee] = { peer = caller, state = "ringing", outgoing = false }
+    -- An unanswered call stops ringing after a while.
+    if type(SetTimeout) == "function" then
+        SetTimeout(RING_TIMEOUT_MS, function()
+            if calls[caller] == mine and mine.state == "ringing" then
+                endCall(caller, "no answer")
+            end
+        end)
+    end
     -- Only the caller names the callee: no audio until the callee answers.
     setCallBag(caller, callee)
     notifyCall(caller, "ringing")
@@ -336,6 +413,7 @@ local function acceptCall(playerId)
         calls[pid] = nil
         return false, "the caller hung up"
     end
+    lastRing[c.peer .. ":" .. pid] = nil -- an answered call is not spam
     c.state = "active"
     peer.state = "active"
     setCallBag(pid, c.peer)
@@ -407,6 +485,12 @@ AddEventHandler("playerDropped", function(playerId)
     if pid ~= nil then
         endCall(pid, "disconnected")
         playerVoiceState[pid] = nil
+        for key in pairs(lastRing) do
+            local a, b = key:match("^(%d+):(%d+)$")
+            if tonumber(a) == pid or tonumber(b) == pid then
+                lastRing[key] = nil
+            end
+        end
     end
 end)
 

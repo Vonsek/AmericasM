@@ -5165,7 +5165,7 @@ Stand-in for ox_inventory: answers exports.ox_inventory on both sides over ameri
 | `exports["americasm-oxinventory"].GetSlotIdWithItem` | `(inv: integer|string, item: string)` | `integer?` | First slot id holding an item. |
 | `exports["americasm-oxinventory"].GetSlotIdsWithItem` | `(inv: integer|string, item: string)` | `integer[]` | Slot ids holding an item. |
 | `exports["americasm-oxinventory"].GetEmptySlot` | `(inv: integer|string)` | `integer?` | First free slot id. |
-| `exports["americasm-oxinventory"].RegisterStash` | `(id: string, label: string, slots?: integer, maxWeight?: integer, owner?: boolean|string, groups?: table)` | `nil` | Registers a stash; contents are kept in resource KVP. |
+| `exports["americasm-oxinventory"].RegisterStash` | `(id: string, label: string, slots?: integer, maxWeight?: integer, owner?: boolean|string, groups?: table, coords?: table)` | `nil` | Registers a stash; contents are kept in resource KVP. With coords a client standing there may open it, as may a client that passes its groups or owner rule; a stash with none of these opens only through forceOpenInventory. |
 | `exports["americasm-oxinventory"].ClearInventory` | `(inv: integer|string, keep?: string|string[])` | `nil` | Empties an inventory, keeping the named items. |
 | `exports["americasm-oxinventory"].RegisterItems` | `(items: table)` | `table` | Adds ox-format item definitions at runtime. |
 | `exports["americasm-oxinventory"].SetMetadata` | `(inv: integer|string, slot: integer, metadata: table)` | `nil` | Accepted and ignored: item metadata is not stored. |
@@ -5715,5 +5715,6 @@ ASX owned vehicles: dealership, plates, keys and locks. The server spawns every 
 | `exports["asx-vehicles"].Spawn` | `(src: integer, plate: string, x: number, y: number, z: number, heading: number)` | `table` | Spawns a stored owned vehicle and marks it out. Result { ok, value = net id, error }. asx-* only. |
 | `exports["asx-vehicles"].Despawn` | `(plate: string, state: string, garage?: string, fee?: integer)` | `table` | Removes a spawned vehicle and sets it stored or impounded. Result { ok, error }. asx-* only. |
 | `exports["asx-vehicles"].GetSpawned` | `(plate: string)` | `table?` | Net id and position of a spawned owned vehicle. |
-| `exports["asx-vehicles"].NearestSpawned` | `(src: integer, radius: number)` | `table?` | The closest spawned owned vehicle to a player within the radius: plate, net id, owner, distance. |
+| `exports["asx-vehicles"].SpawnedByNetId` | `(netId: integer)` | `table?` | The spawned owned vehicle with that network id: plate, net id, owner, locked. |
+| `exports["asx-vehicles"].NearestSpawned` | `(src: integer, radius: number)` | `table?` | The closest spawned owned vehicle to a player within the radius: plate, net id, owner, distance, occupied. |
 

@@ -189,6 +189,12 @@ lib.callback.register("asx:garages:park", function(src, id)
     if car == nil or (car.owner ~= xPlayer.citizenid and not vehicles("HasKey", xPlayer.citizenid, car.plate)) then
         return reply(src, id, false, "bring your vehicle closer")
     end
+    -- Driving in and parking is normal; only someone else inside stops it.
+    for seat, pid in pairs(car.seats or {}) do
+        if tonumber(pid) ~= src or (tonumber(seat) or 0) ~= -1 then
+            return reply(src, id, false, "everyone else must get out of the vehicle first")
+        end
+    end
     local res = vehicles("Despawn", car.plate, "stored", id, 0)
     return reply(src, id, res.ok, res.error)
 end)
@@ -214,9 +220,29 @@ lib.callback.register("asx:garages:release", function(src, plate, account)
             values = { C.impound.releaseTo, os.time(), plate },
         }
         if row.impound_fee > 0 then
-            return ASX.core("ChangeMoneyWith", src, account == "cash" and "cash" or "bank", -row.impound_fee, "Impound release " .. plate, { step })
+            local payAccount = account == "cash" and "cash" or "bank"
+            local paid, payErr = ASX.core("ChangeMoneyWith", src, payAccount, -row.impound_fee, "Impound release " .. plate, { step })
+            if not paid then
+                return false, payErr
+            end
+            -- The step is part of the payment's transaction but cannot report rows changed: confirm
+            -- the car really left the impound, and give the fee back when it did not.
+            local after = db(MySQL.single.await, "SELECT state FROM asx_vehicles WHERE plate = ?", { plate })
+            if after == nil or after.state ~= "stored" then
+                local refunded, refundErr = ASX.core("AddMoney", src, payAccount, row.impound_fee, "Impound release refund " .. plate)
+                if not refunded then
+                    print(("[asx-garages] impound release refund FAILED: %s plate=%s fee=%s account=%s: %s"):format(
+                        tostring(xPlayer.citizenid), plate, tostring(row.impound_fee), payAccount, tostring(refundErr)))
+                end
+                return false, "that vehicle is not here"
+            end
+            return true
         end
-        return db(MySQL.update.await, step.query, step.values) ~= nil
+        local n = db(MySQL.update.await, step.query, step.values)
+        if (n or 0) < 1 then
+            return false, "that vehicle is not here"
+        end
+        return true
     end)
     releasing[plate] = nil
     if not done then
@@ -240,8 +266,14 @@ lib.callback.register("asx:garages:impound", function(src)
     if car == nil then
         return { ok = false, error = "no vehicle close enough" }
     end
+    if car.occupied then
+        return { ok = false, error = "someone is still inside that vehicle" }
+    end
     local res = vehicles("Despawn", car.plate, "impound", "", C.impoundFee)
     if res.ok then
+        print(("[asx-garages] impound: %s (%s) impounded %s owned by %s"):format(tostring(xPlayer.citizenid), tostring(job.name), car.plate, tostring(car.owner)))
+        db(MySQL.update.await, "INSERT INTO asx_audit (created_at, action, actor, target, amount, data) VALUES (?, ?, ?, ?, ?, ?)",
+            { os.time(), "garage.impound", xPlayer.citizenid, car.owner, C.impoundFee, ('{"plate":"%s"}'):format(car.plate) })
         local owner = ASX.GetPlayerFromCitizenId(car.owner)
         if owner then
             TriggerClientEvent("asx:garages:notice", owner.source, ("Your vehicle %s was impounded. Collect it at %s."):format(car.plate, C.impound.label))

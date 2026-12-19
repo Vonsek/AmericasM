@@ -526,8 +526,8 @@ interface AmericasmExports_americasm_oxinventory {
   Items(name?: string): Record<string, any> | null;
   /** Adds ox-format item definitions at runtime. */
   RegisterItems(items: Record<string, any>): Record<string, any>;
-  /** Registers a stash; contents are kept in resource KVP. */
-  RegisterStash(id: string, label: string, slots?: number, maxWeight?: number, owner?: boolean | string, groups?: Record<string, any>): void;
+  /** Registers a stash; contents are kept in resource KVP. With coords a client standing there may open it, as may a client that passes its groups or owner rule; a stash with none of these opens only through forceOpenInventory. */
+  RegisterStash(id: string, label: string, slots?: number, maxWeight?: number, owner?: boolean | string, groups?: Record<string, any>, coords?: Record<string, any>): void;
   /** Removes items from a player or stash. */
   RemoveItem(inv: number | string, item: string, count?: number): [boolean, any];
   /** 'count' or 'slots' search, like ox_inventory. */
@@ -1094,10 +1094,12 @@ interface AmericasmExports_asx_vehicles {
   GetSpawned(plate: string): Record<string, any> | null;
   /** True for the owner and anyone given a key. */
   HasKey(citizenid: string, plate: string): boolean;
-  /** The closest spawned owned vehicle to a player within the radius: plate, net id, owner, distance. */
+  /** The closest spawned owned vehicle to a player within the radius: plate, net id, owner, distance, occupied. */
   NearestSpawned(src: number, radius: number): Record<string, any> | null;
   /** Spawns a stored owned vehicle and marks it out. Result { ok, value = net id, error }. asx-* only. */
   Spawn(src: number, plate: string, x: number, y: number, z: number, heading: number): Record<string, any>;
+  /** The spawned owned vehicle with that network id: plate, net id, owner, locked. */
+  SpawnedByNetId(netId: number): Record<string, any> | null;
 }
 
 interface AmericasmExportsTable {

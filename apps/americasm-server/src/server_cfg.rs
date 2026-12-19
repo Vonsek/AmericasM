@@ -950,6 +950,8 @@ freeze_clock false
 # Server economy ledger and proximity/radio voice.
 enable_economy true
 enable_voice true
+# Radio channels need a radio item in the inventory (off by default).
+# set amvoice_radio_requires_item true
 
 ## Story and singleplayer features ---------------------------------------------
 # The same for every player. true hides the feature, false brings the game's own back.

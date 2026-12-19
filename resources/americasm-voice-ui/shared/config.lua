@@ -3,6 +3,13 @@
 VoiceUiConfig = {
     enabled = true,
     maxRadioFreq = 9999,
+    -- Server switch: when on, tuning to a radio channel needs the radio item in the inventory.
+    -- Off by default; the server.cfg convar amvoice_radio_requires_item overrides this value.
+    radioRequiresItem = false,
+    -- Item ids that count as a radio. americasm-inventory, asx-inventory and americasm-oxinventory
+    -- are asked in turn (any yes wins). The oxinventory stand-in sits over americasm-inventory, so it
+    -- sees the same items; other inventories have no check here and count as no radio.
+    radioItems = { "radio_handset", "radio" },
     -- Radio channels reserved for a permission (americasm-permissions: police has radio.gov,
     -- ems has radio.ems). Set to {} to leave every channel open.
     restrictedChannels = {

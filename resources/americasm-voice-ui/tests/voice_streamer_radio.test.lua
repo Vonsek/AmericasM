@@ -12,7 +12,11 @@ Test.assert(okPub == true and type(resPub) == "table" and resPub.ok == true, "pu
 local okPriv, resPriv = Test.awaitCallback(1, "americasm:voice:setRadio", 1)
 Test.assert(okPriv == true and type(resPriv) == "table" and resPriv.ok == false, "restricted channel 1 denied without ACE")
 
--- 2. Car radio station tuning updates server and client HUD state.
+-- 2. Car radio station tuning updates server and client HUD state (only from inside a car).
+Test.triggerServerEvent(1, "cta:voice:setCarStation", "key_rock")
+Test.advanceTicks(2)
+Test.assertEq(Test.callServerExport("americasm-voice-ui", "GetPlayerVoiceState", 1).carStation, "off", "car station refused on foot")
+Test.setPlayerVehicle(1, true)
 Test.triggerServerEvent(1, "cta:voice:setCarStation", "vice_fm")
 Test.advanceTicks(2)
 local hud1 = Test.callClientExport("americasm-voice-ui", "GetVoiceHudState")

@@ -649,8 +649,8 @@ local function useItem(playerId, rawItemId)
         end
         local inv = ensureInventory(pid)
         local remaining = (inv and inv[itemId]) or 1
+        -- Only items another resource registered (usable == "event") raise itemUsed.
         TriggerClientEvent("cta:voice:openRadio", pid)
-        TriggerEvent("cta:inventory:itemUsed", pid, itemId, nil)
         return true, { itemId = itemId, label = def.label, action = "radio", remaining = remaining }
     end
     if def and def.usable == "event" then
@@ -1065,11 +1065,16 @@ local function pickupWorldDrop(playerId, rawDropId)
             prevPersistedQty = pickerCur + prevEscrow,
         }
     end
+    -- The database write can wait; another picker must not claim the same drop meanwhile.
+    if worldDrops[drop.id] ~= drop then
+        return false, "pickup no longer exists"
+    end
+    worldDrops[drop.id] = nil
     if not persistInventoryBatch(batch) then
+        worldDrops[drop.id] = drop
         return false, "inventory database write failed"
     end
 
-    worldDrops[drop.id] = nil
     dropOwners[drop.id] = nil
     dropBuckets[drop.id] = nil
     if ownerCtaId ~= nil then

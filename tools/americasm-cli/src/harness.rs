@@ -326,6 +326,8 @@ struct DualVmState {
     players: BTreeMap<PlayerId, [f32; 3]>,
     local_player_id: PlayerId,
     local_pos: [f32; 3],
+    seated: BTreeSet<PlayerId>,
+    buckets: std::collections::HashMap<PlayerId, u32>,
     loaded_order: Vec<String>,
     ticks_executed: u64,
     next_rpc_req_id: u32,
@@ -389,6 +391,8 @@ impl DualVmState {
             players: BTreeMap::new(),
             local_player_id: initial_id,
             local_pos: [0.0, 0.0, 0.0],
+            seated: BTreeSet::new(),
+            buckets: std::collections::HashMap::new(),
             loaded_order: Vec::new(),
             ticks_executed: 0,
             next_rpc_req_id: 1,
@@ -652,8 +656,31 @@ pub fn run_resource_tests_profiled(
     pool.insert(target_name.clone(), target_bundle);
 
     // Compute transitive dependency closure for target_name.
+    // A test file may ask for more resources with a `-- test-resources: a, b` line, for a
+    // resource that optionally talks to another one (and so does not depend on it).
+    let mut roots = vec![target_name.clone()];
+    if let Ok(entries) = fs::read_dir(target_dir.join("tests")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("lua") {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            for line in text.lines() {
+                if let Some(list) = line.trim().strip_prefix("-- test-resources:") {
+                    for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                        if !roots.iter().any(|r| r == name) {
+                            roots.push(name.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut closure: BTreeSet<String> = BTreeSet::new();
-    let mut stack = vec![target_name.clone()];
+    let mut stack = roots.clone();
     while let Some(cur) = stack.pop() {
         if !closure.insert(cur.clone()) {
             continue;
@@ -672,7 +699,7 @@ pub fn run_resource_tests_profiled(
         .iter()
         .filter_map(|n| pool.get(n).map(|b| (n.clone(), b.manifest.clone())))
         .collect();
-    let load_order = resolve_start_order(&manifests, std::slice::from_ref(&target_name))
+    let load_order = resolve_start_order(&manifests, &roots)
         .map_err(|e| format!("dependency resolution failed: {e}"))?;
 
     // Static & manifest conflict preflight across the target resource and its dependency closure,
@@ -973,6 +1000,69 @@ fn run_lua_test_file(path: &Path, state: Arc<Mutex<DualVmState>>) -> Result<(), 
                     let mut st = st_arc.lock().expect("state lock");
                     st.local_pos = [x, y, z];
                     st.update_local_snapshot();
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+    }
+
+    // Test.setPlayerVehicle(id, seated): seat a player in a car (or take them out) on the server.
+    {
+        let st_arc = Arc::clone(&state);
+        test_tbl
+            .set(
+                "setPlayerVehicle",
+                lua.create_function(move |_, (id, seated): (u16, bool)| {
+                    let mut st = st_arc.lock().expect("state lock");
+                    if seated {
+                        st.seated.insert(PlayerId(id));
+                    } else {
+                        st.seated.remove(&PlayerId(id));
+                    }
+                    let cars: Vec<americasm_scripting::ScriptVehicle> = st
+                        .seated
+                        .iter()
+                        .map(|p| americasm_scripting::ScriptVehicle {
+                            net_id: 1000 + u32::from(p.0),
+                            occupants: vec![(0, *p)],
+                            ..americasm_scripting::ScriptVehicle::default()
+                        })
+                        .collect();
+                    st.server_rt.sync_world_vehicles(cars);
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+    }
+
+    // Test.setPlayerBucket(id, bucket): put a player in a routing bucket on the server.
+    {
+        let st_arc = Arc::clone(&state);
+        test_tbl
+            .set(
+                "setPlayerBucket",
+                lua.create_function(move |_, (id, bucket): (u16, u32)| {
+                    let mut st = st_arc.lock().expect("state lock");
+                    st.buckets.insert(PlayerId(id), bucket);
+                    st.server_rt.sync_routing_buckets(st.buckets.clone());
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+    }
+
+    // Test.setConvar(name, value): set a server convar the resources read with GetConvar.
+    {
+        let st_arc = Arc::clone(&state);
+        test_tbl
+            .set(
+                "setConvar",
+                lua.create_function(move |_, (name, value): (String, String)| {
+                    let st = st_arc.lock().expect("state lock");
+                    st.server_rt.sync_convars([(name, value, false)]);
                     Ok(())
                 })
                 .map_err(|e| e.to_string())?,

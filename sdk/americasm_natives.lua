@@ -295,7 +295,7 @@ lib = {}
 ---@field GetSlotsWithItem fun(inv: integer|string, item: string): table Slots holding an item.
 ---@field Items fun(name?: string): table? All item definitions, or one item by name.
 ---@field RegisterItems fun(items: table): table Adds ox-format item definitions at runtime.
----@field RegisterStash fun(id: string, label: string, slots?: integer, maxWeight?: integer, owner?: boolean|string, groups?: table): nil Registers a stash; contents are kept in resource KVP.
+---@field RegisterStash fun(id: string, label: string, slots?: integer, maxWeight?: integer, owner?: boolean|string, groups?: table, coords?: table): nil Registers a stash; contents are kept in resource KVP. With coords a client standing there may open it, as may a client that passes its groups or owner rule; a stash with none of these opens only through forceOpenInventory.
 ---@field RemoveItem fun(inv: integer|string, item: string, count?: integer): boolean, any Removes items from a player or stash.
 ---@field Search fun(inv: integer|string, search: string, items: string|string[]): any 'count' or 'slots' search, like ox_inventory.
 ---@field SelfTest fun(src: integer): table Checks the stand-in against a connected player; returns { ok, checks, failures }.
@@ -579,8 +579,9 @@ lib = {}
 ---@field GetOwned fun(citizenid: string): table Vehicles a character owns: plate, model, label, state, garage, impound fee.
 ---@field GetSpawned fun(plate: string): table? Net id and position of a spawned owned vehicle.
 ---@field HasKey fun(citizenid: string, plate: string): boolean True for the owner and anyone given a key.
----@field NearestSpawned fun(src: integer, radius: number): table? The closest spawned owned vehicle to a player within the radius: plate, net id, owner, distance.
+---@field NearestSpawned fun(src: integer, radius: number): table? The closest spawned owned vehicle to a player within the radius: plate, net id, owner, distance, occupied.
 ---@field Spawn fun(src: integer, plate: string, x: number, y: number, z: number, heading: number): table Spawns a stored owned vehicle and marks it out. Result { ok, value = net id, error }. asx-* only.
+---@field SpawnedByNetId fun(netId: integer): table? The spawned owned vehicle with that network id: plate, net id, owner, locked.
 
 ---@class AmericasmExportsTable
 ---@field ["americasm-admin"] AmericasmExports_americasm_admin

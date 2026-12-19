@@ -124,8 +124,30 @@ lib.callback.register("asx:identity:spawn", function(src, spawnId)
 end)
 
 lib.callback.register("asx:identity:cancel", function(src)
+    -- A character that was created but never placed is thrown away, so cancelling does not
+    -- leave empty characters behind. Only from the selection screen, only a character this
+    -- session created, and never one that has been played.
+    local new = pending[src]
     pending[src] = nil
+    if new ~= nil and selecting(src) and not core("IsPlayerLoaded", src) then
+        local data = core("ListCharacters", src)
+        local fresh = false
+        for _, c in ipairs(type(data) == "table" and data.characters or {}) do
+            -- Never saved: no playtime and no stored position.
+            if c.citizenid == new.citizenid then
+                fresh = (tonumber(c.playtime) or 0) == 0 and not c.hasPosition
+            end
+        end
+        if fresh then
+            core("DeleteCharacter", src, new.citizenid)
+        end
+    end
     return { ok = true }
+end)
+
+-- Once a character is loaded it is no longer "just created".
+AddEventHandler("asx:playerLoaded", function(src)
+    pending[tonumber(src) or 0] = nil
 end)
 
 AddEventHandler("playerDropped", function(playerId)

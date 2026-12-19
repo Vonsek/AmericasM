@@ -100,15 +100,30 @@ local function hasNativeEconomy()
         and type(TransferPlayerMoney) == "function"
 end
 
+local ledgersByIdentifier = {} -- [identifier] = ledger, kept after the player leaves
+
 local function ensureLedger(playerId)
     local pid = parsePlayerId(playerId)
     if pid == nil then
         return nil
     end
     if playerAccounts[pid] == nil then
-        local ledger = {}
-        for acct, startVal in pairs(EconomyConfig.startingAccounts) do
-            ledger[acct] = startVal
+        -- The fallback ledger belongs to the player's identifier, not to the session id: leaving
+        -- and rejoining must not refill the starting balances.
+        local ident
+        if type(GetPlayerIdentifier) == "function" then
+            local okId, id = pcall(GetPlayerIdentifier, pid)
+            ident = okId and type(id) == "string" and id ~= "" and id or nil
+        end
+        local ledger = ident and ledgersByIdentifier[ident] or nil
+        if ledger == nil then
+            ledger = {}
+            for acct, startVal in pairs(EconomyConfig.startingAccounts) do
+                ledger[acct] = startVal
+            end
+            if ident then
+                ledgersByIdentifier[ident] = ledger
+            end
         end
         playerAccounts[pid] = ledger
     end
@@ -264,7 +279,32 @@ local function removeMoney(playerId, account, amount)
     return true, nextBal
 end
 
-local function transferMoney(fromId, toId, account, amount)
+-- Cash changes hands on foot: both players must share a routing bucket and stand close.
+-- Bank transfers have no distance limit.
+local CASH_HANDOVER_RANGE = 3.0
+
+local function cashHandoverBlocked(fromPid, toPid)
+    local okB1, b1 = pcall(GetPlayerRoutingBucket, fromPid)
+    local okB2, b2 = pcall(GetPlayerRoutingBucket, toPid)
+    if okB1 and okB2 and b1 ~= b2 then
+        return "that player is too far away to hand cash over (use a bank transfer)"
+    end
+    local okA, ax, ay, az = pcall(GetPlayerCoords, fromPid)
+    local okC, cx, cy, cz = pcall(GetPlayerCoords, toPid)
+    if not (okA and okC and ax and cx) then
+        return "could not locate both players to hand cash over (use a bank transfer)"
+    end
+    local dx, dy, dz = ax - cx, ay - cy, (az or 0) - (cz or 0)
+    if dx * dx + dy * dy + dz * dz > CASH_HANDOVER_RANGE * CASH_HANDOVER_RANGE then
+        return "that player is too far away to hand cash over (within "
+            .. tostring(math.floor(CASH_HANDOVER_RANGE)) .. " m, or use a bank transfer)"
+    end
+    return nil
+end
+
+-- enforceRange is true for player-initiated paths (/pay, the transfer callback); the
+-- TransferMoney export, used by other resources, is not range limited.
+local function transferMoney(fromId, toId, account, amount, enforceRange)
     local fromPid = parsePlayerId(fromId)
     local toPid = parsePlayerId(toId)
     local acct = NormalizeAccountName(account or "cash")
@@ -280,6 +320,12 @@ local function transferMoney(fromId, toId, account, amount)
     end
     if not isEconomyOnline(fromPid) then
         return false, "sender player is not online"
+    end
+    if enforceRange == true and acct == "cash" then
+        local blocked = cashHandoverBlocked(fromPid, toPid)
+        if blocked ~= nil then
+            return false, blocked
+        end
     end
     activePlayers[toPid] = true
     if hasNativeEconomy() then
@@ -450,7 +496,7 @@ RegisterCommand("pay", function(src, args)
         TriggerClientEvent("cta:ui:chatMessage", pid, "Economy", "[DENIED] Slow down.")
         return
     end
-    local ok, detail = transferMoney(pid, target, account, amount)
+    local ok, detail = transferMoney(pid, target, account, amount, true)
     if ok then
         TriggerClientEvent("cta:ui:chatMessage", pid, "Economy", "Paid #" .. tostring(target) .. ": " .. detail)
         TriggerClientEvent("cta:ui:chatMessage", target, "Economy", "Received from #" .. tostring(pid) .. ": " .. detail)
@@ -639,6 +685,46 @@ AddEventHandler("playerJoining", function(playerId)
     end
 end)
 
+AddEventHandler("playerSpawned", function(playerId)
+    local pid = parsePlayerId(playerId) or parsePlayerId(source)
+    if pid ~= nil then
+        activePlayers[pid] = true
+        ensureLedger(pid)
+    end
+end)
+
+local economyCallbacksRegistered = false
+local function registerEconomyCallbacks()
+    if economyCallbacksRegistered then
+        return
+    end
+    if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
+        lib.callback.register("americasm:economy:accounts", function(src)
+            local pid = parsePlayerId(src)
+            if pid == nil then
+                return { ok = false, error = "invalid player" }
+            end
+            if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("economy:balance", pid, 5, 1) then
+                return { ok = false, error = "slow down" }
+            end
+            return {
+                ok = true,
+                cash = getMoney(pid, "cash"),
+                bank = getMoney(pid, "bank"),
+            }
+        end)
+        lib.callback.register("americasm:economy:transfer", function(src, targetId, account, amount)
+            if not lib.throttle("economy:pay", src, 3, 0.5) then
+                return { ok = false, message = "slow down" }
+            end
+            local ok, msg = transferMoney(src, targetId, account or "bank", amount, true)
+            return { ok = ok, message = msg }
+        end)
+        economyCallbacksRegistered = true
+    end
+end
+registerEconomyCallbacks()
+
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-economy" then
         GlobalState.economy_addon_enabled = EconomyConfig.enabled
@@ -652,29 +738,7 @@ AddEventHandler("onResourceStart", function(resName)
                 end
             end
         end
-        if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
-            lib.callback.register("americasm:economy:accounts", function(src)
-                local pid = parsePlayerId(src)
-                if pid == nil then
-                    return { ok = false, error = "invalid player" }
-                end
-                if type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("economy:balance", pid, 5, 1) then
-                    return { ok = false, error = "slow down" }
-                end
-                return {
-                    ok = true,
-                    cash = getMoney(pid, "cash"),
-                    bank = getMoney(pid, "bank"),
-                }
-            end)
-            lib.callback.register("americasm:economy:transfer", function(src, targetId, account, amount)
-                if not lib.throttle("economy:pay", src, 3, 0.5) then
-                    return { ok = false, message = "slow down" }
-                end
-                local ok, msg = transferMoney(src, targetId, account or "bank", amount)
-                return { ok = ok, message = msg }
-            end)
-        end
+        registerEconomyCallbacks()
         print("americasm-economy v2 ready (SQLite WAL native economy + Bank/ATM RPC + multi-account ledger fallback)")
     end
 end)
