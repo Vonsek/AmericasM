@@ -1478,6 +1478,38 @@ pub fn convert_fxmanifest(
             data_entries.push((kind.clone(), path, vehicles));
         }
     }
+    // Keep every `data_file` line in `[stream].data_files`, and make sure its file is delivered:
+    // streamed archetypes / models stay on the stream plan, anything else (a `.meta`, `.dat`,
+    // `.rel`, even under `stream/`) becomes a plain resource file instead of a mount attempt.
+    let mut declared: std::collections::HashSet<String> = manifest
+        .scripts
+        .shared
+        .iter()
+        .chain(&manifest.scripts.server)
+        .chain(&manifest.scripts.client)
+        .chain(&manifest.nui.files)
+        .chain(&manifest.files.paths)
+        .chain(&manifest.stream.assets)
+        .map(|p| p.to_ascii_lowercase())
+        .collect();
+    for (kind, path, _) in &data_entries {
+        let entry = crate::manifest::DataFileEntry {
+            kind: kind.clone(),
+            path: path.clone(),
+        };
+        if !manifest.stream.data_files.contains(&entry) {
+            manifest.stream.data_files.push(entry);
+        }
+        if !is_stream_folder_game_asset(path) && declared.insert(path.to_ascii_lowercase()) {
+            manifest.files.paths.push(path.clone());
+        }
+    }
+    if let Some(flag) = fx.last_value(&["this_is_a_map"]) {
+        let flag = flag.trim();
+        manifest.stream.is_map = flag.eq_ignore_ascii_case("yes")
+            || flag.eq_ignore_ascii_case("true")
+            || flag == "1";
+    }
     if lua_runtime && !data_entries.is_empty() {
         generated_files.push((
             DATA_FILES_SCRIPT.to_owned(),
@@ -1544,6 +1576,7 @@ pub fn convert_fxmanifest(
         "loadscreen_cursor",
         "nui_callback_strict_mode",
         "data_file",
+        "this_is_a_map",
         "dependency",
         "dependencies",
         "export",
@@ -1562,7 +1595,7 @@ pub fn convert_fxmanifest(
                 "line {}: 'provide' supplies a dependency alias",
                 d.line
             )),
-            "this_is_a_map" | "replace_level_meta" | "before_level_meta" | "after_level_meta" => notes.push(format!(
+            "replace_level_meta" | "before_level_meta" | "after_level_meta" => notes.push(format!(
                 "line {}: '{}' (game data/map streaming) has no AmericasM equivalent and was skipped",
                 d.line, d.name
             )),
@@ -1733,13 +1766,25 @@ pub fn render_resource_toml(
         out.push_str(&format!("paths = {}\n", toml_array(&manifest.files.paths)));
     }
 
-    if !manifest.stream.assets.is_empty() || !manifest.stream.dirs.is_empty() {
+    let st = &manifest.stream;
+    if !st.assets.is_empty() || !st.dirs.is_empty() || st.is_map || !st.data_files.is_empty() {
         out.push_str("\n[stream]\n");
-        out.push_str(&format!("dirs = {}\n", toml_array(&manifest.stream.dirs)));
-        out.push_str(&format!(
-            "assets = {}\n",
-            toml_array(&manifest.stream.assets)
-        ));
+        out.push_str(&format!("dirs = {}\n", toml_array(&st.dirs)));
+        out.push_str(&format!("assets = {}\n", toml_array(&st.assets)));
+        if st.is_map {
+            out.push_str("is_map = true\n");
+        }
+        if !st.data_files.is_empty() {
+            out.push_str("data_files = [\n");
+            for d in &st.data_files {
+                out.push_str(&format!(
+                    "    {{ kind = {}, path = {} }},\n",
+                    toml_string(&d.kind),
+                    toml_string(&d.path)
+                ));
+            }
+            out.push_str("]\n");
+        }
     }
 
     let ex = &manifest.exports;

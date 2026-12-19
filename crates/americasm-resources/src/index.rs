@@ -197,6 +197,34 @@ impl ResourceBundle {
         expand_script_globs(root_dir, &mut manifest)?;
         expand_stream_dirs(root_dir, &mut manifest)?;
         let mut files: BTreeMap<String, IndexedFile> = BTreeMap::new();
+        // A `data_file` the other lists do not name is still delivered (FiveM requires the file in
+        // `files {}` too; converted or hand-written manifests may omit it): confined, hashed, and
+        // server-only by path convention like any `[files]` entry.
+        let listed: std::collections::HashSet<&str> = manifest
+            .scripts
+            .shared
+            .iter()
+            .chain(&manifest.scripts.server)
+            .chain(&manifest.scripts.client)
+            .chain(&manifest.nui.files)
+            .chain(&manifest.files.paths)
+            .chain(&manifest.stream.assets)
+            .map(String::as_str)
+            .collect();
+        let data_only: Vec<(String, FileKind)> = manifest
+            .stream
+            .data_files
+            .iter()
+            .filter(|d| !listed.contains(d.path.as_str()))
+            .map(|d| {
+                let kind = if is_server_resource_path(&d.path) {
+                    FileKind::ServerResourceFile
+                } else {
+                    FileKind::ResourceFile
+                };
+                (d.path.clone(), kind)
+            })
+            .collect();
 
         let mut index_group = |paths: &[String], kind: FileKind| -> Result<(), ResourceError> {
             for rel in paths {
@@ -245,6 +273,9 @@ impl ResourceBundle {
             index_group(std::slice::from_ref(rel), kind)?;
         }
         index_group(&manifest.stream.assets, FileKind::StreamAsset)?;
+        for (path, kind) in data_only {
+            index_group(std::slice::from_ref(&path), kind)?;
+        }
         index_group(&["resource.toml".to_owned()], FileKind::Manifest)?;
         check_client_limits(&manifest.resource.name, &files)?;
 
@@ -324,9 +355,12 @@ impl ResourceBundle {
             };
             index_group(std::slice::from_ref(rel), kind)?;
         }
-        if !manifest.stream.assets.is_empty() || !manifest.stream.dirs.is_empty() {
+        if !manifest.stream.assets.is_empty()
+            || !manifest.stream.dirs.is_empty()
+            || !manifest.stream.data_files.is_empty()
+        {
             return Err(ResourceError::InvalidManifest(
-                "a protected resource cannot have stream assets (the engine opens them by path)"
+                "a protected resource cannot have stream assets or data files (the engine opens them by path)"
                     .to_owned(),
             ));
         }

@@ -288,6 +288,138 @@ files {
 }
 
 #[test]
+fn data_file_lines_and_map_flag_are_kept_in_resource_toml_and_indexed() {
+    let root = unique_temp_dir("data_file_toml");
+    write(
+        &root,
+        "fxmanifest.lua",
+        r#"
+fx_version 'cerulean'
+game 'gta5'
+this_is_a_map 'yes'
+data_file 'VEHICLE_METADATA_FILE' 'data/vehicles.meta'
+data_file 'CARCOLS_FILE' 'data/carcols.meta'
+data_file 'VEHICLE_VARIATION_FILE' 'data/carvariations.meta'
+data_file 'HANDLING_FILE' 'data/handling.meta'
+data_file 'DLC_ITYP_REQUEST' 'stream/interior/room.ytyp'
+data_file 'SHOP_PED_APPAREL_META_FILE' 'stream/clothes/mp_m_freemode_01_mymod.meta'
+data_file 'PED_METADATA_FILE' 'data/peds.meta'
+data_file 'INTERIOR_PROXY_ORDER_FILE' 'data/interiorproxies.meta'
+data_file 'AUDIO_GAMEDATA' 'audio/mycar_game.dat'
+"#,
+    );
+    let plain = [
+        "data/vehicles.meta",
+        "data/carcols.meta",
+        "data/carvariations.meta",
+        "data/handling.meta",
+        "stream/clothes/mp_m_freemode_01_mymod.meta",
+        "data/peds.meta",
+        "data/interiorproxies.meta",
+        "audio/mycar_game.dat",
+    ];
+    for path in plain {
+        write(&root, path, "<CDataFileMgr__ContentsOfDataFileXml/>");
+    }
+    write(&root, "stream/interior/room.ytyp", "archetypes");
+    write(&root, "stream/interior/room.zbn", "collision");
+
+    let conv = convert_fxmanifest_dir(&root, "data_map").unwrap();
+    let m = &conv.manifest;
+    assert!(m.stream.is_map, "this_is_a_map 'yes' must be kept");
+    let kinds: Vec<(&str, &str)> = m
+        .stream
+        .data_files
+        .iter()
+        .map(|d| (d.kind.as_str(), d.path.as_str()))
+        .collect();
+    assert_eq!(kinds.len(), 9, "{kinds:?}");
+    assert_eq!(kinds[0], ("VEHICLE_METADATA_FILE", "data/vehicles.meta"));
+    assert_eq!(kinds[4], ("DLC_ITYP_REQUEST", "stream/interior/room.ytyp"));
+    assert_eq!(kinds[8], ("AUDIO_GAMEDATA", "audio/mycar_game.dat"));
+    let notes = conv.notes.join("\n");
+    assert!(!notes.contains("'this_is_a_map' (game data/map streaming)"), "{notes}");
+
+    let text = render_resource_toml(m, conv.runtime, &[]);
+    assert!(text.contains("is_map = true"), "{text}");
+    assert!(
+        text.contains(r#"{ kind = "DLC_ITYP_REQUEST", path = "stream/interior/room.ytyp" }"#),
+        "{text}"
+    );
+    assert_eq!(&parse_resource_toml(&text).unwrap(), m);
+
+    // Every data_file reaches players even without a files {} line; a streamed archetype
+    // stays on the stream plan and a data .meta under stream/ is plain data.
+    fs::write(root.join("resource.toml"), &text).unwrap();
+    for (rel, body) in &conv.generated_files {
+        write(&root, rel, body);
+    }
+    let bundle = americasm_resources::ResourceBundle::load_from_dir(&root).unwrap();
+    for path in plain {
+        let f = &bundle.files[path];
+        assert_eq!(f.kind, americasm_resources::FileKind::ResourceFile, "{path}");
+        let bytes = fs::read(root.join(path)).unwrap();
+        assert_eq!(f.blake3_hex, blake3::hash(&bytes).to_hex().as_str(), "{path}");
+    }
+    for path in ["stream/interior/room.ytyp", "stream/interior/room.zbn"] {
+        assert_eq!(bundle.files[path].kind, americasm_resources::FileKind::StreamAsset, "{path}");
+    }
+    assert_eq!(bundle.manifest.stream.data_files, m.stream.data_files);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn hand_written_data_files_are_confined_indexed_and_never_leak_server_files() {
+    let root = unique_temp_dir("data_file_hand");
+    write(&root, "data/handling.meta", "<CHandlingDataMgr/>");
+    write(&root, "server/peds.meta", "<private/>");
+    let toml = r#"[resource]
+name = "dfh"
+version = "1.0.0"
+
+[stream]
+this_is_a_map = true
+data_files = [
+    { kind = "handling_file", path = "data/handling.meta" },
+    { kind = "PED_METADATA_FILE", path = "server/peds.meta" },
+]
+"#;
+    write(&root, "resource.toml", toml);
+    let bundle = americasm_resources::ResourceBundle::load_from_dir(&root).unwrap();
+    assert!(bundle.manifest.stream.is_map);
+    assert_eq!(bundle.manifest.stream.data_files[0].kind, "HANDLING_FILE");
+    assert_eq!(
+        bundle.files["data/handling.meta"].kind,
+        americasm_resources::FileKind::ResourceFile
+    );
+    let server = &bundle.files["server/peds.meta"];
+    assert_eq!(server.kind, americasm_resources::FileKind::ServerResourceFile);
+    assert!(!bundle.client_files().any(|f| f.rel_path == "server/peds.meta"));
+
+    for bad in [
+        r#"{ kind = "HANDLING_FILE", path = "../outside.meta" }"#,
+        r#"{ kind = "HANDLING_FILE", path = "C:\\Windows\\win.ini" }"#,
+        r#"{ kind = "handling file", path = "data/handling.meta" }"#,
+        r#"{ kind = "", path = "data/handling.meta" }"#,
+        r#"{ path = "data/handling.meta" }"#,
+    ] {
+        let text = format!(
+            "[resource]\nname = \"dfh\"\nversion = \"1.0.0\"\n[stream]\ndata_files = [{bad}]\n"
+        );
+        assert!(parse_resource_toml(&text).is_err(), "{bad} must be refused");
+    }
+
+    // A data_file that is not on disk refuses the resource instead of shipping a hole.
+    write(
+        &root,
+        "resource.toml",
+        "[resource]\nname = \"dfh\"\nversion = \"1.0.0\"\n[stream]\ndata_files = [{ kind = \"CARCOLS_FILE\", path = \"data/missing.meta\" }]\n",
+    );
+    assert!(americasm_resources::ResourceBundle::load_from_dir(&root).is_err());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn js_only_resources_select_the_js_runtime() {
     let root = unique_temp_dir("js");
     write(
