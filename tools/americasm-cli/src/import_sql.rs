@@ -276,6 +276,37 @@ mod tests {
     }
 
     #[test]
+    fn database_text_defaults_do_not_block_esx_tables() {
+        fixture("esx-db", |dump, dest| {
+            let sql = "CREATE DATABASE IF NOT EXISTS es_extended;
+                       ALTER DATABASE es_extended DEFAULT CHARACTER SET UTF8MB4;
+                       ALTER DATABASE es_extended DEFAULT COLLATE UTF8MB4_UNICODE_CI;
+                       USE es_extended;
+                       CREATE TABLE jobs (name VARCHAR(30) PRIMARY KEY);
+                       INSERT INTO jobs VALUES ('unemployed');";
+            fs::write(dump, sql).unwrap();
+            import_sql(dump, dest).unwrap();
+            let conn = Connection::open(dest).unwrap();
+            let name: String = conn
+                .query_row("SELECT name FROM res_mysql__jobs", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(name, "unemployed");
+            for invalid in [
+                sql.replace("USE es_extended", "USE other"),
+                sql.replace("ALTER DATABASE es_extended", "ALTER DATABASE other"),
+                format!("{sql} USE es_extended;"),
+                format!("CREATE DATABASE other; {sql}"),
+            ] {
+                assert!(prepare_mysql_export(&invalid).is_err());
+            }
+            for other in ["READ ONLY = 1", "DEFAULT COLLATE utf8mb4_bin EXTRA"] {
+                let script = format!("{sql} ALTER DATABASE es_extended {other};");
+                assert!(prepare_mysql_export(&script).is_err());
+            }
+        });
+    }
+
+    #[test]
     fn added_columns_precede_existing_table_constraints() {
         fixture("esx-add", |dump, dest| {
             fs::write(

@@ -1499,6 +1499,7 @@ fn prepare_dump(script: &str, source: SqlSource) -> MySqlDump {
     };
     let mut order: Vec<DumpEntry> = Vec::new();
     let mut tables: HashMap<String, DumpTable> = HashMap::new();
+    let mut declared_db = None;
     let mut skipped_session = 0usize;
     let mut skipped_index = 0usize;
     for stmt in toks.split(|t| t.is_sym(";")).filter(|s| !s.is_empty()) {
@@ -1521,6 +1522,26 @@ fn prepare_dump(script: &str, source: SqlSource) -> MySqlDump {
             .map(str::to_ascii_uppercase)
             .unwrap_or_default();
         match verb.as_str() {
+            // Only a single declared database may be selected before any tables.
+            // SQLite uses one destination and has no MySQL database defaults.
+            "USE"
+                if export
+                    && tables.is_empty()
+                    && stmt.len() == 2
+                    && declared_db.is_some()
+                    && stmt[1].name() == declared_db => {}
+            "ALTER"
+                if export
+                    && tables.is_empty()
+                    && is_kw_at(stmt, 1, "DATABASE")
+                    && declared_db.is_some()
+                    && stmt.get(2).and_then(Tok::name) == declared_db
+                    && is_kw_at(stmt, 3, "DEFAULT")
+                    && stmt.last().and_then(Tok::name).is_some()
+                    && ((stmt.len() == 7
+                        && is_kw_at(stmt, 4, "CHARACTER")
+                        && is_kw_at(stmt, 5, "SET"))
+                        || (stmt.len() == 6 && is_kw_at(stmt, 4, "COLLATE"))) => {}
             "ROLLBACK" | "USE" | "REPLACE" | "UPDATE" | "DELETE" | "TRUNCATE" if export => {
                 dump.notes.push("not an export statement".to_owned());
             }
@@ -1539,6 +1560,24 @@ fn prepare_dump(script: &str, source: SqlSource) -> MySqlDump {
                 Err(e) => dump.notes.push(format!("CREATE TABLE skipped: {e}")),
             },
             "CREATE" if is_kw_at(stmt, 1, "DATABASE") || is_kw_at(stmt, 1, "SCHEMA") => {
+                if export {
+                    let at = if is_kw_at(stmt, 2, "IF")
+                        && is_kw_at(stmt, 3, "NOT")
+                        && is_kw_at(stmt, 4, "EXISTS")
+                    {
+                        5
+                    } else {
+                        2
+                    };
+                    if declared_db.is_some() || !tables.is_empty() {
+                        dump.notes
+                            .push("multiple database scopes in export".to_owned());
+                    }
+                    declared_db = stmt.get(at).and_then(Tok::name);
+                    if declared_db.is_none() {
+                        dump.notes.push("missing database name".to_owned());
+                    }
+                }
                 skipped_session += 1;
             }
             "CREATE" if is_kw_at(stmt, 1, "INDEX") || is_kw_at(stmt, 2, "INDEX") => {
