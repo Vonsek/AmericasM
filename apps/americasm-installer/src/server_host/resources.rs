@@ -74,7 +74,7 @@ impl Inventory {
         for package in &self.installed {
             let same_repo = package.repo.eq_ignore_ascii_case(repo);
             if package.id == id || same_repo {
-                if matched.is_some() || !same_repo || package.id != id {
+                if matched.is_some() || package.repo != repo || package.id != id {
                     return Err("The installed source differs from this listing.");
                 }
                 matched = Some(package);
@@ -136,7 +136,11 @@ fn response_json(response: &[u8]) -> Result<Value, String> {
         Some("401" | "403") => {
             return Err("Access denied. Check the admin token and panel permissions.".into());
         }
-        Some("409") => return Err(CHANGED.into()),
+        Some("409") => {
+            return Err(
+                "Resource conflict. Refresh and check dependencies and startup settings.".into(),
+            );
+        }
         _ => return Err("The server declined this request. Check the scripts panel.".into()),
     }
     let mut length = None;
@@ -283,7 +287,7 @@ impl HostedServer {
                 inventory.verify(&p.name, p.id, &p.repo, None)?;
                 Ok(Receipt {
                     inventory,
-                    message: "Resource removed.",
+                    message: "Resource moved to the recovery archive.",
                 })
             }
             Job::Install(listing) => self.upload(token, inventory, listing, None),
@@ -312,7 +316,7 @@ impl HostedServer {
         }
         current.check_name(name, old.as_ref())?;
         let reply = self.request(token, Request::Upload(&bytes))?;
-        verify_reply(&reply, name)?;
+        verify_upload(&reply, name, old.is_some())?;
         let inventory = self.inventory(token).map_err(|_| VERIFY)?;
         inventory.verify(name, id, repo, Some(sha))?;
         Ok(Receipt {
@@ -324,6 +328,14 @@ impl HostedServer {
             },
         })
     }
+}
+
+fn verify_upload(reply: &Value, name: &str, replaced: bool) -> Result<(), String> {
+    verify_reply(reply, name)?;
+    if reply["started"] != true || reply["replaced"] != replaced {
+        return Err(VERIFY.into());
+    }
+    Ok(())
 }
 
 fn verify_reply(reply: &Value, name: &str) -> Result<(), String> {
@@ -391,7 +403,8 @@ mod tests {
     #[test]
     fn only_a_unique_unchanged_store_identity_can_update_or_remove() {
         let listing = Inventory::parse(&json!({"packages":{"shop":package(3)}})).unwrap();
-        let package_ref = listing.lookup(3, "ORG/shop").unwrap().unwrap();
+        assert!(listing.lookup(3, "ORG/shop").is_err());
+        let package_ref = listing.lookup(3, "org/shop").unwrap().unwrap();
         assert_eq!(package_ref.name, "shop");
         assert_eq!(package_ref.version, "2.0");
         assert_eq!(package_ref.dependencies, ["base"]);
@@ -406,6 +419,15 @@ mod tests {
         assert!(ambiguous.lookup(3, "org/shop").is_err());
         assert!(Inventory::parse(&json!({"packages":{"shop":package(0)}})).is_err());
         assert!(Inventory::parse(&json!({})).is_err());
+    }
+
+    #[test]
+    fn upload_acknowledgement_must_confirm_start_and_the_requested_overwrite_policy() {
+        let response = json!({"ok":true,"resource":"shop","started":true,"replaced":false});
+        assert!(verify_upload(&response, "shop", false).is_ok());
+        assert!(verify_upload(&response, "shop", true).is_err());
+        let stopped = json!({"ok":true,"resource":"shop","started":false,"replaced":false});
+        assert!(verify_upload(&stopped, "shop", false).is_err());
     }
 
     #[test]
