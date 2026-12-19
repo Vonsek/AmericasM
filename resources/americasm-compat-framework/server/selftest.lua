@@ -58,6 +58,11 @@ exports("SelfTest", function(src)
 
     local p = QBCore.Functions.GetPlayer(src)
     check(p ~= nil, "QBCore.Functions.GetPlayer returns a Player")
+    local pColon = core:GetPlayer(src)
+    check(pColon ~= nil and pColon.PlayerData.source == src, "exports['qb-core']:GetPlayer returns a Player")
+    local pDot = core.GetPlayer(src)
+    check(pDot ~= nil and pDot.PlayerData.source == src, "exports['qb-core'].GetPlayer accepts dot notation")
+    check(core:GetPlayer(999999) == nil, "exports['qb-core']:GetPlayer returns nil for offline player")
     if p ~= nil then
         check(p.PlayerData.job.name == "police" and p.PlayerData.job.grade.level == 2, "PlayerData.job")
         local qcash = p.Functions.GetMoney("cash")

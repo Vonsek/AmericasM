@@ -587,6 +587,11 @@ if IS_SERVER then
         return src and makeQbPlayer(src) or nil
     end
 
+    aliasProxies["qb-core"].GetPlayer = function(first, second)
+        local src = first == aliasProxies["qb-core"] and second or first
+        return QBCore.Functions.GetPlayer(src)
+    end
+
     function QBCore.Functions.GetPlayerByCitizenId(citizenid)
         local src = safeBridge("GetPlayerByIdentifier", citizenid)
         return src and makeQbPlayer(src) or nil

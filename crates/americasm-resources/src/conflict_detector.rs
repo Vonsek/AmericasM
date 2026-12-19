@@ -3036,7 +3036,9 @@ fn is_virtual_compat_export(
 ) -> bool {
     if has_compat_framework
         && ((target_resource == "es_extended" && export_name == "getSharedObject")
-            || (target_resource == "qb-core" && matches!(export_name, "GetCoreObject" | "GetShared"))
+            || (target_resource == "qb-core"
+                && (matches!(export_name, "GetCoreObject" | "GetShared")
+                    || (caller_side == ConflictSide::Server && export_name == "GetPlayer")))
             // Every `exports.qbx_core:*` call is answered inside the caller's VM by framework.lua.
             || target_resource == "qbx_core")
     {
@@ -3190,6 +3192,14 @@ mod tests {
             assert!(!is_virtual_compat_export("qb-core", "GetShared", side, false, false));
             assert!(!is_virtual_compat_export("qb-core", "GetSharedMissing", side, true, false));
         }
+    }
+
+    #[test]
+    fn qb_server_get_player_requires_server_and_framework_adapter() {
+        assert!(is_virtual_compat_export("qb-core", "GetPlayer", ConflictSide::Server, true, false));
+        assert!(!is_virtual_compat_export("qb-core", "GetPlayer", ConflictSide::Client, true, false));
+        assert!(!is_virtual_compat_export("qb-core", "GetPlayer", ConflictSide::Shared, true, false));
+        assert!(!is_virtual_compat_export("qb-core", "GetPlayer", ConflictSide::Server, false, false));
     }
 
     #[test]
