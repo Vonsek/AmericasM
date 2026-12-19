@@ -37,6 +37,8 @@ pub const DUMP_FILENAME: &str = "last-crash.dmp";
 pub const EXIT_MARK_FILENAME: &str = "exit-clean.txt";
 /// Folder in the launcher's app folder where crash dumps are kept until sent or replaced.
 pub const DUMPS_DIR: &str = "crash-dumps";
+/// Persisted baseline/dedup ledger across settled sessions in `app_dir`.
+const SESSION_LEDGER_FILENAME: &str = "session-ledger.txt";
 /// Crash dumps kept on the PC.
 pub const MAX_KEPT_DUMPS: usize = 3;
 /// Largest dump that goes out with "Send this crash" (a bigger one stays on the PC).
@@ -258,6 +260,24 @@ impl CrashNotice {
             _ => "while playing",
         }
     }
+
+    /// Deterministic fingerprint of this notice for deduplication across runs.
+    pub fn fingerprint(&self) -> String {
+        let mut h = blake3::Hasher::new();
+        for part in [
+            self.when_utc.as_str(),
+            self.client_version.as_str(),
+            self.stage.as_str(),
+            self.crash_id.as_str(),
+            self.signature.as_str(),
+            self.kind.as_str(),
+            self.error_text.as_str(),
+        ] {
+            h.update(part.as_bytes());
+            h.update(&[0]);
+        }
+        h.finalize().to_hex()[..16].to_owned()
+    }
 }
 
 /// Reads the client's `last-error.txt` (`code=`, `text=`).
@@ -276,9 +296,92 @@ pub fn parse_last_error(text: &str) -> Option<LastError> {
     })
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SessionLedger {
+    pending_crash_offset: u64,
+    pending_boot_stamp: String,
+    last_abnormal_boot_stamp: String,
+}
+
+impl SessionLedger {
+    fn load(app_dir: &Path) -> Self {
+        let Some(text) = read_small(&app_dir.join(SESSION_LEDGER_FILENAME)) else {
+            return Self::default();
+        };
+        Self {
+            pending_crash_offset: kv_get(&text, "pending_crash_offset")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            pending_boot_stamp: kv_get(&text, "pending_boot_stamp")
+                .unwrap_or("")
+                .to_owned(),
+            last_abnormal_boot_stamp: kv_get(&text, "last_abnormal_boot_stamp")
+                .unwrap_or("")
+                .to_owned(),
+        }
+    }
+
+    fn save(&self, app_dir: &Path) {
+        let text = kv_text(&[
+            (
+                "pending_crash_offset",
+                &self.pending_crash_offset.to_string(),
+            ),
+            ("pending_boot_stamp", &self.pending_boot_stamp),
+            ("last_abnormal_boot_stamp", &self.last_abnormal_boot_stamp),
+        ]);
+        let _ = write_atomic(&app_dir.join(SESSION_LEDGER_FILENAME), &text);
+    }
+}
+
+fn file_stamp(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_READ {
+        return None;
+    }
+    let mtime_ns = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map_or(0, |d| d.as_nanos());
+    let bytes = fs::read(path).ok()?;
+    let hash = &blake3::hash(&bytes).to_hex()[..16];
+    Some(format!("{mtime_ns}:{}:{hash}", meta.len()))
+}
+
+fn read_crash_since(path: &Path, offset: u64) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let base = if offset as usize <= bytes.len() {
+        offset as usize
+    } else {
+        0
+    };
+    let slice = &bytes[base..];
+    if slice.is_empty() {
+        return None;
+    }
+    let from = slice.len().saturating_sub(MAX_READ as usize);
+    Some(String::from_utf8_lossy(&slice[from..]).into_owned())
+}
+
 /// Records that the game was just started. Settles a session left from an earlier start first.
 pub fn begin(app_dir: &Path, start: &SessionStart, is_running: &dyn Fn(u32) -> bool) {
     let _ = finish_previous(app_dir, is_running);
+    let mut ledger = SessionLedger::load(app_dir);
+    let crash_path = start.data_mp_dir.join(crate::ASI_CRASH_LOG_FILENAME);
+    ledger.pending_crash_offset = fs::symlink_metadata(&crash_path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map_or(0, |m| m.len());
+    ledger.pending_boot_stamp =
+        file_stamp(&start.data_mp_dir.join(crate::launch_watch::BOOT_STATE_FILENAME))
+            .unwrap_or_default();
+    ledger.save(app_dir);
     let _ = write_atomic(&app_dir.join(SESSION_FILENAME), &start.to_text());
 }
 
@@ -294,8 +397,23 @@ pub fn finish_previous(app_dir: &Path, is_running: &dyn Fn(u32) -> bool) -> Opti
     if start.pid != 0 && is_running(start.pid) {
         return None;
     }
-    let result = evaluate(&start);
+    let mut ledger = SessionLedger::load(app_dir);
+    let (result, crash_slice, boot_stamp) = evaluate_with_baseline(
+        &start,
+        ledger.pending_crash_offset,
+        &ledger.pending_boot_stamp,
+        &ledger.last_abnormal_boot_stamp,
+    );
     let _ = fs::remove_file(&path);
+    ledger.pending_crash_offset = 0;
+    ledger.pending_boot_stamp.clear();
+    if result.outcome == Outcome::Abnormal
+        && let Some(stamp) = boot_stamp
+    {
+        ledger.last_abnormal_boot_stamp = stamp;
+    }
+    ledger.save(app_dir);
+
     record_stats(app_dir, &result);
     if result.outcome == Outcome::Abnormal || result.error.is_some() {
         let notice = CrashNotice {
@@ -326,13 +444,17 @@ pub fn finish_previous(app_dir: &Path, is_running: &dyn Fn(u32) -> bool) -> Opti
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             crash_log: if result.crash.is_some() {
-                crash_tail(&result.start.data_mp_dir.join(crate::ASI_CRASH_LOG_FILENAME))
+                tail_lines(&crash_slice.unwrap_or_default(), 200)
             } else {
                 String::new()
             },
             sent: false,
         };
-        let _ = write_atomic(&app_dir.join(NOTICE_FILENAME), &notice.to_text());
+        let already_sent = load_notice(app_dir)
+            .is_some_and(|prev| prev.sent && prev.fingerprint() == notice.fingerprint());
+        if !already_sent {
+            let _ = write_atomic(&app_dir.join(NOTICE_FILENAME), &notice.to_text());
+        }
     }
     Some(result)
 }
@@ -425,23 +547,35 @@ pub fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// The last 200 lines of a crash log (raw; anonymised when sent).
-fn crash_tail(path: &Path) -> String {
-    let Some(text) = read_small(path) else {
-        return String::new();
-    };
+/// The last `max` lines of `text`.
+fn tail_lines(text: &str, max: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
-    lines[lines.len().saturating_sub(200)..].join("\n")
+    lines[lines.len().saturating_sub(max)..].join("\n")
 }
 
 /// Works out how the session in `start` ended from the files the client left.
 pub fn evaluate(start: &SessionStart) -> SessionResult {
+    evaluate_with_baseline(start, 0, "", "").0
+}
+
+fn evaluate_with_baseline(
+    start: &SessionStart,
+    crash_offset: u64,
+    pending_boot_stamp: &str,
+    last_abnormal_boot_stamp: &str,
+) -> (SessionResult, Option<String>, Option<String>) {
     let since = start.started_unix.saturating_sub(CLOCK_SLACK_SECS);
     let fresh = |p: &Path| mtime_unix(p).is_some_and(|t| t >= since);
     let dir = &start.data_mp_dir;
 
     let boot = dir.join(crate::launch_watch::BOOT_STATE_FILENAME);
-    let stage = if fresh(&boot) {
+    let current_boot_stamp = file_stamp(&boot);
+    let stale_boot = !pending_boot_stamp.is_empty()
+        && !last_abnormal_boot_stamp.is_empty()
+        && current_boot_stamp
+            .as_deref()
+            .is_some_and(|s| s == pending_boot_stamp && s == last_abnormal_boot_stamp);
+    let stage = if !stale_boot && fresh(&boot) {
         read_small(&boot)
             .and_then(|t| kv_get(&t, "stage").map(str::to_owned))
             .unwrap_or_else(|| "not_started".to_owned())
@@ -450,18 +584,14 @@ pub fn evaluate(start: &SessionStart) -> SessionResult {
     };
 
     let crash_path = dir.join(crate::ASI_CRASH_LOG_FILENAME);
-    let crash = if fresh(&crash_path) {
-        read_small(&crash_path)
-            .or_else(|| {
-                // A large log: read its end only.
-                let t = fs::read(&crash_path).ok()?;
-                let from = t.len().saturating_sub(MAX_READ as usize);
-                Some(String::from_utf8_lossy(&t[from..]).into_owned())
-            })
-            .and_then(|t| crash_id::parse_crash_log(&t, &start.client_version))
+    let crash_slice = if fresh(&crash_path) {
+        read_crash_since(&crash_path, crash_offset)
     } else {
         None
     };
+    let crash = crash_slice
+        .as_deref()
+        .and_then(|t| crash_id::parse_crash_log(t, &start.client_version));
 
     let err_path = dir.join(LAST_ERROR_FILENAME);
     let error = if fresh(&err_path) {
@@ -500,14 +630,18 @@ pub fn evaluate(start: &SessionStart) -> SessionResult {
     } else {
         Outcome::Unknown
     };
-    SessionResult {
-        start: start.clone(),
-        outcome,
-        stage,
-        title_build,
-        crash,
-        error,
-    }
+    (
+        SessionResult {
+            start: start.clone(),
+            outcome,
+            stage,
+            title_build,
+            crash,
+            error,
+        },
+        crash_slice,
+        current_boot_stamp,
+    )
 }
 
 fn parse_stats(text: &str) -> Vec<StatRow> {
@@ -887,5 +1021,54 @@ mod tests {
         assert!(j.starts_with("{\"schema\":\"americasm.sessions/1\""));
         assert!(j.contains("\"clean\":9,\"abnormal\":1"));
         assert!(!j.contains("server") && !j.contains("system"));
+    }
+
+    #[test]
+    fn stale_crash_log_and_boot_state_do_not_duplicate_notices_across_sessions() {
+        let app = tmp("stale-dedup");
+        let s1 = start(&app, 101);
+        fs::create_dir_all(&s1.data_mp_dir).unwrap();
+        begin(&app, &s1, &|_| false);
+        fs::write(s1.data_mp_dir.join("boot-state.txt"), "stage=in_world\n").unwrap();
+        fs::write(s1.data_mp_dir.join("asi-crash.log"), CRASH).unwrap();
+        let r1 = finish_previous(&app, &|_| false).unwrap();
+        assert_eq!(r1.outcome, Outcome::Abnormal);
+        assert!(r1.crash.is_some());
+        let n1 = load_notice(&app).unwrap();
+        assert!(!n1.crash_id.is_empty());
+
+        // Session 2 starts, appends only a non-fatal stall line to asi-crash.log, and dies at
+        // resources_done without writing a new crash block. Session 1's crash must NOT leak.
+        let s2 = start(&app, 102);
+        begin(&app, &s2, &|_| false);
+        fs::write(
+            s2.data_mp_dir.join("boot-state.txt"),
+            "stage=resources_done\n",
+        )
+        .unwrap();
+        let mut crash_bytes = fs::read_to_string(s2.data_mp_dir.join("asi-crash.log")).unwrap();
+        crash_bytes.push_str("[americasm-stall] sha=62ff589b threads=9\n");
+        fs::write(s2.data_mp_dir.join("asi-crash.log"), crash_bytes).unwrap();
+        let r2 = finish_previous(&app, &|_| false).unwrap();
+        assert_eq!(r2.outcome, Outcome::Abnormal);
+        assert!(
+            r2.crash.is_none(),
+            "session 2 must not inherit session 1's UNHANDLED crash: {:?}",
+            r2.crash
+        );
+        let n2 = load_notice(&app).unwrap();
+        assert!(n2.crash_id.is_empty(), "n2 inherited crash_id: {n2:?}");
+        assert!(n2.crash_log.is_empty(), "n2 inherited crash_log: {n2:?}");
+        assert_eq!(n2.stage, "resources_done");
+
+        // Session 3 dies immediately before touching boot-state.txt or asi-crash.log. Even within
+        // CLOCK_SLACK_SECS, the unchanged boot-state.txt must not emit a duplicate notice.
+        dismiss_notice(&app);
+        let s3 = start(&app, 103);
+        begin(&app, &s3, &|_| false);
+        let r3 = finish_previous(&app, &|_| false).unwrap();
+        assert_eq!(r3.outcome, Outcome::Unknown);
+        assert!(load_notice(&app).is_none());
+        let _ = fs::remove_dir_all(app);
     }
 }
