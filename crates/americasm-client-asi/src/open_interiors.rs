@@ -56,6 +56,7 @@ pub struct Opener {
     opened: HashMap<usize, u64>,
     last_pass: Option<Instant>,
     last_want: Option<bool>,
+    last_doors: Option<usize>,
 }
 
 impl Opener {
@@ -81,12 +82,17 @@ impl Opener {
         let mut report = PassReport::default();
         if !want_open {
             for (rec, hash) in self.opened.drain() {
+                let (Some(hash_addr), Some(flags_addr)) =
+                    (rec.checked_add(REC_HASH), rec.checked_add(REC_FLAGS))
+                else {
+                    continue;
+                };
                 // The record must still be the same door.
-                if mem.read_u64(rec + REC_HASH) != Some(hash) {
+                if mem.read_u64(hash_addr) != Some(hash) {
                     continue;
                 }
-                if let Some(flags) = mem.read_u32(rec + REC_FLAGS)
-                    && mem.write_u32(rec + REC_FLAGS, flags | LOCKED)
+                if let Some(flags) = mem.read_u32(flags_addr)
+                    && mem.write_u32(flags_addr, flags | LOCKED)
                 {
                     report.relocked += 1;
                 }
@@ -99,35 +105,54 @@ impl Opener {
         if groups == 0 || groups > MAX_GROUPS || !groups.is_power_of_two() {
             return report;
         }
-        let Some(base) = mem.read_u64(map + 8).map(|p| p as usize) else {
+        let Some(base_addr) = map.checked_add(8) else {
+            return report;
+        };
+        let Some(base) = mem.read_u64(base_addr).map(|p| p as usize) else {
             return report;
         };
         if base == 0 {
             return report;
         }
         for g in 0..groups as usize {
-            let grp = base + g * GROUP_BYTES;
+            let Some(grp) = (g.checked_mul(GROUP_BYTES)).and_then(|off| base.checked_add(off))
+            else {
+                break;
+            };
             for i in 0..GROUP_SLOTS {
                 // Control bytes, four at a time.
-                let Some(ctrl) = mem.read_u32(grp + (i & !3)) else {
+                let Some(ctrl_addr) = grp.checked_add(i & !3) else {
+                    break;
+                };
+                let Some(ctrl) = mem.read_u32(ctrl_addr) else {
                     break;
                 };
                 if (ctrl >> ((i & 3) * 8)) & 0x80 != 0 {
                     continue;
                 }
-                let slot = grp + 16 + 16 * i;
-                let (Some(key), Some(rec)) = (mem.read_u64(slot), mem.read_u64(slot + 8)) else {
+                let Some(slot) = grp.checked_add(16 + 16 * i) else {
+                    continue;
+                };
+                let Some(slot_rec) = slot.checked_add(8) else {
+                    continue;
+                };
+                let (Some(key), Some(rec)) = (mem.read_u64(slot), mem.read_u64(slot_rec)) else {
                     continue;
                 };
                 let rec = rec as usize;
-                if rec == 0 || mem.read_u64(rec + REC_HASH) != Some(key) {
+                let (Some(hash_addr), Some(flags_addr)) =
+                    (rec.checked_add(REC_HASH), rec.checked_add(REC_FLAGS))
+                else {
+                    continue;
+                };
+                if rec == 0 || mem.read_u64(hash_addr) != Some(key) {
                     continue;
                 }
                 report.doors += 1;
-                let Some(flags) = mem.read_u32(rec + REC_FLAGS) else {
+                let Some(flags) = mem.read_u32(flags_addr) else {
                     continue;
                 };
-                if flags & LOCKED != 0 && mem.write_u32(rec + REC_FLAGS, flags & !LOCKED) {
+                if flags & LOCKED != 0 && mem.write_u32(flags_addr, flags & !LOCKED) {
                     self.opened.insert(rec, key);
                     report.unlocked += 1;
                 }
@@ -173,8 +198,16 @@ pub unsafe fn tick(map: usize, want_open: bool, now: Instant) {
         return;
     }
     let first = opener.last_pass.is_none();
+    let prev_doors = opener.last_doors;
     let report = opener.pass(&mut GameMem, map, want_open, now);
-    if first || report.unlocked > 0 || report.relocked > 0 {
+    if want_open {
+        opener.last_doors = Some(report.doors);
+    }
+    if first
+        || report.unlocked > 0
+        || report.relocked > 0
+        || (want_open && prev_doors != Some(report.doors))
+    {
         crate::diag_log::log(
             "open_interiors",
             &format!(
@@ -307,5 +340,46 @@ mod tests {
         assert!(!o.due(true, t + Duration::from_secs(1)));
         assert!(o.due(false, t + Duration::from_secs(1)));
         assert!(o.due(true, t + PASS_EVERY));
+    }
+
+    #[test]
+    fn overflowing_record_pointer_is_skipped_without_panicking() {
+        let mut m = world(&[(0, 0, 0xAAAA, 0x9000, LOCKED)]);
+        let grp = GROUPS;
+        m.put(grp + 1, &[0x22]);
+        m.put(grp + 16 + 16, &0xBBBBu64.to_le_bytes());
+        m.put(grp + 24 + 16, &((usize::MAX - 4) as u64).to_le_bytes());
+        let r = Opener::default().pass(&mut m, MAP, true, Instant::now());
+        assert_eq!(
+            r,
+            PassReport {
+                doors: 1,
+                unlocked: 1,
+                relocked: 0
+            }
+        );
+    }
+
+    #[test]
+    fn late_streamed_interior_doors_are_unlocked_on_subsequent_pass() {
+        let mut m = world(&[(0, 0, 0xAAAA, 0x9000, LOCKED)]);
+        let mut o = Opener::default();
+        let t0 = Instant::now();
+        let r1 = o.pass(&mut m, MAP, true, t0);
+        assert_eq!(r1.doors, 1);
+        assert_eq!(r1.unlocked, 1);
+
+        // Simulate a custom streamed `.zmap`/`.ztyp` MLO adding a locked door later.
+        let grp = GROUPS + GROUP_BYTES;
+        m.put(grp + 4, &[0x33]);
+        m.put(grp + 16 + 16 * 4, &0xBEEF_1234u64.to_le_bytes());
+        m.put(grp + 24 + 16 * 4, &0x9500u64.to_le_bytes());
+        m.put(0x9500 + REC_HASH, &0xBEEF_1234u64.to_le_bytes());
+        m.put(0x9500 + REC_FLAGS, &LOCKED.to_le_bytes());
+
+        let r2 = o.pass(&mut m, MAP, true, t0 + PASS_EVERY);
+        assert_eq!(r2.doors, 2);
+        assert_eq!(r2.unlocked, 1);
+        assert_eq!(m.read_u32(0x9500 + REC_FLAGS), Some(0));
     }
 }
