@@ -1,4 +1,7 @@
-//! Read-only client for the community Scripts catalog.
+//! Community Scripts catalog and pinned resource downloads.
+
+mod pack;
+pub use pack::download_pack;
 
 use std::time::Duration;
 
@@ -54,6 +57,7 @@ pub fn detail_url(id: u64) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CatalogItem {
     pub id: u64,
+    pub repo: Option<String>,
     pub title: String,
     pub category: String,
     pub summary: String,
@@ -119,6 +123,10 @@ pub fn parse_catalog(bytes: &[u8]) -> Result<CatalogPage, String> {
         let (rating_count, rating_average) = rating.unzip();
         items.push(CatalogItem {
             id,
+            repo: row["repo"]
+                .as_str()
+                .filter(|s| pack::valid_repo(s))
+                .map(str::to_owned),
             title: text(&row["title"], 80).ok_or_else(error)?,
             category: text(&row["category"], 32).ok_or_else(error)?,
             summary: text(&row["summary"], 160).ok_or_else(error)?,
