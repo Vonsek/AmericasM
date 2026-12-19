@@ -1,6 +1,6 @@
 # AmericasM 4.0 migration work
 
-This is a review record for the Windows dev-based topic `team/codex-fivem` starting at `0364174c`. The game check below covers one small resource. No complete framework, production database or public release is qualified.
+This is a review record for the Windows dev-based topic `team/codex-fivem` starting at `0364174c`. The game checks below cover selected resources on isolated local servers. No complete framework, production database or public release is qualified.
 
 ## 1. Import a FiveM server
 
@@ -64,7 +64,17 @@ The follow-up reused the same CLI, packaged server, export, resources, hidden de
 - The unedited summary still returns `INVALID_SESSION` for one loading sample at 45.3 seconds. The following 22 samples were connected, in the world and out of Creator over 21.465 seconds. The 13.84-second MP4 cuts from the end of the loading capture to a separate in-world capture. Evidence is under `Z:\Americas\Codex\AmericasM-build\import-check-12\proof\`. See `client-events.txt`, `server-receipts.log`, `db-result.txt`, `report.png`, `import-game.mp4`, `world.png` and `diag.json`.
 - Targeted Windows Rust tests passed for 42 CLI library tests, 2 importer integration tests, 20 MySQL compatibility tests and 44 client resource tests. One pre-existing CLI test was ignored. The three packages passed Clippy with all targets and warnings denied. A separate Windows workspace run on `81728a69` passed `cargo clippy --locked --workspace --all-targets -- -D warnings` and `cargo test --locked --workspace --no-fail-fast`. With C# fixtures required, the latter reported 4,249 passed, 0 failed and 28 ignored across 237 test summaries including 26 documentation targets. These totals include the focused tests. See `workspace-clippy.log` and `workspace-tests.log` in the same proof directory.
 
-Remaining checks include an interactive folder selection, a representative server and database outside the fixture and a clean diagnostic scenario on a matching integrated build. Conversion uses an offline SQL export. No production service or external database was used.
+### Original SQL exports and upstream scripts, 2026-12-19 UTC
+
+The two Windows runs used a local diagnostic rebuild of `17f88be0` with the replicated-setting fix and an operator marker for the start of the in-world scenario. The marker was requested after checking the rendered character and connected state. Startup records remain in each capture. Each run used one hidden, muted 1280×720 client. The package used the PowerShell picker with explicit paths, consent and script character management.
+
+- Run 13 (`87260b4c`) imported the combined test data including 11 upstream door records and 4,500 history values. ESX's unmodified cron script invoked the registered callback. The client called upstream PolyZone under a distinct resource name to avoid adapter substitution. The inside point returned true and the outside point false. This exercises the geometry path only. The panel identified seven missing functions and three unverified raw bindings for that resource.
+- Run 14 (`745ce680`) used the original ESX Legacy SQL from `esx_core` at `03c3fc7c`. Before the changes ESX failed at converted statement 27 and Qbox at statement 1. Three new importer tests failed before the column-order change and passed afterwards. The SQL validator now recognizes foreign key update actions after validating the parent table. The original Qbox schema imported offline with 3 empty tables and both cascade rules. It provides no player rows. Both databases passed SQLite integrity and foreign-key checks.
+- ESX restored 24 tables and 417 rows. Server Lua counted 240 vehicles, 31 job grades, 13 jobs, 33 items and 52 fines, and queried the newly added pincode column. It read locale `sv` and saw the earlier resource started. The cron callback ran once. Six resources loaded on the client. At 00:43:19.516 UTC it reported `sv` and both expected geometry results before entering the world. The authenticated panel displayed all six classifications.
+- The 66.976-second run 14 summary has 5,096 records, zero script errors and passing session and schema checks. The overall result is **MISSING_DATA** for foot positions, backstep inputs and entity lifecycle. Observer coverage is inconclusive with one participant. This is scoped import evidence only.
+- On Windows, 45 CLI and 89 scripting library tests passed, with one existing CLI test ignored. Workspace Clippy passed with warnings denied. Both Windows PowerShell and PowerShell 7 passed packaging tests, plus separate simulated folder selection and cancellation checks. No physical interaction with the native dialogs was tested.
+
+Find the unedited diagnostics under `Z:\Americas\Codex\AmericasM-build\import-check-14\diag\package14`. The adjacent `proof` directory contains `diag.json`, `sql-validation.txt`, `server-receipts.log`, `client-receipts.log`, `report.png`, `world.png` and a 33.12-second `import-game.mp4` from 165 frames. The previous run is in `import-check-13`. Both used test server folders with selected upstream components. Neither tested full ESX or Qbox gameplay, a production database, or a signed integrated release.
 
 ## 2. Admin
 
