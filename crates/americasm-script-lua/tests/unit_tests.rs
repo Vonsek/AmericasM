@@ -9588,3 +9588,79 @@ client = ["client/test.lua"]
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn asset_only_resource_reports_started_metadata_and_unloads_cleanly() {
+    let dir = std::env::temp_dir().join(format!(
+        "am_asset_only_state_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let pack_dir = dir.join("stream_pack");
+    fs::create_dir_all(pack_dir.join("stream")).unwrap();
+    fs::write(pack_dir.join("stream/prop.zdr"), b"zdr").unwrap();
+    fs::write(
+        pack_dir.join("resource.toml"),
+        r#"[resource]
+name = "stream_pack"
+version = "2.1.0"
+api_version = 2
+provides = ["stream_pack_alias"]
+
+[stream]
+assets = ["stream/prop.zdr"]
+"#,
+    )
+    .unwrap();
+
+    let probe_dir = dir.join("state_probe");
+    fs::create_dir_all(probe_dir.join("client")).unwrap();
+    fs::write(
+        probe_dir.join("resource.toml"),
+        r#"[resource]
+name = "state_probe"
+version = "1.0.0"
+api_version = 2
+
+[scripts]
+client = ["client/main.lua"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        probe_dir.join("client/main.lua"),
+        r#"
+exports("check", function()
+    return GetResourceState("stream_pack")
+        .. "|" .. GetResourceState("stream_pack_alias")
+        .. "|" .. tostring(GetResourceMetadata("stream_pack", "version", 0))
+end)
+"#,
+    )
+    .unwrap();
+
+    let pack_bundle = ResourceBundle::load_from_dir(&pack_dir).unwrap();
+    let probe_bundle = ResourceBundle::load_from_dir(&probe_dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    client.register_asset_resource(&pack_bundle);
+    client.load_resource(&probe_bundle, &host).unwrap();
+
+    let before = client
+        .call_export("state_probe", "check", vec![], &host)
+        .unwrap();
+    assert_eq!(before, ScriptValue::Str("started|started|2.1.0".to_owned()));
+
+    client
+        .unload_resource_with_host("stream_pack", &host)
+        .unwrap();
+    let after = client
+        .call_export("state_probe", "check", vec![], &host)
+        .unwrap();
+    assert_eq!(after, ScriptValue::Str("missing|missing|nil".to_owned()));
+
+    let _ = fs::remove_dir_all(&dir);
+}

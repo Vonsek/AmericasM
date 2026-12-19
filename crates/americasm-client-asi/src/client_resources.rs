@@ -2267,6 +2267,8 @@ impl ClientResourceManager {
                     let _ = self.host.dispose_resource(&name);
                     e.to_string()
                 })?;
+        } else {
+            self.runtime.register_asset_resource(&bundle);
         }
         let nui_allowed =
             bundle.manifest.resource.api_version < 2 || bundle.manifest.capabilities.nui;

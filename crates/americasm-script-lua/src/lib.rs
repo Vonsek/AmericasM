@@ -2151,6 +2151,7 @@ impl LuaScriptRuntime {
         strike_history: Option<&str>,
     ) {
         self.close_resource_websockets(name);
+        self.bundles.lock_recover().remove(name);
         let removed = self.vms.lock_recover().remove(name);
         func_ref::purge_resource(&self.func_refs, name);
         self.aliases.lock_recover().retain(|_, provider| provider != name);
@@ -2233,6 +2234,24 @@ impl LuaScriptRuntime {
         }
     }
 
+    /// Registers a loaded asset-only (non-script) resource so `GetResourceState`,
+    /// `GetResourceMetadata`, and dependency-checked `LoadResourceFile` see it while loaded.
+    pub fn register_asset_resource(&mut self, res: &ResourceBundle) {
+        let name = res.name().to_owned();
+        self.metadata
+            .lock_recover()
+            .insert(name.clone(), resource_metadata(res));
+        {
+            let mut aliases = self.aliases.lock_recover();
+            for alias in &res.manifest.resource.provides {
+                aliases.entry(alias.clone()).or_insert_with(|| name.clone());
+            }
+        }
+        self.bundles
+            .lock_recover()
+            .insert(name, Arc::new(res.clone()));
+    }
+
     /// Unloads a running resource VM and deterministically disposes all owned handles via `host`.
     pub fn unload_resource_with_host(
         &mut self,
@@ -2241,6 +2260,7 @@ impl LuaScriptRuntime {
     ) -> Result<DisposalReport, ScriptError> {
         self.typed_events.unregister_resource(name);
         self.close_resource_websockets(name);
+        let removed_bundle = self.bundles.lock_recover().remove(name);
         let removed = self.vms.lock_recover().remove(name);
         func_ref::purge_resource(&self.func_refs, name);
         self.aliases.lock_recover().retain(|_, provider| provider != name);
@@ -2251,7 +2271,7 @@ impl LuaScriptRuntime {
             // The resource's assemblies stop before its Lua state goes.
             drop(vm.assemblies.take());
             vm.lua.gc_stop();
-        } else {
+        } else if removed_bundle.is_none() {
             return Err(ScriptError::ResourceNotLoaded(name.to_owned()));
         }
         {
@@ -5141,9 +5161,10 @@ impl LuaScriptRuntime {
                 })?,
             )?;
         }
-        // `GetResourceState(name)` -> "started" for loaded resources, else "missing".
+        // `GetResourceState(name)` -> "started" for loaded resources (scripted or asset-only), else "missing".
         {
             let vms = self.vms.clone();
+            let bundles = self.bundles.clone();
             let aliases = self.aliases.clone();
             let own = resource_name.to_owned();
             globals.set(
@@ -5151,6 +5172,7 @@ impl LuaScriptRuntime {
                 lua.create_function(move |_, name: String| {
                     let loaded = name == own
                         || vms.lock_recover().contains_key(&name)
+                        || bundles.lock_recover().contains_key(&name)
                         || aliases.lock_recover().contains_key(&name);
                     Ok(if loaded { "started" } else { "missing" })
                 })?,
