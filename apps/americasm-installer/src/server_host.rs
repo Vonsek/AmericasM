@@ -1,10 +1,11 @@
-//! Read-only subset of the Host registry. Keep server authentication inside the panel.
+//! Host registry and explicit, session-only access to the selected local panel.
+pub mod resources;
 use std::fs;
 use std::net::SocketAddrV4;
 use std::num::NonZeroU16;
 use std::path::{Component, Path, PathBuf, Prefix};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct HostedServer {
     pub folder: PathBuf,
     port: Option<NonZeroU16>,
