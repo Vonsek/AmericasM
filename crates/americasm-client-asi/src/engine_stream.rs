@@ -77,9 +77,11 @@ const MAX_ENGINE_PATH_LEN: usize = 250;
 const MAX_PREFIX_NAME_LEN: usize = 48;
 
 /// RAGE9 resource file extensions the streaming registrar can pick a module for (the platform
-/// letter is `z`). The engine itself rejects unknown ones, so this is a filter, not a promise.
+/// letter is `z`, plus `.ttpf` texture pools). The engine itself rejects unknown ones, so this is
+/// a filter, not a promise.
 pub const ENGINE_STREAM_EXTENSIONS: &[&str] = &[
     "zft", "zdr", "zdd", "ztd", "zbn", "zmap", "ztyp", "zmt", "znv", "zld", "zvr", "zcd", "zpt",
+    "ttpf",
 ];
 
 /// GTA V resource formats, which this engine cannot load.
@@ -130,11 +132,44 @@ pub fn mount_prefix_for_resource(resource: &str) -> String {
     format!("amres_{}:/", sanitize_resource_component(resource))
 }
 
+/// Dependency tier for RAGE9 engine streaming registration so textures/containers (`.ttpf`/`.ztd`),
+/// collision bounds (`.zbn`), and drawables/fragments (`.zdr`/`.zdd`/`.zft`) always register
+/// before archetypes (`.ztyp`) and map/MLO placements (`.zmap`).
+pub fn registration_tier(name: &str) -> u8 {
+    match file_extension(name).as_deref() {
+        Some("ttpf") => 0,
+        Some("ztd") => 1,
+        Some("zbn") => 2,
+        Some("zdd" | "zdr" | "zft") => 3,
+        Some("zmt" | "zld" | "zcd" | "zpt" | "znv" | "zvr") => 4,
+        Some("ztyp") => 5,
+        Some("zmap") => 6,
+        _ => 7,
+    }
+}
+
+/// Deterministic comparator for engine streaming registration order.
+pub fn compare_registration_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let base_a = base_name(a);
+    let base_b = base_name(b);
+    registration_tier(base_a)
+        .cmp(&registration_tier(base_b))
+        .then_with(|| base_a.to_ascii_lowercase().cmp(&base_b.to_ascii_lowercase()))
+        .then_with(|| a.cmp(b))
+}
+
+/// Sorts staged stream asset names into strict engine registration dependency order.
+pub fn sort_registration_order(names: &mut [String]) {
+    names.sort_by(|a, b| compare_registration_order(a, b));
+}
+
 /// A stream file name the engine can take: a bare base name of ASCII letters, digits, `_ - .`.
 pub fn is_valid_stream_file_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 96
         && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains("..")
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
@@ -188,7 +223,7 @@ pub struct StreamPlan {
 pub struct StagedFolder {
     pub resource: String,
     pub folder: PathBuf,
-    /// Base names ready to register, in plan order.
+    /// Base names ready to register, in strict dependency registration order.
     pub files: Vec<String>,
     /// `(rel_path, reason)` for files that were left out.
     pub skipped: Vec<(String, String)>,
@@ -274,6 +309,13 @@ pub fn stage_plan(data_mp: &Path, plan: &StreamPlan) -> Result<StagedFolder, Str
             let tmp = folder.join(format!("{name}.tmp"));
             let copied = fs::copy(&file.source, &tmp)
                 .map_err(|e| e.to_string())
+                .and_then(|n| {
+                    if n != file.size_bytes {
+                        Err(format!("size mismatch after copy ({n} != {})", file.size_bytes))
+                    } else {
+                        Ok(())
+                    }
+                })
                 .and_then(|_| blake3_file_hex(&tmp).map_err(|e| e.to_string()))
                 .and_then(|h| {
                     if h.eq_ignore_ascii_case(&file.blake3_hex) {
@@ -296,6 +338,7 @@ pub fn stage_plan(data_mp: &Path, plan: &StreamPlan) -> Result<StagedFolder, Str
         }
         staged.files.push(name.to_owned());
     }
+    sort_registration_order(&mut staged.files);
     Ok(staged)
 }
 
@@ -371,7 +414,56 @@ impl EngineStreamState {
         self.registered.iter().map(|(p, &i)| (p.clone(), i)).collect()
     }
 
-    /// Mounts `staged.folder` (once per process) and registers every staged file.
+    fn has_registered(&self, full: &str) -> bool {
+        self.registered.keys().any(|k| k.eq_ignore_ascii_case(full))
+    }
+
+    /// Registers `files` under `prefix` in strict dependency order using `register_fn`.
+    pub fn register_staged_files<F>(
+        &mut self,
+        prefix: &str,
+        files: &[String],
+        mut register_fn: F,
+    ) -> RegisterReport
+    where
+        F: FnMut(&str) -> Result<u32, String>,
+    {
+        let mut report = RegisterReport {
+            prefix: prefix.to_owned(),
+            ..RegisterReport::default()
+        };
+        self.register_staged_into_report(prefix, files, &mut report, &mut register_fn);
+        report
+    }
+
+    fn register_staged_into_report<F>(
+        &mut self,
+        prefix: &str,
+        files: &[String],
+        report: &mut RegisterReport,
+        register_fn: &mut F,
+    ) where
+        F: FnMut(&str) -> Result<u32, String>,
+    {
+        let mut ordered = files.to_vec();
+        sort_registration_order(&mut ordered);
+        for name in ordered {
+            let full = format!("{prefix}{name}");
+            if self.has_registered(&full) {
+                report.already_registered += 1;
+                continue;
+            }
+            match register_fn(&full) {
+                Ok(idx) => {
+                    self.registered.insert(full, idx);
+                    report.registered.push((name, idx));
+                }
+                Err(err) => report.failed.push((name, err)),
+            }
+        }
+    }
+
+    /// Mounts `staged.folder` (once per process) and registers every staged file in dependency order.
     ///
     /// # Safety
     /// Main script thread only; `title` must be the live discovered game image.
@@ -393,20 +485,9 @@ impl EngineStreamState {
                 return report;
             }
         }
-        for name in &staged.files {
-            let full = format!("{prefix}{name}");
-            if self.registered.contains_key(&full) {
-                report.already_registered += 1;
-                continue;
-            }
-            match unsafe { register_individual_file(title, &full) } {
-                Ok(idx) => {
-                    self.registered.insert(full, idx);
-                    report.registered.push((name.clone(), idx));
-                }
-                Err(err) => report.failed.push((name.clone(), err)),
-            }
-        }
+        self.register_staged_into_report(&prefix, &staged.files, &mut report, &mut |full| unsafe {
+            register_individual_file(title, full)
+        });
         report
     }
 
@@ -561,10 +642,16 @@ impl EngineStreamState {
                     .collect()
             })
             .unwrap_or_default();
-        names.sort();
+        sort_registration_order(&mut names);
         for name in names {
             let full = format!("{prefix}{name}");
-            if let Some(idx) = self.registered.get(&full) {
+            if self.has_registered(&full) {
+                let idx = self
+                    .registered
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&full))
+                    .map(|(_, &i)| i)
+                    .unwrap_or(0);
                 lines.push(format!("CHECK B: {full} already registered idx=0x{idx:X}"));
                 continue;
             }
@@ -1258,12 +1345,16 @@ mod tests {
     fn extensions_and_names() {
         assert!(is_engine_stream_file("am_car.ZFT"));
         assert!(is_engine_stream_file("props.ztyp"));
+        assert!(is_engine_stream_file("livery.ttpf"));
+        assert!(is_engine_stream_file("LIVERY.TTPF"));
         assert!(!is_engine_stream_file("car.yft"));
         assert!(is_gta5_stream_file("car.yft"));
         assert!(!is_engine_stream_file("readme"));
         assert!(is_valid_stream_file_name("am_car-01.zft"));
         assert!(!is_valid_stream_file_name("bad name.zft"));
         assert!(!is_valid_stream_file_name(".hidden.zft"));
+        assert!(!is_valid_stream_file_name("bad..car.zft"));
+        assert!(!is_valid_stream_file_name("trailing_dot."));
         assert_eq!(mount_prefix_for_resource("My-Cars"), "amres_my_cars:/");
     }
 
@@ -1318,7 +1409,7 @@ mod tests {
             ],
         };
         let staged = stage_plan(&data_mp, &plan).unwrap();
-        assert_eq!(staged.files, vec!["am_car.zft", "am_car.ztd"]);
+        assert_eq!(staged.files, vec!["am_car.ztd", "am_car.zft"]);
         assert_eq!(staged.skipped.len(), 4);
         assert!(
             staged
@@ -1457,5 +1548,91 @@ mod tests {
         let err = VirtualStreamRouter::new(&forbidden_sp).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         let _ = fs::remove_dir_all(forbidden_sp.parent().unwrap());
+    }
+
+    #[test]
+    fn registration_ordering_places_textures_bounds_and_drawables_before_archetypes_and_maps() {
+        let src = temp_dir("reg_order");
+        let data_mp = temp_dir("reg_order_mp");
+        let plan = StreamPlan {
+            resource: "City Interior".to_owned(),
+            files: vec![
+                stream_file(&src, "stream/a_block.zmap", b"zmap"),
+                stream_file(&src, "stream/a_arch.ztyp", b"ztyp"),
+                stream_file(&src, "stream/z_car.zft", b"zft"),
+                stream_file(&src, "stream/z_cloth.zdd", b"zdd"),
+                stream_file(&src, "stream/z_prop.zdr", b"zdr"),
+                stream_file(&src, "stream/z_meta.zmt", b"zmt"),
+                stream_file(&src, "stream/z_col.zbn", b"zbn"),
+                stream_file(&src, "stream/z_tex.ztd", b"ztd"),
+                stream_file(&src, "stream/z_pool.ttpf", b"ttpf"),
+                stream_file(&src, "stream/legacy.ymap", b"ymap"),
+                stream_file(&src, "stream/legacy.ytyp", b"ytyp"),
+                stream_file(&src, "stream/legacy.ybn", b"ybn"),
+            ],
+        };
+        let staged = stage_plan(&data_mp, &plan).unwrap();
+        assert_eq!(
+            staged.files,
+            vec![
+                "z_pool.ttpf",
+                "z_tex.ztd",
+                "z_col.zbn",
+                "z_car.zft",
+                "z_cloth.zdd",
+                "z_prop.zdr",
+                "z_meta.zmt",
+                "a_arch.ztyp",
+                "a_block.zmap",
+            ]
+        );
+        assert_eq!(staged.skipped.len(), 3);
+        assert!(staged.skipped.iter().all(|(_, reason)| reason.contains("GTA V")));
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&data_mp);
+    }
+
+    #[test]
+    fn engine_stream_state_registers_unsorted_staged_folder_in_dependency_order_and_dedups_case() {
+        let mut st = EngineStreamState::new();
+        let staged = StagedFolder {
+            resource: "My Interior".to_owned(),
+            folder: PathBuf::from(r"K:\Data\stream-cache\my_interior"),
+            files: vec![
+                "a_place.zmap".to_owned(),
+                "b_def.ztyp".to_owned(),
+                "c_mesh.zdr".to_owned(),
+                "d_col.zbn".to_owned(),
+                "e_tex.ztd".to_owned(),
+                "f_pool.ttpf".to_owned(),
+            ],
+            skipped: Vec::new(),
+        };
+        let mut seen = Vec::new();
+        let report = st.register_staged_files("amres_my_interior:/", &staged.files, |full| {
+            seen.push(full.to_owned());
+            Ok(seen.len() as u32)
+        });
+        assert!(report.failed.is_empty());
+        assert_eq!(
+            seen,
+            vec![
+                "amres_my_interior:/f_pool.ttpf",
+                "amres_my_interior:/e_tex.ztd",
+                "amres_my_interior:/d_col.zbn",
+                "amres_my_interior:/c_mesh.zdr",
+                "amres_my_interior:/b_def.ztyp",
+                "amres_my_interior:/a_place.zmap",
+            ]
+        );
+
+        let dup_files = vec!["E_TEX.ZTD".to_owned(), "g_extra.zft".to_owned()];
+        let mut seen_again = Vec::new();
+        let report2 = st.register_staged_files("amres_my_interior:/", &dup_files, |full| {
+            seen_again.push(full.to_owned());
+            Ok(99)
+        });
+        assert_eq!(report2.already_registered, 1);
+        assert_eq!(seen_again, vec!["amres_my_interior:/g_extra.zft"]);
     }
 }
