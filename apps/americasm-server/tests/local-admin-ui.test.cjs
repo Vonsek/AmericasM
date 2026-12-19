@@ -20,6 +20,32 @@ test('player plot scales actual finite positions, retains player IDs and filters
   assert.equal(points[0].y, points[1].y);
   assert.ok(points.every(p => p.x >= 40 && p.x <= 560 && p.y >= 40 && p.y <= 200));
 });
+test('one moving player stays visible relative to their previous locations', () => {
+  const { playerPlotPoints } = helpers();
+  const player = {id: 4, identity_id: 'a', pos: [100, 50, 0]};
+  const initial = playerPlotPoints([player], 600, 240, [], 0);
+  const next = playerPlotPoints([{...player, pos:[110, 55, 0]}], 600, 240, initial, 2500);
+  assert.ok(next[0].x > initial[0].x);
+  assert.ok(next[0].y < initial[0].y);
+  assert.equal(next[0].trail.length, 2);
+  assert.ok(next[0].trail[0].x < next[0].x);
+  assert.ok(next[0].trail[0].y > next[0].y);
+});
+test('player trails are bounded and never bridge absences, account reuse or polling gaps', () => {
+  const { playerPlotPoints } = helpers();
+  const sample = {id: 4, identity_id: 'a', pos: [100, 50, 0]};
+  const at = (p, previous, time) => playerPlotPoints(p, 600, 240, previous, time);
+  let frame = [];
+  for (let t = 0; t <= 60000; t += 2500) {
+    frame = at([{...sample, pos:[t, 0, 0]}], frame, t);
+  }
+  assert.equal(frame[0].trail.length, 13);
+  assert.equal(at([{...sample, identity_id:'b'}], frame, 61000)[0].trail.length, 1);
+  assert.equal(at([sample], frame, 80000)[0].trail.length, 1);
+  assert.equal(at([sample], at([], frame, 61000), 62000)[0].trail.length, 1);
+  const bot = {...sample, identity_id:''};
+  assert.equal(at([bot], at([bot], [], 0), 2500)[0].trail.length, 1);
+});
 test('tick sample requires valid measured durations and time', () => {
   const { tickSample } = helpers();
   assert.equal(tickSample({tick_ema_us: 45,tick_p99_us: 70}, 5).p99, 70);

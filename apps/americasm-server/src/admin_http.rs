@@ -5431,7 +5431,7 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
         <section class="card">
           <div class="card-h"><h2>Live player positions</h2><span id="player-status" class="msg" role="status">Waiting for players...</span></div>
           <canvas id="player-plot" class="telemetry-plot" width="960" height="320" role="img" aria-label="Current player positions in the world XY coordinate plane"></canvas>
-          <p class="muted">World XY coordinate plot, auto-scaled to current players. No geographic background or instance information is supplied by the player endpoint.</p>
+          <p class="muted">World coordinates with up to 30 seconds of recent movement. Numbers show current player IDs. All instances share the same view.</p>
           <div class="table-wrap"><table>
             <thead><tr><th>Player ID</th><th>Nickname</th><th>RTT (ms)</th><th>X</th><th>Y</th><th>Z</th></tr></thead>
             <tbody id="player-rows"><tr><td colspan="6" class="muted">Loading...</td></tr></tbody>
@@ -6077,17 +6077,33 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   }
   wireLocalSchedule();
 
-  function playerPlotPoints(players, width, height) {
-    const valid = players.filter(p => Array.isArray(p.pos) && p.pos.length === 3 && p.pos.every(Number.isFinite));
-    if (!valid.length) { return []; }
-    const xs = valid.map(p => p.pos[0]);
-    const ys = valid.map(p => p.pos[1]);
-    const midX = (Math.min(...xs) + Math.max(...xs)) / 2;
-    const midY = (Math.min(...ys) + Math.max(...ys)) / 2;
-    const scale = Math.min((width - 80) / Math.max(20, Math.max(...xs) - Math.min(...xs)),
-                           (height - 80) / Math.max(20, Math.max(...ys) - Math.min(...ys)));
-    return valid.map(p => ({id: p.id, x: width / 2 + (p.pos[0] - midX) * scale,
-                            y: height / 2 - (p.pos[1] - midY) * scale}));
+  function playerPlotPoints(players, width, height, previous = [], now = 0) {
+    const prior = new Map(previous.map(p => [p.id, p]));
+    const tracks = [];
+    let left = Infinity, bottom = Infinity, right = -Infinity, top = -Infinity;
+    for (const p of players) {
+      if (!Array.isArray(p.pos) || p.pos.length !== 3 || !p.pos.every(Number.isFinite)) continue;
+      const last = prior.get(p.id);
+      const keep = last && p.identity_id && last.account === p.identity_id &&
+        now >= last.time && now - last.time <= 10000;
+      const samples = keep ? last.samples.filter(s => now - s.time <= 30000).slice(-12) : [];
+      samples.push({x:p.pos[0], y:p.pos[1], time:now});
+      for (const sample of samples) {
+        left = Math.min(left, sample.x); right = Math.max(right, sample.x);
+        bottom = Math.min(bottom, sample.y); top = Math.max(top, sample.y);
+      }
+      tracks.push({id:p.id, account:p.identity_id, samples, time:now});
+    }
+    if (!tracks.length) return [];
+    const scale = Math.min((width - 80) / Math.max(20, right - left),
+                           (height - 80) / Math.max(20, top - bottom));
+    return tracks.map(track => {
+      const trail = track.samples.map(s => ({
+        x: width / 2 + (s.x - (left + right) / 2) * scale,
+        y: height / 2 - (s.y - (bottom + top) / 2) * scale
+      }));
+      return {...track, trail, ...trail[trail.length - 1]};
+    });
   }
   function tickSample(data, time) {
     const ema = data.tick_ema_us;
@@ -6098,6 +6114,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   function logMatches(text, search) {
     return text.toLowerCase().includes(search.trim().toLowerCase());
   }
+  let playerTracks = [];
   function drawPlayerPlot(players) {
     const canvas = el("player-plot");
     const ctx = canvas.getContext("2d");
@@ -6109,7 +6126,18 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     ctx.fillText("Y ↑", 12, 18);
     ctx.strokeStyle = '#2E3A4B';
     ctx.strokeRect(40, 40, width - 80, height - 80);
-    const points = playerPlotPoints(players, width, height);
+    const points = playerPlotPoints(players, width, height, playerTracks, Date.now());
+    playerTracks = points;
+    ctx.strokeStyle = '#527A98';
+    ctx.lineWidth = 2;
+    for (const p of points) {
+      if (p.trail.length < 2) continue;
+      ctx.beginPath();
+      ctx.moveTo(p.trail[0].x, p.trail[0].y);
+      for (const sample of p.trail.slice(1)) ctx.lineTo(sample.x, sample.y);
+      ctx.stroke();
+    }
+    ctx.lineWidth = 1;
     if (!points.length) { ctx.fillText("No valid positions", 52, 60); }
     for (const p of points) {
       ctx.fillStyle = '#4CA3E8';
@@ -6278,7 +6306,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     const width = canvas.width, height = canvas.height;
     ctx.clearRect(0, 0, width, height);
     const sample = tickSample(data, time);
-    if (Number.isFinite(data.uptime_secs) && tickUptime !== null && data.uptime_secs < tickUptime) { tickSamples = []; }
+    if (Number.isFinite(data.uptime_secs) && tickUptime !== null && data.uptime_secs < tickUptime) { tickSamples = []; playerTracks = []; }
     if (Number.isFinite(data.uptime_secs)) { tickUptime = data.uptime_secs; }
     if (sample) { tickSamples.push(sample); }
     tickSamples = tickSamples.filter(s => s.time >= time - 300000).slice(-180);
@@ -6446,6 +6474,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     ]) : [{ ok: false }, { ok: false }, { ok: false }, { ok: false }];
     if (signIn !== reportSignIn && st.ok) return;
     if (!st.ok) {
+      drawPlayerPlot([]);
       updateModerationPlayers([]);
       el("auth-card").classList.remove("hidden");
       el("panel-main").classList.add("hidden");
@@ -6458,8 +6487,8 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     loadImportReport();
     el("srv-sub").textContent = String(st.data.name || "AmericasM Server") + " · " + String(st.data.profile || "high") + (st.data.version ? " · v" + String(st.data.version) : "");
     renderUpdate(st.data.update);
-    renderPlayers(players);
     drawTickPlot(rm.ok ? rm.data : {});
+    renderPlayers(players);
     el("k-players").textContent = String(st.data.players || 0) + " / " + String(st.data.max_players || 64);
     el("k-res").textContent = String(st.data.running_resources || 0);
     if (rm.ok && rm.data) {
@@ -6601,6 +6630,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
 
   el("auth-form").addEventListener("submit", function (ev) {
     ev.preventDefault();
+    drawPlayerPlot([]);
     token = el("token-input").value.trim();
     resetImportReport();
     if (!token) {
