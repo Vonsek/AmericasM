@@ -622,9 +622,16 @@ local function parsePersisted(raw)
     if #raw > 128 then
         return nil
     end
-    local f = {}
-    for part in string.gmatch(raw, "[^,]+") do
-        f[#f + 1] = part
+    -- Every field, empty ones included ("1,,2,3" is refused). The script sandbox allows three
+    -- quantifiers per pattern, so each field is matched on its own instead of one whole pattern.
+    local f, start = {}, 1
+    while #f < 7 do
+        local comma = string.find(raw, ",", start, true)
+        f[#f + 1] = string.sub(raw, start, (comma or 0) - 1)
+        if comma == nil then
+            break
+        end
+        start = comma + 1
     end
     if #f ~= 3 and #f ~= 6 then
         return nil
@@ -634,9 +641,15 @@ local function parsePersisted(raw)
             return nil
         end
     end
-    local x, y, z = tonumber(f[4]), tonumber(f[5]), tonumber(f[6])
-    if not (IsFiniteDeathCoord(x) and IsFiniteDeathCoord(y) and IsFiniteDeathCoord(z)) then
-        x, y, z = nil, nil, nil
+    local x, y, z
+    if #f == 6 then
+        -- Written with "%.2f" by persistDowned.
+        for i = 4, 6 do
+            if string.match(f[i], "^%-?%d+%.%d%d$") == nil then
+                return nil
+            end
+        end
+        x, y, z = tonumber(f[4]), tonumber(f[5]), tonumber(f[6])
     end
     return {
         savedAt = tonumber(f[1]),
