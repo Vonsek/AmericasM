@@ -218,6 +218,76 @@ ui_page 'ui/index.html'
 }
 
 #[test]
+fn listed_game_data_files_are_never_nui_files() {
+    let root = unique_temp_dir("game_data_not_nui");
+    write(
+        &root,
+        "fxmanifest.lua",
+        r#"
+fx_version 'cerulean'
+game 'gta5'
+ui_page 'html/index.html'
+files {
+    'html/index.html',
+    'data/vehicles.meta',
+    'data/carcols.meta',
+    'data/shop_ped_apparel.meta',
+    'data/interiorproxies.meta',
+    'data/audio/car_game.dat151.rel',
+    'data/mymap.ytyp',
+    'data/legacy.ymap',
+    'html/handling.meta',
+    'stream/props/pool.ttpf',
+}
+"#,
+    );
+    let data = [
+        "data/vehicles.meta",
+        "data/carcols.meta",
+        "data/shop_ped_apparel.meta",
+        "data/interiorproxies.meta",
+        "data/audio/car_game.dat151.rel",
+        "data/mymap.ytyp",
+        "data/legacy.ymap",
+        "html/handling.meta",
+    ];
+    for path in data {
+        write(&root, path, "<CDataFileMgr__ContentsOfDataFileXml/>");
+    }
+    write(&root, "stream/props/pool.ttpf", "pool fixture");
+    write(&root, "html/index.html", "<!doctype html>");
+
+    let conv = convert_fxmanifest_dir(&root, "game_data").unwrap();
+    let m = &conv.manifest;
+    for path in data {
+        assert!(
+            !m.nui.files.iter().any(|f| f == path),
+            "{path} is game data, not a NUI file: {:?}",
+            m.nui.files
+        );
+        assert!(m.files.paths.iter().any(|f| f == path), "{path}: {:?}", m.files.paths);
+    }
+    assert!(
+        m.stream.assets.iter().any(|f| f == "stream/props/pool.ttpf"),
+        "a listed RAGE9 texture pool belongs to the stream loader: {:?}",
+        m.stream.assets
+    );
+
+    let text = render_resource_toml(m, conv.runtime, &[]);
+    fs::write(root.join("resource.toml"), &text).unwrap();
+    let bundle = americasm_resources::ResourceBundle::load_from_dir(&root).unwrap();
+    for path in data {
+        assert_eq!(bundle.files[path].kind, americasm_resources::FileKind::ResourceFile, "{path}");
+    }
+    assert_eq!(
+        bundle.files["stream/props/pool.ttpf"].kind,
+        americasm_resources::FileKind::StreamAsset
+    );
+    assert_eq!(bundle.files["html/index.html"].kind, americasm_resources::FileKind::NuiFile);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn js_only_resources_select_the_js_runtime() {
     let root = unique_temp_dir("js");
     write(

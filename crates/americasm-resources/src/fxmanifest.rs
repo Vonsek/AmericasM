@@ -841,19 +841,40 @@ fn expand_entries(
     Ok(out)
 }
 
+/// RAGE9 (`.z*`, `.ttpf`) and legacy GTA V (`.y*`) streamed resource extensions.
+const GAME_RESOURCE_EXTENSIONS: &[&str] = &[
+    "zft", "zdr", "zdd", "ztd", "zbn", "zmap", "ztyp", "zmt", "znv", "zld", "zvr", "zcd", "zpt",
+    "ttpf", "yft", "ydr", "ydd", "ytd", "ybn", "ymap", "ytyp", "ymt", "ynv", "yld", "yvr", "ycd",
+    "ypt",
+];
+
+/// Game data that `data_file` lines and the engine read (`vehicles.meta`, `carcols.meta`,
+/// `shop_ped_apparel.meta`, audio `.rel`/`.dat*`, `.awc` banks, name tables). Never a web asset.
+const GAME_DATA_EXTENSIONS: &[&str] = &["meta", "rel", "nametable", "awc", "oac", "gxt2", "ymf"];
+
+fn lower_ext(path: &str) -> String {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    file.rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// `true` for a game resource or game data file anywhere in the resource (`data/vehicles.meta`,
+/// `data/x.ytyp`, `audio/game.dat151.rel`). Such a file is delivered as a plain resource file,
+/// never served by the NUI host.
+fn is_game_file(path: &str) -> bool {
+    let ext = lower_ext(path);
+    GAME_RESOURCE_EXTENSIONS.contains(&ext.as_str())
+        || GAME_DATA_EXTENSIONS.contains(&ext.as_str())
+        || (ext.starts_with("dat") && ext[3..].bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Game files explicitly named in an fxmanifest `files` list still belong to the stream
 /// loader. Keep this limited to recognised RAGE9 and legacy GTA V resource extensions;
 /// an explicitly listed image or other UI file under `stream/` may have a separate purpose.
 fn is_stream_folder_game_asset(path: &str) -> bool {
-    const EXTENSIONS: &[&str] = &[
-        "zft", "zdr", "zdd", "ztd", "zbn", "zmap", "ztyp", "zmt", "znv", "zld", "zvr", "zcd", "zpt",
-        "yft", "ydr", "ydd", "ytd", "ybn", "ymap", "ytyp", "ymt", "ynv", "yld", "yvr", "ycd", "ypt",
-    ];
-    let lower = path.to_ascii_lowercase();
-    lower.starts_with("stream/")
-        && lower
-            .rsplit_once('.')
-            .is_some_and(|(_, ext)| EXTENSIONS.contains(&ext))
+    path.to_ascii_lowercase().starts_with("stream/")
+        && GAME_RESOURCE_EXTENSIONS.contains(&lower_ext(path).as_str())
 }
 
 /// Non-NUI resource files declared in `files {}` (such as `.lua` modules/imports or `.json`/data
@@ -864,7 +885,7 @@ fn is_non_nui_resource_file(path: &str, ui_page: Option<&str>, loadscreen: Optio
         .rsplit_once('.')
         .map(|(_, e)| e)
         .unwrap_or_default();
-    if ext == "lua" {
+    if ext == "lua" || is_game_file(path) {
         return true;
     }
     const DATA_EXTENSIONS: &[&str] = &["json", "xml", "txt", "cfg", "yml", "yaml", "toml", "sql"];
