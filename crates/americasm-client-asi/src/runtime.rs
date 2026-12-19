@@ -3254,6 +3254,17 @@ impl AsiRuntime {
                 .is_none_or(|at| now.saturating_duration_since(at) >= DOWNED_RAGDOLL_RENEW)
     }
 
+    /// A body brought back while held downed starts its hold afresh. A freeze from before the
+    /// death (the ragdoll did not take on the new body of a rejoin) would keep the revived ped
+    /// standing and block the ragdoll that lays it down. `true` when the ped was frozen.
+    fn restart_downed_hold(&mut self) -> bool {
+        let frozen = self.downed_anchor.take().is_some();
+        self.downed_frozen_ped = 0;
+        self.downed_ragdoll_at = None;
+        self.downed_walk_since = None;
+        frozen
+    }
+
     fn reset_downed_timers(&mut self) {
         self.local_engine_dead = false;
         self.engine_dead_since = None;
@@ -9793,6 +9804,11 @@ fn run_script_tick_inner(paused: bool) {
                 _ => crate::world_sync::UnseatOutcome::OnFoot,
             };
             if revived {
+                if rt.restart_downed_hold() {
+                    let _ = unsafe {
+                        StandaloneWorldSync::set_local_ped_frozen(title, local_ped, false)
+                    };
+                }
                 unsafe {
                     let _ =
                         engine_set_ped_downed(title.base, &title.combat_veh_sync, local_ped, true);
@@ -9806,7 +9822,6 @@ fn run_script_tick_inner(paused: bool) {
                 }
                 rt.band_guard_ped = 0;
                 rt.local_engine_dead = false;
-                rt.downed_ragdoll_at = None;
                 rt.health_ref = Some(crate::world_sync::HealthRef::new(0.0, now));
                 rt.dead_threshold_at = None;
             }
@@ -9826,6 +9841,11 @@ fn run_script_tick_inner(paused: bool) {
             let since = *rt.engine_alive_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= ENGINE_SELF_REVIVE_CONFIRM {
                 rt.engine_alive_since = None;
+                if rt.restart_downed_hold() {
+                    let _ = unsafe {
+                        StandaloneWorldSync::set_local_ped_frozen(title, local_ped, false)
+                    };
+                }
                 unsafe {
                     let _ =
                         engine_set_ped_downed(title.base, &title.combat_veh_sync, local_ped, true);
@@ -9840,8 +9860,6 @@ fn run_script_tick_inner(paused: bool) {
                 rt.band_guard_ped = 0;
                 rt.local_engine_dead = false;
                 rt.engine_dead_since = None;
-                rt.downed_ragdoll_at = None;
-                rt.downed_walk_since = None;
                 rt.health_ref = Some(crate::world_sync::HealthRef::new(0.0, now));
                 rt.dead_threshold_at = None;
                 crate::diag_log::log(
@@ -16042,6 +16060,26 @@ mod tests {
         rt.downed_ragdoll_at = None;
         rt.downed_anchor = Some(([1., 2., 3.], 0.));
         assert!(!rt.needs_downed_ragdoll(now));
+    }
+
+    #[test]
+    fn downed_hold_restarts_with_a_ragdoll_after_the_body_is_brought_back() {
+        let now = Instant::now();
+        let mut rt = AsiRuntime::new();
+        rt.local_downed = true;
+        // Frozen standing because the ragdoll did not take, then the engine death and revive.
+        rt.downed_frozen_ped = 0x30000;
+        rt.downed_anchor = Some(([-5352., 3494., 66.], 0.));
+        rt.downed_walk_since = Some(now);
+        assert!(!rt.needs_downed_ragdoll(now));
+        assert!(rt.restart_downed_hold(), "the frozen ped must be unfrozen");
+        assert!(rt.downed_anchor.is_none());
+        assert_eq!(rt.downed_frozen_ped, 0);
+        assert!(rt.downed_walk_since.is_none());
+        assert!(rt.needs_downed_ragdoll(now), "the next tick lays the revived body down");
+        rt.downed_ragdoll_at = Some(now);
+        assert!(!rt.restart_downed_hold(), "a ragdolled body was not frozen");
+        assert!(rt.needs_downed_ragdoll(now));
     }
 
     #[test]
