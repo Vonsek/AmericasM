@@ -1,0 +1,49 @@
+[resource]
+api_version = 2
+name = "americasm-gamemodes"
+version = "1.0.0"
+author = "AmericasM Core"
+description = "Round-based game modes on any server: races, deathmatch and team deathmatch in their own world, with a lobby, countdown, scoreboard, results and a vote for the next round. Players open it with Page Up or /modes."
+dependencies = ["americasm-lib"]
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
+
+[capabilities]
+nui = true
+routing_buckets = true
+entity_spawn = true
+
+[scripts]
+shared = ["shared/config.lua", "shared/util.lua"]
+server = ["server/kit.lua", "server/modes.lua", "server/main.lua"]
+client = ["client/main.lua"]
+
+[nui]
+page = "ui/index.html"
+layer = "hud"
+cursor_allowed = true
+privacy = "public"
+files = [
+    "ui/index.html",
+    "ui/style.css",
+    "ui/app.js",
+]
+
+[exports]
+server = [
+    { name = "RegisterMode", params = ["mode: table"], returns = "boolean, string?", description = "Adds a game mode: { id, label, description, minPlayers, maxPlayers, durationSecs, teams, spawns }. Lifecycle arrives as events (gamemodes:roundStarted, gamemodes:playerKilled, gamemodes:roundEnded ...) or as functions in the table (onStart, onKill, onTick, onEnd)." },
+    { name = "AddScore", params = ["lobbyId: integer", "playerId: integer", "points: number"], returns = "boolean", description = "Adds points to a player in a running round (and to their team in a team mode)." },
+    { name = "EndRound", params = ["lobbyId: integer"], returns = "boolean", description = "Ends a running round now and shows the results." },
+    { name = "GetLobby", params = ["lobbyId: integer"], returns = "table?", description = "A copy of a lobby: { id, mode, state, bucket, timeLeft, players = { ids }, scores = { { id, score, kills, deaths, team } }, teamScores = { red, blue } }." },
+    { name = "GetPlayerLobby", params = ["playerId: integer"], returns = "integer?", description = "The lobby a player is in, if any." },
+    { name = "JoinMode", params = ["playerId: integer", "modeId: string"], returns = "boolean, string?", description = "Puts a player in the queue for a mode." },
+    { name = "LeaveLobby", params = ["playerId: integer"], returns = "boolean", description = "Takes a player out of their lobby and back to where they were." },
+    { name = "ListModes", params = [], returns = "table[]", description = "The registered modes: { id, label, description, minPlayers, maxPlayers }." },
+    { name = "RegisterRaceTrack", params = ["id: string", "label: string", "track: table"], returns = "boolean, string?", description = "Adds a race track as its own mode `race_<id>` in the menu and the vote: { radius?, grid = { {x, y, z, heading} }, checkpoints = { {x, y, z, label?} }, scene? } where `scene` is a published Studio scene whose objects stand in each round's world. Studio calls this on Publish." },
+    { name = "RemoveMode", params = ["modeId: string"], returns = "boolean, string?", description = "Takes a mode out of the menu and the vote now and closes lobbies waiting for it. A round of it that is on finishes first; then it returns true, \"queued\"." },
+]
+client = [
+    { name = "OpenMenu", params = [], returns = "boolean", description = "Opens the game modes menu." },
+    { name = "IsInRound", params = [], returns = "boolean", description = "True while the local player is in a running round." },
+]

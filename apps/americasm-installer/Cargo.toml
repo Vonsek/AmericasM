@@ -12,10 +12,12 @@ name = "AmericasM-Setup"
 path = "src/main.rs"
 
 [dependencies]
+americasm-aob.workspace = true
 americasm-browser.workspace = true
 americasm-proto.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
+sha2 = "0.11"
 clap.workspace = true
 flate2.workspace = true
 serde_json.workspace = true

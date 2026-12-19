@@ -120,6 +120,15 @@ fn invoke_checked(
         crate::diag_log::log("native_call_refused", &e);
         return Err(e);
     }
+    // A model another script or the world props still need is not let go (see `model_refs`).
+    if !crate::model_refs::before_call(hash, args, americasm_script_lua::calling_resource()) {
+        let outs = kinds.iter().filter(|k| **k == native_guard::SlotKind::Out).count();
+        return Ok(NativeResult {
+            ret: [0; 4],
+            outs: vec![[0, 0]; outs],
+            string: None,
+        });
+    }
     // The gearbox natives crash the game on a car with no active gearbox (see `vehicle_gearbox`).
     // SAFETY: inside the active script tick on this thread (checked above).
     match unsafe { crate::vehicle_gearbox::check_gear_native(hash, &packed) } {

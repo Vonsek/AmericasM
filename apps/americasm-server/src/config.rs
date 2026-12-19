@@ -631,6 +631,17 @@ locked_groups = []
 [shop_zones]
 harbor_clothing_1 = "clothing | Harbor Outfitters | -5284.2, 3466.2, 65.9 | 8"
 harbor_barber_1 = "barber | Back Alley Barber | -5364.0, 3456.1, 66.8 | 8"
+
+# Who may join, by AmericasM build, host runtime (VODKA, larp, Kelvaroq, ...), Xbox Series X or
+# Series S mode and game build. Open by default: leave the table out to let everyone in.
+# Players who don't match are refused with a message that says what to change.
+# [compat]
+# min_client_release = "4.0.0"      # older clients are asked to update
+# allowed_forks = ["americasm"]     # empty = every fork of AmericasM
+# allowed_hosts = []                # empty = every host runtime
+# blocked_hosts = []                # host runtimes to refuse
+# console_policy = "any"            # "any", "x" (Series X only) or "s" (Series S only)
+# title_policy = "warn"             # "warn" or "require-known" (only known game builds)
 "#;
 
 /// Guided first-run setup configuration produced by `americasm-server --init` or `POST /v1/setup`.
@@ -1503,6 +1514,16 @@ pub(crate) const KNOWN_CHARACTERS_KEYS: &[&str] = &["game_characters", "locked_g
 
 pub(crate) const KNOWN_SCRIPTING_KEYS: &[&str] = &["watchdog_hard_us"];
 
+/// Keys of the `[compat]` table (see `compat_policy.rs`).
+pub(crate) const KNOWN_COMPAT_KEYS: &[&str] = &[
+    "min_client_release",
+    "allowed_forks",
+    "allowed_hosts",
+    "blocked_hosts",
+    "console_policy",
+    "title_policy",
+];
+
 pub(crate) const KNOWN_LOADING_SCREEN_KEYS: &[&str] = &[
     "enabled",
     "title",
@@ -2160,6 +2181,7 @@ pub fn validate_server_toml(file_label: &str, text: &str) -> Result<ServerConfig
             "loading_screen" => KNOWN_LOADING_SCREEN_KEYS,
             "scripting" => KNOWN_SCRIPTING_KEYS,
             "story" => americasm_proto::SpDisableSwitches::NAMES,
+            "compat" => KNOWN_COMPAT_KEYS,
             _ => KNOWN_SERVER_TOML_KEYS,
         };
 
@@ -3266,6 +3288,8 @@ impl ServerConfig {
             let unquoted = unquote(val);
 
             match section.as_str() {
+                // Read by `compat_policy::CompatPolicy::from_toml_text` when the server starts.
+                "compat" => continue,
                 "convars" => {
                     let k = unquote(raw_key.trim()).trim().to_owned();
                     if !k.is_empty() {
@@ -4987,9 +5011,8 @@ disabled_resources = ["americasm-economy"]
             "Disabled Asset HTTP card must not falsely advertise TCP port:\n{disabled_card}"
         );
         assert!(
-            crate::admin_http::BUILTIN_SETUP_HTML.contains(
-                "Public Hosting: Open UDP 30120 (gameplay) + TCP 30122 (resource assets)"
-            ),
+            crate::admin_http::BUILTIN_SETUP_HTML
+                .contains("open UDP 30120 and TCP 30122 on your router"),
             "/setup Web Setup Wizard must include port-forwarding hint"
         );
         assert!(

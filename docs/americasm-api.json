@@ -3571,14 +3571,14 @@
   "counts": {
     "compatFunctions": 144,
     "events": 29,
-    "functions": 380,
+    "functions": 381,
     "importExports": 3,
     "imports": 2,
     "natives": 2124,
     "nodeGlobals": 10,
     "pageGlobals": 1,
     "pageMessages": 6,
-    "resources": 46,
+    "resources": 48,
     "scriptGlobals": 4,
     "types": 21
   },
@@ -8746,6 +8746,44 @@
     {
       "aliases": [],
       "category": "Economy",
+      "example": "local owned = GetPlayerWeapons(source) or {}",
+      "name": "GetPlayerWeapons",
+      "overloads": [],
+      "params": [
+        {
+          "description": "Connected player ID (`1..=65535`).",
+          "name": "src",
+          "optional": false,
+          "type": "integer"
+        }
+      ],
+      "returnValues": [
+        {
+          "description": "The weapon hashes, or nil.",
+          "name": "weapons",
+          "optional": true,
+          "type": "integer[]",
+          "variadic": false
+        },
+        {
+          "description": "Why it failed.",
+          "name": "error",
+          "optional": true,
+          "type": "string",
+          "variadic": false
+        }
+      ],
+      "returns": "integer[] | nil, string?",
+      "runtimes": [
+        "lua",
+        "node"
+      ],
+      "side": "server",
+      "summary": "The weapon hashes on a player's account (bought or given with `GivePlayerWeapon`), sorted; the server's own list, not the client's."
+    },
+    {
+      "aliases": [],
+      "category": "Economy",
       "example": "local ok, bal = SetPlayerMoney(source, 'bank', 10000)",
       "name": "SetPlayerMoney",
       "overloads": [],
@@ -11927,7 +11965,7 @@
     {
       "aliases": [],
       "category": "World",
-      "example": "local propId = SpawnWorldProp('prop_roadcone02a', 12.0, 24.0, 5.0, 0.0, { frozen = true })",
+      "example": "local propId = SpawnWorldProp('prop_am_roadcone_01a', 12.0, 24.0, 5.0, 0.0, { frozen = true })",
       "name": "SpawnWorldProp",
       "overloads": [],
       "params": [
@@ -79998,6 +80036,518 @@
           "callerReceives": {
             "lua": {
               "kind": "value",
+              "type": "boolean"
+            },
+            "node": {
+              "kind": "value",
+              "type": "boolean"
+            }
+          },
+          "description": "Opens the game modes menu.",
+          "name": "OpenMenu",
+          "otherSide": null,
+          "parameters": [],
+          "params": [],
+          "resultCount": 1,
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": false,
+              "type": "boolean",
+              "variadic": false
+            }
+          ],
+          "returns": "boolean",
+          "scope": "client"
+        },
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "value",
+              "type": "boolean"
+            },
+            "node": {
+              "kind": "value",
+              "type": "boolean"
+            }
+          },
+          "description": "True while the local player is in a running round.",
+          "name": "IsInRound",
+          "otherSide": null,
+          "parameters": [],
+          "params": [],
+          "resultCount": 1,
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": false,
+              "type": "boolean",
+              "variadic": false
+            }
+          ],
+          "returns": "boolean",
+          "scope": "client"
+        }
+      ],
+      "description": "Round-based game modes on any server: races, deathmatch and team deathmatch in their own world, with a lobby, countdown, scoreboard, results and a vote for the next round. Players open it with Page Up or /modes.",
+      "resource": "americasm-gamemodes",
+      "server": [
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "values",
+              "types": [
+                "boolean",
+                "string"
+              ]
+            },
+            "node": {
+              "items": [
+                "boolean",
+                "string"
+              ],
+              "kind": "array"
+            }
+          },
+          "description": "Adds a game mode: { id, label, description, minPlayers, maxPlayers, durationSecs, teams, spawns }. Lifecycle arrives as events (gamemodes:roundStarted, gamemodes:playerKilled, gamemodes:roundEnded ...) or as functions in the table (onStart, onKill, onTick, onEnd).",
+          "name": "RegisterMode",
+          "otherSide": null,
+          "parameters": [
+            {
+              "name": "mode",
+              "optional": false,
+              "type": "table"
+            }
+          ],
+          "params": [
+            "mode: table"
+          ],
+          "resultCount": 2,
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": false,
+              "type": "boolean",
+              "variadic": false
+            },
+            {
+              "description": "",
+              "name": "",
+              "optional": true,
+              "type": "string",
+              "variadic": false
+            }
+          ],
+          "returns": "boolean, string?",
+          "scope": "server"
+        },
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "value",
+              "type": "boolean"
+            },
+            "node": {
+              "kind": "value",
+              "type": "boolean"
+            }
+          },
+          "description": "Adds points to a player in a running round (and to their team in a team mode).",
+          "name": "AddScore",
+          "otherSide": null,
+          "parameters": [
+            {
+              "name": "lobbyId",
+              "optional": false,
+              "type": "integer"
+            },
+            {
+              "name": "playerId",
+              "optional": false,
+              "type": "integer"
+            },
+            {
+              "name": "points",
+              "optional": false,
+              "type": "number"
+            }
+          ],
+          "params": [
+            "lobbyId: integer",
+            "playerId: integer",
+            "points: number"
+          ],
+          "resultCount": 1,
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": false,
+              "type": "boolean",
+              "variadic": false
+            }
+          ],
+          "returns": "boolean",
+          "scope": "server"
+        },
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "value",
+              "type": "boolean"
+            },
+            "node": {
+              "kind": "value",
+              "type": "boolean"
+            }
+          },
+          "description": "Ends a running round now and shows the results.",
+          "name": "EndRound",
+          "otherSide": null,
+          "parameters": [
+            {
+              "name": "lobbyId",
+              "optional": false,
+              "type": "integer"
+            }
+          ],
+          "params": [
+            "lobbyId: integer"
+          ],
+          "resultCount": 1,
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": false,
+              "type": "boolean",
+              "variadic": false
+            }
+          ],
+          "returns": "boolean",
+          "scope": "server"
+        },
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "value",
+              "type": "table"
+            },
+            "node": {
+              "kind": "value",
+              "type": "table"
+            }
+          },
+          "description": "A copy of a lobby: { id, mode, state, bucket, timeLeft, players = { ids }, scores = { { id, score, kills, deaths, team } }, teamScores = { red, blue } }.",
+          "name": "GetLobby",
+          "otherSide": null,
+          "parameters": [
+            {
+              "name": "lobbyId",
+              "optional": false,
+              "type": "integer"
+            }
+          ],
+          "params": [
+            "lobbyId: integer"
+          ],
+          "resultCount": 1,
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": true,
+              "type": "table",
+              "variadic": false
+            }
+          ],
+          "returns": "table?",
+          "scope": "server"
+        },
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "value",
+              "type": "integer"
+            },
+            "node": {
+              "kind": "value",
+              "type": "integer"
+            }
+          },
+          "description": "The lobby a player is in, if any.",
+          "name": "GetPlayerLobby",
+          "otherSide": null,
+          "parameters": [
+            {
+              "name": "playerId",
+              "optional": false,
+              "type": "integer"
+            }
+          ],
+          "params": [
+            "playerId: integer"
+          ],
+          "resultCount": 1,
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": true,
+              "type": "integer",
+              "variadic": false
+            }
+          ],
+          "returns": "integer?",
+          "scope": "server"
+        },
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "values",
+              "types": [
+                "boolean",
+                "string"
+              ]
+            },
+            "node": {
+              "items": [
+                "boolean",
+                "string"
+              ],
+              "kind": "array"
+            }
+          },
+          "description": "Puts a player in the queue for a mode.",
+          "name": "JoinMode",
+          "otherSide": null,
+          "parameters": [
+            {
+              "name": "playerId",
+              "optional": false,
+              "type": "integer"
+            },
+            {
+              "name": "modeId",
+              "optional": false,
+              "type": "string"
+            }
+          ],
+          "params": [
+            "playerId: integer",
+            "modeId: string"
+          ],
+          "resultCount": 2,
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": false,
+              "type": "boolean",
+              "variadic": false
+            },
+            {
+              "description": "",
+              "name": "",
+              "optional": true,
+              "type": "string",
+              "variadic": false
+            }
+          ],
+          "returns": "boolean, string?",
+          "scope": "server"
+        },
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "value",
+              "type": "boolean"
+            },
+            "node": {
+              "kind": "value",
+              "type": "boolean"
+            }
+          },
+          "description": "Takes a player out of their lobby and back to where they were.",
+          "name": "LeaveLobby",
+          "otherSide": null,
+          "parameters": [
+            {
+              "name": "playerId",
+              "optional": false,
+              "type": "integer"
+            }
+          ],
+          "params": [
+            "playerId: integer"
+          ],
+          "resultCount": 1,
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": false,
+              "type": "boolean",
+              "variadic": false
+            }
+          ],
+          "returns": "boolean",
+          "scope": "server"
+        },
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "value",
+              "type": "table[]"
+            },
+            "node": {
+              "kind": "value",
+              "type": "table[]"
+            }
+          },
+          "description": "The registered modes: { id, label, description, minPlayers, maxPlayers }.",
+          "name": "ListModes",
+          "otherSide": null,
+          "parameters": [],
+          "params": [],
+          "resultCount": 1,
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": false,
+              "type": "table[]",
+              "variadic": false
+            }
+          ],
+          "returns": "table[]",
+          "scope": "server"
+        },
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "values",
+              "types": [
+                "boolean",
+                "string"
+              ]
+            },
+            "node": {
+              "items": [
+                "boolean",
+                "string"
+              ],
+              "kind": "array"
+            }
+          },
+          "description": "Adds a race track as its own mode `race_<id>` in the menu and the vote: { radius?, grid = { {x, y, z, heading} }, checkpoints = { {x, y, z, label?} }, scene? } where `scene` is a published Studio scene whose objects stand in each round's world. Studio calls this on Publish.",
+          "name": "RegisterRaceTrack",
+          "otherSide": null,
+          "parameters": [
+            {
+              "name": "id",
+              "optional": false,
+              "type": "string"
+            },
+            {
+              "name": "label",
+              "optional": false,
+              "type": "string"
+            },
+            {
+              "name": "track",
+              "optional": false,
+              "type": "table"
+            }
+          ],
+          "params": [
+            "id: string",
+            "label: string",
+            "track: table"
+          ],
+          "resultCount": 2,
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": false,
+              "type": "boolean",
+              "variadic": false
+            },
+            {
+              "description": "",
+              "name": "",
+              "optional": true,
+              "type": "string",
+              "variadic": false
+            }
+          ],
+          "returns": "boolean, string?",
+          "scope": "server"
+        },
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "values",
+              "types": [
+                "boolean",
+                "string"
+              ]
+            },
+            "node": {
+              "items": [
+                "boolean",
+                "string"
+              ],
+              "kind": "array"
+            }
+          },
+          "description": "Takes a mode out of the menu and the vote now and closes lobbies waiting for it. A round of it that is on finishes first; then it returns true, \"queued\".",
+          "name": "RemoveMode",
+          "otherSide": null,
+          "parameters": [
+            {
+              "name": "modeId",
+              "optional": false,
+              "type": "string"
+            }
+          ],
+          "params": [
+            "modeId: string"
+          ],
+          "resultCount": 2,
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": false,
+              "type": "boolean",
+              "variadic": false
+            },
+            {
+              "description": "",
+              "name": "",
+              "optional": true,
+              "type": "string",
+              "variadic": false
+            }
+          ],
+          "returns": "boolean, string?",
+          "scope": "server"
+        }
+      ],
+      "shared": [],
+      "version": "1.0.0"
+    },
+    {
+      "client": [
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "value",
               "type": "table[]"
             },
             "node": {
@@ -85342,6 +85892,261 @@
       ],
       "shared": [],
       "version": "2.0.0"
+    },
+    {
+      "client": [],
+      "description": "Build the world in game: place props and vehicles, build race tracks, save scenes on the server and publish them for everyone. Players with the ACE studio.edit open it with /studio.",
+      "resource": "americasm-studio",
+      "server": [
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "value",
+              "type": "table[]"
+            },
+            "node": {
+              "kind": "value",
+              "type": "table[]"
+            }
+          },
+          "description": "Saved scenes: { id, name, kind, author, objects, published }.",
+          "name": "ListScenes",
+          "otherSide": null,
+          "parameters": [],
+          "params": [],
+          "resultCount": 1,
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": false,
+              "type": "table[]",
+              "variadic": false
+            }
+          ],
+          "returns": "table[]",
+          "scope": "server"
+        },
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "value",
+              "type": "table"
+            },
+            "node": {
+              "kind": "value",
+              "type": "table"
+            }
+          },
+          "description": "A saved scene: { id, name, kind, objects = { {t, m, x, y, z, h} }, grid, checkpoints, published }.",
+          "name": "GetScene",
+          "otherSide": null,
+          "parameters": [
+            {
+              "name": "id",
+              "optional": false,
+              "type": "string"
+            }
+          ],
+          "params": [
+            "id: string"
+          ],
+          "resultCount": 1,
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": true,
+              "type": "table",
+              "variadic": false
+            }
+          ],
+          "returns": "table?",
+          "scope": "server"
+        },
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "values",
+              "types": [
+                "boolean",
+                "string"
+              ]
+            },
+            "node": {
+              "items": [
+                "boolean",
+                "string"
+              ],
+              "kind": "array"
+            }
+          },
+          "description": "Shows a scene to everyone (and a race in game modes). Survives restarts.",
+          "name": "PublishScene",
+          "otherSide": null,
+          "parameters": [
+            {
+              "name": "id",
+              "optional": false,
+              "type": "string"
+            }
+          ],
+          "params": [
+            "id: string"
+          ],
+          "resultCount": 2,
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": false,
+              "type": "boolean",
+              "variadic": false
+            },
+            {
+              "description": "",
+              "name": "",
+              "optional": true,
+              "type": "string",
+              "variadic": false
+            }
+          ],
+          "returns": "boolean, string?",
+          "scope": "server"
+        },
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "value",
+              "type": "boolean"
+            },
+            "node": {
+              "kind": "value",
+              "type": "boolean"
+            }
+          },
+          "description": "Takes a published scene away again.",
+          "name": "UnpublishScene",
+          "otherSide": null,
+          "parameters": [
+            {
+              "name": "id",
+              "optional": false,
+              "type": "string"
+            }
+          ],
+          "params": [
+            "id: string"
+          ],
+          "resultCount": 1,
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": false,
+              "type": "boolean",
+              "variadic": false
+            }
+          ],
+          "returns": "boolean",
+          "scope": "server"
+        },
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "values",
+              "types": [
+                "integer",
+                "integer|string"
+              ]
+            },
+            "node": {
+              "items": [
+                "integer",
+                "integer|string"
+              ],
+              "kind": "array"
+            }
+          },
+          "description": "Puts a published scene's objects up in another world (routing bucket > 0), e.g. a race round. Returns a handle and how many objects could not be shown (or nil and why).",
+          "name": "SpawnSceneInWorld",
+          "otherSide": null,
+          "parameters": [
+            {
+              "name": "id",
+              "optional": false,
+              "type": "string"
+            },
+            {
+              "name": "bucket",
+              "optional": false,
+              "type": "integer"
+            }
+          ],
+          "params": [
+            "id: string",
+            "bucket: integer"
+          ],
+          "resultCount": 2,
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": true,
+              "type": "integer",
+              "variadic": false
+            },
+            {
+              "description": "",
+              "name": "",
+              "optional": false,
+              "type": "integer|string",
+              "variadic": false
+            }
+          ],
+          "returns": "integer?, integer|string",
+          "scope": "server"
+        },
+        {
+          "callerReceives": {
+            "lua": {
+              "kind": "value",
+              "type": "boolean"
+            },
+            "node": {
+              "kind": "value",
+              "type": "boolean"
+            }
+          },
+          "description": "Removes the objects SpawnSceneInWorld put up.",
+          "name": "DespawnSceneInWorld",
+          "otherSide": null,
+          "parameters": [
+            {
+              "name": "handle",
+              "optional": false,
+              "type": "integer"
+            }
+          ],
+          "params": [
+            "handle: integer"
+          ],
+          "resultCount": 1,
+          "returnValues": [
+            {
+              "description": "",
+              "name": "",
+              "optional": false,
+              "type": "boolean",
+              "variadic": false
+            }
+          ],
+          "returns": "boolean",
+          "scope": "server"
+        }
+      ],
+      "shared": [],
+      "version": "1.0.0"
     },
     {
       "client": [

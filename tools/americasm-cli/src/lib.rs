@@ -3,10 +3,14 @@
 #![forbid(unsafe_code)]
 
 pub mod asset_check;
+pub mod catalog;
 pub mod compat_report;
 pub mod conflicts;
 pub mod dev;
 pub mod doctor;
+/// Server error codes (`AM-101` ...), shared with americasm-server so both show the same text.
+#[path = "../../../apps/americasm-server/src/friendly_errors.rs"]
+pub mod friendly_errors;
 pub mod harness;
 pub mod i18n;
 pub mod import_fivem;

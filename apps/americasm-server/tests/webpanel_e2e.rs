@@ -679,7 +679,7 @@ fn v2_4_resmon_live_logs_db_fallback_and_builtin_localhost_webpanel_setup() {
         let (st_setup_page, setup_html) =
             admin_http_request(panel_addr, "GET", "/setup", None, None).unwrap();
         assert_eq!(st_setup_page, 200);
-        assert!(setup_html.contains("AmericasM First-Run Setup Wizard"));
+        assert!(setup_html.contains("Set up your AmericasM server"));
 
         let (st_css, css_body) =
             admin_http_request(panel_addr, "GET", "/panel.css", None, None).unwrap();

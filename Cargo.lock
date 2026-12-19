@@ -92,6 +92,7 @@ dependencies = [
  "mlua",
  "rusqlite",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -140,6 +141,7 @@ dependencies = [
 name = "americasm-installer"
 version = "3.7.0"
 dependencies = [
+ "americasm-aob",
  "americasm-browser",
  "americasm-proto",
  "anyhow",
@@ -147,6 +149,7 @@ dependencies = [
  "clap",
  "flate2",
  "serde_json",
+ "sha2",
  "thiserror",
  "windows",
  "windows-numerics",

@@ -4077,6 +4077,12 @@ fn toggle_for(st: &mut State, g: &mut Gfx, r: R, id: Id, value: bool) {
     ui::paint_toggle(g, r, on, hv, focused(st, &id));
 }
 
+// ------------------------------------------------------------------ host a server
+
+#[path = "host_page.rs"]
+mod host_page;
+use host_page::host_page;
+
 // ------------------------------------------------------------------ settings
 
 fn settings(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
@@ -4448,9 +4454,6 @@ fn settings(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     y + 60.0 - y0
 }
 
-#[path = "host_page.rs"]
-mod host_page;
-use host_page::host_page;
 #[path = "store_controls.rs"]
 mod store_controls;
 

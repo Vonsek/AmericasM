@@ -788,7 +788,7 @@ local function createDrop(src)
         return nil, err
     end
     local bucket = GetPlayerRoutingBucket(src)
-    local okProp, prop = pcall(SpawnWorldProp, "prop_cs_box_clothes", x, y, z - 0.9, 0.0, { frozen = true, persist = false, routing_bucket = bucket })
+    local okProp, prop = pcall(SpawnWorldProp, "prop_am_box_cardboard_01a", x, y, z - 0.9, 0.0, { frozen = true, persist = false, routing_bucket = bucket })
     drops[id] = { owner = owner, x = x, y = y, z = z, bucket = bucket, expires = os.time() + C.dropLifetimeSeconds, prop = okProp and tonumber(prop) or nil }
     return id
 end
@@ -996,7 +996,7 @@ end
 
 local function standProp(p)
     local def = ASXItems[p.item]
-    local ok, prop = pcall(SpawnWorldProp, def and def.place or "prop_cs_box_clothes", p.x, p.y, p.z, p.heading, { frozen = true, persist = false, routing_bucket = p.bucket })
+    local ok, prop = pcall(SpawnWorldProp, def and def.place or "prop_am_box_cardboard_01a", p.x, p.y, p.z, p.heading, { frozen = true, persist = false, routing_bucket = p.bucket })
     p.prop = ok and tonumber(prop) or nil
     if not ok then
         log("could not place " .. tostring(p.item) .. ": " .. tostring(prop))

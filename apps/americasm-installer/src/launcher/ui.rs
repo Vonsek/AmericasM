@@ -125,6 +125,22 @@ pub enum Id {
     BindRow(usize),
     BindReset(usize),
     BindResetAll,
+    /// Host page: 0 Easy, 1 Advanced.
+    HostMode(u8),
+    HostName,
+    HostKind(u8),
+    HostPlayers(u8),
+    HostMaxInput,
+    HostFolderInput,
+    HostCreate,
+    HostStart(usize),
+    HostStop(usize),
+    HostJoin(usize),
+    HostPanel(usize),
+    HostInvite(usize),
+    HostOpenFolder(usize),
+    HostEditConfig(usize),
+    HostFirewall(usize),
 }
 
 impl Id {
@@ -133,6 +149,9 @@ impl Id {
             self,
             Self::Search
                 | Self::DirectInput
+                | Self::HostName
+                | Self::HostMaxInput
+                | Self::HostFolderInput
                 | Self::WhitelistDisplayName
                 | Self::WhitelistTextField(_)
                 | Self::BugNoteInput

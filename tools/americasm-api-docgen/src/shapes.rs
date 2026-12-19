@@ -573,6 +573,13 @@ pub const RETURN_NAMES: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "GetPlayerWeapons",
+        &[
+            ("weapons", "The weapon hashes, or nil."),
+            ("error", "Why it failed."),
+        ],
+    ),
+    (
         "SetPlayerMoney",
         &[
             ("ok", "True when set."),

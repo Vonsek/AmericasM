@@ -2333,6 +2333,19 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "local cash = GetPlayerMoney(source, 'cash')",
     },
     ApiDocEntry {
+        name: "GetPlayerWeapons",
+        category: "Economy",
+        side: "server",
+        summary: "The weapon hashes on a player's account (bought or given with `GivePlayerWeapon`), sorted; the server's own list, not the client's.",
+        params: &[ApiParamDoc {
+            name: "src",
+            lua_type: "integer",
+            description: "Connected player ID (`1..=65535`).",
+        }],
+        returns: "integer[] | nil, string?",
+        example: "local owned = GetPlayerWeapons(source) or {}",
+    },
+    ApiDocEntry {
         name: "SetPlayerMoney",
         category: "Economy",
         side: "server",
@@ -3930,7 +3943,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
             },
         ],
         returns: "integer",
-        example: "local propId = SpawnWorldProp('prop_roadcone02a', 12.0, 24.0, 5.0, 0.0, { frozen = true })",
+        example: "local propId = SpawnWorldProp('prop_am_roadcone_01a', 12.0, 24.0, 5.0, 0.0, { frozen = true })",
     },
     ApiDocEntry {
         name: "DeleteWorldProp",

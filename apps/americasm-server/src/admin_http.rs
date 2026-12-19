@@ -262,6 +262,8 @@ impl WhitelistPatch {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SetupWizardPatch {
     pub name: Option<String>,
+    /// One-line server-list description (`Some("")` clears it).
+    pub description: Option<String>,
     pub preset: Option<String>,
     pub max_players: Option<u16>,
     pub visibility: Option<String>,
@@ -321,6 +323,25 @@ pub enum AdminApiRequest {
         target: String,
     },
     GetSetup,
+    /// `GET /v1/problems`: known problems (AM-xxx codes) among recent warnings and errors.
+    Problems,
+    /// `GET /v1/health`: the Health card lines.
+    Health,
+    /// `POST /v1/health/reach`: ask the server list whether players can reach this server.
+    HealthReach,
+    /// `GET /v1/config/raw`: the config file text (Advanced setup).
+    GetRawConfig,
+    /// `POST /v1/config/raw` with the whole file as the body: check, then save.
+    SetRawConfig {
+        text: String,
+    },
+    /// `POST /v1/resources/startup {"resource","enabled","force"?}`: switch a resource on or off
+    /// in the config's start list (running resources are not touched).
+    SetResourceStartup {
+        resource: String,
+        enabled: bool,
+        force: bool,
+    },
     StageStarter(crate::config::WorldPreset),
     /// `POST /v1/setup {"recipe":"rp|freeroam|race"}`: rewrite server.toml for the next start.
     ApplyRecipe(crate::recipes::Recipe),
@@ -552,6 +573,8 @@ pub struct AdminHttpServer {
     auth_failures: HashMap<IpAddr, AdminAuthFailureWindow>,
     pending: Vec<PendingAdminConn>,
     features: AdminFeatureHost,
+    /// One-click panel sign-in (loopback web panel only).
+    panel_sessions: Option<crate::panel_session::PanelSessions>,
 }
 
 // Read the local import artifact once, outside the tick loop. Never serve an
@@ -659,7 +682,15 @@ impl AdminHttpServer {
             auth_failures: HashMap::new(),
             pending: Vec::with_capacity(MAX_PENDING_ADMIN_CONNS),
             features: AdminFeatureHost::new_default(),
+            panel_sessions: (serve_web_ui && local_addr.ip().is_loopback())
+                .then(crate::panel_session::PanelSessions::new),
         })
+    }
+
+    /// A one-time sign-in code for the built-in panel (works once, for 10 minutes). `None` when
+    /// the panel isn't served on loopback.
+    pub fn issue_panel_login_code(&mut self, now: Instant) -> Option<String> {
+        self.panel_sessions.as_mut()?.issue_code(now)
     }
 
     /// Configures the persistent F02 [`WhitelistAppStore`] and optional SQLite WAL path.
@@ -1090,7 +1121,8 @@ impl AdminHttpServer {
                     return Err((429, r#"{"error":"auth throttled"}"#));
                 }
                 let token = extract_bearer_token(&headers).unwrap_or("");
-                if !verify_token_hash_ct(&self.token_hash, token) {
+                let session_ok = token.is_empty() && self.panel_session_ok(&headers, now);
+                if !session_ok && !verify_token_hash_ct(&self.token_hash, token) {
                     if !token.is_empty() {
                         let _ = self.record_auth_failure(limit_ip, now);
                     }
@@ -1112,7 +1144,8 @@ impl AdminHttpServer {
             return Err((429, r#"{"error":"auth throttled"}"#));
         }
         let token = extract_bearer_token(&headers).unwrap_or("");
-        if !verify_token_hash_ct(&self.token_hash, token) {
+        let session_ok = token.is_empty() && self.panel_session_ok(&headers, now);
+        if !session_ok && !verify_token_hash_ct(&self.token_hash, token) {
             let _ = self.record_auth_failure(limit_ip, now);
             return Err((401, r#"{"error":"unauthorized"}"#));
         }
@@ -1386,9 +1419,15 @@ impl AdminHttpServer {
             return build_json_response(429, r#"{"error":"auth throttled"}"#);
         }
 
+        // One-click panel sign-in: trade the printed one-time code for a session cookie.
+        if let Some(resp) = self.handle_panel_session_route(method, path, body_str, header_str, limit_ip, now) {
+            return resp;
+        }
+
         // Constant-time BLAKE3 bearer token verification on EVERY API request!
         let provided_token = extract_bearer_token(header_str).unwrap_or("");
-        if !verify_token_hash_ct(&self.token_hash, provided_token) {
+        let session_ok = provided_token.is_empty() && self.panel_session_ok(header_str, now);
+        if !session_ok && !verify_token_hash_ct(&self.token_hash, provided_token) {
             // Only a wrong token is a guess. A request with no token is refused without counting:
             // any web page the admin opens can send those to 127.0.0.1 (no-cors fetch, CORS
             // preflight), and counting them let a page lock the admin out of their own panel.
@@ -1398,7 +1437,11 @@ impl AdminHttpServer {
             return build_json_response(401, r#"{"error":"unauthorized"}"#);
         }
 
-        let caller = self.resolve_caller(ip, header_str, provided_token);
+        let mut caller = self.resolve_caller(ip, header_str, provided_token);
+        if session_ok {
+            // A panel session acts as the admin token's holder.
+            caller.bearer_cred_fp = self.token_hash;
+        }
 
         // F20 per-request live UTC shift & explicit ACE deny verification when delegated operator headers are present.
         if let Some(err_resp) = self.check_temp_shift_headers(header_str) {
@@ -1410,6 +1453,23 @@ impl AdminHttpServer {
                 200,
                 self.import_report.as_deref().unwrap_or(r#"{"available":false}"#),
             );
+        }
+        // A fresh one-time panel link for a token holder (the launcher's "Open control panel").
+        if method == "POST" && path == "/v1/panel/link" {
+            if session_ok {
+                return build_json_response(403, r#"{"error":"needs the admin token"}"#);
+            }
+            let addr = self.local_addr;
+            return match self.issue_panel_login_code(now) {
+                Some(code) => build_json_response(
+                    200,
+                    &format!(r#"{{"link":"http://{addr}/?code={code}"}}"#),
+                ),
+                None => build_json_response(
+                    409,
+                    r#"{"error":"the control panel only signs in from 127.0.0.1"}"#,
+                ),
+            };
         }
 
         // Live hosted feature routes (F02 admin, F08 server rules, F16 resource config, F19 webhooks,
@@ -1491,6 +1551,21 @@ impl AdminHttpServer {
                 }
             }
             ("GET", "/v1/setup") => AdminApiRequest::GetSetup,
+            ("GET", "/v1/problems") => AdminApiRequest::Problems,
+            ("GET", "/v1/health") => AdminApiRequest::Health,
+            ("POST", "/v1/health/reach") => AdminApiRequest::HealthReach,
+            ("GET", "/v1/config/raw") => AdminApiRequest::GetRawConfig,
+            ("POST", "/v1/config/raw") => {
+                if body_bytes.len() > MAX_FEATURE_JSON_BODY_BYTES {
+                    return build_json_response(
+                        413,
+                        r#"{"error":"That config is bigger than the panel can save (24 KB). Edit the file directly."}"#,
+                    );
+                }
+                AdminApiRequest::SetRawConfig {
+                    text: body_str.to_owned(),
+                }
+            }
             ("POST", "/v1/hot-reload") => match parse_json_bool(body_str, "enabled") {
                 Some(on) => AdminApiRequest::SetHotReload(on),
                 None => {
@@ -1719,6 +1794,25 @@ impl AdminHttpServer {
                 }
                 AdminApiRequest::Announce { message }
             }
+            ("POST", "/v1/resources/startup") => {
+                let resource = parse_json_str(body_str, "resource").unwrap_or_default();
+                let valid = !resource.is_empty()
+                    && resource.len() <= 64
+                    && resource
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+                let Some(enabled) = parse_json_bool(body_str, "enabled").filter(|_| valid) else {
+                    return build_json_response(
+                        400,
+                        r#"{"error":"send resource (a resource name) and enabled: true or false"}"#,
+                    );
+                };
+                AdminApiRequest::SetResourceStartup {
+                    resource,
+                    enabled,
+                    force: parse_json_bool(body_str, "force").unwrap_or(false),
+                }
+            }
             ("POST", "/v1/resource/start") => {
                 let Some(resource) = parse_json_str(body_str, "resource")
                     .or_else(|| parse_json_str(body_str, "name"))
@@ -1791,6 +1885,68 @@ impl AdminHttpServer {
             build_static_response(status, "text/plain; version=0.0.4; charset=utf-8", &body)
         } else {
             build_json_response(status, &body)
+        }
+    }
+
+    /// True when the request carries a live panel session cookie and the panel header.
+    fn panel_session_ok(&mut self, header_str: &str, now: Instant) -> bool {
+        let Some(sessions) = self.panel_sessions.as_mut() else {
+            return false;
+        };
+        let header_ok = extract_header(header_str, crate::panel_session::PANEL_HEADER)
+            .is_some_and(|v| v.trim() == "1");
+        header_ok
+            && crate::panel_session::cookie_from_headers(header_str)
+                .is_some_and(|tok| sessions.session_valid(tok, now))
+    }
+
+    /// `POST /v1/panel/login {"code":"..."}` and `POST /v1/panel/logout`.
+    fn handle_panel_session_route(
+        &mut self,
+        method: &str,
+        path: &str,
+        body_str: &str,
+        header_str: &str,
+        limit_ip: IpAddr,
+        now: Instant,
+    ) -> Option<Vec<u8>> {
+        if method != "POST" || !matches!(path, "/v1/panel/login" | "/v1/panel/logout") {
+            return None;
+        }
+        let Some(sessions) = self.panel_sessions.as_mut() else {
+            return Some(build_json_response(
+                404,
+                r#"{"error":"one-click sign-in is only available when the panel listens on 127.0.0.1"}"#,
+            ));
+        };
+        if extract_header(header_str, crate::panel_session::PANEL_HEADER).map(str::trim) != Some("1") {
+            return Some(build_json_response(400, r#"{"error":"missing panel header"}"#));
+        }
+        if path == "/v1/panel/logout" {
+            if let Some(tok) = crate::panel_session::cookie_from_headers(header_str) {
+                sessions.revoke(tok);
+            }
+            return Some(build_json_response_with_cookie(
+                200,
+                r#"{"ok":true}"#,
+                &crate::panel_session::clear_cookie_value(),
+            ));
+        }
+        let code = parse_json_str(body_str, "code").unwrap_or_default();
+        match sessions.exchange(&code, now) {
+            Some(tok) => Some(build_json_response_with_cookie(
+                200,
+                r#"{"ok":true}"#,
+                &crate::panel_session::set_cookie_value(&tok),
+            )),
+            None => {
+                // A wrong code is a guess, like a wrong token.
+                let _ = self.record_auth_failure(limit_ip, now);
+                Some(build_json_response(
+                    401,
+                    r#"{"error":"that sign-in link has expired or was already used","hint":"Use the newest panel link printed in the server window. Each link works once, for 10 minutes. Type panel in the server window for a new one."}"#,
+                ))
+            }
         }
     }
 
@@ -3751,6 +3907,7 @@ fn is_extended_feature_json_route(method: &str, path: &str) -> bool {
                 | "/v1/whitelist/apply"
                 | "/v1/whitelist/applications/config"
                 | "/v1/ops/resource-config/apply"
+                | "/v1/config/raw"
         )
     )
 }
@@ -5256,6 +5413,16 @@ fn build_json_response(status: u16, body: &str) -> Vec<u8> {
     out
 }
 
+fn build_json_response_with_cookie(status: u16, body: &str, set_cookie: &str) -> Vec<u8> {
+    let mut out = build_json_response(status, body);
+    // Insert the cookie line right after the status line.
+    if let Some(pos) = out.windows(2).position(|w| w == b"\r\n") {
+        let line = format!("\r\nSet-Cookie: {set_cookie}");
+        out.splice(pos..pos, line.into_bytes());
+    }
+    out
+}
+
 fn build_static_response(status: u16, content_type: &str, body: &str) -> Vec<u8> {
     let reason = match status {
         200 => "OK",
@@ -5284,6 +5451,9 @@ fn parse_setup_wizard_patch(body: &str) -> SetupWizardPatch {
         name: parse_json_str(body, "name")
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty() && s.len() <= MAX_STRING_LEN),
+        description: parse_json_str(body, "description")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| s.chars().count() <= 500),
         preset: parse_json_str(body, "preset")
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty()),
@@ -5329,7 +5499,8 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
 
     <section id="auth-card" class="card">
       <h2>Sign in</h2>
-      <p class="muted">Paste the admin token from <code>admin_token.txt</code> in your server folder.</p>
+      <p>Open the <strong>Your control panel</strong> link shown in the server window. It signs you in with one click.</p>
+      <p class="muted">Link used up or expired? Type <code>panel</code> in the server window for a new one. Or paste the admin token from <code>admin_token.txt</code> in your server folder.</p>
       <form id="auth-form" class="row" autocomplete="off">
         <input id="token-input" type="password" class="input" placeholder="Admin token" aria-label="Admin token" required autofocus>
         <button id="auth-btn" type="submit" class="btn btn-primary">Sign in</button>
@@ -5338,11 +5509,14 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
     </section>
 
     <main id="panel-main" class="hidden">
+      <div id="problems" class="stack" role="alert" aria-live="polite"></div>
       <nav class="tabbar" role="tablist" aria-label="Panel sections">
         <button type="button" class="tab-btn active" role="tab" aria-selected="true" aria-controls="tab-overview" data-tab="overview">Overview &amp; Resmon</button>
         <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-players" data-tab="players">Players &amp; History</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-resources" data-tab="resources">Resources</button>
         <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-onesync" data-tab="onesync">OneSync Infinity</button>
         <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-anticheat" data-tab="anticheat">Anti-Cheat v2 &amp; Backups</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-features" data-tab="features">Game features</button>
       </nav>
 
       <div id="tab-overview" class="tab-pane stack" role="tabpanel">
@@ -5352,6 +5526,11 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
           <div class="kpi"><div class="kpi-l">Resources</div><div id="k-res" class="kpi-v">0</div></div>
           <div class="kpi"><div class="kpi-l">Entities</div><div id="k-ent" class="kpi-v">0</div></div>
         </div>
+
+        <section class="card" id="health-card">
+          <div class="card-h"><h2>Health</h2><button type="button" id="reach-test" class="btn btn-sm" title="The server list tries to reach your game and downloads ports">Can players reach me? Test now</button></div>
+          <ul id="health-lines" class="health-list"><li class="muted">Checking...</li></ul>
+        </section>
 
         <section class="card">
           <div class="card-h"><h2>Tick duration</h2><span id="tick-plot-label" class="muted" role="status">Waiting for samples</span></div>
@@ -5424,54 +5603,6 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
               <tbody id="compat-report-body"></tbody>
             </table>
           </div>
-        </section>
-
-        <section class="card">
-          <div class="card-h"><h2>Upload Resource Pack</h2></div>
-          <p class="muted">Pick a resource folder that has resource.toml or fxmanifest.lua at its top (up to 64 MiB). Programs and shell scripts (.exe, .dll, .asi, .bat, .sh...) are refused. Hidden files such as .git are skipped.</p>
-          <form id="up-form" class="row" autocomplete="off">
-            <input id="up-files" type="file" class="input" webkitdirectory multiple aria-label="Resource folder" required>
-            <input id="up-name" type="text" class="input mono" placeholder="resource name" aria-label="Resource name" maxlength="64" required>
-            <label class="check"><input id="up-overwrite" type="checkbox"> Replace existing</label>
-            <label class="check"><input id="up-start" type="checkbox" checked> Start it</label>
-            <button id="up-btn" type="submit" class="btn btn-primary">Upload</button>
-          </form>
-          <div id="up-msg" class="msg" role="status" aria-live="polite"></div>
-        </section>
-
-        <section class="card">
-          <div class="card-h"><h2>Install from the Scripts page</h2><a class="btn btn-sm" href="https://americasm.tech/scripts" target="_blank" rel="noopener">Open the Scripts page</a></div>
-          <p class="muted">Install and Update start community code on your server. Only use repositories you trust. Choose Review to inspect the file list first.</p>
-          <form id="sc-form" class="row" autocomplete="off">
-            <select id="sc-category" class="input" aria-label="Resource category">
-              <option value="">All categories</option><option value="scripts">Scripts</option>
-              <option value="maps">Maps</option><option value="vehicles">Cars</option>
-            </select>
-            <input id="sc-q" type="search" class="input" placeholder="Search scripts" aria-label="Search scripts" maxlength="80">
-            <button type="submit" class="btn">Search</button>
-          </form>
-          <div class="table-wrap">
-            <table>
-              <thead><tr><th>Resource</th><th>Author</th><th>Repository</th><th>User rating</th><th>Actions</th></tr></thead>
-              <tbody id="sc-rows"><tr><td colspan="5" class="muted">Search to see resources.</td></tr></tbody>
-            </table>
-          </div>
-          <div class="row">
-            <button type="button" class="btn btn-sm" id="sc-prev" disabled>Previous</button>
-            <span id="sc-page" class="muted" role="status"></span>
-            <button type="button" class="btn btn-sm" id="sc-next" disabled>Next</button>
-          </div>
-          <div id="sc-confirm" class="stack" hidden>
-            <p id="sc-confirm-title"></p>
-            <label class="field" id="sc-root-wrap" hidden><span>Folder to install</span><select id="sc-root" class="input"></select></label>
-            <label class="field"><span>Resource name</span><input id="sc-name" type="text" class="input mono" maxlength="64"></label>
-            <div id="sc-files" class="console-box file-list" role="list"></div>
-            <div class="row">
-              <button id="sc-install" type="button" class="btn btn-primary">Install</button>
-              <button id="sc-cancel" type="button" class="btn">Cancel</button>
-            </div>
-          </div>
-          <div id="sc-msg" class="msg" role="status" aria-live="polite"></div>
         </section>
 
         <section class="card">
@@ -5548,6 +5679,86 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
         </section>
       </div>
 
+      <div id="tab-resources" class="tab-pane stack hidden" role="tabpanel">
+        <section class="card">
+          <div class="card-h">
+            <h2>Resources</h2>
+            <div class="actions">
+              <input id="res-q" type="search" class="input" placeholder="Search" aria-label="Search resources" maxlength="64">
+              <button id="res-add" type="button" class="btn btn-primary">Add a resource</button>
+            </div>
+          </div>
+          <p class="muted">Switch on what should start with the server. Anything a resource needs starts with it by itself.</p>
+          <div id="res-msg" class="msg" role="status" aria-live="polite"></div>
+          <div id="res-groups" class="stack"><p class="muted">Loading...</p></div>
+        </section>
+        <div id="res-add-box" class="stack" hidden>
+        <section class="card">
+          <div class="card-h"><h2>Upload a folder</h2></div>
+          <p class="muted">Pick a resource folder that has resource.toml or fxmanifest.lua at its top (up to 64 MiB). Programs and shell scripts (.exe, .dll, .asi, .bat, .sh...) are refused. Hidden files such as .git are skipped.</p>
+          <form id="up-form" class="row" autocomplete="off">
+            <input id="up-files" type="file" class="input" webkitdirectory multiple aria-label="Resource folder" required>
+            <input id="up-name" type="text" class="input mono" placeholder="resource name" aria-label="Resource name" maxlength="64" required>
+            <label class="check"><input id="up-overwrite" type="checkbox"> Replace existing</label>
+            <label class="check"><input id="up-start" type="checkbox" checked> Start it</label>
+            <button id="up-btn" type="submit" class="btn btn-primary">Upload</button>
+          </form>
+          <div id="up-msg" class="msg" role="status" aria-live="polite"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-h"><h2>From the Scripts page or GitHub</h2><a class="btn btn-sm" href="https://americasm.tech/scripts" target="_blank" rel="noopener">Open the Scripts page</a></div>
+          <p class="muted">Scripts shared on americasm.tech. You see the GitHub repository and every file before anything is installed. Only use repositories you trust.</p>
+          <form id="sc-form" class="row" autocomplete="off">
+            <select id="sc-category" class="input" aria-label="Resource category">
+              <option value="">All categories</option><option value="scripts">Scripts</option>
+              <option value="maps">Maps</option><option value="vehicles">Cars</option>
+            </select>
+            <input id="sc-q" type="search" class="input" placeholder="Search scripts" aria-label="Search scripts" maxlength="80">
+            <button type="submit" class="btn">Search</button>
+          </form>
+          <form id="gh-form" class="row" autocomplete="off">
+            <input id="gh-url" type="url" class="input mono" placeholder="Or paste a GitHub link: https://github.com/owner/repository" aria-label="GitHub link" maxlength="200">
+            <button type="submit" class="btn">Read it</button>
+          </form>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Script</th><th>Author</th><th>Repository</th><th>User rating</th><th>Actions</th></tr></thead>
+              <tbody id="sc-rows"><tr><td colspan="5" class="muted">Search to see scripts.</td></tr></tbody>
+            </table>
+          </div>
+          <div class="row">
+            <button type="button" class="btn btn-sm" id="sc-prev" disabled>Previous</button>
+            <span id="sc-page" class="muted" role="status"></span>
+            <button type="button" class="btn btn-sm" id="sc-next" disabled>Next</button>
+          </div>
+          <div id="sc-confirm" class="stack" hidden>
+            <p id="sc-confirm-title"></p>
+            <label class="field" id="sc-root-wrap" hidden><span>Folder to install</span><select id="sc-root" class="input"></select></label>
+            <label class="field"><span>Resource name</span><input id="sc-name" type="text" class="input mono" maxlength="64"></label>
+            <div id="sc-files" class="console-box file-list" role="list"></div>
+            <div class="row">
+              <label class="check"><input id="sc-overwrite" type="checkbox"> Replace existing</label>
+              <label class="check"><input id="sc-start" type="checkbox" checked> Start it</label>
+              <button id="sc-install" type="button" class="btn btn-primary">Install</button>
+              <button id="sc-cancel" type="button" class="btn">Cancel</button>
+            </div>
+          </div>
+          <div id="sc-msg" class="msg" role="status" aria-live="polite"></div>
+        </section>
+
+        </div>
+      </div>
+
+      <div id="tab-features" class="tab-pane stack hidden" role="tabpanel">
+        <section class="card">
+          <div class="card-h"><h2>Game features</h2></div>
+          <p class="muted">Switch parts of the game on or off for everyone on this server. Changes apply right away and last until the server restarts.</p>
+          <div id="feat-groups" class="stack"><p class="muted">Loading...</p></div>
+          <div id="feat-msg" class="msg" role="status" aria-live="polite"></div>
+        </section>
+      </div>
+
       <div id="tab-anticheat" class="tab-pane stack hidden" role="tabpanel">
         <div class="kpis">
           <div class="kpi"><div class="kpi-l">Anti-Cheat v2</div><div id="ac-state" class="kpi-v">Enabled</div></div>
@@ -5588,7 +5799,7 @@ pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>AmericasM First-Run Setup Wizard</title>
+  <title>Set up your AmericasM server</title>
   <link rel="stylesheet" href="/panel.css">
 </head>
 <body data-page="setup">
@@ -5597,81 +5808,141 @@ pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
       <div class="brand">
         <span class="logo">AM</span>
         <div>
-          <h1>AmericasM Setup Wizard</h1>
-          <div class="muted">Configure server.cfg or server.toml without editing files manually</div>
+          <h1>Set up your server</h1>
+          <div class="muted">Four short questions. You can change everything later.</div>
         </div>
       </div>
-      <a href="/" class="btn">Back to Admin Panel</a>
+      <a href="/" class="btn">Control panel</a>
     </header>
 
-    <section class="card">
-      <h2>Admin Token</h2>
-      <p class="muted">Required to read and save <code>server.cfg</code> or <code>server.toml</code> (copied from <code>admin_token.txt</code>).</p>
+    <section id="setup-auth" class="card hidden">
+      <h2>Sign in first</h2>
+      <p>Open the <strong>Your control panel</strong> link shown in the server window. It signs you in with one click.</p>
+      <p class="muted">Link used up? Type <code>panel</code> in the server window for a new one, or paste the admin token from <code>admin_token.txt</code>.</p>
       <div class="row">
-        <input id="setup-token" type="password" class="input" placeholder="Admin token" aria-label="Admin token" autocomplete="off">
-        <button id="setup-load-btn" type="button" class="btn">Load current settings</button>
+        <input id="setup-token" type="password" class="input" placeholder="Admin token (optional)" aria-label="Admin token" autocomplete="off">
+        <button id="setup-load-btn" type="button" class="btn">Sign in</button>
+      </div>
+      <div id="setup-auth-msg" class="msg" role="status" aria-live="polite"></div>
+    </section>
+
+    <section id="mode-choice" class="card stack">
+      <h2>How do you want to set up your server?</h2>
+      <div class="cards">
+        <button type="button" class="choice" id="mode-easy"><strong>Easy</strong><span>Four short questions in plain words. Best if you haven't run a server before.</span></button>
+        <button type="button" class="choice" id="mode-advanced"><strong>Advanced</strong><span>Every setting by its real name, and the config file itself to edit by hand.</span></button>
       </div>
     </section>
 
-    <section class="card">
-      <h2>Server Profile</h2>
-      <form id="setup-form" class="stack">
-        <label class="field"><span>Server Name</span><input id="s-name" type="text" class="input" value="AmericasM Dedicated Server" required></label>
+    <div id="adv-mode" class="stack hidden">
+      <section class="card stack">
+        <div class="card-h"><h2>All settings</h2><button type="button" class="btn btn-sm mode-switch" data-mode="easy">Switch to Easy</button></div>
         <div class="grid2">
-          <label class="field"><span>Max Players (1 to 1024)</span><input id="s-max" type="number" min="1" max="1024" class="input" value="64"></label>
-          <label class="field"><span>UDP Bind Address</span><input id="s-bind" type="text" class="input mono" value="0.0.0.0:30120"></label>
+          <label class="field"><span>Server name (sv_hostname / name)</span><input id="a-name" type="text" class="input" maxlength="64"></label>
+          <label class="field"><span>Max players (sv_maxclients / max_players, 1 to 1024)</span><input id="a-max" type="number" min="1" max="1024" class="input"></label>
         </div>
+        <label class="field"><span>Description (sv_description)</span><input id="a-desc" type="text" class="input" maxlength="500"></label>
         <div class="grid2">
-          <label class="field"><span>Visibility</span>
-            <select id="s-vis" class="input">
-              <option value="private">private (Direct Connect / LAN)</option>
-              <option value="public">public (Listed on americasm.tech)</option>
-              <option value="public-whitelisted">public-whitelisted (Listed + Whitelist)</option>
-            </select>
-          </label>
-          <label class="field"><span>OneSync Population Mode</span>
-            <select id="s-onesync" class="input">
-              <option value="infinity">infinity (V3 80m Spatial Grid + 4-Tier LOD)</option>
-              <option value="vehicles" selected>vehicles (Synced parked &amp; street cars)</option>
-              <option value="full">full (Synced ambient vehicles + NPC peds)</option>
-              <option value="off">off (Server-spawned entities only)</option>
+          <label class="field"><span>UDP bind address (bind)</span><input id="a-bind" type="text" class="input mono"></label>
+          <label class="field"><span>Visibility (visibility)</span>
+            <select id="a-vis" class="input">
+              <option value="private">private: Direct Connect / LAN only</option>
+              <option value="public">public: listed on americasm.tech</option>
+              <option value="public-whitelisted">public-whitelisted: listed, whitelist on</option>
             </select>
           </label>
         </div>
-        <div class="card" id="setup-port-hint">Public Hosting: Open UDP 30120 (gameplay) + TCP 30122 (resource assets)</div>
-        <button id="setup-save-btn" type="submit" class="btn btn-primary">Save Configuration</button>
+        <label class="field"><span>OneSync population mode (onesync_population_mode)</span>
+          <select id="a-onesync" class="input">
+            <option value="off">off: server-spawned entities only</option>
+            <option value="vehicles">vehicles: synced parked and street cars</option>
+            <option value="full">full: synced ambient vehicles and NPC peds</option>
+            <option value="infinity">infinity: spatial grid and 4-tier LOD (large servers)</option>
+          </select>
+        </label>
+        <div class="row"><button id="a-save" type="button" class="btn btn-primary">Save settings</button></div>
+        <div id="a-msg" class="msg" role="status" aria-live="polite"></div>
+      </section>
+      <section class="card stack">
+        <div class="card-h"><h2>Config file <span id="raw-file" class="muted mono"></span></h2><button id="raw-reload" type="button" class="btn btn-sm">Reload from disk</button></div>
+        <p class="muted">The file the server reads at start. It is checked before it is saved; the old one is kept as a .before-edit copy. Restart the server to use it. Every setting is described in server.example.cfg.</p>
+        <textarea id="raw-text" class="input mono raw-editor" spellcheck="false" aria-label="Config file"></textarea>
+        <div class="row"><button id="raw-save" type="button" class="btn btn-primary">Check and save</button></div>
+        <div id="raw-msg" class="msg" role="status" aria-live="polite"></div>
+      </section>
+    </div>
+
+    <div id="easy-mode" class="stack hidden">
+    <div class="row step-nav"><span class="muted">Easy setup</span><button type="button" class="btn btn-sm mode-switch" data-mode="advanced">Switch to Advanced</button></div>
+    <ol class="steps" aria-label="Setup steps">
+      <li data-step="1" class="active">Name</li>
+      <li data-step="2">Kind</li>
+      <li data-step="3">Players</li>
+      <li data-step="4">Done</li>
+    </ol>
+
+    <form id="setup-form" class="stack" autocomplete="off">
+      <section class="card stack step" data-step="1">
+        <h2>1. What is your server called?</h2>
+        <label class="field"><span>Name</span><input id="s-name" type="text" class="input" maxlength="64" placeholder="Sunny Bay Roleplay" required></label>
+        <label class="field"><span>One line about it (shown in the server list)</span><input id="s-desc" type="text" class="input" maxlength="200" placeholder="Friendly roleplay, jobs and cars. Everyone welcome."></label>
+      </section>
+
+      <section class="card stack step hidden" data-step="2">
+        <h2>2. What kind of server?</h2>
+        <div class="cards" role="radiogroup" aria-label="Kind of server">
+          <label class="choice"><input type="radio" name="kind" value="freeroam"><strong>Freeroam</strong><span>Drive, explore and chat. No rules, no jobs.</span></label>
+          <label class="choice"><input type="radio" name="kind" value="roleplay"><strong>Roleplay</strong><span>Characters, jobs, money, houses and cars.</span></label>
+          <label class="choice"><input type="radio" name="kind" value="racing"><strong>Game modes</strong><span>Races, deathmatch and team deathmatch with a vote between rounds.</span></label>
+          <label class="choice"><input type="radio" name="kind" value="empty"><strong>Empty</strong><span>Nothing switched on. Build your own with scripts.</span></label>
+          <label class="choice choice-wide"><input type="radio" name="kind" value="keep" checked><strong>Keep what it has now</strong><span>Don't change the scripts that start with the server.</span></label>
+        </div>
+      </section>
+
+      <section class="card stack step hidden" data-step="3">
+        <h2>3. Who can join?</h2>
+        <div class="cards" role="radiogroup" aria-label="Who can join">
+          <label class="choice"><input type="radio" name="who" value="private" checked><strong>Only people I give the address to</strong><span>Not listed anywhere. Share the address with friends.</span></label>
+          <label class="choice"><input type="radio" name="who" value="public"><strong>Everyone</strong><span>Listed on americasm.tech and in the game's server list.</span></label>
+          <label class="choice"><input type="radio" name="who" value="public-whitelisted"><strong>Everyone who applies</strong><span>Listed, but players apply first and you accept them.</span></label>
+        </div>
+        <label class="field"><span>Most players at once</span><input id="s-max" type="number" min="1" max="1024" class="input" value="64"></label>
+        <p class="muted">64 is fine for most servers.</p>
+      </section>
+
+      <section class="card stack step hidden" data-step="4">
+        <h2>4. Check and save</h2>
+        <ul id="s-summary" class="summary"></ul>
+        <div class="row">
+          <button id="setup-save-btn" type="submit" class="btn btn-primary">Save and restart now</button>
+          <button id="setup-save-only" type="button" class="btn">Save, restart later</button>
+        </div>
         <div id="setup-msg" class="msg" role="status" aria-live="polite"></div>
-      </form>
-    </section>
-    <section class="card stack">
-      <h2>Resources for next start</h2>
-      <p>Current server setting <strong id="active-starter">Unknown</strong></p>
-      <p>Save a bundled startup list and its economy settings separately. Running scripts stay active until restart. Edit custom lists in server.toml.</p>
-      <label class="field"><span>Startup mode</span>
-        <select id="s-preset" class="input">
-          <option value="" selected>Choose a mode</option>
-          <option value="rp-starter">RP Starter</option>
-          <option value="freeroam">Freeroam</option>
-          <option value="blank-sandbox">Blank Sandbox (no resources)</option>
-        </select>
-      </label>
-      <button id="starter-save-btn" type="button" class="btn btn-primary">Save for next start</button>
-      <div id="starter-msg" class="msg" role="status" aria-live="polite"></div>
-    </section>
-    <section class="card stack">
-      <h2>Recipes</h2>
-      <p>Turn this server into a ready roleplay, freeroam or race server. The recipe sets the startup resources and world rules in server.toml and keeps your name, ports and admins. The old file is saved as server.toml.before-recipe. Restart the server to start it.</p>
-      <label class="field"><span>Recipe</span>
-        <select id="s-recipe" class="input">
-          <option value="" selected>Choose a recipe</option>
-          <option value="rp">Roleplay: characters, jobs, money, houses and cars (ASX)</option>
-          <option value="freeroam">Freeroam: open world with cars and chat</option>
-          <option value="race">Race: checkpoint races with a leaderboard</option>
-        </select>
-      </label>
-      <button id="recipe-btn" type="button" class="btn btn-primary">Use this recipe</button>
-      <div id="recipe-msg" class="msg" role="status" aria-live="polite"></div>
-    </section>
+      </section>
+
+      <div class="row step-nav">
+        <button id="step-back" type="button" class="btn">Back</button>
+        <button id="step-next" type="button" class="btn btn-primary">Next</button>
+      </div>
+    </form>
+
+    <details id="advanced" class="card">
+      <summary>Advanced</summary>
+      <div class="stack adv">
+        <label class="field"><span>Traffic and people in the streets</span>
+          <select id="s-onesync" class="input">
+            <option value="off">None: only cars and people that scripts make</option>
+            <option value="vehicles">Parked cars and street traffic</option>
+            <option value="full">Cars and people everywhere</option>
+            <option value="infinity">Cars and people everywhere, big servers (100+ players)</option>
+          </select>
+        </label>
+        <label class="field"><span>The door players use (address and port)</span><input id="s-bind" type="text" class="input mono" value="0.0.0.0:30120"></label>
+        <p class="muted" id="setup-port-hint">Friends over the internet: open UDP 30120 and TCP 30122 on your router.</p>
+        <p class="muted">Engine names: the first setting is the OneSync population mode; the address is the UDP bind address. Changes here are saved with the rest and need a restart.</p>
+      </div>
+    </details>
+    </div>
   </div>
   <script src="/panel.js"></script>
 </body>
@@ -5753,6 +6024,44 @@ td.cell-actions { white-space: nowrap; }
   .compat-report th:nth-child(2) { width: 19%; }
   .compat-report th:nth-child(3) { width: 24%; }
 }
+.steps { display: flex; gap: 6px; list-style: none; counter-reset: none; }
+.steps li { flex: 1 1 0; text-align: center; padding: 6px 4px; border: 1px solid #2E3A4B; background-color: #1B222C; color: #8B99AD; font-size: 12px; font-weight: 600; }
+.steps li.active { border-color: #4C7A17; color: #FFFFFF; background-color: #26361A; }
+.steps li.done { color: #C9D4E3; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
+.choice { display: flex; flex-direction: column; gap: 4px; padding: 12px; border: 1px solid #2E3A4B; background-color: #161C24; cursor: pointer; }
+.choice input { position: absolute; opacity: 0; pointer-events: none; }
+.choice span { color: #9AB0C4; font-size: 13px; }
+.choice:has(input:checked) { border-color: #4C7A17; background-color: #26361A; }
+.choice:has(input:focus-visible) { outline: 2px solid #4CA3E8; outline-offset: 2px; }
+.choice-wide { grid-column: 1 / -1; }
+.summary { display: flex; flex-direction: column; gap: 6px; padding-left: 18px; }
+.step-nav { justify-content: space-between; }
+details.card > summary { cursor: pointer; font-weight: 700; }
+button.choice { text-align: left; font-family: inherit; font-size: 14px; color: #E6ECF5; }
+button.choice:hover { border-color: #4C7A17; }
+.raw-editor { min-height: 420px; resize: vertical; white-space: pre; line-height: 1.45; }
+details.card .adv { margin-top: 12px; }
+.banner { border: 1px solid #D94444; background-color: #2A1414; padding: 12px 16px; }
+.banner .row { justify-content: space-between; margin-top: 0; }
+.banner a { color: #7DC4FF; }
+.switch-list { display: flex; flex-direction: column; gap: 8px; }
+.switch-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid #2E3A4B; background-color: #161C24; }
+.switch-row .muted { display: block; }
+.res-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.res-title { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.health-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.health-list li { display: flex; gap: 10px; align-items: flex-start; }
+.health-list .dot { flex: 0 0 10px; height: 10px; margin-top: 5px; background-color: #5B6B80; }
+.health-list .dot.ok { background-color: #38B261; }
+.health-list .dot.warn { background-color: #D9A441; }
+.health-list .dot.bad { background-color: #D94444; }
+.health-list .fix { color: #9AA8BA; font-size: 13px; }
+.badge { display: inline-block; padding: 1px 6px; border: 1px solid #2E3A4B; color: #C9D4E3; font-size: 11px; font-weight: 600; }
+.badge-ok { border-color: #38B261; color: #38B261; }
+.badge-warn { border-color: #D9A441; color: #D9A441; }
+.badge-err { border-color: #D94444; color: #FCA5A5; }
+@media (max-width: 640px) { .res-row { flex-direction: column; align-items: flex-start; } }
 .hidden { display: none; }
 "#;
 
@@ -5763,11 +6072,38 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   const KEY = "americasm_builtin_token";
   let token = sessionStorage.getItem(KEY) || "";
   let logSeq = 0;
+  // One-click sign-in: the server prints http://127.0.0.1:40120/?code=... on every start.
+  const signIn = (async function () {
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get("code");
+    if (!code) { return null; }
+    window.history.replaceState(null, "", window.location.pathname);
+    try {
+      const res = await fetch("/v1/panel/login", {
+        method: "POST",
+        headers: { "X-AmericasM-Panel": "1", "Content-Type": "application/json" },
+        body: JSON.stringify({ code: code }),
+        cache: "no-store",
+        credentials: "same-origin"
+      });
+      const data = await res.json().catch(function () { return {}; });
+      return res.ok ? null : String((data && data.hint) || (data && data.error) || "Sign-in failed.");
+    } catch (_) {
+      return "Can't reach the server. Check that americasm-server is still running.";
+    }
+  })();
 
   function el(id) { return document.getElementById(id); }
+  // Panel requests carry the session cookie (from the one-click link) and this header; the
+  // pasted admin token is still accepted.
+  function authHeaders() {
+    const h = { "X-AmericasM-Panel": "1" };
+    if (token) { h.Authorization = "Bearer " + token; }
+    return h;
+  }
   async function api(method, path, body) {
-    const headers = { Authorization: "Bearer " + token };
-    const opts = { method: method, headers: headers, cache: "no-store" };
+    const headers = authHeaders();
+    const opts = { method: method, headers: headers, cache: "no-store", credentials: "same-origin" };
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
@@ -5783,7 +6119,10 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   }
   function describe(r) {
     if (r.status === 0) { return "Can't reach the server. Check that americasm-server is still running."; }
-    if (r.status === 401) { return "That admin token isn't right. Copy it again from admin_token.txt."; }
+    if (r.status === 401) {
+      return token ? "That admin token isn't right. Copy it again from admin_token.txt."
+        : "Open the panel link printed in the server window (or type panel there for a new one).";
+    }
     if (r.status === 403) {
       const err = (r.data && r.data.error) ? String(r.data.error) : "access forbidden";
       const hint = (r.data && r.data.hint) ? (" " + String(r.data.hint)) : "";
@@ -5801,100 +6140,224 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   if (page === "setup") {
     const tokIn = el("setup-token");
     if (token) { tokIn.value = token; }
+    let step = 1;
+    let loaded = null;
+    const KINDS = {
+      freeroam: { label: "Freeroam", sentence: "with cars and chat, free to explore", body: { recipe: "freeroam" } },
+      roleplay: { label: "Roleplay", sentence: "with characters, jobs, money, houses and cars", body: { recipe: "rp" } },
+      racing: { label: "Game modes", sentence: "with races, deathmatch and team deathmatch, and a vote between rounds", body: { recipe: "race" } },
+      empty: { label: "Empty", sentence: "with nothing switched on, ready for your own scripts", body: { starter: "blank-sandbox" } },
+      keep: { label: "Keep", sentence: "with the scripts it has now", body: null }
+    };
+    const WHO = {
+      "private": "not listed: only people you give the address to can join",
+      "public": "listed on americasm.tech, everyone can join",
+      "public-whitelisted": "listed on americasm.tech, players apply and you accept them"
+    };
+    function picked(name) {
+      const n = document.querySelector("input[name=" + name + "]:checked");
+      return n ? n.value : "";
+    }
+    function showStep(n) {
+      step = Math.max(1, Math.min(4, n));
+      for (const s of document.querySelectorAll(".step")) { s.classList.toggle("hidden", Number(s.dataset.step) !== step); }
+      for (const li of document.querySelectorAll(".steps li")) {
+        const k = Number(li.dataset.step);
+        li.classList.toggle("active", k === step);
+        li.classList.toggle("done", k < step);
+      }
+      el("step-back").disabled = step === 1;
+      el("step-next").classList.toggle("hidden", step === 4);
+      if (step === 4) { renderSummary(); }
+    }
+    function renderSummary() {
+      const ul = el("s-summary");
+      const name = el("s-name").value.trim() || "Your server";
+      const kind = KINDS[picked("kind")] || KINDS.keep;
+      const who = WHO[picked("who")] || WHO["private"];
+      const max = Number(el("s-max").value) || 64;
+      const lines = [
+        "Your server will be called " + name + ", " + kind.sentence + ".",
+        "It is " + who + ".",
+        "Up to " + max + " players can play at once."
+      ];
+      const desc = el("s-desc").value.trim();
+      if (desc) { lines.push("The server list shows: " + desc); }
+      if (picked("kind") !== "keep") { lines.push("Your old settings file is kept as a backup next to the new one."); }
+      ul.textContent = "";
+      for (const t of lines) { const li = document.createElement("li"); li.textContent = t; ul.appendChild(li); }
+    }
     function updatePortHint() {
       const bindVal = (el("s-bind").value || "").trim();
       const parts = bindVal.split(":");
       const parsed = Number(parts[parts.length - 1]);
       const udpPort = Number.isInteger(parsed) && parsed > 0 && parsed <= 65535 ? parsed : 30120;
       const assetPort = Math.min(65535, udpPort + 2);
-      const hint = el("setup-port-hint");
-      if (hint) {
-        hint.textContent = "Public Hosting: Open UDP " + udpPort + " (gameplay) + TCP " + assetPort + " (resource assets)";
-      }
+      el("setup-port-hint").textContent = "Friends over the internet: open UDP " + udpPort + " and TCP " + assetPort + " on your router.";
     }
     el("s-bind").addEventListener("input", updatePortHint);
     async function loadSetup() {
-      token = tokIn.value.trim();
-      const msg = el("setup-msg");
-      if (!token) { setMsg(msg, "Paste the admin token first.", "err"); tokIn.focus(); return; }
-      sessionStorage.setItem(KEY, token);
+      const typed = tokIn.value.trim();
+      if (typed) { token = typed; sessionStorage.setItem(KEY, token); }
       const r = await api("GET", "/v1/setup");
-      if (r.status === 401) { sessionStorage.removeItem(KEY); }
-      if (!r.ok) { setMsg(msg, describe(r), "err"); return; }
+      if (r.status === 401 && token) { token = ""; sessionStorage.removeItem(KEY); }
+      if (!r.ok) {
+        el("setup-auth").classList.remove("hidden");
+        if (typed || r.status !== 401) { setMsg(el("setup-auth-msg"), describe(r), "err"); }
+        return false;
+      }
+      el("setup-auth").classList.add("hidden");
       const d = r.data || {};
+      loaded = d;
       if (d.name) { el("s-name").value = d.name; }
-      el("active-starter").textContent = d.preset || "Unknown";
+      if (typeof d.description === "string") { el("s-desc").value = d.description; }
       if (d.max_players) { el("s-max").value = String(d.max_players); }
       if (d.bind) { el("s-bind").value = d.bind; }
-      if (d.visibility) { el("s-vis").value = d.visibility; }
+      if (d.visibility) {
+        const v = document.querySelector("input[name=who][value='" + String(d.visibility).replace(/[^a-z-]/g, "") + "']");
+        if (v) { v.checked = true; }
+      }
       if (d.onesync_population_mode) { el("s-onesync").value = d.onesync_population_mode; }
       updatePortHint();
-      setMsg(msg, "Loaded the current settings.", "");
+      return true;
     }
-    updatePortHint();
     el("setup-load-btn").addEventListener("click", loadSetup);
-    const starterBtn = el("starter-save-btn");
-    starterBtn.addEventListener("click", async function () {
-      token = tokIn.value.trim();
-      const msg = el("starter-msg");
-      const starter = el("s-preset").value;
-      if (!token) { setMsg(msg, "Paste the admin token first.", "err"); tokIn.focus(); return; }
-      if (!starter) { setMsg(msg, "Choose a startup mode.", "err"); return; }
-      starterBtn.disabled = true;
-      const r = await api("POST", "/v1/setup", { starter });
-      starterBtn.disabled = false;
-      if (r.ok && r.data && r.data.restart_required === true) {
-        el("active-starter").textContent = starter + " (restart required)";
-        setMsg(msg, "Saved " + starter + " to server.toml. Restart the server to apply it. Running resources are unchanged.", "ok");
-      } else {
-        setMsg(msg, r.ok ? "The server did not confirm the startup list." : describe(r), "err");
-      }
+    el("step-back").addEventListener("click", function () { showStep(step - 1); });
+    el("step-next").addEventListener("click", function () {
+      if (step === 1 && !el("s-name").value.trim()) { el("s-name").focus(); el("s-name").reportValidity(); return; }
+      showStep(step + 1);
     });
-    el("setup-form").addEventListener("submit", async function (ev) {
-      ev.preventDefault();
-      token = tokIn.value.trim();
+    async function save(restart) {
       const msg = el("setup-msg");
-      if (!token) { setMsg(msg, "Paste the admin token first.", "err"); tokIn.focus(); return; }
-      sessionStorage.setItem(KEY, token);
-      const saveBtn = el("setup-save-btn");
-      saveBtn.disabled = true;
-      saveBtn.textContent = "Saving...";
-      const r = await api("POST", "/v1/setup", {
+      const btns = [el("setup-save-btn"), el("setup-save-only")];
+      for (const b of btns) { b.disabled = true; }
+      setMsg(msg, "Saving...", "");
+      const settings = {
         name: el("s-name").value.trim(),
-        max_players: Number(el("s-max").value) || 64,
+        description: el("s-desc").value.trim(),
+        max_players: Math.max(1, Math.min(1024, Number(el("s-max").value) || 64)),
+        visibility: picked("who") || "private",
         bind: el("s-bind").value.trim(),
-        visibility: el("s-vis").value,
         onesync_population_mode: el("s-onesync").value
-      });
-      saveBtn.disabled = false;
-      saveBtn.textContent = "Save Configuration";
-      if (r.ok && r.data && r.data.saved_file === false) {
-        setMsg(msg, "Applied to the running server, but not saved: the config file is not writable. Put the same values in it to keep them after a restart.", "err");
-      } else if (r.ok && r.data && r.data.restart_required === true) {
-        setMsg(msg, "Saved to the config file. Restart required for changes to take effect.", "ok");
-      } else if (r.ok) {
-        setMsg(msg, "Saved to the config file.", "ok");
-      } else {
+      };
+      const r = await api("POST", "/v1/setup", settings);
+      if (!r.ok) {
+        for (const b of btns) { b.disabled = false; }
         setMsg(msg, "Couldn't save: " + describe(r), "err");
+        return;
       }
-    });
-    const recipeBtn = el("recipe-btn");
-    recipeBtn.addEventListener("click", async function () {
-      token = tokIn.value.trim();
-      const msg = el("recipe-msg");
-      const recipe = el("s-recipe").value;
-      if (!token) { setMsg(msg, "Paste the admin token first.", "err"); tokIn.focus(); return; }
-      if (!recipe) { setMsg(msg, "Choose a recipe.", "err"); return; }
-      recipeBtn.disabled = true;
-      const r = await api("POST", "/v1/setup", { recipe });
-      recipeBtn.disabled = false;
-      if (r.ok && r.data && r.data.restart_required === true) {
-        setMsg(msg, "Saved with " + r.data.resource_count + " resources. Restart the server to start it. The old file is " + r.data.backup + ".", "ok");
+      if (r.data && r.data.saved_file === false) {
+        for (const b of btns) { b.disabled = false; }
+        setMsg(msg, "Applied to the running server, but not saved: the settings file can't be written. Check that the server folder isn't read-only.", "err");
+        return;
+      }
+      const kind = KINDS[picked("kind")] || KINDS.keep;
+      if (kind.body) {
+        const k = await api("POST", "/v1/setup", kind.body);
+        if (!k.ok || !k.data || k.data.restart_required !== true) {
+          for (const b of btns) { b.disabled = false; }
+          setMsg(msg, "Saved your settings, but couldn't switch to " + kind.label + ": " + (k.ok ? "the server did not confirm it." : describe(k)), "err");
+          return;
+        }
+      }
+      if (!restart) {
+        for (const b of btns) { b.disabled = false; }
+        setMsg(msg, "Saved. Restart required: the new settings are used the next time the server starts.", "ok");
+        return;
+      }
+      const rs = await api("POST", "/v1/schedule", { enabled: true, in_secs: 5, reason: "Applying new server settings" });
+      for (const b of btns) { b.disabled = false; }
+      if (rs.ok) {
+        setMsg(msg, "Saved. The server restarts in 5 seconds; this page reconnects by itself.", "ok");
+        window.setTimeout(function () { window.location.href = "/"; }, 15000);
       } else {
-        setMsg(msg, r.ok ? "The server did not confirm the recipe." : describe(r), "err");
+        setMsg(msg, "Saved. Restart required: close the server window and start it again (or press Restart on the launcher's Host page).", "ok");
+      }
+    }
+    // First choice: Easy (the four steps) or Advanced (every setting + the file itself).
+    function setMode(mode) {
+      el("mode-choice").classList.toggle("hidden", mode !== "");
+      el("easy-mode").classList.toggle("hidden", mode !== "easy");
+      el("adv-mode").classList.toggle("hidden", mode !== "advanced");
+      try { localStorage.setItem("americasm_setup_mode", mode); } catch (_) {}
+      if (mode === "advanced") { fillAdvanced(); loadRaw(); }
+    }
+    el("mode-easy").addEventListener("click", function () { setMode("easy"); });
+    el("mode-advanced").addEventListener("click", function () { setMode("advanced"); });
+    for (const b of document.querySelectorAll(".mode-switch")) {
+      b.addEventListener("click", function () { setMode(b.dataset.mode); });
+    }
+    function fillAdvanced() {
+      const d = loaded || {};
+      el("a-name").value = d.name || "";
+      el("a-desc").value = d.description || "";
+      el("a-max").value = String(d.max_players || 64);
+      el("a-bind").value = d.bind || "0.0.0.0:30120";
+      el("a-vis").value = d.visibility || "private";
+      el("a-onesync").value = d.onesync_population_mode || "vehicles";
+    }
+    el("a-save").addEventListener("click", async function () {
+      const msg = el("a-msg");
+      const r = await api("POST", "/v1/setup", {
+        name: el("a-name").value.trim(),
+        description: el("a-desc").value.trim(),
+        max_players: Math.max(1, Math.min(1024, Number(el("a-max").value) || 64)),
+        visibility: el("a-vis").value,
+        bind: el("a-bind").value.trim(),
+        onesync_population_mode: el("a-onesync").value
+      });
+      if (!r.ok) { setMsg(msg, "Couldn't save: " + describe(r), "err"); return; }
+      setMsg(msg, r.data && r.data.saved_file === false ? "Applied, but the config file isn't writable." : "Saved. Restart required: the server uses it from the next start.", r.data && r.data.saved_file === false ? "err" : "ok");
+      loadRaw();
+    });
+    async function loadRaw() {
+      const r = await api("GET", "/v1/config/raw");
+      if (!r.ok) { setMsg(el("raw-msg"), describe(r), "err"); return; }
+      el("raw-file").textContent = String(r.data.file || "");
+      el("raw-text").value = String(r.data.text || "");
+      setMsg(el("raw-msg"), "", "");
+    }
+    el("raw-reload").addEventListener("click", loadRaw);
+    el("raw-save").addEventListener("click", async function () {
+      const msg = el("raw-msg");
+      let res;
+      try {
+        res = await fetch("/v1/config/raw", {
+          method: "POST",
+          headers: Object.assign(authHeaders(), { "Content-Type": "text/plain; charset=utf-8" }),
+          credentials: "same-origin",
+          body: el("raw-text").value,
+          cache: "no-store"
+        });
+      } catch (_) { setMsg(msg, "Can't reach the server.", "err"); return; }
+      const data = await res.json().catch(function () { return {}; });
+      if (res.ok) { setMsg(msg, "Checked and saved. Restart required: the server uses it from the next start.", "ok"); return; }
+      setMsg(msg, String(data.error || ("Not saved (HTTP " + res.status + ").")), "err");
+      if (data.line > 0) {
+        // Put the cursor on the line with the mistake.
+        const ta = el("raw-text");
+        const lines = ta.value.split("\n");
+        let pos = 0;
+        for (let i = 0; i < data.line - 1 && i < lines.length; i++) { pos += lines[i].length + 1; }
+        ta.focus();
+        ta.setSelectionRange(pos, pos + (lines[data.line - 1] || "").length);
+        const lh = parseFloat(getComputedStyle(ta).lineHeight) || 18;
+        ta.scrollTop = Math.max(0, (data.line - 4) * lh);
       }
     });
-    if (token) { loadSetup(); }
+
+    el("setup-form").addEventListener("submit", function (ev) { ev.preventDefault(); save(true); });
+    el("setup-save-only").addEventListener("click", function () { save(false); });
+    updatePortHint();
+    showStep(1);
+    signIn.then(async function (err) {
+      if (err) { el("setup-auth").classList.remove("hidden"); setMsg(el("setup-auth-msg"), err, "err"); }
+      await loadSetup();
+      const wanted = new URLSearchParams(window.location.search).get("mode");
+      let saved = "";
+      try { saved = localStorage.getItem("americasm_setup_mode") || ""; } catch (_) {}
+      setMode(wanted === "easy" || wanted === "advanced" ? wanted : (saved === "easy" || saved === "advanced" ? saved : ""));
+    });
     return;
   }
 
@@ -6463,9 +6926,11 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     btn.disabled = true;
     const r = await api("POST", "/v1/resource/" + action, { resource: name });
     btn.disabled = false;
-    appendLog(r.ok ? ((action === "start" ? "Started " : action === "restart" ? "Restarted " : "Stopped ") + name) : ("Couldn't " + action + " " + name + ": " + describe(r)));
+    const done = { restart: "Restarted ", stop: "Stopped ", start: "Started " }[action] || (action + " ");
+    appendLog(r.ok ? (done + name) : ("Couldn't " + action + " " + name + ": " + describe(r)));
     refresh();
   }
+
 
   // #290: a banner while this server runs behind the latest stable release; a quiet note when
   // the check is off or failed before it ever succeeded.
@@ -6493,6 +6958,64 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       box.textContent = u.disabled ? "Update check is off (update_check = false)." : "Could not check for a newer AmericasM release: " + String(u.last_error);
     }
   }
+
+  // Red banners for known problems (AM-xxx), each with how to fix it.
+  const openFix = {};
+  function renderProblems(r) {
+    const box = el("problems");
+    if (!r.ok || !r.data || !Array.isArray(r.data.problems)) { return; }
+    const nodes = [];
+    for (const p of r.data.problems.slice(0, 3)) {
+      const key = String(p.code) + ":" + String(p.resource || "");
+      const card = document.createElement("div"); card.className = "banner stack";
+      const top = document.createElement("div"); top.className = "row";
+      const t = document.createElement("strong");
+      t.textContent = String(p.code) + " " + String(p.title) + (p.resource ? " (" + String(p.resource) + ")" : "");
+      const b = document.createElement("button"); b.type = "button"; b.className = "btn btn-sm"; b.textContent = openFix[key] ? "Hide" : "How to fix";
+      const fix = document.createElement("div"); fix.className = "stack"; fix.hidden = !openFix[key];
+      const f1 = document.createElement("p"); f1.textContent = String(p.fix);
+      const f2 = document.createElement("p"); f2.className = "muted mono"; f2.textContent = String(p.detail || "");
+      const a = document.createElement("a"); a.href = String(p.url); a.target = "_blank"; a.rel = "noopener"; a.textContent = "Read more about " + String(p.code);
+      fix.appendChild(f1); fix.appendChild(f2); fix.appendChild(a);
+      b.addEventListener("click", function () { openFix[key] = !openFix[key]; fix.hidden = !openFix[key]; b.textContent = openFix[key] ? "Hide" : "How to fix"; });
+      top.appendChild(t); top.appendChild(b);
+      card.appendChild(top); card.appendChild(fix);
+      nodes.push(card);
+    }
+    box.replaceChildren.apply(box, nodes);
+  }
+
+  // Health card: green, amber or red lines with what to do.
+  async function loadHealth() {
+    const r = await api("GET", "/v1/health");
+    if (!r.ok || !r.data || !Array.isArray(r.data.lines)) { return; }
+    const items = r.data.lines.map(function (l) {
+      const li = document.createElement("li");
+      const dot = document.createElement("span"); dot.className = "dot " + String(l.level);
+      const box = document.createElement("div");
+      const t = document.createElement("div"); t.textContent = String(l.title);
+      box.appendChild(t);
+      if (l.fix) { const f = document.createElement("div"); f.className = "fix"; f.textContent = String(l.fix); box.appendChild(f); }
+      li.appendChild(dot); li.appendChild(box);
+      return li;
+    });
+    el("health-lines").replaceChildren.apply(el("health-lines"), items);
+    return r.data;
+  }
+  el("reach-test").addEventListener("click", async function () {
+    const b = el("reach-test");
+    b.disabled = true;
+    const r = await api("POST", "/v1/health/reach", {});
+    if (!r.ok) { appendLog("Couldn't start the test: " + describe(r)); b.disabled = false; return; }
+    for (let i = 0; i < 12; i++) {
+      await new Promise(function (ok) { setTimeout(ok, 1000); });
+      const h = await loadHealth();
+      const line = h && h.lines.find(function (l) { return l.key === "reach"; });
+      if (line && !/^Testing/.test(String(line.title))) { break; }
+    }
+    b.disabled = false;
+  });
+  let healthTick = 0;
 
   let reportSignIn = 0;
   let reportRequested = false;
@@ -6540,8 +7063,10 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       updateModerationPlayers([]);
       el("auth-card").classList.remove("hidden");
       el("panel-main").classList.add("hidden");
-      el("auth-err").textContent = describe(st);
-      el("auth-err").classList.remove("hidden");
+      if (token || st.status !== 401) {
+        el("auth-err").textContent = describe(st);
+        el("auth-err").classList.remove("hidden");
+      }
       return;
     }
     el("auth-card").classList.add("hidden");
@@ -6553,6 +7078,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     renderPlayers(players);
     el("k-players").textContent = String(st.data.players || 0) + " / " + String(st.data.max_players || 64);
     el("k-res").textContent = String(st.data.running_resources || 0);
+    if (healthTick++ % 8 === 0) { loadHealth(); }
     if (rm.ok && rm.data) {
       el("k-tick").textContent = String(rm.data.tick_rate_hz || 25) + " Hz · " + Number(rm.data.tick_ema_us || 0).toFixed(1) + " us";
       const ent = Number(rm.data.active_vehicles || 0) + Number(rm.data.active_world_props || 0) + Number(rm.data.active_server_peds || 0);
@@ -6621,6 +7147,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
         appendLog("[" + String(e.level || "INFO") + "] [" + String(e.target || "server") + "] " + String(e.message || ""));
       }
     }
+    renderProblems(await api("GET", "/v1/problems"));
     const [os, ac] = await Promise.all([api("GET", "/v1/onesync"), api("GET", "/v1/anticheat")]);
     if (os.ok && os.data) {
       el("os-mode").textContent = String(os.data.mode || "vehicles");
@@ -6668,6 +7195,170 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     }
   }
 
+  // Game features: renders whatever /v1/switches returns. With per-switch metadata
+  // ({switches:[{key,label,description,category,value}]}) it uses those words; otherwise it
+  // shows each true/false setting with a readable name.
+  function featureName(key) {
+    const k = key.replace(/^disable_/, "").replace(/^sp_/, "single-player ").replace(/_/g, " ");
+    return k.charAt(0).toUpperCase() + k.slice(1);
+  }
+  function featureList(data) {
+    if (Array.isArray(data.switches)) {
+      return data.switches.filter(function (w) { return w && typeof w.key === "string"; }).map(function (w) {
+        return { key: w.key, label: String(w.label || featureName(w.key)), help: String(w.description || ""), group: String(w.category || "Other"), on: !!w.value, invert: false };
+      });
+    }
+    const out = [];
+    for (const key of Object.keys(data)) {
+      if (typeof data[key] !== "boolean" || key === "ok") { continue; }
+      const invert = key.indexOf("disable_") === 0;
+      const group = key.indexOf("server_controls_") === 0 ? "Server control" : (invert ? "Single-player parts" : "Other");
+      out.push({ key: key, label: featureName(key.replace(/^server_controls_/, "server controls ").replace(/^block_/, "block ")), help: "", group: group, on: invert ? !data[key] : data[key], invert: invert });
+    }
+    return out;
+  }
+  async function loadFeatures() {
+    const box = el("feat-groups");
+    const r = await api("GET", "/v1/switches");
+    if (!r.ok) { setMsg(el("feat-msg"), describe(r), "err"); return; }
+    const groups = {};
+    for (const f of featureList(r.data || {})) { (groups[f.group] = groups[f.group] || []).push(f); }
+    const nodes = [];
+    for (const name of Object.keys(groups)) {
+      const h = document.createElement("h2"); h.textContent = name; nodes.push(h);
+      const list = document.createElement("div"); list.className = "switch-list";
+      for (const f of groups[name]) {
+        const row = document.createElement("label"); row.className = "switch-row";
+        const text = document.createElement("span");
+        const t = document.createElement("strong"); t.textContent = f.label; text.appendChild(t);
+        if (f.help) { const d = document.createElement("span"); d.className = "muted"; d.textContent = f.help; text.appendChild(d); }
+        const box2 = document.createElement("input"); box2.type = "checkbox"; box2.checked = f.on;
+        box2.setAttribute("aria-label", f.label);
+        box2.addEventListener("change", async function () {
+          box2.disabled = true;
+          const body = {}; body[f.key] = f.invert ? !box2.checked : box2.checked;
+          const w = await api("POST", "/v1/switches", body);
+          box2.disabled = false;
+          if (!w.ok) { box2.checked = !box2.checked; setMsg(el("feat-msg"), "Couldn't change " + f.label + ": " + describe(w), "err"); return; }
+          setMsg(el("feat-msg"), f.label + (box2.checked ? " is on." : " is off."), "ok");
+        });
+        row.appendChild(text); row.appendChild(box2); list.appendChild(row);
+      }
+      nodes.push(list);
+    }
+    if (!nodes.length) { const p = document.createElement("p"); p.className = "muted"; p.textContent = "This server has no game feature switches."; nodes.push(p); }
+    box.replaceChildren.apply(box, nodes);
+  }
+
+  // Resources page: one list of everything in the resources folder with a switch for the
+  // start list, its state (and AM-xxx problem), what it needs, and Start/Restart/Stop.
+  let resProblems = {};
+  function resBadge(text, cls) { const b = document.createElement("span"); b.className = "badge " + (cls || ""); b.textContent = text; return b; }
+  async function loadResources() {
+    const [r, pr] = await Promise.all([api("GET", "/v1/resources"), api("GET", "/v1/problems")]);
+    const box = el("res-groups");
+    if (!r.ok) { setMsg(el("res-msg"), describe(r), "err"); return; }
+    resProblems = {};
+    if (pr.ok && pr.data && Array.isArray(pr.data.problems)) {
+      for (const p of pr.data.problems) { if (p.resource && !resProblems[p.resource]) { resProblems[p.resource] = p; } }
+    }
+    const q = el("res-q").value.trim().toLowerCase();
+    const groups = {};
+    const order = ["Core", "Gameplay", "Roleplay", "FiveM imports", "Examples"];
+    for (const d of (r.data.details || [])) {
+      if (q && (String(d.name) + " " + String(d.description) + " " + String(d.author)).toLowerCase().indexOf(q) < 0) { continue; }
+      (groups[d.group] = groups[d.group] || []).push(d);
+    }
+    const nodes = [];
+    for (const g of order.concat(Object.keys(groups).filter(function (k) { return order.indexOf(k) < 0; }))) {
+      if (!groups[g]) { continue; }
+      const h = document.createElement("h2"); h.textContent = g + " (" + groups[g].length + ")"; nodes.push(h);
+      const list = document.createElement("div"); list.className = "switch-list";
+      for (const d of groups[g]) { list.appendChild(resRow(d)); }
+      nodes.push(list);
+    }
+    if (!nodes.length) { const p = document.createElement("p"); p.className = "muted"; p.textContent = q ? "Nothing matches your search." : "The resources folder is empty."; nodes.push(p); }
+    box.replaceChildren.apply(box, nodes);
+  }
+  function resRow(d) {
+    const name = String(d.name);
+    const row = document.createElement("div"); row.className = "switch-row res-row";
+    const text = document.createElement("div"); text.className = "res-text";
+    const title = document.createElement("div"); title.className = "res-title";
+    const t = document.createElement("strong"); t.textContent = name; title.appendChild(t);
+    const prob = resProblems[name];
+    if (prob && !d.running) { title.appendChild(resBadge("Error " + prob.code, "badge-err")); }
+    else if (prob) { title.appendChild(resBadge("Problem " + prob.code, "badge-warn")); }
+    else { title.appendChild(resBadge(d.running ? "Running" : "Stopped", d.running ? "badge-ok" : "")); }
+    if (d.from_fivem) { title.appendChild(resBadge("Converted from FiveM", "")); }
+    text.appendChild(title);
+    const meta = [];
+    if (d.description) { meta.push(String(d.description)); }
+    const by = [d.version ? "v" + d.version : "", d.author ? "by " + d.author : ""].filter(Boolean).join(" ");
+    if (by) { meta.push(by); }
+    if (Array.isArray(d.dependencies) && d.dependencies.length) { meta.push("Needs " + d.dependencies.join(", ") + ": started with it."); }
+    if (prob) { meta.push(String(prob.title) + " " + String(prob.fix)); }
+    for (const m of meta) { const p = document.createElement("span"); p.className = "muted"; p.textContent = m; text.appendChild(p); }
+    const act = document.createElement("div"); act.className = "actions";
+    const sw = document.createElement("label"); sw.className = "check";
+    const box = document.createElement("input"); box.type = "checkbox"; box.checked = d.start_list === true; box.disabled = d.start_list === null;
+    box.setAttribute("aria-label", "Start " + name + " with the server");
+    sw.appendChild(box); sw.appendChild(document.createTextNode(" Starts with server"));
+    box.addEventListener("change", function () { resToggle(name, box.checked, box, false); });
+    act.appendChild(sw);
+    if (d.running) {
+      const bR = rowButton("Restart", "btn btn-sm", "rrestart:" + name);
+      bR.addEventListener("click", async function () { await resourceAction("restart", name, bR); loadResources(); });
+      const bS = rowButton("Stop", "btn btn-sm btn-danger", "rstop:" + name);
+      bS.addEventListener("click", async function () {
+        // Stopping takes the resource's features away from everyone: ask for a second click.
+        if (bS.dataset.armed !== "1") {
+          bS.dataset.armed = "1"; bS.textContent = "Confirm stop";
+          window.setTimeout(function () { bS.dataset.armed = ""; bS.textContent = "Stop"; }, 4000);
+          return;
+        }
+        await resourceAction("stop", name, bS); loadResources();
+      });
+      act.appendChild(bR); act.appendChild(bS);
+    } else {
+      const bG = rowButton("Start", "btn btn-sm btn-primary", "rstart:" + name);
+      bG.addEventListener("click", async function () { await resourceAction("start", name, bG); loadResources(); });
+      act.appendChild(bG);
+    }
+    row.appendChild(text); row.appendChild(act);
+    return row;
+  }
+  async function resToggle(name, on, box, force) {
+    box.disabled = true;
+    const r = await api("POST", "/v1/resources/startup", { resource: name, enabled: on, force: force });
+    box.disabled = false;
+    const msg = el("res-msg");
+    if (r.status === 409 && r.data && Array.isArray(r.data.needed_by)) {
+      box.checked = true;
+      setMsg(msg, "Can't switch off " + name + ": " + r.data.needed_by.join(", ") + " need it. Switch those off first.", "err");
+      return;
+    }
+    if (!r.ok) { box.checked = !on; setMsg(msg, "Couldn't change the start list: " + describe(r), "err"); return; }
+    if (on) {
+      const s = await api("POST", "/v1/resource/start", { resource: name });
+      setMsg(msg, s.ok ? (name + " starts with the server and is running now.") : (name + " starts with the server from the next start. Starting it now failed: " + describe(s)), s.ok ? "ok" : "err");
+    } else {
+      setMsg(msg, name + " won't start next time. It keeps running until then; press Stop to stop it now.", "ok");
+    }
+    loadResources();
+  }
+  el("res-q").addEventListener("input", function () { loadResources(); });
+  el("res-add").addEventListener("click", function () {
+    const b = el("res-add-box"); b.hidden = !b.hidden;
+    if (!b.hidden) { b.scrollIntoView({ behavior: "smooth", block: "start" }); }
+  });
+  el("gh-form").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    const m = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100}?)(?:\.git)?\/?$/.exec(el("gh-url").value.trim());
+    if (!m) { setMsg(el("sc-msg"), "Paste a link like https://github.com/owner/repository.", "err"); return; }
+    scPrepare({ repo: m[1] + "/" + m[2] }, ev.submitter || el("gh-form").querySelector("button"));
+  });
+
   for (const btn of document.querySelectorAll(".tab-btn")) {
     btn.addEventListener("click", function () {
       const target = btn.dataset.tab;
@@ -6676,6 +7367,8 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
         b.setAttribute("aria-selected", b === btn ? "true" : "false");
       }
       for (const p of document.querySelectorAll(".tab-pane")) { p.classList.toggle("hidden", p.id !== ("tab-" + target)); }
+      if (target === "features") { loadFeatures(); }
+      if (target === "resources") { loadResources(); }
     });
   }
   const btnBackup = el("btn-backup");
@@ -6743,7 +7436,8 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     try {
       const res = await fetch("/v1/resources/upload", {
         method: "POST",
-        headers: { Authorization: "Bearer " + token, "Content-Type": "application/octet-stream" },
+        headers: Object.assign(authHeaders(), { "Content-Type": "application/octet-stream" }),
+        credentials: "same-origin",
         body: new Blob(parts, { type: "application/octet-stream" }),
         cache: "no-store"
       });
@@ -6776,7 +7470,8 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     try {
       const res = await fetch("/v1/resources/upload", {
         method: "POST",
-        headers: { Authorization: "Bearer " + token, "Content-Type": "application/octet-stream" },
+        headers: Object.assign(authHeaders(), { "Content-Type": "application/octet-stream" }),
+        credentials: "same-origin",
         body: new Blob(parts, { type: "application/octet-stream" }),
         cache: "no-store"
       });
@@ -6790,7 +7485,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   const hrToggle = el("hr-toggle");
   let hrLoaded = false;
   async function loadHotReload() {
-    if (!token || hrLoaded) { return; }
+    if (hrLoaded) { return; }
     const r = await api("GET", "/v1/setup");
     if (r.ok && r.data && typeof r.data.hot_reload === "boolean") {
       hrLoaded = true;
@@ -7104,8 +7799,14 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     appendLog(r.ok ? String(r.data.output || "OK") : ("ERROR: " + describe(r)));
     refresh();
   });
-  if (token) { refresh(); }
-  setInterval(refresh, 2500);
+  signIn.then(function (err) {
+    if (err) {
+      el("auth-err").textContent = err;
+      el("auth-err").classList.remove("hidden");
+    }
+    refresh();
+    setInterval(refresh, 2500);
+  });
 })();
 "#;
 
@@ -7203,6 +7904,139 @@ mod tests {
                 reason: "Mind the queue".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn panel_one_click_sign_in_flow() {
+        use super::AdminHttpServer;
+        let mut http = AdminHttpServer::bind_web_panel("127.0.0.1:0", "test-admin").unwrap();
+        let now = std::time::Instant::now();
+        let code = http.issue_panel_login_code(now).expect("loopback panel issues codes");
+        let addr = http.local_addr();
+        let mut send = |req: String| {
+            let resp = http.process_request(
+                req.as_bytes(),
+                "127.0.0.1".parse().unwrap(),
+                now,
+                false,
+                false,
+                &mut |_| (200, r#"{"ok":true}"#.to_owned()),
+            );
+            String::from_utf8(resp).unwrap()
+        };
+        let login = |code: &str| {
+            let body = format!(r#"{{"code":"{code}"}}"#);
+            format!(
+                "POST /v1/panel/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nX-AmericasM-Panel: 1\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let status = |cookie: &str, header: bool| {
+            let h = if header { "X-AmericasM-Panel: 1\r\n" } else { "" };
+            format!("GET /v1/status HTTP/1.1\r\nHost: {addr}\r\n{h}Cookie: am_panel={cookie}\r\n\r\n")
+        };
+        // No header: refused before the code is looked at (and the code stays valid).
+        let no_header = format!(
+            "POST /v1/panel/login HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        assert!(send(no_header).starts_with("HTTP/1.1 400"));
+        let ok = send(login(&code));
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        let cookie = ok
+            .lines()
+            .find_map(|l| l.strip_prefix("Set-Cookie: am_panel="))
+            .and_then(|v| v.split(';').next())
+            .expect("cookie set")
+            .to_owned();
+        assert!(ok.contains("HttpOnly; SameSite=Strict"));
+        assert!(send(login(&code)).starts_with("HTTP/1.1 401"), "replay refused");
+        assert!(send(status(&cookie, true)).starts_with("HTTP/1.1 200"));
+        assert!(
+            send(status(&cookie, false)).starts_with("HTTP/1.1 401"),
+            "cookie alone is not enough"
+        );
+        assert!(send(status("WRONG", true)).starts_with("HTTP/1.1 401"));
+        // Wrong codes count toward the lockout.
+        for _ in 0..8 {
+            let _ = send(login("AAAA-BBBB"));
+        }
+        assert!(send(login("AAAA-BBBB")).starts_with("HTTP/1.1 429"));
+    }
+
+    #[test]
+    fn panel_link_for_token_holders_only() {
+        use super::AdminHttpServer;
+        let mut http = AdminHttpServer::bind_web_panel("127.0.0.1:0", "test-admin").unwrap();
+        let now = std::time::Instant::now();
+        let addr = http.local_addr();
+        let mut send = |auth: &str| {
+            let req = format!(
+                "POST /v1/panel/link HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Length: 0\r\n\r\n"
+            );
+            let resp = http.process_request(
+                req.as_bytes(),
+                "127.0.0.1".parse().unwrap(),
+                now,
+                false,
+                false,
+                &mut |_| (200, r#"{"ok":true}"#.to_owned()),
+            );
+            String::from_utf8(resp).unwrap()
+        };
+        assert!(send("").starts_with("HTTP/1.1 401"));
+        assert!(send("Authorization: Bearer nope\r\n").starts_with("HTTP/1.1 401"));
+        let ok = send("Authorization: Bearer test-admin\r\n");
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        assert!(ok.contains(&format!(r#""link":"http://{addr}/?code="#)), "{ok}");
+    }
+
+    #[test]
+    fn panel_sign_in_off_when_not_loopback_or_api_only() {
+        use super::AdminHttpServer;
+        let mut api = AdminHttpServer::bind("127.0.0.1:0", "test-admin").unwrap();
+        assert!(api.issue_panel_login_code(std::time::Instant::now()).is_none());
+        let mut open = AdminHttpServer::bind_web_panel("0.0.0.0:0", "test-admin").unwrap();
+        assert!(open.issue_panel_login_code(std::time::Instant::now()).is_none());
+    }
+
+    #[test]
+    fn setup_wizard_uses_plain_words_outside_advanced() {
+        let html = super::BUILTIN_SETUP_HTML;
+        let start = html.find("<details id=\"advanced\"").expect("advanced section");
+        let end = html[start..].find("</details>").expect("advanced end") + start;
+        let outside = format!("{}{}", &html[..start], &html[end..]);
+        // Advanced mode shows every setting by its engine name on purpose.
+        let adv = outside.find("<div id=\"adv-mode\"").expect("advanced mode");
+        let easy = outside.find("<div id=\"easy-mode\"").expect("easy mode");
+        assert!(adv < easy);
+        let outside = format!("{}{}", &outside[..adv], &outside[easy..]);
+        for word in ["OneSync", "onesync", "bind", "UDP", "TCP", "tick", "LMP", "toml"] {
+            // Element ids and attribute values are not shown to people.
+            let shown: String = outside
+                .split('<')
+                .filter_map(|part| part.split_once('>').map(|(_, text)| text))
+                .collect();
+            assert!(!shown.contains(word), "engine word {word} shown outside Advanced");
+        }
+        for step in ["What is your server called?", "What kind of server?", "Who can join?", "Check and save"] {
+            assert!(html.contains(step), "missing step {step}");
+        }
+        for kind in ["Freeroam", "Roleplay", "Game modes", "Empty"] {
+            assert!(html.contains(&format!("<strong>{kind}</strong>")));
+        }
+        assert!(html.contains("64 is fine for most servers."));
+        for choice in ["id=\"mode-easy\"", "id=\"mode-advanced\"", "id=\"raw-text\""] {
+            assert!(html.contains(choice), "missing {choice}");
+        }
+    }
+
+    #[test]
+    fn setup_patch_reads_description() {
+        let p = super::parse_setup_wizard_patch(r#"{"description":"  Chill RP  "}"#);
+        assert_eq!(p.description.as_deref(), Some("Chill RP"));
+        assert!(!p.is_empty());
+        let long = format!(r#"{{"description":"{}"}}"#, "x".repeat(501));
+        assert!(super::parse_setup_wizard_patch(&long).description.is_none());
     }
 
     fn upload_body(name: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
@@ -7953,7 +8787,8 @@ mod tests {
             "BUILTIN_PANEL_JS must keep 403 distinct from 401"
         );
         assert!(
-            BUILTIN_PANEL_JS.contains("if (r.status === 401) { return \"That admin token isn't right."),
+            BUILTIN_PANEL_JS.contains("if (r.status === 401) {")
+                && BUILTIN_PANEL_JS.contains("That admin token isn't right."),
             "401 must retain the wrong-token diagnostic"
         );
         assert!(
@@ -7963,9 +8798,8 @@ mod tests {
         );
         // Both /setup save handlers must explicitly surface restart_required: true.
         assert!(
-            BUILTIN_PANEL_JS.contains("Restart the server to apply it")
-                && BUILTIN_PANEL_JS.contains("(restart required)")
-                && BUILTIN_PANEL_JS.contains("Restart required for changes to take effect."),
+            BUILTIN_PANEL_JS.contains("restart_required !== true")
+                && BUILTIN_PANEL_JS.contains("Restart required: "),
             "BUILTIN_PANEL_JS must clearly surface restart_required: true on /setup"
         );
         // Preserve strict CSP & Flat Design #2 invariants.

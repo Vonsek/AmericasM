@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Studio</title>
+  <link rel="stylesheet" href="https://americasm-nui.local/americasm-studio/ui/style.css">
+</head>
+<body>
+  <!-- Clicks outside the panel go to the world: place, select and drag objects. -->
+  <div id="viewport" class="viewport hidden" aria-hidden="true"></div>
+
+  <aside id="panel" class="panel hidden" aria-label="Studio">
+    <header class="top">
+      <span class="brand">Studio</span>
+      <span id="title" class="title"></span>
+      <span class="spacer"></span>
+      <button id="freecam" class="btn small hidden" type="button" title="Fly the camera: WASD, Space up, C down, Shift fast, right mouse button looks (F)">Free camera</button>
+      <button id="walk" class="btn small" type="button" title="Hand the mouse back so you can walk (Insert)">Walk</button>
+    </header>
+
+    <!-- Start page: your scenes -->
+    <section id="home" class="view">
+      <p class="muted">Build with props and cars, or lay out a race. Only you see a scene until you publish it.</p>
+      <div class="row">
+        <input id="new-name" class="input" type="text" maxlength="40" placeholder="Name, e.g. Harbor party">
+      </div>
+      <div class="row">
+        <button id="new-scene" class="btn primary" type="button">New scene</button>
+        <button id="new-race" class="btn" type="button">New race</button>
+      </div>
+      <h2>Your scenes</h2>
+      <div id="scene-list" class="list"></div>
+      <p id="live-count" class="muted small"></p>
+    </section>
+
+    <!-- Editor -->
+    <section id="editor" class="view hidden">
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="add" type="button">Add</button>
+        <button class="tab" data-tab="objects" type="button">Objects <span id="obj-count" class="count"></span></button>
+        <button class="tab" data-tab="race" id="race-tab" type="button">Race</button>
+      </nav>
+
+      <div class="tab-body" data-body="add">
+        <input id="search" class="input" type="search" placeholder="Search props and cars">
+        <div id="catalogue" class="list catalogue"></div>
+        <div class="row">
+          <input id="model" class="input" type="text" maxlength="64" placeholder="Model name">
+          <button id="add-model" class="btn" type="button">Add prop</button>
+        </div>
+        <p class="muted small">Pick something, then click in the world where it goes. Drag an object to move it. Free camera (F) flies over the spot.</p>
+      </div>
+
+      <div class="tab-body hidden" data-body="objects">
+        <div id="object-list" class="list objects"></div>
+        <div id="selected" class="selected hidden">
+          <div class="sel-name" id="sel-name"></div>
+          <div class="pad">
+            <span></span><button class="btn key" data-nudge="0,1,0,0" type="button" title="Forward (Up arrow)">&#9650;</button><span></span>
+            <button class="btn key" data-nudge="-1,0,0,0" type="button" title="Left (Left arrow)">&#9664;</button>
+            <button class="btn key" data-nudge="0,-1,0,0" type="button" title="Back (Down arrow)">&#9660;</button>
+            <button class="btn key" data-nudge="1,0,0,0" type="button" title="Right (Right arrow)">&#9654;</button>
+          </div>
+          <div class="row">
+            <button class="btn" data-nudge="0,0,1,0" type="button" title="Page Up">Up</button>
+            <button class="btn" data-nudge="0,0,-1,0" type="button" title="Page Down">Down</button>
+            <button class="btn" data-turn="-1" type="button" title="Q">Turn left</button>
+            <button class="btn" data-turn="1" type="button" title="E">Turn right</button>
+          </div>
+          <div class="row steps">
+            <span class="muted small">Step</span>
+            <select id="step" class="input small">
+              <option value="0.05">5 cm</option>
+              <option value="0.25" selected>25 cm</option>
+              <option value="1">1 m</option>
+              <option value="5">5 m</option>
+            </select>
+            <select id="turn-step" class="input small">
+              <option value="5">5&deg;</option>
+              <option value="15" selected>15&deg;</option>
+              <option value="45">45&deg;</option>
+              <option value="90">90&deg;</option>
+            </select>
+          </div>
+          <div class="coords">
+            <label>X <input id="cx" class="input small" type="number" step="0.05"></label>
+            <label>Y <input id="cy" class="input small" type="number" step="0.05"></label>
+            <label>Z <input id="cz" class="input small" type="number" step="0.05"></label>
+            <label>Turn <input id="ch" class="input small" type="number" step="1"></label>
+          </div>
+          <div class="row">
+            <button id="bring" class="btn" type="button">Bring here</button>
+            <button id="visit" class="btn" type="button">Go to it</button>
+            <button id="duplicate" class="btn" type="button">Copy</button>
+            <button id="remove" class="btn danger" type="button">Delete</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="tab-body hidden" data-body="race">
+        <p class="muted small">Walk or drive to a spot, then press a button. Start spots face the way you face. The last checkpoint is the finish.</p>
+        <div class="row">
+          <button id="add-grid" class="btn" type="button">Add start spot here</button>
+          <button id="add-cp" class="btn primary" type="button">Add checkpoint here</button>
+        </div>
+        <h2>Start spots</h2>
+        <div id="grid-list" class="list points"></div>
+        <h2>Checkpoints</h2>
+        <div id="cp-list" class="list points"></div>
+      </div>
+
+      <footer class="bottom">
+        <span id="dirty" class="muted small"></span>
+        <span class="spacer"></span>
+        <button id="save" class="btn" type="button">Save</button>
+        <button id="publish" class="btn primary" type="button">Publish</button>
+        <button id="close-scene" class="btn ghost" type="button">Done</button>
+      </footer>
+    </section>
+  </aside>
+
+  <div id="walk-hint" class="walk-hint hidden"><span class="keycap">Insert</span> back to Studio</div>
+  <div id="place-hint" class="place-hint hidden">
+    <span id="place-text"></span>
+    <button id="place-front" class="btn small" type="button">In front of me</button>
+    <button id="place-cancel" class="btn small ghost" type="button">Cancel</button>
+  </div>
+  <div id="cam-hint" class="cam-hint hidden"><span class="keycap">W A S D</span> fly <span class="keycap">Space</span> up <span class="keycap">C</span> down <span class="keycap">Shift</span> fast <span class="keycap">Right mouse</span> look <span class="keycap">F</span> off</div>
+  <div id="notice" class="notice hidden" role="status" aria-live="polite"></div>
+
+  <script src="https://americasm-nui.local/americasm-lib/ui/theme.js"></script>
+  <script src="https://americasm-nui.local/americasm-studio/ui/app.js"></script>
+</body>
+</html>

@@ -117,6 +117,7 @@ function scriptsPanel({ packages = {}, tree = [manifest], truncated = false, raw
     return js.slice(from, to);
   }
   const search = vm.runInNewContext(
+    part('  function authHeaders(', '  async function api(') +
     part('  async function api(', '  if (page === "setup")') +
     part('  function packageLabel(', '  async function resourceAction(') +
     part('  async function sendPack(', '  const hrToggle') +
