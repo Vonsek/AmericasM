@@ -5256,7 +5256,16 @@ impl StandaloneOverlayUi {
             }
         };
 
-        app.hair_item_hash = resolve_u16(&mut app.hair_style, WardrobeSlot::Hair);
+        if app.hair_style == crate::metaped_wardrobe::HAIR_STYLE_BALD
+            && !crate::metaped_wardrobe::is_player_base_model(app.ped_model)
+        {
+            app.hair_style = 0;
+        }
+        app.hair_item_hash = if app.hair_style == crate::metaped_wardrobe::HAIR_STYLE_BALD {
+            0
+        } else {
+            resolve_u16(&mut app.hair_style, WardrobeSlot::Hair)
+        };
         app.hair_color_item_hash = resolve_u8(&mut app.hair_color, WardrobeSlot::HairColor);
         app.beard_item_hash = resolve_u16(&mut app.beard_style, WardrobeSlot::FacialHair);
         app.eyebrows_item_hash = resolve_u8(&mut app.top_texture, WardrobeSlot::Eyebrows);
@@ -5339,12 +5348,12 @@ impl StandaloneOverlayUi {
         let app = &mut self.creator_appearance;
         match field {
             CreatorField::HairStyle => {
-                app.hair_style = step_skipping_never_shows(
-                    WardrobeSlot::Hair,
+                app.hair_style = crate::metaped_wardrobe::step_hair_style(
                     gender,
                     app.hair_style,
                     delta,
                     max_for(WardrobeSlot::Hair),
+                    crate::metaped_wardrobe::is_player_base_model(app.ped_model),
                 );
             }
             CreatorField::HairColor => {
@@ -7992,7 +8001,11 @@ impl StandaloneOverlayUi {
                     for (title, value, field) in [
                         (
                             "Hair",
-                            slot_label(app.hair_item_hash, "Default"),
+                            if app.hair_style == crate::metaped_wardrobe::HAIR_STYLE_BALD {
+                                "Bald".to_owned()
+                            } else {
+                                slot_label(app.hair_item_hash, "Default")
+                            },
                             CreatorField::HairStyle,
                         ),
                         (

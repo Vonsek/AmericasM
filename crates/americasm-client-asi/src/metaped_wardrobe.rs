@@ -1322,6 +1322,43 @@ pub fn step_skipping_never_shows(
     next as u16
 }
 
+/// Hair choice for no hair at all. Outside the 1-based catalog range, so it means the same on
+/// every catalog version and needs no new field on the wire: a client that does not know it
+/// finds no item at this index, wears no hair and clears the hair category like any player body.
+pub const HAIR_STYLE_BALD: u16 = u16::MAX;
+
+/// Steps the Creator's hair row in the order Default, Bald, then the catalog styles.
+/// `with_bald` is false for game characters, which keep their own hair instead.
+pub fn step_hair_style(
+    gender: WardrobeGender,
+    cur: u16,
+    delta: i8,
+    max_inclusive: u16,
+    with_bald: bool,
+) -> u16 {
+    let step = |from: u16, d: i8| {
+        step_skipping_never_shows(WardrobeSlot::Hair, gender, from, d, max_inclusive)
+    };
+    if !with_bald || max_inclusive == 0 {
+        return step(if cur == HAIR_STYLE_BALD { 0 } else { cur }, delta);
+    }
+    let forward = delta >= 0;
+    match cur {
+        HAIR_STYLE_BALD if forward => step(0, 1),
+        HAIR_STYLE_BALD => 0,
+        0 if forward => HAIR_STYLE_BALD,
+        _ => {
+            let next = step(cur, delta);
+            // Back from the first style lands on Bald; forward past the last wraps to Default.
+            if next == 0 && !forward {
+                HAIR_STYLE_BALD
+            } else {
+                next
+            }
+        }
+    }
+}
+
 /// Returns all verified wardrobe items matching `slot` and `gender`.
 pub fn items_for_slot_and_gender(
     slot: WardrobeSlot,
@@ -1528,6 +1565,8 @@ pub const CAT_HEADS: u32 = 0x378A_D10C;
 pub const CAT_EYES: u32 = 0xEA24_B45E;
 pub const CAT_TEETH: u32 = 0x96ED_AE5C;
 pub const CAT_SKINTONE: u32 = 0x2B7F_9BC8;
+/// `hair`: the category a hairstyle is worn in. Clearing it leaves the head bald.
+pub const CAT_HAIR: u32 = 0x864B_03AE;
 pub const CAT_BEARD: u32 = 0x44D2_709F;
 pub const CAT_BEARDCOLOR: u32 = 0x435C_1AA9;
 
@@ -1587,7 +1626,7 @@ pub const SAFE_ACCESSORY_ONLY_CATEGORIES: &[u32] = &[
     0xEABE_0032, // gloves
     0x7FE8_4E9E, // watches
     0x1B2A_E76C, // piercings
-    0x864B_03AE, // hair (as worn on MP player bases; safe to clear/swap)
+    CAT_HAIR,    // hair (as worn on MP player bases; safe to clear/swap)
     0x44D2_709F, // beard (as worn on MP player bases; safe to clear/swap)
     0x435C_1AA9, // beardcolor (only colours the beard)
 ];
@@ -2715,11 +2754,14 @@ impl WardrobeRequest {
             draft.beard_item_hash,
             draft.hair_color_item_hash,
         );
-        let remove_categories = if draft.beard_item_hash == 0 {
+        let mut remove_categories = if draft.beard_item_hash == 0 {
             vec![CAT_BEARD, CAT_BEARDCOLOR]
         } else {
             Vec::new()
         };
+        if draft.hair_style == HAIR_STYLE_BALD && draft.hair_item_hash == 0 {
+            remove_categories.push(CAT_HAIR);
+        }
         Self {
             items,
             remove_items: Vec::new(),
@@ -2906,6 +2948,15 @@ pub fn dropped_requested_items(
                 && !after.iter().any(|c| c.item_hash == h)
         })
         .collect()
+}
+
+/// Whether a wardrobe job leaves the head bald: it clears the hair category and puts no
+/// hairstyle on.
+fn bald_job(remove_categories: &[u32], items: &[QueuedItem]) -> bool {
+    remove_categories.contains(&CAT_HAIR)
+        && !items.iter().any(|q| {
+            find_item_by_hash(q.item_hash).is_some_and(|it| it.slot == WardrobeSlot::Hair)
+        })
 }
 
 /// `remove_categories` minus every category that holds one of `items` on the ped right now.
@@ -3268,6 +3319,15 @@ impl MetaPedWardrobeManager {
                         repass_categories(&job.remove_categories, &job.items, &worn)
                     };
                     let _ = remove_categories_guarded(base, resolved, job.ped_ptr, &cats);
+                    if bald_job(&job.remove_categories, &job.items) {
+                        // Bald: also take the worn hairstyle item itself off.
+                        for comp in inspect_worn_components(base, resolved, job.ped_ptr) {
+                            if comp.category_hash == CAT_HAIR {
+                                let _ =
+                                    remove_item_guarded(base, resolved, job.ped_ptr, comp.item_hash);
+                            }
+                        }
+                    }
                 }
                 job.removals_done = true;
             }
@@ -3609,6 +3669,78 @@ impl MetaPedWardrobeManager {
 
 #[cfg(test)]
 mod tests {
+    const MALE: u64 = 0x682F_7549_0EDA_43FB; // ag_beu_player01_m_00
+    const FEMALE: u64 = 0x7993_ED5C_A897_8529; // ag_tss_player02_f_00
+
+    fn wears_hair(items: &[u32]) -> bool {
+        items.iter().any(|&h| {
+            super::find_item_by_hash(h).is_some_and(|it| it.slot == super::WardrobeSlot::Hair)
+        })
+    }
+
+    #[test]
+    fn hair_category_is_the_hashed_name() {
+        assert_eq!(super::joaat("hair"), super::CAT_HAIR);
+    }
+
+    #[test]
+    fn hair_row_steps_default_bald_then_styles() {
+        use super::{HAIR_STYLE_BALD, WardrobeGender, step_hair_style};
+        let g = WardrobeGender::Male;
+        let max = 10;
+        assert_eq!(step_hair_style(g, 0, 1, max, true), HAIR_STYLE_BALD);
+        let first = step_hair_style(g, HAIR_STYLE_BALD, 1, max, true);
+        assert!((1..=max).contains(&first));
+        assert_eq!(step_hair_style(g, HAIR_STYLE_BALD, -1, max, true), 0);
+        assert_eq!(step_hair_style(g, first, -1, max, true), HAIR_STYLE_BALD);
+        // Game characters keep their own hair: no Bald stop.
+        assert_ne!(step_hair_style(g, 0, 1, max, false), HAIR_STYLE_BALD);
+        assert_ne!(
+            step_hair_style(g, HAIR_STYLE_BALD, 1, max, false),
+            HAIR_STYLE_BALD
+        );
+    }
+
+    #[test]
+    fn bald_draft_wears_no_hair_and_clears_the_hair_category() {
+        for model in [MALE, FEMALE] {
+            let draft = crate::overlay_ui::CreatorAppearanceDraft {
+                ped_model: model,
+                hair_style: super::HAIR_STYLE_BALD,
+                ..Default::default()
+            };
+            let req = super::WardrobeRequest::from_draft(&draft);
+            assert!(req.remove_categories.contains(&super::CAT_HAIR));
+            assert!(!wears_hair(&req.items));
+        }
+    }
+
+    #[test]
+    fn synced_bald_wears_no_hair_on_both_bases() {
+        use crate::world_sync::{ParsedAppearance, parsed_appearance_to_wardrobe_request};
+        for model in [MALE, FEMALE] {
+            let bald = ParsedAppearance {
+                ped_model: model,
+                hair_style: super::HAIR_STYLE_BALD,
+                ..Default::default()
+            };
+            let req = parsed_appearance_to_wardrobe_request(&bald);
+            assert!(
+                req.remove_categories.contains(&super::CAT_HAIR),
+                "{model:x}"
+            );
+            assert!(!wears_hair(&req.items), "{model:x}");
+            // Default (0) still wears a real hairstyle.
+            let def = ParsedAppearance {
+                ped_model: model,
+                ..Default::default()
+            };
+            assert!(wears_hair(
+                &parsed_appearance_to_wardrobe_request(&def).items
+            ));
+        }
+    }
+
     #[test]
     fn npc_region_categories_hash_known_names() {
         let upper = super::npc_upper_categories();
@@ -3957,6 +4089,12 @@ mod tests {
                 cmd,
                 Some(OverlayCommand::PreviewCharacterAppearance(_))
             ));
+            if field == CreatorField::HairStyle {
+                // The first step from Default is Bald: no hairstyle item.
+                assert_eq!(ui.creator_appearance.hair_style, super::HAIR_STYLE_BALD);
+                assert_eq!(ui.creator_appearance.hair_item_hash, 0);
+                click_action(&mut ui, &mut canvas, HitAction::CreatorAdjust(field, 1));
+            }
         }
 
         let male_draft = ui.creator_appearance;

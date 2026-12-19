@@ -769,6 +769,10 @@ pub fn parsed_appearance_to_wardrobe_request(
             crate::metaped_wardrobe::CAT_BEARDCOLOR,
         ]);
     }
+    // Bald: take the hairstyle off (a game character keeps its own hair).
+    if app.hair_style == crate::metaped_wardrobe::HAIR_STYLE_BALD && hashes[0] == 0 && !npc {
+        remove_categories.push(crate::metaped_wardrobe::CAT_HAIR);
+    }
     let muscle = app
         .body_muscle
         .or_else(|| crate::metaped_wardrobe::decode_body_slider_u8(app.pants_texture));
