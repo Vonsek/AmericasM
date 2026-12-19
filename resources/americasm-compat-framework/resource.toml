@@ -40,4 +40,9 @@ server = [
 client = [
     { name = "GetPlayerData", params = [], returns = "table?", description = "The local player's plain data as last sent by the server." },
     { name = "IsPlayerLoaded", params = [], returns = "boolean", description = "True once the local player's data arrived." },
+    { name = "DrawText", params = ["text: string", "position?: string"], returns = "nil", description = "Shows a QBCore-style interaction text prompt on the client." },
+    { name = "ChangeText", params = ["text: string", "position?: string"], returns = "nil", description = "Updates the active QBCore-style interaction text prompt." },
+    { name = "HideText", params = [], returns = "nil", description = "Hides the active QBCore-style interaction text prompt." },
+    { name = "KeyPressed", params = ["key?: integer"], returns = "nil", description = "Marks the active QBCore-style prompt key as pressed and clears it shortly after." },
+    { name = "GetDrawTextState", params = [], returns = "table", description = "Returns the current QBCore DrawText state { visible, text, position, keyPressed }." },
 ]

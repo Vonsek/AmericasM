@@ -3675,7 +3675,12 @@ fn is_virtual_compat_export(
         && ((target_resource == "es_extended" && export_name == "getSharedObject")
             || (target_resource == "qb-core"
                 && (matches!(export_name, "GetCoreObject" | "GetShared")
-                    || (caller_side == ConflictSide::Server && export_name == "GetPlayer")))
+                    || (caller_side == ConflictSide::Server && export_name == "GetPlayer")
+                    || (caller_side == ConflictSide::Client
+                        && matches!(
+                            export_name,
+                            "DrawText" | "ChangeText" | "HideText" | "KeyPressed"
+                        ))))
             // Every `exports.qbx_core:*` call is answered inside the caller's VM by framework.lua.
             || target_resource == "qbx_core")
     {
@@ -3837,6 +3842,16 @@ mod tests {
         assert!(!is_virtual_compat_export("qb-core", "GetPlayer", ConflictSide::Client, true, false));
         assert!(!is_virtual_compat_export("qb-core", "GetPlayer", ConflictSide::Shared, true, false));
         assert!(!is_virtual_compat_export("qb-core", "GetPlayer", ConflictSide::Server, false, false));
+    }
+
+    #[test]
+    fn qb_client_draw_text_requires_client_and_framework_adapter() {
+        for export in ["DrawText", "ChangeText", "HideText", "KeyPressed"] {
+            assert!(is_virtual_compat_export("qb-core", export, ConflictSide::Client, true, false));
+            assert!(!is_virtual_compat_export("qb-core", export, ConflictSide::Server, true, false));
+            assert!(!is_virtual_compat_export("qb-core", export, ConflictSide::Shared, true, false));
+            assert!(!is_virtual_compat_export("qb-core", export, ConflictSide::Client, false, false));
+        }
     }
 
     #[test]

@@ -790,6 +790,59 @@ if not IS_SERVER then
         return countIn(AmFramework.raw, items) >= amount
     end
 
+    local drawTextState = { visible = false, text = "", position = "left", keyPressed = false }
+    AmFramework.drawText = drawTextState
+
+    local function qbDrawArgs(first, second, third)
+        if first == aliasProxies["qb-core"] then
+            return second, third
+        end
+        return first, second
+    end
+
+    local function qbShowText(text, position)
+        local msg = tostring(text or "")
+        drawTextState.visible = true
+        drawTextState.text = msg
+        drawTextState.position = (type(position) == "string" and position ~= "") and position or "left"
+        drawTextState.keyPressed = false
+        if msg ~= "" and type(ShowHelpText) == "function" then
+            ShowHelpText(msg)
+        end
+    end
+
+    local function qbHideText()
+        drawTextState.visible = false
+        drawTextState.text = ""
+        drawTextState.keyPressed = false
+    end
+
+    aliasProxies["qb-core"].DrawText = function(first, second, third)
+        qbShowText(qbDrawArgs(first, second, third))
+    end
+
+    aliasProxies["qb-core"].ChangeText = function(first, second, third)
+        qbShowText(qbDrawArgs(first, second, third))
+    end
+
+    aliasProxies["qb-core"].HideText = function(_)
+        qbHideText()
+    end
+
+    aliasProxies["qb-core"].KeyPressed = function(_)
+        drawTextState.keyPressed = true
+        if type(CreateThread) == "function" and type(Wait) == "function" then
+            CreateThread(function()
+                Wait(500)
+                if drawTextState.keyPressed then
+                    qbHideText()
+                end
+            end)
+        else
+            qbHideText()
+        end
+    end
+
     -- Minimal ESX.UI.Menu registry compatible with esx_menu_default / esx_menu_dialog / esx_menu_list.
     ESX.UI = ESX.UI or {}
     ESX.UI.Menu = ESX.UI.Menu or {}
