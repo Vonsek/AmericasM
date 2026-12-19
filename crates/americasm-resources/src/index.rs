@@ -588,31 +588,23 @@ impl ResourceBundle {
                     .with_file_name(format!("{}-priv", name.to_string_lossy())),
                 None => self.root_dir.join("priv"),
             };
-            let matched_cache_root =
-                if entry.disk_path.file_name().and_then(|n| n.to_str()) == Some(entry.blake3_hex.as_str())
-                {
-                    if entry.disk_path.parent() == Some(self.root_dir.as_path()) {
-                        Some(&self.root_dir)
-                    } else if entry.disk_path.parent() == Some(companion_priv_dir.as_path()) {
-                        Some(&companion_priv_dir)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-            if let Some(cache_root) = matched_cache_root {
-                // Downloaded client bundles live flat in `<cache_dir>/<blake3_hex>` or `<cache_dir>-priv/<blake3_hex>`.
-                let canon_root = fs::canonicalize(cache_root).map_err(|source| ResourceError::Io {
-                    path: cache_root.display().to_string(),
-                    source,
-                })?;
+            let is_hashed_cache_name = entry.disk_path.file_name().and_then(|n| n.to_str())
+                == Some(entry.blake3_hex.as_str());
+            if is_hashed_cache_name {
+                // Downloaded client bundles store files flat under `<cache_dir>/<blake3_hex>` or
+                // `<cache_dir>-priv/<blake3_hex>`; canonicalize both sides to handle `\\?\` prefixes.
                 let canon_entry =
                     fs::canonicalize(&entry.disk_path).map_err(|source| ResourceError::Io {
                         path: entry.disk_path.display().to_string(),
                         source,
                     })?;
-                if !canon_entry.starts_with(&canon_root) || !canon_entry.is_file() {
+                let canon_root = fs::canonicalize(&self.root_dir).ok();
+                let canon_priv = fs::canonicalize(&companion_priv_dir).ok();
+                let in_cache = canon_entry.is_file()
+                    && canon_entry.parent().is_some_and(|p| {
+                        canon_root.as_deref() == Some(p) || canon_priv.as_deref() == Some(p)
+                    });
+                if !in_cache {
                     return Err(ResourceError::UnsafePath(rel.to_owned()));
                 }
             } else {

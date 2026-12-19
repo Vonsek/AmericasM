@@ -1116,3 +1116,72 @@ fn read_verified_file_resolves_companion_private_cache_and_rejects_other_sibling
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn read_verified_file_handles_canonicalized_cache_path_with_uncanonicalized_root() {
+    use std::collections::BTreeMap;
+    use americasm_resources::{FileKind, IndexedFile};
+
+    let base = unique_temp_dir("priv_cache_canon");
+    let cache_dir = base.join("resource-cache");
+    let priv_dir = base.join("resource-cache-priv");
+    let evil_dir = base.join("resource-cache-evil");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&priv_dir).unwrap();
+    fs::create_dir_all(&evil_dir).unwrap();
+
+    let cfg_bytes = b"return { canon_ok = true }\n";
+    let cfg_hex = blake3::hash(cfg_bytes).to_hex().to_string();
+    let cfg_path = fs::canonicalize(priv_dir.join(&cfg_hex)).unwrap_or_else(|_| {
+        fs::write(priv_dir.join(&cfg_hex), cfg_bytes).unwrap();
+        fs::canonicalize(priv_dir.join(&cfg_hex)).unwrap()
+    });
+    // Ensure bytes exist even if cfg_path pre-existed
+    fs::write(&cfg_path, cfg_bytes).unwrap();
+
+    let evil_bytes = b"return { evil = true }\n";
+    let evil_hex = blake3::hash(evil_bytes).to_hex().to_string();
+    let evil_raw = evil_dir.join(&evil_hex);
+    fs::write(&evil_raw, evil_bytes).unwrap();
+    let evil_path = fs::canonicalize(&evil_raw).unwrap();
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "config.lua".to_owned(),
+        IndexedFile {
+            rel_path: "config.lua".to_owned(),
+            blake3_hex: cfg_hex,
+            size_bytes: cfg_bytes.len() as u64,
+            kind: FileKind::ResourceFile,
+            disk_path: cfg_path,
+        },
+    );
+    files.insert(
+        "evil.lua".to_owned(),
+        IndexedFile {
+            rel_path: "evil.lua".to_owned(),
+            blake3_hex: evil_hex,
+            size_bytes: evil_bytes.len() as u64,
+            kind: FileKind::ResourceFile,
+            disk_path: evil_path,
+        },
+    );
+
+    // Strip any `\\?\` prefix on root_dir so root_dir is uncanonicalized while disk_path is canonicalized.
+    let uncanon_root = {
+        let s = cache_dir.to_string_lossy();
+        std::path::PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned())
+    };
+    let bundle = ResourceBundle {
+        root_dir: uncanon_root,
+        manifest: parse_resource_toml("[resource]\nname = \"priv_canon\"\nversion = \"1.0.0\"\n").unwrap(),
+        files,
+        resolved_imports: BTreeMap::new(),
+        compiled: None,
+    };
+
+    assert_eq!(bundle.read_verified_file("config.lua").unwrap(), cfg_bytes);
+    assert!(bundle.read_verified_file("evil.lua").is_err());
+
+    let _ = fs::remove_dir_all(&base);
+}
