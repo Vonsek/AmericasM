@@ -1614,8 +1614,8 @@ fn parse_table_capacity(val: Option<Value>, arg_index: usize) -> mlua::Result<us
     }
 }
 
-/// Installs CfxLua `table.create(narr, nrec)` with strict pre-allocation bounds so scripts
-/// cannot trigger massive single-call C allocations before the VM memory cap reacts.
+/// Installs CfxLua `table.create(narr, nrec)`, `table.clone(t)`, and `table.wipe(t)` with strict
+/// allocation and iteration bounds so scripts cannot bypass VM memory or CPU budgets.
 fn install_cfx_table_helpers(lua: &Lua, watchdog: &Arc<WatchdogState>) -> mlua::Result<()> {
     let table_tbl: Table = lua.globals().get("table")?;
     let wd = watchdog.clone();
@@ -1626,6 +1626,52 @@ fn install_cfx_table_helpers(lua: &Lua, watchdog: &Arc<WatchdogState>) -> mlua::
             let narr = parse_table_capacity(narr, 1)?;
             let nrec = parse_table_capacity(nrec, 2)?;
             lua.create_table_with_capacity(narr, nrec)
+        })?,
+    )?;
+
+    let wd = watchdog.clone();
+    table_tbl.set(
+        "clone",
+        lua.create_function(move |lua, src: Value| {
+            check_watchdog_not_tripped(&wd)?;
+            let Value::Table(tbl) = src else {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "bad argument #1 to 'table.clone' (table expected, got {})",
+                    src.type_name()
+                )));
+            };
+            let copy = lua.create_table()?;
+            let mut count = 0usize;
+            for pair in tbl.pairs::<Value, Value>() {
+                let (k, v) = pair?;
+                count += 1;
+                if count > MAX_TABLE_PREALLOC {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "table.clone exceeded maximum entry limit ({MAX_TABLE_PREALLOC})"
+                    )));
+                }
+                if count.is_multiple_of(1024) {
+                    check_watchdog_not_tripped(&wd)?;
+                }
+                copy.raw_set(k, v)?;
+            }
+            Ok(copy)
+        })?,
+    )?;
+
+    let wd = watchdog.clone();
+    table_tbl.set(
+        "wipe",
+        lua.create_function(move |_, target: Value| {
+            check_watchdog_not_tripped(&wd)?;
+            let Value::Table(tbl) = target else {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "bad argument #1 to 'table.wipe' (table expected, got {})",
+                    target.type_name()
+                )));
+            };
+            tbl.clear()?;
+            Ok(tbl)
         })?,
     )?;
     Ok(())
@@ -1934,5 +1980,34 @@ mod io_credit_tests {
             oom_res.is_err(),
             "small VM memory limit must reject giant prealloc cleanly"
         );
+    }
+
+    #[test]
+    fn table_clone_and_wipe_work_with_bounds() {
+        let (lua, _wd) = create_sandboxed_vm(LuaSandboxConfig::default()).expect("create sandboxed vm");
+        let ok: bool = lua
+            .load(
+                r#"
+                local inner = { nested = 7 }
+                local src = { "a", "b", key = "val", ref = inner }
+                local copy = table.clone(src)
+                assert(copy ~= src)
+                assert(copy[1] == "a" and copy[2] == "b" and copy.key == "val")
+                assert(copy.ref == inner, "shallow copy shares nested table reference")
+                copy[1] = "changed"
+                assert(src[1] == "a", "mutating clone does not mutate source")
+
+                assert(not pcall(table.clone, "not_a_table"))
+                assert(not pcall(table.clone, 42))
+
+                local wiped = table.wipe(copy)
+                assert(wiped == copy and next(copy) == nil)
+                assert(not pcall(table.wipe, "not_a_table"))
+                return true
+                "#,
+            )
+            .eval()
+            .expect("table.clone and table.wipe checks");
+        assert!(ok);
     }
 }
