@@ -957,6 +957,23 @@ declare function GetVehicleCheatPowerIncrease(this: void, vehicle: number | Reco
 declare function IsVehicleAlarmSet(this: void, vehicle: number | Record<string, any>): boolean;
 
 /**
+ * A handling value as the game keeps it, by GTA V field name: a number, three numbers for a vector, or nil when the game has no such field. Shared by every car using that handling block. FiveM's GetVehicleHandlingFloat (compat layer) builds on it.
+ * @param vehicle - Network ID, or the handle from GetVehicleNativeHandle.
+ * @param class - GTA V handling class name, e.g. "CHandlingData".
+ * @param field - GTA V handling field name, e.g. "fBrakeForce".
+ */
+declare function GetVehicleHandlingGameValue(this: void, vehicle: number | Record<string, any>, class_: string, field: string): number | number[] | undefined;
+
+/**
+ * Writes a handling value the game keeps (checked range, finite only); false when the game has no such writable field. Changes every car using that handling block on this client, until it leaves the server.
+ * @param vehicle - Network ID, or the handle from GetVehicleNativeHandle.
+ * @param class - GTA V handling class name, e.g. "CHandlingData".
+ * @param field - GTA V handling field name, e.g. "fBrakeForce".
+ * @param value - The value, or { x, y, z } for a vector field.
+ */
+declare function SetVehicleHandlingGameValue(this: void, vehicle: number | Record<string, any>, class_: string, field: string, value: number | number[]): boolean;
+
+/**
  * Removes a declarative 3D ground marker previously registered by this resource.
  * @param handle - Handle returned by RegisterWorldMarker.
  */

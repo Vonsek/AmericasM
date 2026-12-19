@@ -232,6 +232,12 @@ interface AmericasmExports_americasm_compat_framework {
   AddItem(src: number, item: string, count?: number): boolean;
   /** Credits an account (through americasm-economy when it runs). */
   AddMoney(src: number, account: string, amount: number): boolean;
+  /** Updates the active QBCore-style interaction text prompt. */
+  ChangeText(text: string, position?: string): void;
+  /** Shows a QBCore-style interaction text prompt on the client. */
+  DrawText(text: string, position?: string): void;
+  /** Returns the current QBCore DrawText state { visible, text, position, keyPressed }. */
+  GetDrawTextState(): Record<string, any>;
   /** How many of an item the player has. */
   GetItemCount(src: number, item: string): number;
   /** Reads a metadata value. */
@@ -244,8 +250,12 @@ interface AmericasmExports_americasm_compat_framework {
   GetPlayerData(src: number): Record<string, any> | null;
   /** Sorted ids of players the bridge has loaded. */
   GetPlayers(): number[];
+  /** Hides the active QBCore-style interaction text prompt. */
+  HideText(): void;
   /** True once the bridge holds data for the player. */
   IsPlayerLoaded(src: number): boolean;
+  /** Marks the active QBCore-style prompt key as pressed and clears it shortly after. */
+  KeyPressed(key?: number): void;
   /** Shows a notification to the player. */
   Notify(src: number, message: string, kind?: string): boolean;
   /** Takes items; refuses when the player has too few. */
@@ -476,7 +486,7 @@ interface AmericasmExports_americasm_map_markers {
   validateConfigList(entries: Record<string, any>): Record<string, any>;
 }
 
-/** MySQL-style database API for converted FiveM resources: MySQL.query / single / scalar / insert / update / prepare / transaction (oxmysql style), MySQL.Async / MySQL.Sync (mysql-async style) and the oxmysql, mysql-async and ghmattimysql exports. MySQL-dialect statements run on the server's SQLite database in shared res_mysql__* tables. Converted resources that use MySQL import lib/MySQL.lua automatically. (v1.0.0) */
+/** MySQL-style database API for converted FiveM resources: MySQL.query / single / scalar / insert / update / prepare / transaction (oxmysql style), MySQL.Async / MySQL.Sync (mysql-async style) and the oxmysql, mysql-async and ghmattimysql exports. MySQL-dialect statements run on the server's SQLite database in shared res_mysql__* tables. Converted resources that use MySQL import lib/MySQL.lua automatically. (v2.7.3) */
 interface AmericasmExports_americasm_mysql {
   /** Starts a round trip through a scratch table with every call shape; false while one is running. The console command mysqltest does the same. */
   SelfTest(): boolean;
@@ -2594,6 +2604,23 @@ declare function GetVehicleCheatPowerIncrease(vehicle: number | Record<string, a
  * @param vehicle Network ID, or the handle from GetVehicleNativeHandle.
  */
 declare function IsVehicleAlarmSet(vehicle: number | Record<string, any>): boolean;
+
+/**
+ * [client] A handling value as the game keeps it, by GTA V field name: a number, three numbers for a vector, or nil when the game has no such field. Shared by every car using that handling block. FiveM's GetVehicleHandlingFloat (compat layer) builds on it.
+ * @param vehicle Network ID, or the handle from GetVehicleNativeHandle.
+ * @param class GTA V handling class name, e.g. "CHandlingData".
+ * @param field GTA V handling field name, e.g. "fBrakeForce".
+ */
+declare function GetVehicleHandlingGameValue(vehicle: number | Record<string, any>, class_: string, field: string): number | number[] | null;
+
+/**
+ * [client] Writes a handling value the game keeps (checked range, finite only); false when the game has no such writable field. Changes every car using that handling block on this client, until it leaves the server.
+ * @param vehicle Network ID, or the handle from GetVehicleNativeHandle.
+ * @param class GTA V handling class name, e.g. "CHandlingData".
+ * @param field GTA V handling field name, e.g. "fBrakeForce".
+ * @param value The value, or { x, y, z } for a vector field.
+ */
+declare function SetVehicleHandlingGameValue(vehicle: number | Record<string, any>, class_: string, field: string, value: number | number[]): boolean;
 
 /**
  * [server] Sets a world door's authoritative lock state and open ratio (0..=1) and broadcasts it to all clients.

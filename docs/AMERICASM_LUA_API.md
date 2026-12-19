@@ -3841,6 +3841,35 @@ Whether a vehicle's alarm is armed (SetVehicleAlarm(veh, true)); IsVehicleAlarmA
 if IsVehicleAlarmSet(veh) then print('armed') end
 ```
 
+### `GetVehicleHandlingGameValue(vehicle: integer|table, class: string, field: string) -> number|number[]|nil` (`client`)
+
+A handling value as the game keeps it, by GTA V field name: a number, three numbers for a vector, or nil when the game has no such field. Shared by every car using that handling block. FiveM's GetVehicleHandlingFloat (compat layer) builds on it.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `vehicle` | `integer|table` | Network ID, or the handle from GetVehicleNativeHandle. |
+| `class` | `string` | GTA V handling class name, e.g. "CHandlingData". |
+| `field` | `string` | GTA V handling field name, e.g. "fBrakeForce". |
+
+```lua
+print(GetVehicleHandlingGameValue(veh, 'CHandlingData', 'fBrakeForce'))
+```
+
+### `SetVehicleHandlingGameValue(vehicle: integer|table, class: string, field: string, value: number|number[]) -> boolean` (`client`)
+
+Writes a handling value the game keeps (checked range, finite only); false when the game has no such writable field. Changes every car using that handling block on this client, until it leaves the server.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `vehicle` | `integer|table` | Network ID, or the handle from GetVehicleNativeHandle. |
+| `class` | `string` | GTA V handling class name, e.g. "CHandlingData". |
+| `field` | `string` | GTA V handling field name, e.g. "fBrakeForce". |
+| `value` | `number|number[]` | The value, or { x, y, z } for a vector field. |
+
+```lua
+SetVehicleHandlingGameValue(veh, 'CHandlingData', 'fBrakeForce', 1.5)
+```
+
 ## Voice
 
 ### `MumbleIsActive() -> boolean` (`client`)
@@ -4462,6 +4491,11 @@ Opt-in ESX-style and QBCore-style bridge for converted FiveM resources: getShare
 |---|---|---|---|
 | `exports["americasm-compat-framework"].GetPlayerData` | `()` | `table?` | The local player's plain data as last sent by the server. |
 | `exports["americasm-compat-framework"].IsPlayerLoaded` | `()` | `boolean` | True once the local player's data arrived. |
+| `exports["americasm-compat-framework"].DrawText` | `(text: string, position?: string)` | `nil` | Shows a QBCore-style interaction text prompt on the client. |
+| `exports["americasm-compat-framework"].ChangeText` | `(text: string, position?: string)` | `nil` | Updates the active QBCore-style interaction text prompt. |
+| `exports["americasm-compat-framework"].HideText` | `()` | `nil` | Hides the active QBCore-style interaction text prompt. |
+| `exports["americasm-compat-framework"].KeyPressed` | `(key?: integer)` | `nil` | Marks the active QBCore-style prompt key as pressed and clears it shortly after. |
+| `exports["americasm-compat-framework"].GetDrawTextState` | `()` | `table` | Returns the current QBCore DrawText state { visible, text, position, keyPressed }. |
 
 ### `americasm-death-respawn` (`v2.0.0`)
 
@@ -4682,7 +4716,7 @@ Configurable and persistent custom map markers (blips, radius zones, and proximi
 | `exports["americasm-map-markers"].getRenderedMarker` | `(id: string)` | `table?` | Returns live blip, radius blip, and 3D proximity state for a rendered marker id. |
 | `exports["americasm-map-markers"].getActiveBlipHandles` | `()` | `integer[]` | Returns all currently active blip handles owned by this resource. |
 
-### `americasm-mysql` (`v1.0.0`)
+### `americasm-mysql` (`v2.7.3`)
 
 MySQL-style database API for converted FiveM resources: MySQL.query / single / scalar / insert / update / prepare / transaction (oxmysql style), MySQL.Async / MySQL.Sync (mysql-async style) and the oxmysql, mysql-async and ghmattimysql exports. MySQL-dialect statements run on the server's SQLite database in shared res_mysql__* tables. Converted resources that use MySQL import lib/MySQL.lua automatically.
 

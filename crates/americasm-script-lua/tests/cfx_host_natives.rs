@@ -187,3 +187,36 @@ fn nui_zindex_keep_input_and_manual_loading_screen() {
     assert_eq!(m.get("before"), Some(&ScriptValue::Bool(false)));
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn vehicle_handling_game_natives_forward_and_default() {
+    let (mut rt_none, api_none, dir_none) = load(
+        "exports('probe', function() return { \
+         readNil = GetVehicleHandlingGameValue(88, 'CHandlingData', 'fBrakeForce') == nil, \
+         wrote = SetVehicleHandlingGameValue(88, 'CHandlingData', 'fBrakeForce', 1.5) } end)",
+        None,
+    );
+    let m_none = probe(&mut rt_none, &api_none);
+    assert_eq!(m_none.get("readNil"), Some(&ScriptValue::Bool(true)));
+    assert_eq!(m_none.get("wrote"), Some(&ScriptValue::Bool(false)));
+    let _ = fs::remove_dir_all(dir_none);
+
+    let rec = Arc::new(Recorder(Mutex::new(Vec::new())));
+    let (mut rt, api, dir) = load(
+        "exports('probe', function() \
+         local r = GetVehicleHandlingGameValue(88, 'CHandlingData', 'fBrakeForce') \
+         local w = SetVehicleHandlingGameValue(88, 'CHandlingData', 'vecInertiaMultiplier', {1.0, 2.0, 3.0}) \
+         return { r = r, w = w } end)",
+        Some(rec.clone()),
+    );
+    let m = probe(&mut rt, &api);
+    assert_eq!(m.get("r"), Some(&ScriptValue::Int(7)));
+    assert_eq!(
+        *rec.0.lock().unwrap(),
+        [
+            "GetVehicleHandlingGameValue(E55,Str(\"CHandlingData\"),Str(\"fBrakeForce\"))",
+            "SetVehicleHandlingGameValue(E55,Str(\"CHandlingData\"),Str(\"vecInertiaMultiplier\"),Array([Float(1.0), Float(2.0), Float(3.0)]))"
+        ]
+    );
+    let _ = fs::remove_dir_all(dir);
+}
