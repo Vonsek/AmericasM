@@ -301,7 +301,7 @@ impl LaunchSettings {
         if let Some(hdr) = self.enable_hdr {
             out.push(("LARP_HDR", if hdr { "1" } else { "off" }.to_owned()));
         }
-        if let Some(fps) = self.fps_cap.filter(|f| FPS_CAPS.contains(f)) {
+        if let Some(fps) = self.fps_cap.filter(|f| valid_fps_cap(*f)) {
             out.push(("LARP_FRAME_RATE", fps.to_string()));
         }
         // The host's vsync is off unless asked for; "off" is its default and needs nothing.
@@ -344,14 +344,24 @@ impl LaunchSettings {
         monitor: Option<(u32, u32)>,
     ) {
         let prefix = env_prefix.trim().to_ascii_uppercase();
+        let set_ci = |map: &mut BTreeMap<String, String>, key: String, val: String| {
+            map.retain(|k, _| !k.eq_ignore_ascii_case(&key));
+            map.insert(key, val);
+        };
+        if self.vsync == Some(false) {
+            target.retain(|k, _| {
+                !k.eq_ignore_ascii_case("LARP_VSYNC")
+                    && (prefix.is_empty() || !k.eq_ignore_ascii_case(&format!("{prefix}_VSYNC")))
+            });
+        }
         for (name, value) in self.env(monitor) {
             if !prefix.is_empty()
                 && prefix != "LARP"
                 && let Some(rest) = name.strip_prefix("LARP_")
             {
-                target.insert(format!("{prefix}_{rest}"), value.clone());
+                set_ci(target, format!("{prefix}_{rest}"), value.clone());
             }
-            target.insert(name.to_owned(), value);
+            set_ci(target, name.to_owned(), value);
         }
     }
 
@@ -411,7 +421,12 @@ impl LaunchSettings {
                 }
                 "display_mode" => out.display_mode = DisplayMode::from_key(&v),
                 "hdr" => out.enable_hdr = flag(),
-                "fps_cap" => out.fps_cap = num().filter(|f| FPS_CAPS.contains(f)),
+                "fps_cap" => {
+                    out.fps_cap = (!v.starts_with('0'))
+                        .then(num)
+                        .flatten()
+                        .filter(|f| valid_fps_cap(*f))
+                }
                 "vsync" => out.vsync = flag(),
                 "ultrawide" => out.ultrawide = flag(),
                 "dlss_preset" => {
@@ -431,6 +446,9 @@ impl LaunchSettings {
                 "kept_mips_mb" => out.kept_mips_mb = num().filter(|n| (128..=16384).contains(n)),
                 _ => {}
             }
+        }
+        if out.preset == Preset::HostDefaults && out.overrides_anything() {
+            out.preset = Preset::Custom;
         }
         out
     }
@@ -545,7 +563,7 @@ impl LaunchSettings {
         let (fps, fps_sel) = numbers(
             &FPS_CAPS,
             " fps",
-            self.fps_cap.filter(|f| FPS_CAPS.contains(f)),
+            self.fps_cap.filter(|f| valid_fps_cap(*f)),
         );
         let mut dlss = vec!["Host default".to_owned()];
         dlss.extend(DLSS_PRESETS.iter().map(char::to_string));
@@ -708,7 +726,7 @@ impl LaunchSettings {
             opt::HDR => self.enable_hdr = from_tri(choice).map(|v| !v),
             opt::FPS => {
                 let (choices, _) =
-                    numbers(&FPS_CAPS, "", self.fps_cap.filter(|f| FPS_CAPS.contains(f)));
+                    numbers(&FPS_CAPS, "", self.fps_cap.filter(|f| valid_fps_cap(*f)));
                 self.fps_cap = choices.get(choice).and_then(|c| c.parse().ok());
             }
             opt::VSYNC => self.vsync = from_tri(choice),
@@ -744,11 +762,17 @@ impl LaunchSettings {
     }
 }
 
-/// `1920x1080`: two whole numbers between 1 and 65535.
+/// Decimal frame-rate cap range accepted by the host (`1..=1000`).
+pub fn valid_fps_cap(fps: u32) -> bool {
+    (1..=1000).contains(&fps)
+}
+
+/// `1920x1080`: two whole numbers between 1 and 65535 without leading zeros.
 pub fn valid_resolution(res: &str) -> bool {
     res.split_once('x').is_some_and(|(w, h)| {
         [w, h].iter().all(|n| {
             !n.is_empty()
+                && !n.starts_with('0')
                 && n.bytes().all(|b| b.is_ascii_digit())
                 && n.parse::<u16>().is_ok_and(|v| v > 0)
         })
@@ -889,7 +913,7 @@ mod tests {
                 s.touched();
             });
         assert_eq!(LaunchSettings::parse(&s.to_text()), s);
-        let bad = "fps_cap=500\nresolution=big\nsubrender_workers=0\ndlss_preset=ZZ\nray_tracing=maybe\nvsync=perhaps\n";
+        let bad = "fps_cap=1001\nfps_cap=0\nresolution=big\nsubrender_workers=0\ndlss_preset=ZZ\nray_tracing=maybe\nvsync=perhaps\n";
         assert_eq!(LaunchSettings::parse(bad), LaunchSettings::default());
         assert_eq!(
             LaunchSettings::parse("\u{feff}fps_cap = 60 ; cap\n").fps_cap,
@@ -979,6 +1003,57 @@ mod tests {
             .find(|o| o.id == opt::RESOLUTION)
             .unwrap();
         assert_eq!(o.choices[o.selected], "2048 x 1152");
+    }
+
+    #[test]
+    fn custom_decimal_fps_caps_from_1_to_1000_survive_parse_ui_and_env() {
+        for fps in [1u32, 75, 120, 144, 240, 1000] {
+            let s = LaunchSettings::parse(&format!("fps_cap={fps}\n"));
+            assert_eq!(s.fps_cap, Some(fps), "fps={fps}");
+            let env: BTreeMap<_, _> = s.env(None).into_iter().collect();
+            assert_eq!(env.get("LARP_FRAME_RATE").map(String::as_str), Some(fps.to_string().as_str()));
+            let opt = s
+                .graphics_options()
+                .into_iter()
+                .find(|o| o.id == opt::FPS)
+                .unwrap();
+            assert_eq!(opt.choices[opt.selected], format!("{fps} fps"));
+            assert_eq!(LaunchSettings::parse(&s.to_text()), s);
+        }
+        for invalid in ["0", "00", "060", "1001", "unlimited", "-60"] {
+            let s = LaunchSettings::parse(&format!("fps_cap={invalid}\n"));
+            assert_eq!(s.fps_cap, None, "invalid={invalid}");
+            assert!(s.env(None).is_empty(), "invalid={invalid}");
+        }
+    }
+
+    #[test]
+    fn explicit_vsync_off_clears_inherited_host_vsync() {
+        let mut env = BTreeMap::from([
+            ("LARP_VSYNC".to_owned(), "1".to_owned()),
+            ("HYPERPORT_VSYNC".to_owned(), "1".to_owned()),
+        ]);
+        LaunchSettings {
+            vsync: Some(false),
+            ..LaunchSettings::default()
+        }
+        .apply_env(&mut env, "hyperport", None);
+        assert!(!env.contains_key("LARP_VSYNC"));
+        assert!(!env.contains_key("HYPERPORT_VSYNC"));
+
+        // Host default keeps whatever the host config set.
+        let mut host_env = BTreeMap::from([("LARP_VSYNC".to_owned(), "1".to_owned())]);
+        LaunchSettings::default().apply_env(&mut host_env, "larp", None);
+        assert_eq!(host_env.get("LARP_VSYNC").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn leading_zero_resolution_and_host_preset_with_overrides_are_sanitized() {
+        assert!(!valid_resolution("01920x01080"));
+        assert!(!valid_resolution("0x1080"));
+        let s = LaunchSettings::parse("preset=host\nfps_cap=144\n");
+        assert_eq!(s.fps_cap, Some(144));
+        assert_eq!(s.preset, Preset::Custom);
     }
 
     trait Tap: Sized {
