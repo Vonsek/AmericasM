@@ -39,12 +39,17 @@ it. A first-chance exception the game survived is not a crash on its own.
 The game registers its own crash handler (Breakpad) after ours and ends the process without
 calling ours. The client puts its final filter back on top at world ready and every 30 s
 (`crash::reassert_unhandled_filter`, log line `crash_filter_reasserted`); ours then writes the
-report and the dump first and still hands the crash on to the game's handler.
+report and any enabled dump first and still hands the crash on to the game's handler.
 
-When the game dies, the client also writes a small crash dump (`crash_dump.rs`,
-`<data-mp>\last-crash.dmp`): the module list without folder paths and only the crashed
-thread (registers and stack) with every value that isn't a pointer zeroed. No heap or
-other memory, so no names, chat or other text. The launcher moves it to
+Local crash dumps are off by default. To opt in on Windows x64, set
+`AMERICASM_CRASH_DUMPS=1` in the environment that starts the launcher. Remove
+the variable and restart the launcher to opt out. The client reads this choice
+at startup. Text reports and normal exit detection work in either mode.
+
+With consent, the client writes `<data-mp>\last-crash.dmp` on an unhandled crash.
+The dump includes module names without folder paths and the faulting thread's
+registers and filtered stack. It excludes the heap. Treat the file as private.
+The launcher moves it to
 `<app>\crash-dumps\` (newest 3 kept) and sends it **only** when the player presses
 **Send this crash**, and only when it is 300 KB or smaller. Automatic bug reports never carry a
 dump. On the server it is stored with the report and never posted to GitHub. Open it with
