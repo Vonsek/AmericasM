@@ -17,6 +17,7 @@ pub enum DxgiFormat {
     A8Unorm,
     Bc1Unorm,
     Bc1UnormSrgb,
+    Bc2Unorm,
     Bc3Unorm,
     Bc3UnormSrgb,
     Bc4Unorm,
@@ -43,6 +44,7 @@ impl DxgiFormat {
             65 => Self::A8Unorm,
             71 => Self::Bc1Unorm,
             72 => Self::Bc1UnormSrgb,
+            74 => Self::Bc2Unorm,
             77 => Self::Bc3Unorm,
             78 => Self::Bc3UnormSrgb,
             80 => Self::Bc4Unorm,
@@ -69,6 +71,7 @@ impl DxgiFormat {
             Self::A8Unorm => 65,
             Self::Bc1Unorm => 71,
             Self::Bc1UnormSrgb => 72,
+            Self::Bc2Unorm => 74,
             Self::Bc3Unorm => 77,
             Self::Bc3UnormSrgb => 78,
             Self::Bc4Unorm => 80,
@@ -97,7 +100,8 @@ impl DxgiFormat {
             | Self::Bc1Unorm
             | Self::Bc1UnormSrgb
             | Self::Bc4Unorm => Some(8),
-            Self::Bc3Unorm
+            Self::Bc2Unorm
+            | Self::Bc3Unorm
             | Self::Bc3UnormSrgb
             | Self::Bc5Unorm
             | Self::Bc6hUf16
@@ -113,6 +117,7 @@ impl DxgiFormat {
         match self {
             Self::Bc1Unorm
             | Self::Bc1UnormSrgb
+            | Self::Bc2Unorm
             | Self::Bc3Unorm
             | Self::Bc3UnormSrgb
             | Self::Bc4Unorm
@@ -154,14 +159,6 @@ impl TileMode {
         }
     }
 
-    /// Canonical ETPF `mode` value to emit when writing a new `.ttpf` pool.
-    pub const fn canonical_etpf_mode(self) -> u16 {
-        match self {
-            Self::Sw64KbD => 0,
-            Self::Sw4KbS => 4,
-        }
-    }
-
     /// Tile size in bytes (4096 or 65536).
     pub const fn tile_bytes(self) -> usize {
         match self {
@@ -199,7 +196,7 @@ impl TileMode {
 /// Pick the standard tile mode for a new 2D texture (matches stock pool conventions).
 pub fn choose_tile_mode(width: u32, height: u32, format: DxgiFormat) -> TileMode {
     let mip0 = format.mip_linear_bytes(width, height).unwrap_or(0);
-    if mip0 >= 65_536 {
+    if (format.block_dim() == 4 && mip0 > 524_288) || (format.block_dim() != 4 && mip0 >= 65_536) {
         TileMode::Sw64KbD
     } else {
         TileMode::Sw4KbS
@@ -217,19 +214,19 @@ fn intra_tile_bit_order(mode: TileMode, element_bytes: usize) -> Option<&'static
     // Bit 0 is +1 (X0) or -1 (Y0), bit 1 is +2 (X1) or -2 (Y1), etc.
     match (mode, element_bytes) {
         // SW_4KB_S (12 address bits total)
-        (TileMode::Sw4KbS, 1) => Some(&[1, 2, -1, -2, 3, -3, 4, -4, 5, -5, 6, -6]),
-        (TileMode::Sw4KbS, 2) => Some(&[1, 2, -1, -2, 3, -3, 4, -4, 5, -5, 6]),
-        (TileMode::Sw4KbS, 4) => Some(&[1, -1, 2, -2, 3, -3, 4, -4, 5, -5]),
-        (TileMode::Sw4KbS, 8) => Some(&[1, -1, 2, -2, 3, -3, 4, -4, 5]),
-        (TileMode::Sw4KbS, 16) => Some(&[1, -1, 2, -2, 3, -3, 4, -4]),
+        (TileMode::Sw4KbS, 1) => Some(&[1, 2, 3, 4, -1, -2, -3, -4, -5, 5, -6, 6]),
+        (TileMode::Sw4KbS, 2) => Some(&[1, 2, 3, -1, -2, -3, 4, -4, 5, -5, 6]),
+        (TileMode::Sw4KbS, 4) => Some(&[1, 2, -1, -2, -3, 3, -4, 4, -5, 5]),
+        (TileMode::Sw4KbS, 8) => Some(&[1, -1, -2, 2, 3, -3, 4, -4, 5]),
+        (TileMode::Sw4KbS, 16) => Some(&[-1, -2, 1, 2, -3, 3, -4, 4]),
 
         // SW_64KB_D (16 address bits total, RDNA2/RbPlus)
-        (TileMode::Sw64KbD, 1) => Some(&[1, 2, -1, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8, -8]),
-        (TileMode::Sw64KbD, 2) => Some(&[1, 2, -1, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8]),
+        (TileMode::Sw64KbD, 1) => Some(&[1, 2, 3, -2, -1, -3, 4, -4, -5, 5, -6, 6, -7, 7, -8, 8]),
+        (TileMode::Sw64KbD, 2) => Some(&[1, 2, 3, -1, -2, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8]),
         // RDNA2/RbPlus 4 BPP: bits 6..7 are (X2, Y2) = (3, -3)
-        (TileMode::Sw64KbD, 4) => Some(&[1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7]),
-        (TileMode::Sw64KbD, 8) => Some(&[1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7]),
-        (TileMode::Sw64KbD, 16) => Some(&[1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6]),
+        (TileMode::Sw64KbD, 4) => Some(&[1, 2, -1, -2, 3, -3, -4, 4, -5, 5, -6, 6, -7, 7]),
+        (TileMode::Sw64KbD, 8) => Some(&[1, -1, 2, 3, -2, -3, 4, -4, 5, -5, 6, -6, 7]),
+        (TileMode::Sw64KbD, 16) => Some(&[1, -1, 2, -2, -3, 3, -4, 4, -5, 5, -6, 6]),
         _ => None,
     }
 }
@@ -436,6 +433,36 @@ pub fn compute_surface_layout(
     })
 }
 
+// Within a tile each output bit belongs to exactly one axis. Cache the
+// contributions separately so the pixel loops do two lookups and one OR.
+// The largest supported tile is 256 x 256 one-byte elements.
+struct TileOffsets {
+    columns: [usize; 256],
+    rows: [usize; 256],
+}
+
+impl TileOffsets {
+    fn new(mode: TileMode, elem: usize) -> Self {
+        let (w, h) = mode.tile_dims(elem).expect("validated tile dimensions");
+        let mut offsets = Self {
+            columns: [0; 256],
+            rows: [0; 256],
+        };
+        for x in 0..w {
+            offsets.columns[x as usize] = intra_tile_byte_offset(mode, elem, x, 0);
+        }
+        for y in 0..h {
+            offsets.rows[y as usize] = intra_tile_byte_offset(mode, elem, 0, y);
+        }
+        offsets
+    }
+
+    #[inline]
+    fn at(&self, x: u32, y: u32) -> usize {
+        self.columns[x as usize] | self.rows[y as usize]
+    }
+}
+
 /// Tile linear mip payloads into a single Gfx10/RDNA2 swizzled surface allocation.
 pub fn tile_surface(
     linear_mips: &[Vec<u8>],
@@ -448,6 +475,7 @@ pub fn tile_surface(
         });
     }
     let elem = layout.element_bytes;
+    let offsets = TileOffsets::new(layout.tile_mode, elem);
     let tile_bytes = layout.tile_mode.tile_bytes();
     let tw = layout.tile_w;
     let th = layout.tile_h;
@@ -468,16 +496,14 @@ pub fn tile_surface(
             for x in 0..mip.elem_width {
                 let src_off = row_src + (x as usize) * elem;
                 let dst_off = if mip.in_tail {
-                    mip.byte_offset + intra_tile_byte_offset(layout.tile_mode, elem, ox + x, oy + y)
+                    mip.byte_offset + offsets.at(ox + x, oy + y)
                 } else {
                     let tx = (x / tw) as usize;
                     let ty = (y / th) as usize;
                     let lx = x % tw;
                     let ly = y % th;
                     let tile_idx = ty * tiles_x + tx;
-                    mip.byte_offset
-                        + tile_idx * tile_bytes
-                        + intra_tile_byte_offset(layout.tile_mode, elem, lx, ly)
+                    mip.byte_offset + tile_idx * tile_bytes + offsets.at(lx, ly)
                 };
                 out[dst_off..dst_off + elem].copy_from_slice(&mip_data[src_off..src_off + elem]);
             }
@@ -495,6 +521,7 @@ pub fn detile_surface(tiled: &[u8], layout: &SurfaceLayout) -> Result<Vec<Vec<u8
         });
     }
     let elem = layout.element_bytes;
+    let offsets = TileOffsets::new(layout.tile_mode, elem);
     let tile_bytes = layout.tile_mode.tile_bytes();
     let tw = layout.tile_w;
     let th = layout.tile_h;
@@ -509,16 +536,14 @@ pub fn detile_surface(tiled: &[u8], layout: &SurfaceLayout) -> Result<Vec<Vec<u8
             for x in 0..mip.elem_width {
                 let dst_off = row_dst + (x as usize) * elem;
                 let src_off = if mip.in_tail {
-                    mip.byte_offset + intra_tile_byte_offset(layout.tile_mode, elem, ox + x, oy + y)
+                    mip.byte_offset + offsets.at(ox + x, oy + y)
                 } else {
                     let tx = (x / tw) as usize;
                     let ty = (y / th) as usize;
                     let lx = x % tw;
                     let ly = y % th;
                     let tile_idx = ty * tiles_x + tx;
-                    mip.byte_offset
-                        + tile_idx * tile_bytes
-                        + intra_tile_byte_offset(layout.tile_mode, elem, lx, ly)
+                    mip.byte_offset + tile_idx * tile_bytes + offsets.at(lx, ly)
                 };
                 linear[dst_off..dst_off + elem].copy_from_slice(&tiled[src_off..src_off + elem]);
             }
@@ -531,6 +556,62 @@ pub fn detile_surface(tiled: &[u8], layout: &SurfaceLayout) -> Result<Vec<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn address_ramps_match_independent_tile_decoding() {
+        // Fill a tile with increasing element addresses, decode it independently,
+        // then sum the byte offsets weighted by squared (row-major index + 17).
+        // One-byte elements use two passes for the low and high address bytes.
+        // An encoder/decoder round trip alone hides matching permutation bugs.
+        let cases = [
+            (
+                TileMode::Sw4KbS,
+                [
+                    0x34dd6908a800_u64,
+                    0x6b27227a800,
+                    0xdb117b6800,
+                    0x1cdb7b9800,
+                    0x3ec9a6400,
+                ],
+            ),
+            (
+                TileMode::Sw64KbD,
+                [
+                    0x33eb612a95fa8000,
+                    0x680cec953fa8000,
+                    0xd0662c52868000,
+                    0x1a31b0bedf8000,
+                    0x34ae357578000,
+                ],
+            ),
+        ];
+        for (mode, expected) in cases {
+            for (size, reference) in [1, 2, 4, 8, 16].into_iter().zip(expected) {
+                let (w, h) = mode.tile_dims(size).unwrap();
+                let mut sum = 0u64;
+                for i in 0..w * h {
+                    let addr = intra_tile_byte_offset(mode, size, i % w, i / w);
+                    sum += (u64::from(i) + 17).pow(2) * addr as u64;
+                }
+                assert_eq!(sum, reference, "{mode:?} with {size}-byte elements");
+            }
+        }
+    }
+
+    #[test]
+    fn precomputed_offsets_match_reference_for_every_tile_element() {
+        for mode in [TileMode::Sw4KbS, TileMode::Sw64KbD] {
+            for size in [1, 2, 4, 8, 16] {
+                let (w, h) = mode.tile_dims(size).unwrap();
+                let offsets = TileOffsets::new(mode, size);
+                for y in 0..h {
+                    for x in 0..w {
+                        assert_eq!(offsets.at(x, y), intra_tile_byte_offset(mode, size, x, y));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn layout_matches_verified_stock_spans() {

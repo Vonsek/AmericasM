@@ -1,12 +1,31 @@
 //! Segment builder and donor-based pointer relinker for writing new or modified RAGE9 resources.
 
-use crate::rsc::{ALIGN, GFX_BASE, SYS_BASE, align_up, write_u64};
+use crate::rsc::{ALIGN, BIG_CHUNK_UNIT, GFX_BASE, SYS_BASE, align_up, write_u64};
 
 /// Linear arena allocator for building fresh system & graphics segments with tracked pointers.
 #[derive(Debug, Default)]
 pub struct SegmentBuilder {
     pub sys: Vec<u8>,
     pub gfx: Vec<u8>,
+    sys_crossing: usize,
+    gfx_crossing: usize,
+}
+
+// Large chunks and tails may be mapped to unrelated addresses at runtime.
+// Only the last 64 KiB boundary can become a split in this resource format.
+fn remember_crossing(previous: &mut usize, offset: usize, end: usize) {
+    let boundary = end / BIG_CHUNK_UNIT * BIG_CHUNK_UNIT;
+    if offset < boundary && boundary < end {
+        *previous = boundary;
+    }
+}
+
+fn mapped_len(len: usize, crossing: usize) -> usize {
+    if crossing != 0 && len / BIG_CHUNK_UNIT * BIG_CHUNK_UNIT == crossing {
+        align_up(len, BIG_CHUNK_UNIT)
+    } else {
+        align_up(len, ALIGN)
+    }
 }
 
 impl SegmentBuilder {
@@ -18,6 +37,7 @@ impl SegmentBuilder {
     pub fn alloc_sys(&mut self, size: usize) -> usize {
         let off = align_up(self.sys.len(), ALIGN);
         self.sys.resize(off + size, 0);
+        remember_crossing(&mut self.sys_crossing, off, self.sys.len());
         off
     }
 
@@ -40,6 +60,7 @@ impl SegmentBuilder {
         let off = align_up(self.gfx.len(), ALIGN);
         let padded = align_up(bytes.len(), ALIGN);
         self.gfx.resize(off + padded, 0);
+        remember_crossing(&mut self.gfx_crossing, off, self.gfx.len());
         self.gfx[off..off + bytes.len()].copy_from_slice(bytes);
         off
     }
@@ -54,10 +75,10 @@ impl SegmentBuilder {
         write_u64(&mut self.sys, field_off, GFX_BASE + target_off as u64);
     }
 
-    /// Finalize both segments padded to 16-byte alignment.
+    /// Preserve complete allocations across separately mapped large and tail chunks.
     pub fn finish(mut self) -> (Vec<u8>, Vec<u8>) {
-        let sys_len = align_up(self.sys.len(), ALIGN);
-        let gfx_len = align_up(self.gfx.len(), ALIGN);
+        let sys_len = mapped_len(self.sys.len(), self.sys_crossing);
+        let gfx_len = mapped_len(self.gfx.len(), self.gfx_crossing);
         self.sys.resize(sys_len, 0);
         self.gfx.resize(gfx_len, 0);
         (self.sys, self.gfx)

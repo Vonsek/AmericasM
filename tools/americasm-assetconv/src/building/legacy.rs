@@ -1,5 +1,6 @@
 //! Static high-detail subset of the V4 RSC7 importer, using the inventory reader.
 //! A bad pointer, material, declaration or triangle invalidates the whole asset.
+use super::fragment::{Binding, Pose};
 use crate::codec::joaat::joaat_lower;
 use crate::model::{
     drawable::DrawableMeshInput,
@@ -8,7 +9,7 @@ use crate::model::{
 use crate::rsc7::{Resource, Result, bytes, half, pointer, word};
 use crate::texture::{DxgiFormat, TextureInput, custom_texture_key};
 use crate::textures;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const ROOT: usize = 0x5000_0000;
 
@@ -19,22 +20,28 @@ pub struct Building {
     pub auxiliary: usize,
 }
 
-fn load_images(
+pub(super) fn load_images(
     pack: &str,
     r: &Resource,
-    ext: &str,
+    sources: Vec<textures::Texture>,
     images: &mut BTreeMap<String, TextureInput>,
     bytes_left: &mut usize,
+    missing: Option<&BTreeSet<String>>,
 ) -> Result<()> {
-    for tex in textures::inspect(r, ext)?.textures {
+    for tex in sources {
+        let obj = r.segment(tex.address, 120)?;
+        let name = r.name(pointer(obj, 40)?)?;
+        if missing.is_some_and(|names| !names.contains(&name)) {
+            continue;
+        }
         *bytes_left = bytes_left
             .checked_sub(tex.size)
             .ok_or("building textures exceed 128 MiB")?;
-        let obj = r.segment(tex.address, 120)?;
-        let name = r.name(pointer(obj, 40)?)?;
         let format = match tex.format {
             0x31545844 => DxgiFormat::Bc1Unorm,
+            0x33545844 => DxgiFormat::Bc2Unorm,
             0x35545844 => DxgiFormat::Bc3Unorm,
+            21 => DxgiFormat::B8G8R8A8Unorm,
             0x31495441 => DxgiFormat::Bc4Unorm,
             0x32495441 => DxgiFormat::Bc5Unorm,
             _ => return Err(format!("unsupported building format {:#x}", tex.format)),
@@ -69,7 +76,7 @@ fn load_images(
     Ok(())
 }
 
-fn floats<const N: usize>(data: &[u8], at: usize) -> Result<[f32; N]> {
+pub(super) fn floats<const N: usize>(data: &[u8], at: usize) -> Result<[f32; N]> {
     let mut result = [0.; N];
     for (i, v) in result.iter_mut().enumerate() {
         *v = f32::from_le_bytes(bytes(data, at + 4 * i)?);
@@ -80,19 +87,64 @@ fn floats<const N: usize>(data: &[u8], at: usize) -> Result<[f32; N]> {
     Ok(result)
 }
 
-fn geometry(r: &Resource, addr: usize, shader_index: u16) -> Result<DrawableMeshInput> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum UvPolicy {
+    Strict,
+    Repair,
+}
+
+// Only used for a missing UV. Project onto the plane perpendicular to the
+// dominant normal component at one repeat per eight local units.
+fn planar_uv([x, y, z]: [f32; 3], normal: [f32; 3]) -> [f32; 2] {
+    let [a, b, c] = normal.map(f32::abs);
+    let xy = if c >= a && c >= b {
+        [x, y]
+    } else if a >= b {
+        [y, z]
+    } else {
+        [x, z]
+    };
+    xy.map(|v| v * 0.125)
+}
+
+fn geometry(
+    r: &Resource,
+    addr: usize,
+    shader_index: u16,
+    uv_policy: UvPolicy,
+    repaired: &mut usize,
+    binding: Binding,
+) -> Result<DrawableMeshInput> {
     let g = r.segment(addr, 128)?;
     let vb = r.segment(pointer(g, 24)?, 56)?;
     let ib = r.segment(pointer(g, 56)?, 24)?;
     let decl = r.segment(pointer(vb, 48)?, 16)?;
     let stride = half(vb, 8)?;
-    // Position, normal, packed RGBA, float2 UV0 and optional float4 tangent.
-    if !matches!(
-        (word(decl, 0)?, stride, decl[7]),
-        (0x59, 36, 4) | (0x4059, 52, 5)
-    ) || half(decl, 4)? != stride
+    // PC declarations store attributes in bit order. Color 1 shifts
+    // UV0 by four bytes. A tangent, when present, follows all UV channels.
+    let layout = word(decl, 0)?;
+    let color_bytes = if layout & 0x20 == 0 { 4 } else { 8 };
+    let binding = binding.for_geometry(r, g, layout)?;
+    let weighted = matches!(binding, Binding::Weighted(_) | Binding::BlendedAtRest);
+    let normal_start = if weighted { 20 } else { 12 };
+    let uv_start = normal_start + 12 + color_bytes;
+    let has_tangent = layout & 0x4000 != 0;
+    let uv_count = ((layout >> 6) & 0xff).count_ones() as usize;
+    let expected_stride = uv_start + 8 * uv_count + 16 * usize::from(has_tangent);
+    let supported = if weighted {
+        matches!(layout, 0x5f | 0x405f | 0x7f | 0x407f | 0xff)
+    } else {
+        matches!(
+            layout,
+            0x59 | 0x79 | 0xd9 | 0x1d9 | 0x7d9 | 0xfd9 | 0x4059 | 0x4079 | 0x40d9 | 0x41d9 | 0x4c59
+        )
+    };
+    if !supported || expected_stride != stride
+        || u32::from(decl[7]) != layout.count_ones()
+        || half(decl, 4)? != stride
         || word(decl, 8)? != 0x55996996
-        || word(decl, 12)? != 0x67555555
+        // The final nibble encodes channel 15. These declarations do not use it.
+        || (word(decl, 12)? & 0x0fff_ffff) != 0x0755_5555
     {
         return Err(format!(
             "unsupported vertex declaration {:#x}, stride {stride}",
@@ -100,8 +152,24 @@ fn geometry(r: &Resource, addr: usize, shader_index: u16) -> Result<DrawableMesh
         ));
     }
     let count = word(vb, 24)? as usize;
-    let data = pointer(vb, 16)?;
-    if count == 0 || count != half(g, 96)? || pointer(vb, 32)? != data || pointer(g, 120)? != data {
+    let alias = pointer(vb, 16)?;
+    let data = pointer(vb, 32)?;
+    let cache = pointer(g, 120)?;
+    // A system-resident static buffer can carry an old, non-resource
+    // process address in the geometry cache. Never follow it. A genuine
+    // resource pointer must still agree with the buffer's resident data.
+    let cached_address = !weighted
+        && alias == 0
+        && (ROOT..0x6000_0000).contains(&data)
+        && (0x1_0000..ROOT).contains(&cache)
+        && cache.is_multiple_of(4)
+        && half(g, 112)? == stride;
+    if count == 0
+        || count != half(g, 96)?
+        || data == 0
+        || (alias != 0 && alias != data)
+        || (cache != data && !cached_address)
+    {
         return Err("inconsistent vertex buffer".into());
     }
     let mut positions = Vec::new();
@@ -110,12 +178,25 @@ fn geometry(r: &Resource, addr: usize, shader_index: u16) -> Result<DrawableMesh
     let mut colors = Vec::new();
     let mut uv = Vec::new();
     for row in r.segment(data, count * stride)?.chunks_exact(stride) {
-        positions.push(floats(row, 0)?);
-        normals.push(floats(row, 12)?);
-        colors.push(bytes(row, 24)?);
-        uv.push(floats(row, 28)?);
-        if stride == 52 {
-            tangents.push(floats(row, 36)?)
+        positions.push(binding.position(row)?);
+        normals.push(binding.direction(floats(row, normal_start)?));
+        colors.push(bytes(row, normal_start + 12)?);
+        let coords = [
+            f32::from_le_bytes(bytes(row, uv_start)?),
+            f32::from_le_bytes(bytes(row, uv_start + 4)?),
+        ];
+        if coords.iter().all(|v| v.is_finite()) {
+            uv.push(coords);
+        } else if uv_policy == UvPolicy::Repair {
+            *repaired += 1;
+            uv.push(planar_uv(positions[uv.len()], normals[uv.len()]));
+        } else {
+            return Err("non-finite UV coordinate".into());
+        }
+        if has_tangent {
+            let [x, y, z, sign] = floats(row, stride - 16)?;
+            let [x, y, z] = binding.direction([x, y, z]);
+            tangents.push([x, y, z, sign]);
         }
     }
     let indices = word(ib, 8)? as usize;
@@ -123,7 +204,7 @@ fn geometry(r: &Resource, addr: usize, shader_index: u16) -> Result<DrawableMesh
         || !indices.is_multiple_of(3)
         || indices != word(g, 88)? as usize
         || indices / 3 != word(g, 92)? as usize
-        || indices > usize::from(u16::MAX)
+        || indices / 3 > 1_000_000
     {
         return Err("inconsistent or oversized triangle list".into());
     }
@@ -171,16 +252,60 @@ fn pointers<'a>(
         .chunks_exact(8))
 }
 
-pub fn import(pack: &str, drawable: &Resource, dictionary: &Resource) -> Result<Building> {
-    let mut textures = BTreeMap::new();
-    // Account for aliased pointers too. Small inputs may reference the same buffers many times.
-    let mut budget = 128 * 1024 * 1024;
-    load_images(pack, dictionary, "ytd", &mut textures, &mut budget)?;
-    load_images(pack, drawable, "ydr", &mut textures, &mut budget)?;
-    let root = drawable.segment(ROOT, 96)?;
+pub struct StaticMaterial {
+    pub diffuse: String,
+    pub auxiliary: Vec<(u32, String)>,
+}
+
+pub struct StaticDrawable {
+    pub repaired_uvs: usize,
+    pub materials: Vec<StaticMaterial>,
+    pub meshes: Vec<DrawableMeshInput>,
+}
+
+/// Read a standalone YDR, or one YDD member by its 32-bit dictionary key.
+/// All virtual pointers are still relative to the enclosing RSC7 segments.
+pub fn read_static(drawable: &Resource, member: Option<u32>) -> Result<StaticDrawable> {
+    read_with_policy(drawable, member, UvPolicy::Strict)
+}
+
+pub(super) fn read_with_policy(
+    drawable: &Resource,
+    member: Option<u32>,
+    uv_policy: UvPolicy,
+) -> Result<StaticDrawable> {
+    let address = match member {
+        None => ROOT,
+        Some(hash) => textures::member(drawable, hash)?,
+    };
+    read_primary(drawable, drawable.segment(address, 96)?, None, uv_policy)
+}
+
+/// Read the intact high-detail primary drawable from a prop YFT in bind pose.
+pub fn read_static_fragment(drawable: &Resource) -> Result<StaticDrawable> {
+    fragment_with_policy(drawable, UvPolicy::Strict)
+}
+
+pub(super) fn fragment_with_policy(
+    drawable: &Resource,
+    uv_policy: UvPolicy,
+) -> Result<StaticDrawable> {
+    let address = pointer(drawable.segment(ROOT, 56)?, 48)?;
+    let root = drawable.segment(address, 240)?;
+    let pose = Pose::read(drawable, root)?;
+    read_primary(drawable, root, Some(&pose), uv_policy)
+}
+
+fn read_primary(
+    drawable: &Resource,
+    root: &[u8],
+    pose: Option<&Pose>,
+    uv_policy: UvPolicy,
+) -> Result<StaticDrawable> {
+    let mut repaired_uvs = 0;
     let group = drawable.segment(pointer(root, 16)?, 32)?;
-    let mut diffuse = Vec::new();
-    let mut auxiliary = 0;
+    let mut slots = Vec::new();
+    let mut materials = Vec::new();
     for shader in pointers(drawable, group, 16)? {
         let sh = drawable.segment(pointer(shader, 0)?, 24)?;
         let n = usize::from(sh[16]);
@@ -189,54 +314,172 @@ pub fn import(pack: &str, drawable: &Resource, dictionary: &Resource) -> Result<
             return Err("bad shader parameter length".into());
         }
         let params = drawable.segment(pointer(sh, 0)?, hash_offset + 4 * n)?;
-        let mut key = None;
+        let mut diffuse = None;
+        let mut auxiliary = Vec::new();
         for i in 0..n {
             if params[16 * i] != 0 {
                 continue;
             }
             let object = drawable.segment(pointer(params, 16 * i + 8)?, 48)?;
             let name = drawable.name(pointer(object, 40)?)?;
-            let image = textures
-                .get(&name)
-                .ok_or_else(|| format!("missing texture {name}"))?;
             let role = word(params, hash_offset + i * 4)?;
-            if role == joaat_lower("DiffuseSampler") {
-                if key.replace(image.key).is_some() {
+            if role == joaat_lower("DiffuseSampler") || role == joaat_lower("TextureSampler_layer0")
+            {
+                if diffuse.replace(name).is_some() {
                     return Err("multiple diffuse samplers".into());
                 }
-            } else if role == joaat_lower("BumpSampler") || role == joaat_lower("SpecSampler") {
-                auxiliary += 1;
             } else {
-                return Err(format!("unsupported sampler {role:#x}"));
+                auxiliary.push((role, name));
             }
         }
-        diffuse.push(key.ok_or("no diffuse sampler")?);
+        // A separate foliage proxy has no diffuse image. Preserve the
+        // original slot numbering until the model's render mask is known.
+        if diffuse.is_none() && auxiliary.is_empty() && word(sh, 8)? == 0xe5d7af85 {
+            slots.push(None);
+            continue;
+        }
+        slots.push(Some(
+            u16::try_from(materials.len()).map_err(|_| "too many shaders")?,
+        ));
+        materials.push(StaticMaterial {
+            diffuse: diffuse.ok_or("no diffuse sampler")?,
+            auxiliary,
+        });
     }
     let mut meshes = Vec::new();
     let mut vertices_left = 1_000_000usize;
     let mut triangles_left = 1_000_000usize;
     let lod = drawable.segment(pointer(root, 80)?, 16)?;
+    let mut visible_foliage = false;
+    let mut separate_proxy = false;
     for model in pointers(drawable, lod, 0)? {
-        let m = drawable.segment(pointer(model, 0)?, 40)?;
+        let m = drawable.segment(pointer(model, 0)?, 45)?;
+        let binding = match pose {
+            Some(p) => p.binding(m)?,
+            None => Binding::Drawable {
+                skeleton: pointer(root, 24)?,
+                skin: m[41],
+                bone: m[43],
+            },
+        };
         let geoms = pointers(drawable, m, 8)?;
         let material_map = drawable.segment(pointer(m, 32)?, 2 * geoms.len())?;
-        for (i, geo) in geoms.enumerate() {
+        let mut mapped = Vec::with_capacity(geoms.len());
+        for i in 0..geoms.len() {
             let slot = half(material_map, 2 * i)?;
-            if slot >= diffuse.len() {
-                return Err("shader index out of range".into());
-            }
+            mapped.push(*slots.get(slot).ok_or("shader index out of range")?);
+        }
+        if m[44] == 0xe2 && mapped.contains(&None) {
+            separate_proxy = true;
+            continue;
+        }
+        visible_foliage |= m[44] == 0xfd && !mapped.is_empty();
+        for (geo, slot) in geoms.zip(mapped) {
+            let slot = slot.ok_or("no diffuse sampler on visible geometry")?;
             if meshes.len() >= 4096 {
                 return Err("too many building geometries".into());
             }
-            let mesh = geometry(drawable, pointer(geo, 0)?, slot as u16)?;
-            vertices_left = vertices_left
-                .checked_sub(mesh.vertices.positions.len())
-                .ok_or("building vertex budget exceeded")?;
+            let mesh = geometry(
+                drawable,
+                pointer(geo, 0)?,
+                slot,
+                uv_policy,
+                &mut repaired_uvs,
+                binding,
+            )?;
             triangles_left = triangles_left
                 .checked_sub(mesh.triangles.len())
                 .ok_or("building triangle budget exceeded")?;
-            meshes.push(mesh);
+            let start = meshes.len();
+            super::partition::append_source(mesh, &mut meshes).map_err(|e| e.to_string())?;
+            if meshes.len() > 4096 {
+                return Err("too many building geometries after partitioning".into());
+            }
+            for part in &meshes[start..] {
+                vertices_left = vertices_left
+                    .checked_sub(part.vertices.positions.len())
+                    .ok_or("building vertex budget exceeded")?;
+            }
         }
+    }
+    if slots.contains(&None) && !(separate_proxy && visible_foliage) {
+        return Err("unpaired foliage proxy".into());
+    }
+    Ok(StaticDrawable {
+        materials,
+        meshes,
+        repaired_uvs,
+    })
+}
+
+pub fn import(
+    pack: &str,
+    drawable: &Resource,
+    dictionary: &Resource,
+    parents: &[std::path::PathBuf],
+) -> Result<Building> {
+    let mut textures = BTreeMap::new();
+    // Account for aliased pointers too. Small inputs may reference the same buffers many times.
+    let mut budget = 128 * 1024 * 1024;
+    load_images(
+        pack,
+        dictionary,
+        textures::inspect(dictionary, "ytd")?.textures,
+        &mut textures,
+        &mut budget,
+        None,
+    )?;
+    load_images(
+        pack,
+        drawable,
+        textures::inspect(drawable, "ydr")?.textures,
+        &mut textures,
+        &mut budget,
+        None,
+    )?;
+    let StaticDrawable {
+        materials, meshes, ..
+    } = read_static(drawable, None)?;
+    let mut diffuse = Vec::new();
+    let mut auxiliary = 0;
+    let mut missing = BTreeSet::new();
+    for material in materials {
+        diffuse.push(custom_texture_key(pack, &material.diffuse));
+        if !textures.contains_key(&material.diffuse) {
+            missing.insert(material.diffuse);
+        }
+        for (role, name) in material.auxiliary {
+            if role != joaat_lower("BumpSampler") && role != joaat_lower("SpecSampler") {
+                return Err(format!("unsupported sampler {role:#x}"));
+            }
+            auxiliary += 1;
+            if !textures.contains_key(&name) {
+                missing.insert(name);
+            }
+        }
+    }
+    // Resolve only outstanding shader names, nearest ancestor first.
+    for path in parents {
+        if missing.is_empty() {
+            break;
+        }
+        let parent =
+            super::load(path, 13).map_err(|e| format!("parent {}: {e}", path.display()))?;
+        load_images(
+            pack,
+            &parent,
+            textures::inspect(&parent, "ytd")?.textures,
+            &mut textures,
+            &mut budget,
+            Some(&missing),
+        )?;
+        missing.retain(|name| !textures.contains_key(name));
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "missing texture(s): {}",
+            missing.into_iter().collect::<Vec<_>>().join(", ")
+        ));
     }
     Ok(Building {
         meshes,

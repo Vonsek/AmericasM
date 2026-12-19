@@ -83,7 +83,12 @@ pub fn vehicles(text: &str) -> Vec<Vehicle> {
     let mut out = Vec::new();
     for (n, &start) in starts.iter().enumerate() {
         let seg = &text[start..starts.get(n + 1).copied().unwrap_or(text.len())];
-        let field = |tag: &str| values(seg, tag).first().map(|v| v.to_string()).unwrap_or_default();
+        let field = |tag: &str| {
+            values(seg, tag)
+                .first()
+                .map(|v| v.to_string())
+                .unwrap_or_default()
+        };
         out.push(Vehicle {
             model: field("modelName").to_ascii_lowercase(),
             txd: field("txdName").to_ascii_lowercase(),
@@ -122,7 +127,9 @@ pub fn clothing(stem: &str, parent: &str, texture: bool) -> Option<Piece> {
     if !(if prop { &PROPS[..] } else { &COMPONENTS[..] }).contains(&slot) {
         return None;
     }
-    let number = |t: &str| (t.len() == 3 && t.bytes().all(|b| b.is_ascii_digit())).then(|| t.parse().ok())?;
+    let number = |t: &str| {
+        (t.len() == 3 && t.bytes().all(|b| b.is_ascii_digit())).then(|| t.parse().ok())?
+    };
     let index = match (texture, prop, rest) {
         (false, false, [n, "u" | "r"]) | (false, true, [n]) => number(n)?,
         (true, _, ["diff", n, letter, tail @ ..])
@@ -202,7 +209,10 @@ impl Pack {
         for v in self.texts(MetaKind::Vehicles).flat_map(vehicles) {
             let txd = if v.txd.is_empty() { &v.model } else { &v.txd };
             let yft = self.has("yft", &v.model);
-            let embedded = self.decoded.get(&("yft".into(), v.model.clone())).map(|d| d.1);
+            let embedded = self
+                .decoded
+                .get(&("yft".into(), v.model.clone()))
+                .map(|d| d.1);
             let ytd = self.has("ytd", txd);
             let mut found = Vec::new();
             if !seen.insert(v.model.clone()) {
@@ -324,7 +334,11 @@ impl Pack {
         for text in self.texts(MetaKind::Apparel) {
             let first = |tag| values(text, tag).first().map(|v| v.to_ascii_lowercase());
             let (Some(ped), Some(dlc)) = (first("pedName"), first("dlcName")) else {
-                writeln!(rows, "apparel_meta\t-\t-\t-\t-\t-\t-\t-\tmissing_ped_or_dlc_name").unwrap();
+                writeln!(
+                    rows,
+                    "apparel_meta\t-\t-\t-\t-\t-\t-\t-\tmissing_ped_or_dlc_name"
+                )
+                .unwrap();
                 continue;
             };
             let prefix = format!("{ped}_{dlc}");
@@ -333,10 +347,18 @@ impl Pack {
             if !self.has("ymt", &prefix) {
                 found.push("no_ymt");
             }
-            if !drawables.keys().any(|(p, _, _, _)| *p == prefix || *p == props) {
+            if !drawables
+                .keys()
+                .any(|(p, _, _, _)| *p == prefix || *p == props)
+            {
                 found.push("no_drawables");
             }
-            writeln!(rows, "apparel_meta\t{prefix}\t-\t-\t-\t-\t-\t-\t{}", issues(&found)).unwrap();
+            writeln!(
+                rows,
+                "apparel_meta\t{prefix}\t-\t-\t-\t-\t-\t-\t{}",
+                issues(&found)
+            )
+            .unwrap();
         }
         (rows, stats)
     }
@@ -349,9 +371,18 @@ mod tests {
     #[test]
     fn classifies_meta_by_root_element() {
         let head = "\u{feff}<?xml version=\"1.0\"?>\n<!-- pack -->\n";
-        assert_eq!(classify(&format!("{head}<CHandlingDataMgr>")), MetaKind::Handling);
-        assert_eq!(classify("<CVehicleModelInfo__InitDataList>"), MetaKind::Vehicles);
-        assert_eq!(classify("<CVehicleModelInfoVariation/>"), MetaKind::Variations);
+        assert_eq!(
+            classify(&format!("{head}<CHandlingDataMgr>")),
+            MetaKind::Handling
+        );
+        assert_eq!(
+            classify("<CVehicleModelInfo__InitDataList>"),
+            MetaKind::Vehicles
+        );
+        assert_eq!(
+            classify("<CVehicleModelInfoVariation/>"),
+            MetaKind::Variations
+        );
         assert_eq!(classify("<ShopPedApparel x=\"1\">"), MetaKind::Apparel);
         assert_eq!(classify("handling.meta"), MetaKind::Other);
         assert_eq!(classify("<?xml unterminated"), MetaKind::Other);
@@ -363,7 +394,11 @@ mod tests {
         let list = vehicles(text);
         assert_eq!(list.len(), 2);
         assert_eq!(
-            (list[0].model.as_str(), list[0].txd.as_str(), list[0].handling.as_str()),
+            (
+                list[0].model.as_str(),
+                list[0].txd.as_str(),
+                list[0].handling.as_str()
+            ),
             ("mycar", "mycar_tex", "mycar")
         );
         assert_eq!(list[1].txd, "");
@@ -373,11 +408,29 @@ mod tests {
     fn parses_clothing_names() {
         let piece = |p: &str, prop, s: &str, i| Some((p.to_owned(), prop, s.to_owned(), i));
         let pre = "mp_m_freemode_01_mp_m_pack";
-        assert_eq!(clothing(&format!("{pre}^jbib_003_u"), "x", false), piece(pre, false, "jbib", 3));
-        assert_eq!(clothing(&format!("{pre}^jbib_diff_003_a_uni"), "x", true), piece(pre, false, "jbib", 3));
-        assert_eq!(clothing("p_head_010", "mp_f_freemode_01_p", false), piece("mp_f_freemode_01_p", true, "head", 10));
-        assert_eq!(clothing("p_head_diff_010_c", "x", true), piece("x", true, "head", 10));
-        for bad in ["jbib_3_u", "jbib_003", "coat_000_u", "p_head_010_u", "jbib_diff_003_a_uni"] {
+        assert_eq!(
+            clothing(&format!("{pre}^jbib_003_u"), "x", false),
+            piece(pre, false, "jbib", 3)
+        );
+        assert_eq!(
+            clothing(&format!("{pre}^jbib_diff_003_a_uni"), "x", true),
+            piece(pre, false, "jbib", 3)
+        );
+        assert_eq!(
+            clothing("p_head_010", "mp_f_freemode_01_p", false),
+            piece("mp_f_freemode_01_p", true, "head", 10)
+        );
+        assert_eq!(
+            clothing("p_head_diff_010_c", "x", true),
+            piece("x", true, "head", 10)
+        );
+        for bad in [
+            "jbib_3_u",
+            "jbib_003",
+            "coat_000_u",
+            "p_head_010_u",
+            "jbib_diff_003_a_uni",
+        ] {
             assert_eq!(clothing(bad, "x", false), None, "{bad}");
         }
         assert_eq!(clothing("p_head_diff_010_c_uni", "x", true), None);
@@ -400,23 +453,51 @@ mod tests {
         ] {
             pack.files.insert((ext.into(), stem.into(), parent.into()));
         }
-        pack.decoded.insert(("ydd".into(), "ped_pack^jbib_000_u".into()), (1, 0));
+        pack.decoded
+            .insert(("ydd".into(), "ped_pack^jbib_000_u".into()), (1, 0));
         pack.metas.push((MetaKind::Vehicles, "<modelName>mycar</modelName><handlingId>MYCAR</handlingId><modelName>ghost</modelName><txdName>ghost</txdName>".into()));
-        pack.metas.push((MetaKind::Handling, "<handlingName>MYCAR</handlingName><handlingName>SPARE</handlingName>".into()));
-        pack.metas.push((MetaKind::Variations, "<modelName>mycar</modelName>".into()));
-        pack.metas.push((MetaKind::Apparel, "<pedName>ped</pedName><dlcName>pack</dlcName>".into()));
+        pack.metas.push((
+            MetaKind::Handling,
+            "<handlingName>MYCAR</handlingName><handlingName>SPARE</handlingName>".into(),
+        ));
+        pack.metas
+            .push((MetaKind::Variations, "<modelName>mycar</modelName>".into()));
+        pack.metas.push((
+            MetaKind::Apparel,
+            "<pedName>ped</pedName><dlcName>pack</dlcName>".into(),
+        ));
         let (table, stats) = pack.vehicles(&BTreeSet::from([joaat_lower("breakable")]));
         assert_eq!(stats, [2, 1]);
-        assert!(table.contains("vehicle\tmycar\t\t\t\tmycar\tmycar\tyes\tyes\t-\tyes\tyes\tyes\t-"), "{table}");
-        assert!(table.contains("vehicle\tghost\t\t\t\t\tghost\tno\tno\t-\tno\t-\tno\tmissing_yft,missing_txd"), "{table}");
+        assert!(
+            table.contains("vehicle\tmycar\t\t\t\tmycar\tmycar\tyes\tyes\t-\tyes\tyes\tyes\t-"),
+            "{table}"
+        );
+        assert!(
+            table.contains(
+                "vehicle\tghost\t\t\t\t\tghost\tno\tno\t-\tno\t-\tno\tmissing_yft,missing_txd"
+            ),
+            "{table}"
+        );
         assert!(table.contains("orphan_yft\tlonely\t"));
         assert!(!table.contains("breakable") && !table.contains("orphan_yft\tmycar"));
         assert!(table.contains("unused_handling\t-\t-\t-\t-\tspare\t"));
         let (table, stats) = pack.clothing();
         assert_eq!(stats, [2, 1]);
-        assert!(table.contains("drawable\tped_pack\tcomponent\tjbib\t000\tped_pack^jbib_000_u\t1\t1\t-"), "{table}");
-        assert!(table.contains("jbib\t002\tped_pack^jbib_002_u\t-\t0\tno_texture,index_gap_before"), "{table}");
-        assert!(table.contains("texture\tped_pack\tcomponent\tlowr\t001\t-\t-\t1\ttexture_without_drawable"));
-        assert!(table.contains("apparel_meta\tped_pack\t-\t-\t-\t-\t-\t-\t-"), "{table}");
+        assert!(
+            table
+                .contains("drawable\tped_pack\tcomponent\tjbib\t000\tped_pack^jbib_000_u\t1\t1\t-"),
+            "{table}"
+        );
+        assert!(
+            table.contains("jbib\t002\tped_pack^jbib_002_u\t-\t0\tno_texture,index_gap_before"),
+            "{table}"
+        );
+        assert!(table.contains(
+            "texture\tped_pack\tcomponent\tlowr\t001\t-\t-\t1\ttexture_without_drawable"
+        ));
+        assert!(
+            table.contains("apparel_meta\tped_pack\t-\t-\t-\t-\t-\t-\t-"),
+            "{table}"
+        );
     }
 }
