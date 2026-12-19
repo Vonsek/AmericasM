@@ -2791,6 +2791,9 @@ impl State {
         if let Some(dir) = self.data_mp_dir() {
             self.launch = americasm_installer::launch_settings::LaunchSettings::load(&dir.join("config"));
             self.keybinds = americasm_installer::keybind_file::Keybinds::load(&dir);
+        } else {
+            self.launch = americasm_installer::launch_settings::LaunchSettings::default();
+            self.keybinds = americasm_installer::keybind_file::Keybinds::load(std::path::Path::new(""));
         }
     }
 
@@ -2805,6 +2808,10 @@ impl State {
     }
 
     fn save_keybinds(&mut self) {
+        if self.data_mp_dir().is_none() {
+            self.toast("Set up AmericasM first, then these choices can be saved.", ToastKind::Error);
+            return;
+        }
         if self.keybinds.save().is_err() {
             self.toast("Couldn't save the keys.", ToastKind::Error);
         }
@@ -3043,6 +3050,11 @@ impl State {
         self.game_dir = Self::detect_display_game_dir(&picked);
         let active_appdata =
             resolve_active_appdata_for_target(&picked, true).or_else(|| appdata.cloned());
+        self.series_s = resolve_effective_launch_settings_with(&picked, active_appdata.clone())
+            .series_s_mode;
+        self.prefs_loaded = false;
+        self.bind_capture = None;
+        self.bind_note = None;
         self.known_servers_path = if let Some(ref layout) = active_appdata {
             let p = layout.known_servers_path();
             guard_installer_mp_write_path(&p).ok().map(|()| p)
@@ -5577,5 +5589,47 @@ mod render_tests {
             st.click(Id::Back);
             assert_eq!(st.page, Page::Servers, "Back returns to the list");
         }
+    }
+
+    #[test]
+    fn save_keybinds_when_uninstalled_refuses_and_folder_switch_resets_prefs() {
+        let root = std::env::temp_dir().join(format!(
+            "americasm-prefs-guard-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let folder_a = root.join("folder-a");
+        let folder_b = root.join("folder-b");
+        std::fs::create_dir_all(&folder_a).unwrap();
+        std::fs::create_dir_all(&folder_b).unwrap();
+        americasm_installer::write_launcher_config(
+            &folder_b,
+            &americasm_installer::LauncherConfig {
+                auto_update_on_launch: true,
+                series_s_mode: true,
+            },
+        )
+        .unwrap();
+
+        let mut st = State::new(None);
+        st.target_dir = None;
+        st.toasts.clear();
+        st.click(Id::BindResetAll);
+        let toast = st
+            .toasts
+            .last()
+            .expect("uninstalled keybind save must surface an error toast");
+        assert_eq!(toast.kind, ToastKind::Error);
+
+        st.prefs_loaded = true;
+        st.bind_capture = Some("chat".to_owned());
+        st.bind_note = Some("note".to_owned());
+        st.apply_selected_folder_with(folder_b.clone(), None, None);
+        assert_eq!(st.target_dir(), Some(folder_b.as_path()));
+        assert!(!st.prefs_loaded, "switching folder must invalidate cached launch prefs");
+        assert_eq!(st.bind_capture, None);
+        assert_eq!(st.bind_note, None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

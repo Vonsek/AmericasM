@@ -276,6 +276,27 @@ fn json(s: &str) -> String {
     Value::String(s.to_owned()).to_string()
 }
 
+const MAX_KEYBIND_ENTRIES: usize = 256;
+
+fn normalize_action(raw: &str) -> Option<String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    (!norm.is_empty()
+        && norm.len() <= 48
+        && norm
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b':')))
+    .then_some(norm)
+}
+
+fn sanitize_label(raw: &str, max_len: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .take(max_len)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
 fn parse(text: &str) -> Vec<Bind> {
     let mut binds: Vec<Bind> = BUILT_IN
         .iter()
@@ -293,24 +314,58 @@ fn parse(text: &str) -> Vec<Bind> {
         .map(|m| m.into_iter().collect())
         .unwrap_or_default();
     let field = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
-    for (action, v) in saved {
+    let mut parsed: BTreeMap<String, Bind> = BTreeMap::new();
+    for (raw_action, v) in saved {
+        let Some(action) = normalize_action(&raw_action) else {
+            continue;
+        };
         let Some(key) = field(&v, "key").and_then(|k| canonical_key(&k).ok()) else {
             continue;
         };
-        // Same rule as the client: a saved key another bind already holds is dropped.
-        if binds.iter().any(|b| b.action != action && b.key == key) {
+        if parsed.values().any(|b| b.action != action && b.key == key) {
             continue;
         }
-        if let Some(b) = binds.iter_mut().find(|b| b.action == action) {
-            b.key = key;
-        } else {
-            binds.push(Bind {
-                description: field(&v, "description").unwrap_or_else(|| action.clone()),
-                default_key: field(&v, "default").unwrap_or_else(|| key.clone()),
-                resource: field(&v, "resource").unwrap_or_else(|| "user".to_owned()),
+        let description = field(&v, "description")
+            .map(|d| sanitize_label(&d, 96))
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| action.clone());
+        let default_key = field(&v, "default")
+            .and_then(|d| canonical_key(&d).ok())
+            .unwrap_or_else(|| key.clone());
+        let resource = field(&v, "resource")
+            .map(|r| sanitize_label(&r, 48))
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| "user".to_owned());
+        parsed.insert(
+            action.clone(),
+            Bind {
                 action,
+                description,
                 key,
-            });
+                default_key,
+                resource,
+            },
+        );
+    }
+    // Preserve atomic key swaps (e.g. chat <-> scoreboard) while cascading collisions against
+    // unsaved built-in defaults, matching the client's KeybindRegistry::apply_persisted_json.
+    loop {
+        let fixed_keys: Vec<String> = binds
+            .iter()
+            .filter(|b| !parsed.contains_key(&b.action))
+            .map(|b| b.key.clone())
+            .collect();
+        let before = parsed.len();
+        parsed.retain(|_, incoming| !fixed_keys.contains(&incoming.key));
+        if parsed.len() == before {
+            break;
+        }
+    }
+    for (action, incoming) in parsed {
+        if let Some(b) = binds.iter_mut().find(|b| b.action == action) {
+            b.key = incoming.key;
+        } else if binds.len() < MAX_KEYBIND_ENTRIES {
+            binds.push(incoming);
         }
     }
     binds
@@ -461,5 +516,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn swapped_keybinds_survive_save_and_reload() {
+        let dir = temp("swap");
+        let mut kb = Keybinds::load(&dir);
+        kb.set("chat", "Y").unwrap();
+        kb.set("scoreboard", "T").unwrap();
+        kb.set("chat", "Z").unwrap();
+        kb.save().unwrap();
+
+        let reloaded = Keybinds::load(&dir);
+        let key = |action: &str| {
+            reloaded
+                .binds()
+                .iter()
+                .find(|b| b.action == action)
+                .unwrap()
+                .key
+                .clone()
+        };
+        assert_eq!(key("chat"), "Z");
+        assert_eq!(key("scoreboard"), "T");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupted_json_and_invalid_actions_recover_cleanly() {
+        let dir = temp("corrupt");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(FILE_NAME), "{not valid json").unwrap();
+        let kb = Keybinds::load(&dir);
+        assert_eq!(kb.binds().len(), BUILT_IN.len());
+        assert!(!kb.any_changed());
+
+        fs::write(
+            dir.join(FILE_NAME),
+            "{\n  \"binds\": {\n    \"bad action!\": {\"key\": \"Y\"},\n    \"chat\": {\"key\": \"ESC\"}\n  }\n}\n",
+        )
+        .unwrap();
+        let kb2 = Keybinds::load(&dir);
+        assert_eq!(kb2.binds().len(), BUILT_IN.len());
+        assert_eq!(
+            kb2.binds().iter().find(|b| b.action == "chat").unwrap().key,
+            "T"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
