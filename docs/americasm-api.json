@@ -371,6 +371,26 @@
         "side": "shared"
       },
       {
+        "description": "The hash of a name as a signed 32-bit integer. Upper and lower case give the same hash.",
+        "kind": "function",
+        "name": "GetHashKey",
+        "overloads": [
+          {
+            "params": [
+              {
+                "name": "name",
+                "optional": false,
+                "type": "string",
+                "variadic": false
+              }
+            ],
+            "returns": "number",
+            "signature": "GetHashKey(this: void, name: string): number"
+          }
+        ],
+        "side": "shared"
+      },
+      {
         "description": "The same as `GetHashKey`.",
         "kind": "value",
         "name": "joaat",
@@ -596,6 +616,32 @@
         "side": "server"
       },
       {
+        "description": "Changes the model of a player and saves it with the character.",
+        "kind": "function",
+        "name": "SetPlayerModel",
+        "overloads": [
+          {
+            "params": [
+              {
+                "name": "playerId",
+                "optional": false,
+                "type": "number | string",
+                "variadic": false
+              },
+              {
+                "name": "model",
+                "optional": false,
+                "type": "number | string",
+                "variadic": false
+              }
+            ],
+            "returns": "boolean",
+            "signature": "SetPlayerModel( this: void, playerId: number | string, model: number | string ): boolean"
+          }
+        ],
+        "side": "server"
+      },
+      {
         "description": "Changes a clothing slot of a player's ped and saves it with the character.",
         "kind": "function",
         "name": "SetPedComponentVariation",
@@ -763,6 +809,26 @@
         "side": "server"
       },
       {
+        "description": "The ped of a player: the player id, or 0 when it is not valid.",
+        "kind": "function",
+        "name": "GetPlayerPed",
+        "overloads": [
+          {
+            "params": [
+              {
+                "name": "playerId",
+                "optional": false,
+                "type": "number | string",
+                "variadic": false
+              }
+            ],
+            "returns": "number",
+            "signature": "GetPlayerPed(this: void, playerId: number | string): number"
+          }
+        ],
+        "side": "server"
+      },
+      {
         "description": "The address of a player. Nil unless the server sets `script_player_ips = true`.",
         "kind": "function",
         "name": "GetPlayerEndpoint",
@@ -890,6 +956,206 @@
             ],
             "returns": "boolean",
             "signature": "ExecuteCommand(this: void, command: string): boolean"
+          }
+        ],
+        "side": "server"
+      },
+      {
+        "description": "The position of a player or vehicle. Other entities give the position where they were created, unknown ones the origin.",
+        "kind": "function",
+        "name": "GetEntityCoords",
+        "overloads": [
+          {
+            "params": [
+              {
+                "name": "entity",
+                "optional": false,
+                "type": "number",
+                "variadic": false
+              }
+            ],
+            "returns": "AmericasmVector3",
+            "signature": "GetEntityCoords(this: void, entity: number): AmericasmVector3"
+          }
+        ],
+        "side": "server"
+      },
+      {
+        "description": "Teleports a player. Other entities are not supported and give nil.",
+        "kind": "function",
+        "name": "SetEntityCoords",
+        "overloads": [
+          {
+            "params": [
+              {
+                "name": "entity",
+                "optional": false,
+                "type": "number",
+                "variadic": false
+              },
+              {
+                "name": "x",
+                "optional": false,
+                "type": "number",
+                "variadic": false
+              },
+              {
+                "name": "y",
+                "optional": false,
+                "type": "number",
+                "variadic": false
+              },
+              {
+                "name": "z",
+                "optional": false,
+                "type": "number",
+                "variadic": false
+              },
+              {
+                "name": "isAlive",
+                "optional": true,
+                "type": "boolean",
+                "variadic": false
+              },
+              {
+                "name": "isDead",
+                "optional": true,
+                "type": "boolean",
+                "variadic": false
+              },
+              {
+                "name": "hasRagdoll",
+                "optional": true,
+                "type": "boolean",
+                "variadic": false
+              },
+              {
+                "name": "isAreaCleared",
+                "optional": true,
+                "type": "boolean",
+                "variadic": false
+              }
+            ],
+            "returns": "boolean | undefined",
+            "signature": "SetEntityCoords( this: void, entity: number, x: number, y: number, z: number, isAlive?: boolean, isDead?: boolean, hasRagdoll?: boolean, isAreaCleared?: boolean ): boolean | undefined"
+          }
+        ],
+        "side": "server"
+      },
+      {
+        "description": "The heading in degrees, 0 to 360.",
+        "kind": "function",
+        "name": "GetEntityHeading",
+        "overloads": [
+          {
+            "params": [
+              {
+                "name": "entity",
+                "optional": false,
+                "type": "number",
+                "variadic": false
+              }
+            ],
+            "returns": "number",
+            "signature": "GetEntityHeading(this: void, entity: number): number"
+          }
+        ],
+        "side": "server"
+      },
+      {
+        "description": "Turns a player, in degrees. Other entities are not supported and give nil.",
+        "kind": "function",
+        "name": "SetEntityHeading",
+        "overloads": [
+          {
+            "params": [
+              {
+                "name": "entity",
+                "optional": false,
+                "type": "number",
+                "variadic": false
+              },
+              {
+                "name": "heading",
+                "optional": false,
+                "type": "number",
+                "variadic": false
+              }
+            ],
+            "returns": "boolean | undefined",
+            "signature": "SetEntityHeading(this: void, entity: number, heading: number): boolean | undefined"
+          }
+        ],
+        "side": "server"
+      },
+      {
+        "description": "The rotation in degrees. Only `z`, from -180 to 180, is ever set.",
+        "kind": "function",
+        "name": "GetEntityRotation",
+        "overloads": [
+          {
+            "params": [
+              {
+                "name": "entity",
+                "optional": false,
+                "type": "number",
+                "variadic": false
+              },
+              {
+                "name": "rotationOrder",
+                "optional": true,
+                "type": "number",
+                "variadic": false
+              }
+            ],
+            "returns": "AmericasmVector3",
+            "signature": "GetEntityRotation( this: void, entity: number, rotationOrder?: number ): AmericasmVector3"
+          }
+        ],
+        "side": "server"
+      },
+      {
+        "description": "The health of a player, or of a ped that this resource created.",
+        "kind": "function",
+        "name": "GetEntityHealth",
+        "overloads": [
+          {
+            "params": [
+              {
+                "name": "entity",
+                "optional": false,
+                "type": "number",
+                "variadic": false
+              }
+            ],
+            "returns": "number",
+            "signature": "GetEntityHealth(this: void, entity: number): number"
+          }
+        ],
+        "side": "server"
+      },
+      {
+        "description": "Sets the health of a player, or of a ped that this resource created. Others give nil.",
+        "kind": "function",
+        "name": "SetEntityHealth",
+        "overloads": [
+          {
+            "params": [
+              {
+                "name": "entity",
+                "optional": false,
+                "type": "number",
+                "variadic": false
+              },
+              {
+                "name": "health",
+                "optional": false,
+                "type": "number",
+                "variadic": false
+              }
+            ],
+            "returns": "boolean | undefined",
+            "signature": "SetEntityHealth(this: void, entity: number, health: number): boolean | undefined"
           }
         ],
         "side": "server"
@@ -1131,6 +1397,86 @@
         "side": "server"
       },
       {
+        "description": "Deletes an entity that this resource created.",
+        "kind": "function",
+        "name": "DeleteEntity",
+        "overloads": [
+          {
+            "params": [
+              {
+                "name": "entity",
+                "optional": false,
+                "type": "number",
+                "variadic": false
+              }
+            ],
+            "returns": "boolean",
+            "signature": "DeleteEntity(this: void, entity: number): boolean"
+          }
+        ],
+        "side": "server"
+      },
+      {
+        "description": "Whether an entity is a connected player or was created by this resource.",
+        "kind": "function",
+        "name": "DoesEntityExist",
+        "overloads": [
+          {
+            "params": [
+              {
+                "name": "entity",
+                "optional": false,
+                "type": "number",
+                "variadic": false
+              }
+            ],
+            "returns": "boolean",
+            "signature": "DoesEntityExist(this: void, entity: number): boolean"
+          }
+        ],
+        "side": "server"
+      },
+      {
+        "description": "1 for a ped, 2 for a vehicle, 3 for an object, or 0.",
+        "kind": "function",
+        "name": "GetEntityType",
+        "overloads": [
+          {
+            "params": [
+              {
+                "name": "entity",
+                "optional": false,
+                "type": "number",
+                "variadic": false
+              }
+            ],
+            "returns": "number",
+            "signature": "GetEntityType(this: void, entity: number): number"
+          }
+        ],
+        "side": "server"
+      },
+      {
+        "description": "The model that the entity was created with, or 0.",
+        "kind": "function",
+        "name": "GetEntityModel",
+        "overloads": [
+          {
+            "params": [
+              {
+                "name": "entity",
+                "optional": false,
+                "type": "number",
+                "variadic": false
+              }
+            ],
+            "returns": "number | string",
+            "signature": "GetEntityModel(this: void, entity: number): number | string"
+          }
+        ],
+        "side": "server"
+      },
+      {
         "description": "The entity with a network id: the same number.",
         "kind": "function",
         "name": "NetworkGetEntityFromNetworkId",
@@ -1257,6 +1603,32 @@
         "side": "server"
       },
       {
+        "description": "Sets the dirt of a vehicle for every client, 0 to 15.",
+        "kind": "function",
+        "name": "SetVehicleDirtLevel",
+        "overloads": [
+          {
+            "params": [
+              {
+                "name": "vehicle",
+                "optional": false,
+                "type": "number",
+                "variadic": false
+              },
+              {
+                "name": "level",
+                "optional": false,
+                "type": "number",
+                "variadic": false
+              }
+            ],
+            "returns": "boolean",
+            "signature": "SetVehicleDirtLevel(this: void, vehicle: number, level: number): boolean"
+          }
+        ],
+        "side": "server"
+      },
+      {
         "description": "The vehicles that the server knows and the ones that this resource created.",
         "kind": "function",
         "name": "GetAllVehicles",
@@ -1317,6 +1689,52 @@
             ],
             "returns": "number",
             "signature": "GetVehiclePedIsIn(this: void, ped: number, isLastVehicle?: boolean): number"
+          }
+        ],
+        "side": "server"
+      },
+      {
+        "description": "The player in a seat, or 0. Seat -1 is the driver, 0 the front passenger.",
+        "kind": "function",
+        "name": "GetPedInVehicleSeat",
+        "overloads": [
+          {
+            "params": [
+              {
+                "name": "vehicle",
+                "optional": false,
+                "type": "number",
+                "variadic": false
+              },
+              {
+                "name": "seat",
+                "optional": false,
+                "type": "number",
+                "variadic": false
+              }
+            ],
+            "returns": "number",
+            "signature": "GetPedInVehicleSeat(this: void, vehicle: number, seat: number): number"
+          }
+        ],
+        "side": "server"
+      },
+      {
+        "description": "Whether a ped belongs to a connected player.",
+        "kind": "function",
+        "name": "IsPedAPlayer",
+        "overloads": [
+          {
+            "params": [
+              {
+                "name": "ped",
+                "optional": false,
+                "type": "number",
+                "variadic": false
+              }
+            ],
+            "returns": "boolean",
+            "signature": "IsPedAPlayer(this: void, ped: number): boolean"
           }
         ],
         "side": "server"
@@ -3561,7 +3979,7 @@
       }
     },
     "resource": "americasm-compat-fivem",
-    "summary": "Functions and values a resource gets from americasm-compat-fivem, which the engine's own function list and the named natives do not already contain. `shared` ones exist on both sides.",
+    "summary": "Functions and values a resource gets from americasm-compat-fivem that the engine's function list and named natives do not already cover on that side. Named natives are client-only. `shared` helpers are omitted only when both sides already cover them.",
     "typesFiles": {
       "client": "sdk/typescript/client-compat.d.ts",
       "server": "sdk/typescript/server-compat.d.ts",
@@ -3569,7 +3987,7 @@
     }
   },
   "counts": {
-    "compatFunctions": 144,
+    "compatFunctions": 161,
     "events": 29,
     "functions": 378,
     "importExports": 3,
