@@ -154,6 +154,9 @@ GetVehicleEngineHealth
 GetVehicleExtraColours
 GetVehicleFuelLevel
 GetVehicleGearRatio
+GetVehicleHandlingFloat
+GetVehicleHandlingInt
+GetVehicleHandlingVector
 GetVehicleHighGear
 GetVehicleLightsState
 GetVehicleLivery
@@ -310,6 +313,10 @@ SetTextChatEnabled
 SetVehicleCurrentGear
 SetVehicleFuelLevel
 SetVehicleGearRatio
+SetVehicleHandlingField
+SetVehicleHandlingFloat
+SetVehicleHandlingInt
+SetVehicleHandlingVector
 SetVehicleHighGear
 SetVehicleNextGear
 ShutdownLoadingScreenNui
